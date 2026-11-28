@@ -6,6 +6,25 @@ date-based entries rather than strict SemVer until the first published release.
 
 ## [Unreleased] — 2026-10-06
 
+- **Counted `for (volatile i=0; i<N; i++)` loops now translate** (direct
+  TB). The owner bench sketch's normal C loop compiled to
+  `LDR/CMP.W/BLT-tail/SUBS/BNE-top` and ran at ~0.4x wall: `CMP.W` was a
+  translator `Stop` (scan ended before the latch), and even with that
+  fixed, the first top-closing `BNE` produced one-iteration kind-3 runs,
+  so the run-length gate short-declined the shape forever.
+  Fixes in `stm32-periph-wasm/src/tb_xlate.rs`:
+  1. new `Item::CmpW` flag-only Emit (mirrors `alu_op(13, S=1, Rd=15)`
+     via `emit_sub_flags(a, imm, ci=1)` exactly);
+  2. in direct mode, when a conditional forward exit jumps past the
+     first top latch, `build_tree` declines and the flat scan keeps
+     going, promoting the later back edge to the ENCLOSING-loop latch
+     with the early exit as an internal skip.
+  Two Rust regression pins added (`counted_loop_with_cmp_w_forms_a_loop`,
+  `counted_loop_with_tail_latches_enclosing_region`); cargo 296/296
+  serial. Browser e2e (simulator): ordinary `forup` 0.398 -> 1.005-1.124
+  guest/wall; `dowhile` stays 1.03-1.10. VENDOR_V 73 -> 74 (all site
+  version literals bumped together); wasm rebuilt with the same glue.
+
 - SDIO status-flag silicon correction (P0 — guest CMD17→CMD24→CMD17
   round-trip lost the write while flags looked normal: re-read returned
   erased 0xFF, not zeros). Root cause (all in

@@ -953,6 +953,12 @@ enum Item {
     AddWImm { rd: u32, rn: u32, imm: u32 }, // ADD.W-imm s=0 (no flags)
     AddWReg { rd: u32, rn: u32, rm: u32, amt: u32 }, // ADD.W-reg LSL s=0
     TstW { rn: u32, imm: u32, carry: Option<u32> }, // TST.W imm12 (S=1,Rd=15)
+    /// CMP.W Rn,#imm12 (modified-immediate SUBS with S=1,Rd=15): flags
+    /// only, C = !borrow (ci=1), no register write. The common counted
+    /// `for (i=0; i<N; i++)` latch compiles to LDR/CMP.W/B.cond/SUBS/B.cond;
+    /// without this item the wide compare STOPPED the scan before the
+    /// latch and the whole loop stayed interpreted (e2e forup 0.4x).
+    CmpW { rn: u32, imm: u32 },
     Ubfx { rd: u32, rn: u32, lsb: u32, width: u32 }, // UBFX Rd,Rn,#lsb,#w
     Mem { base: u32, off: i32, rt: u32, size: u32, is_store: bool, wb: u32,
           idx: Option<u32>, sh: u32 }, // register offset: addr = base+(idx<<sh)
@@ -1085,6 +1091,14 @@ fn emit_item(c: &mut Code, item: &Item, exec: &ExecCount, segs: &[(u32, u32, u32
             c.global_get(reg_g(rn)).local_tee(1);
             c.i32_const(imm as i32);
             emit_add_plain(c, reg_g(rd));
+        }
+        Item::CmpW { rn, imm } => {
+            // ARM ARM SUBS.W (op=13, S=1, Rd=15): sub_flags(a, imm, 1),
+            // result discarded. Mirrors thumb.rs alu_op(13, s=true,
+            // rd_is_test=true) exactly — emit_sub_flags already uses
+            // ci=1 (plain subtract, C = !borrow).
+            c.global_get(reg_g(rn)).local_tee(1);
+            emit_sub_flags(c, None, imm);
         }
         Item::AddWReg { rd, rn, rm, amt } => {
             c.global_get(reg_g(rn)).local_tee(1);
@@ -1539,6 +1553,21 @@ fn classify(ops: &[u16], i: usize) -> Class {
         if let Some(&o2) = ops.get(i + 1) {
             if (o2 & 0x8000) == 0 {
                 let b8 = (op >> 8) & 1;
+                // CMP.W imm12 (op=SUB/SBC-family 13, S=1, Rd=15):
+                // flags only. The counted C loop's `cmp.w rN,#lim`
+                // used to be a Stop, which ended the scan before its
+                // backward latch and left the entire loop interpreted.
+                let opc = (op >> 5) & 0xF;
+                if opc == 13 && (op & 0x10) != 0 && ((o2 >> 8) & 0xF) == 15
+                    && (op & 0xF) <= 14
+                {
+                    let imm12 = ((((op >> 10) & 1) << 11)
+                        | (((o2 >> 12) & 7) << 8) | (o2 & 0xFF)) as u32;
+                    return Class::Emit(
+                        Item::CmpW { rn: (op & 0xF) as u32, imm: expand_imm_val(imm12) },
+                        2,
+                    );
+                }
                 // TST.W imm12 (op=AND, S=1, Rd=15): flags only, no
                 // writeback. Mirror of the interpreter's rd_is_test
                 // path: N/Z from (Rn & imm), C from ThumbExpandImm
@@ -2093,6 +2122,7 @@ fn build_tree(
     ops: &[u16],
     base_pc: u32,
     entry_pc: u32,
+    direct: bool,
 ) -> Option<RegionTree> {
     // Entry hw (submit pc, entry-relative).
     let entry_hw = if entry_pc < base_pc || (entry_pc - base_pc) % 2 != 0 {
@@ -2111,6 +2141,18 @@ fn build_tree(
             return None;
         }
     };
+    // In direct mode a conditional exit that jumps PAST this top latch
+    // (the compiled `for (i=0;i<N;i++)` BLT-to-tail shape) means a tree
+    // region ending at the latch would exit after every single iteration
+    // (kind-3). Decline here: the flat scan below keeps scanning past the
+    // early latch and can close on the enclosing loop, turning the
+    // forward exit into an internal skip (one long translated run).
+    if direct && lay.edges.iter().any(|e| {
+        e.cc.is_some() && e.hw < li0
+            && e.target as u64 >= base_pc as u64 + (li0 as u64) * 2
+    }) {
+        return None;
+    }
     // Nested candidates: strictly inside (0, li0).
     let nested: Vec<(usize, Option<u32>, usize, usize)> = latches
         .iter()
@@ -3545,7 +3587,7 @@ fn translate_at_impl(
     // mid-entry). Any decline (None) falls through to the flat legacy scan
     // below, which is untouched — tree emission can only ADD fused shapes,
     // never change flat behavior.
-    if let Some(tree) = build_tree(ops, base_pc, entry_pc) {
+    if let Some(tree) = build_tree(ops, base_pc, entry_pc, is_direct(&segs)) {
         let lay = layout_scan(ops, base_pc);
         if let Some(block) = emit_tree(&tree, &lay, base_pc, &segs, mirror_bytes) {
             return block;
@@ -3574,6 +3616,10 @@ fn translate_at_impl(
     // exits). Restored verbatim when no top latch forms further on, which
     // reproduces the old "first backward edge is the latch" behaviour.
     let mut fallback: Option<((usize, Option<u32>, usize, usize), usize, usize)> = None;
+    // Set when a top latch was deliberately skipped because a forward
+    // exit jumps past it; then the NEXT backward edge that lands inside
+    // the window is the enclosing loop's real latch (not a nested edge).
+    let mut enclosing: Option<(usize, Option<u32>, usize, usize)> = None;
     let mut holes = 0usize;
     let mut hw = 0usize;
     let mut scan_hw = 0usize; // halfwords consumed (== hw while unbroken)
@@ -3595,12 +3641,36 @@ fn translate_at_impl(
                 let t = ((target - base_pc) / 2) as usize;
                 if t < hw && scan_hw == hw {
                     if t == 0 {
-                        // Back edge onto the region top: THE latch. The
-                        // first one wins — it closes the enclosing loop,
-                        // so nothing past it belongs to this region.
-                        latch = Some((hw, Some(cc), t, size));
+                        // Back edge onto the region top: normally THE
+                        // latch (first one wins). BUT when an earlier
+                        // conditional FORWARD exit jumps past this latch
+                        // (the compiled `for (i=0;i<N;i++)` shape: BLT to
+                        // a tail block after the outer-loop BNE), latching
+                        // here makes every translated run exit after one
+                        // iteration, so the driver interprets the tail
+                        // and the rest of the loop (~0.4x wall). In direct
+                        // mode, keep scanning: the tail is reachable, so
+                        // a later back edge can latch the ENCLOSING loop
+                        // with the early exit as an internal skip (one
+                        // long translated run). The old latch is kept as
+                        // fallback and restored if the larger shape
+                        // declines (charset/plain loops unchanged).
+                        let early_exit = is_direct(&segs) && exits.iter().any(|e| {
+                            e.cc.is_some() && e.target > base_pc.wrapping_add((hw as u32) * 2)
+                        });
+                        if !early_exit {
+                            latch = Some((hw, Some(cc), t, size));
+                            hw += size;
+                            break;
+                        }
+                        // Deliberately NOT a fallback: this latch was
+                        // abandoned for the enclosing region; keeping it
+                        // would shadow the later (correct) latch.
+                        enclosing = Some((hw, Some(cc), t, size));
+                        exits.push(Exit { hw, cc: Some(cc), target, size, resume: false });
                         hw += size;
-                        break;
+                        scan_hw = hw;
+                        continue;
                     }
                     // Nested / mid-body backward edge. It is a TRUE EXIT:
                     // the run returns kind 3 at the branch target, which
@@ -3652,6 +3722,14 @@ fn translate_at_impl(
                     // fallback candidate. Self-edges (t == hw, `b .`) stop:
                     // no-progress loops hang identically interpreted.
                     if t == 0 {
+                        latch = Some((hw, None, t, size));
+                        hw += size;
+                        break;
+                    }
+                    if enclosing.is_some() && latch.is_none() {
+                        // The skipped top latch had an early exit past
+                        // it: this backward edge closes the ENCLOSING
+                        // loop whose body includes that exit's target.
                         latch = Some((hw, None, t, size));
                         hw += size;
                         break;
@@ -4260,9 +4338,13 @@ mod tests {
 
     #[test]
     fn stops_before_control_and_wide() {
-        // SUBS, BNE stops before the branch; 32-bit prefix stops at 0.
+        // SUBS, BNE stops before the branch; CMP.W is now a 2-halfword
+        // EMIT (flags only) — straight code translates, no loop forms
+        // without a backward latch (see counted_loop_with_cmp_w...).
         assert_eq!(translate(&[0x3B01, 0xD1FC], &[0x2000_0000, 65536], 0x1000).consumed, 1);
-        assert_eq!(translate(&[0xF5B3, 0x6F7A], &[0x2000_0000, 65536], 0x1000).consumed, 0);
+        let cmpw = translate(&[0xF5B3, 0x6F7A], &[0x2000_0000, 65536], 0x1000);
+        assert_eq!(cmpw.consumed, 2);
+        assert!(!cmpw.is_loop);
         assert_eq!(translate(&[], &[0x2000_0000, 65536], 0x1000).consumed, 0);
         assert_eq!(translate(&[0xBF00, 0xBF00, 0xE000], &[0x2000_0000, 65536], 0x1000).consumed, 3);
         // Loads translate via the synced mirror (no stop).
@@ -4409,7 +4491,7 @@ mod tests {
         // BLT@4: origin 0x100C, off -8 -> 0xDBFC. B@5: origin 0x100E,
         // off -14 -> 0xE7F9.
         let ops = [0x3A01u16, 0x2000, 0x3001, 0x2805, 0xDBFC, 0xE7F9];
-        let t = build_tree(&ops, 0x1000, 0x1000).expect("nest tree must form");
+        let t = build_tree(&ops, 0x1000, 0x1000, false).expect("nest tree must form");
         assert_eq!((t.top.top, t.top.li), (0, 5));
         assert_eq!(t.top.nests.len(), 1);
         assert_eq!((t.top.nests[0].top, t.top.nests[0].li), (2, 4));
@@ -4418,11 +4500,11 @@ mod tests {
         // one): it stays a legacy kind-3 exit and the nest tree still
         // forms with zero calls.
         let opsc = [0x3A01u16, 0xD005, 0x2000, 0x3001, 0x2805, 0xDBFC, 0xE7F8];
-        let nc = build_tree(&opsc, 0x1000, 0x1000).expect("nest+exit tree must form");
+        let nc = build_tree(&opsc, 0x1000, 0x1000, false).expect("nest+exit tree must form");
         assert_eq!(nc.top.nests.len(), 1);
         assert!(nc.top.calls.is_empty());
         // Flat loop: no nests, no calls — tree still forms (single loop).
-        let f = build_tree(&[0x3B01u16, 0xD1FD], 0x1000, 0x1000).expect("flat tree must form");
+        let f = build_tree(&[0x3B01u16, 0xD1FD], 0x1000, 0x1000, false).expect("flat tree must form");
         assert_eq!((f.top.top, f.top.li), (0, 1));
         assert!(f.top.nests.is_empty() && f.top.calls.is_empty());
         // Call shape: outer SUBS/BEQ-exit/BCS(call)/MOVS/B-latch + NOP
@@ -4436,7 +4518,7 @@ mod tests {
             0x3A01u16, 0xD011, 0xD205, 0x2007, 0xE7FA, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0x2400,
             0x3D01u16, 0xD202, 0x3401, 0xE7FB, 0xBF00, 0x2600, 0xD1F7, 0xBF00, 0xE7EC, 0xBF00,
         ];
-        let c = build_tree(&opc, 0x1000, 0x1000).expect("call tree must form");
+        let c = build_tree(&opc, 0x1000, 0x1000, false).expect("call tree must form");
         assert_eq!((c.top.top, c.top.li), (0, 4));
         assert_eq!(c.top.calls.len(), 1);
         let c0 = &c.top.calls[0];
@@ -4446,10 +4528,10 @@ mod tests {
         assert_eq!((c0.callee.dup_src, c0.callee.dup_end), (15, 19));
         // Mid-entry into the top body now forms (partial + full loop);
         // branch positions still decline (checked in midentry test).
-        let me_ = build_tree(&ops, 0x1000, 0x1002).expect("mid-entry forms");
+        let me_ = build_tree(&ops, 0x1000, 0x1002, false).expect("mid-entry forms");
         assert_eq!(me_.entry, 1);
         // Straight code: no top latch -> None.
-        assert!(build_tree(&[0x3B01u16, 0xD105], 0x1000, 0x1000).is_none());
+        assert!(build_tree(&[0x3B01u16, 0xD105], 0x1000, 0x1000, false).is_none());
     }
 
     #[test]
@@ -4536,15 +4618,15 @@ mod tests {
         // in the top body (branch positions and nest/callee spans decline).
         // B@6->hw0 is 0xE7F8 (origin base+16, off -16).
         let ops = [0x3A01u16, 0xD005, 0x2000, 0x3001, 0x2805, 0xDBFC, 0xE7F8];
-        let t = build_tree(&ops, 0x1000, 0x1004).expect("mid-entry tree must form");
+        let t = build_tree(&ops, 0x1000, 0x1004, false).expect("mid-entry tree must form");
         assert_eq!(t.entry, 2);
         assert_eq!((t.top.top, t.top.li), (0, 6));
         // Entry on a branch position declines.
-        assert!(build_tree(&ops, 0x1000, 0x1002).is_none());
+        assert!(build_tree(&ops, 0x1000, 0x1002, false).is_none());
         // Entry inside the nested span declines (flat legacy owns it).
-        assert!(build_tree(&ops, 0x1000, 0x1008).is_none());
+        assert!(build_tree(&ops, 0x1000, 0x1008, false).is_none());
         // Entry past the latch declines.
-        assert!(build_tree(&ops, 0x1000, 0x100E).is_none());
+        assert!(build_tree(&ops, 0x1000, 0x100E, false).is_none());
         // Mid-entry emission takes the tree path (not flat fallback).
         let b = translate_at(&ops, &[0x2000_0000u32, 65536], 0x1000, 0x1004);
         assert!(b.is_loop, "mid-entry must emit loop");
@@ -5601,5 +5683,55 @@ mod flat_tests {
                 "block 0x{pc:08x} missing from the flat walk"
             );
         }
+    }
+
+    /// Counted `for (volatile int i=0;i<4000;i++)` loop from the e2e
+    /// bench sketch (flash 0x08000248, compiled by the Arduino backend).
+    /// Pin: CMP.W must be an EMIT item so the scan reaches the backward
+    /// BNE latch; a Stop here left the whole loop interpreted (0.4x wall).
+    #[test]
+    fn counted_loop_with_cmp_w_forms_a_loop() {
+        use super::{classify, translate, translate_at, Class, Item};
+        // LDR r2,[sp,#4] / CMP.W r2,#4000 / BLT <tail> / SUBS r3,#1 /
+        // BNE <top> (with the SP store at the top).
+        let ops = [0x9101u16, 0x9a01, 0xf5b2, 0x6f7a, 0xdb10, 0x3b01, 0xd1f8];
+        let base = 0x08000248u32;
+        assert!(matches!(classify(&ops, 2), Class::Emit(Item::CmpW { rn: 2, imm: 4000 }, 2)));
+        let segs = [0x08000000u32, 0x100000];
+        let top = translate(&ops, &segs, base);
+        assert!(top.is_loop, "counted loop must form at its top");
+        assert_eq!(top.consumed, ops.len());
+        assert_eq!(top.exit_off, ops.len());
+        // Mid-body submits at item boundaries must form too (the worker
+        // chunks the guest into ~LOAD-sized runs, landing inside bodies).
+        for entry in [base + 2, base + 4, base + 10] {
+            let b = translate_at(&ops, &segs, base, entry);
+            assert!(b.is_loop, "mid-entry 0x{entry:08x} must form a loop");
+        }
+    }
+
+    /// The full counted loop: the early BLT exit jumps to a tail block,
+    /// and the enclosing loop latches back to the body at 0x24a. The scan
+    /// must not stop at the early BNE (which would make every translated
+    /// run a one-iteration kind-3 exit); it must latch the outer loop
+    /// with the BLT as an internal skip.
+    #[test]
+    fn counted_loop_with_tail_latches_enclosing_region() {
+        use super::{translate_direct, translate};
+        let ops = [
+            0x9101u16, 0x9a01, 0xf5b2, 0x6f7a, 0xdb10, 0x3b01, 0xd1f8,
+            0x9a01, 0x3201, 0x9201, 0xe7f5,
+        ];
+        let base = 0x08000248u32;
+        // Mirror mode keeps the legacy short latch (backwards-compatible).
+        let mirror = translate(&ops, &[0x08000000, 0x100000], base);
+        assert!(mirror.is_loop);
+        assert_eq!(mirror.consumed, 7);
+        // Direct mode (the only mode the driver executes in) must
+        // encompass the tail and close on 0x24a.
+        let segs = [0x08000000u32, 0x100000, 0, u32::MAX, 0, 0];
+        let direct = translate_direct(&ops, &segs, base);
+        assert!(direct.is_loop, "enclosing counted loop must form in direct mode");
+        assert_eq!(direct.consumed, ops.len(), "tail must be inside the region");
     }
 }
