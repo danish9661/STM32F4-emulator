@@ -2695,6 +2695,7 @@ export async function createEmulator(opts) {
         let tbDeclines = 0;
         const tbRun = (n) => {
             let done = 0;
+            let hitThisRun = false;
             if (!tbDirect) syncGen(); // inter-step servicing may have written guest RAM
             while (done < n) {
                 if (cpu.fault_pc() !== 0xFFFFFFFF) break;
@@ -2713,7 +2714,7 @@ export async function createEmulator(opts) {
                 let step = 0;
                 if (flatOn) {
                     step = flatTry(pc, n - done);
-                    if (step > 0) { done += step; tbDeclines = 0; continue; }
+                    if (step > 0) { done += step; tbDeclines = 0; hitThisRun = true; continue; }
                 }
                 if (tbDeclines < 200 || (tbDeclines % 32) === 0) {
                     if (tbD) {
@@ -2741,9 +2742,53 @@ export async function createEmulator(opts) {
                         continue;
                     }
                 }
-                if (step > 0) { done += step; tbDeclines = 0; continue; }
+                if (step > 0) { done += step; tbDeclines = 0; hitThisRun = true; continue; }
                 tbDeclines++;
                 tbFallbacks++;
+                // Latch-exit resync: a translated run exits at its forward
+                // branch target (e.g. an outer-loop latch block), where the
+                // next submit deterministically declines (cached). The old
+                // path interpret-chunked 4096 instrs from there — for a
+                // counted nested loop that is ~600 iterations interpreted
+                // EVERY outer iteration (~20% of all instructions), while
+                // the translatable inner top sits 2-4 instructions away.
+                // When this call already hit and the decline is the cached
+                // deterministic kind, single-step natively (bounded) until
+                // pc reaches a known translatable entry, then resubmit.
+                // Never-translating firmware never hits, so it keeps the
+                // chunk+backoff path untouched.
+                if (hitThisRun && tbFast.size) {
+                    const declinedHere = tbFast.get(pc >>> 0);
+                    if (declinedHere && declinedHere.e && declinedHere.e.declined) {
+                        // Known translatable loop tops (bases of hit
+                        // entries; mid-body entries key by entry pc, so
+                        // the top itself may have no tbFast entry yet).
+                        const hitBases = new Set();
+                        for (const f of tbFast.values()) {
+                            if (f && f.e && !f.e.declined && f.base != null) hitBases.add(f.base >>> 0);
+                        }
+                        let searched = 0;
+                        let found = false;
+                        for (let s = 0; s < 16 && done < n; s++) {
+                            const prevPc = (cpu.get_pc() & 0xFFFFFFFE) >>> 0;
+                            const c1 = cpu.step(1);
+                            if (c1 < 1) break;
+                            searched += c1;
+                            done += c1;
+                            if (cpu.fault_pc() !== 0xFFFFFFFF) break;
+                            const npc = (cpu.get_pc() & 0xFFFFFFFE) >>> 0;
+                            const f = tbFast.get(npc);
+                            if (f && f.e && !f.e.declined) { found = true; break; }
+                            if (hitBases.has(npc)) { found = true; break; }
+                            // Landed on a loop top via a taken backward
+                            // branch: resubmit there even if no cache entry
+                            // exists yet (the submit creates it).
+                            if (npc < prevPc) { found = true; break; }
+                        }
+                        if (found) continue;
+                        if (searched > 0 && done >= n) break;
+                    }
+                }
                 // While backed off (no translation happening), step native
                 // at the same 64K granularity as the tb-off path instead
                 // of 4K probe chunks — the chunking itself was measurable.
