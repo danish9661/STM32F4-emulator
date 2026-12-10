@@ -159,6 +159,21 @@ export class WasmCpu {
     step(budget: number): number;
     take_trace(): Uint32Array;
     /**
+     * Leaf-inline translation (driver methods): peek every BL target
+     * in the submitted window (plus its tail target, one level) from
+     * live memory via peek16 (side-effect-free) and translate with
+     * validated leaves expanded inline — the Arduino delay() shape
+     * (BL yield / BL getCurrentMillis inside a counted loop). The
+     * pure free-fn forms (bindings.tb_translate_*) stay leaf-blind
+     * for the synthetic test harnesses.
+     */
+    tb_translate_leaf(ops: Uint16Array, segs: Uint32Array, base_pc: number, entry_pc: number, direct: boolean): Uint8Array;
+    /**
+     * Packed region shape for tb_translate_leaf (bit0 = is_loop,
+     * exit_off << 1). Must agree with tb_translate_leaf (same peek).
+     */
+    tb_translate_leaf_meta(ops: Uint16Array, segs: Uint32Array, base_pc: number, entry_pc: number, direct: boolean): number;
+    /**
      * PC-trace control for differential debugging (see cpu::trace_*).
      */
     trace_start(): void;
@@ -1051,6 +1066,14 @@ export function spi_take_events(peripheral: string): Uint32Array;
 export function spi_tap(peripheral: string, cs?: string | null, dc?: string | null): void;
 
 /**
+ * Instructions until the next SysTick fire, or -1 when SysTick is not
+ * armed. 0 = due at the current count. The driver's WFI fast-forward
+ * jumps the virtual clock straight to the tick instead of creeping
+ * in fixed slices.
+ */
+export function systick_next_delta(): bigint;
+
+/**
  * QSPI memory-mapped window live (scope probe: FMODE=11 switch settled).
  * Flat whole-program translation (pilot): build the module for `image`
  * against the driver's direct segment table. Returns None when the image
@@ -1550,6 +1573,7 @@ export interface InitOutput {
     readonly spi_slave_select: (a: number, b: number) => void;
     readonly spi_take_events: (a: number, b: number, c: number) => void;
     readonly spi_tap: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+    readonly systick_next_delta: () => bigint;
     readonly tb_flat_build: (a: number, b: number, c: number, d: number) => number;
     readonly tb_mem_kind: (a: number) => number;
     readonly tb_scratch_bytes: () => number;
@@ -1650,6 +1674,8 @@ export interface InitOutput {
     readonly wasmcpu_sleeping: (a: number) => number;
     readonly wasmcpu_step: (a: number, b: number) => number;
     readonly wasmcpu_take_trace: (a: number, b: number) => void;
+    readonly wasmcpu_tb_translate_leaf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+    readonly wasmcpu_tb_translate_leaf_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
     readonly wasmcpu_trace_start: (a: number) => void;
     readonly wasmcpu_trace_stop: (a: number) => void;
     readonly wasmcpu_wake: (a: number) => void;

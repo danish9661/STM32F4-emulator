@@ -458,6 +458,14 @@ canvas {
     <div class="controls">
       <button id="btnRun" class="primary">Run</button>
       <button id="btnReset">Reset</button>
+      <select id="paceSelect" title="Emulation pace vs real time (virtual clock). Max = as fast as possible; 1x = realtime on this board's silicon clock." style="flex:none;background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 6px;font:inherit;font-size:12px;">
+        <option value="0">Pace: Max</option>
+        <option value="4">Pace: 4x</option>
+        <option value="2">Pace: 2x</option>
+        <option value="1">Pace: 1x realtime</option>
+        <option value="0.5">Pace: 0.5x</option>
+        <option value="0.25">Pace: 0.25x</option>
+      </select>
       <button id="btnClear">Clear log</button>
       <button id="btnSaveLog">Save log</button>
       <label style="color:var(--dim);font-size:12px;margin-left:auto;display:flex;align-items:center;gap:6px;cursor:pointer;">
@@ -915,7 +923,7 @@ canvas {
     · <a href="about.html">About</a>
  </footer>
 
-<script type="module" src="app.js?v=84"></script>
+<script type="module" src="app.js?v=86"></script>
 <script>
 // Custom firmware dropdown (replaces native <select>)
 (() => {

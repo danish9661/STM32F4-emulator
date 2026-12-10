@@ -482,6 +482,56 @@ export class WasmCpu {
         }
     }
     /**
+     * Leaf-inline translation (driver methods): peek every BL target
+     * in the submitted window (plus its tail target, one level) from
+     * live memory via peek16 (side-effect-free) and translate with
+     * validated leaves expanded inline — the Arduino delay() shape
+     * (BL yield / BL getCurrentMillis inside a counted loop). The
+     * pure free-fn forms (bindings.tb_translate_*) stay leaf-blind
+     * for the synthetic test harnesses.
+     * @param {Uint16Array} ops
+     * @param {Uint32Array} segs
+     * @param {number} base_pc
+     * @param {number} entry_pc
+     * @param {boolean} direct
+     * @returns {Uint8Array}
+     */
+    tb_translate_leaf(ops, segs, base_pc, entry_pc, direct) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray16ToWasm0(ops, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passArray32ToWasm0(segs, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            wasm.wasmcpu_tb_translate_leaf(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, base_pc, entry_pc, direct);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v3 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export(r0, r1 * 1, 1);
+            return v3;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Packed region shape for tb_translate_leaf (bit0 = is_loop,
+     * exit_off << 1). Must agree with tb_translate_leaf (same peek).
+     * @param {Uint16Array} ops
+     * @param {Uint32Array} segs
+     * @param {number} base_pc
+     * @param {number} entry_pc
+     * @param {boolean} direct
+     * @returns {number}
+     */
+    tb_translate_leaf_meta(ops, segs, base_pc, entry_pc, direct) {
+        const ptr0 = passArray16ToWasm0(ops, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray32ToWasm0(segs, wasm.__wbindgen_export2);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmcpu_tb_translate_leaf_meta(this.__wbg_ptr, ptr0, len0, ptr1, len1, base_pc, entry_pc, direct);
+        return ret >>> 0;
+    }
+    /**
      * PC-trace control for differential debugging (see cpu::trace_*).
      */
     trace_start() {
@@ -2337,6 +2387,18 @@ export function spi_tap(peripheral, cs, dc) {
     var ptr2 = isLikeNone(dc) ? 0 : passStringToWasm0(dc, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
     var len2 = WASM_VECTOR_LEN;
     wasm.spi_tap(ptr0, len0, ptr1, len1, ptr2, len2);
+}
+
+/**
+ * Instructions until the next SysTick fire, or -1 when SysTick is not
+ * armed. 0 = due at the current count. The driver's WFI fast-forward
+ * jumps the virtual clock straight to the tick instead of creeping
+ * in fixed slices.
+ * @returns {bigint}
+ */
+export function systick_next_delta() {
+    const ret = wasm.systick_next_delta();
+    return ret;
 }
 
 /**

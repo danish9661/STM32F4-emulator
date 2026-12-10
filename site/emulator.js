@@ -96,7 +96,7 @@ export async function createEmulator(opts) {
         eth_note_tx,         eth_note_rx, eth_note_missed,
         eth_note_rx_stall, eth_rx_stall_clear, eth_note_jabber,
         eth_signal_rx_poll, eth_signal_tx_poll,
-        get_next_pending_interrupt, set_intr_pending, has_pending_interrupt, pwr_wakeup, pwr_enter_standby, pwr_wakeup_standby, uart_rx_byte,
+        get_next_pending_interrupt, set_intr_pending, has_pending_interrupt, pwr_wakeup, pwr_enter_standby, pwr_wakeup_standby, uart_rx_byte, systick_next_delta,
         flash_is_programming, flash_take_erase, flash_erase_applied,
         dma2d_take_job, dma2d_job_done, dma2d_convert, dma2d_blend,
         spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image,
@@ -1698,14 +1698,28 @@ export async function createEmulator(opts) {
         };
         // One selector per translate entry point (direct ships as a set; a
         // mixed/older bundle simply keeps mirror mode via tbDirect).
-        const tbTrMeta = tbDirect ? bindings.tb_translate_meta_direct : bindings.tb_translate_meta;
-        const tbTrBytes = tbDirect ? bindings.tb_translate_direct : bindings.tb_translate;
-        const tbTrMetaAt = tbDirect
-            ? (bindings.tb_translate_meta_at_direct || bindings.tb_translate_meta_at)
-            : bindings.tb_translate_meta_at;
-        const tbTrBytesAt = tbDirect
-            ? (bindings.tb_translate_at_direct || bindings.tb_translate_at)
-            : bindings.tb_translate_at;
+        // Leaf-inline methods (WasmCpu): peek callee bytes from live
+        // memory and expand validated leaf calls (Arduino delay()'s
+        // BL yield / BL getCurrentMillis) inline. Preferred when the
+        // bundle has them; older bundles fall back to the pure forms.
+        const tbLeaf = typeof cpu.tb_translate_leaf === 'function'
+            && typeof cpu.tb_translate_leaf_meta === 'function';
+        const tbTrMeta = tbLeaf
+            ? (ops, segs, pc) => cpu.tb_translate_leaf_meta(ops, segs, pc >>> 0, pc >>> 0, tbDirect)
+            : (tbDirect ? bindings.tb_translate_meta_direct : bindings.tb_translate_meta);
+        const tbTrBytes = tbLeaf
+            ? (ops, segs, pc) => cpu.tb_translate_leaf(ops, segs, pc >>> 0, pc >>> 0, tbDirect)
+            : (tbDirect ? bindings.tb_translate_direct : bindings.tb_translate);
+        const tbTrMetaAt = tbLeaf
+            ? (ops, segs, top, pc) => cpu.tb_translate_leaf_meta(ops, segs, top >>> 0, pc >>> 0, tbDirect)
+            : (tbDirect
+                ? (bindings.tb_translate_meta_at_direct || bindings.tb_translate_meta_at)
+                : bindings.tb_translate_meta_at);
+        const tbTrBytesAt = tbLeaf
+            ? (ops, segs, top, pc) => cpu.tb_translate_leaf(ops, segs, top >>> 0, pc >>> 0, tbDirect)
+            : (tbDirect
+                ? (bindings.tb_translate_at_direct || bindings.tb_translate_at)
+                : bindings.tb_translate_at);
         // Host-side model service for peripheral-space accesses made by
         // translated blocks. Returns a packed i64: high 32 bits are
         // status flags (0x1 IRQ pending, 0x2 watchdog reset requested,
@@ -2846,13 +2860,47 @@ export async function createEmulator(opts) {
                         standby = (cr & 0x2) !== 0;
                         if (standby && typeof pwr_enter_standby === 'function') pwr_enter_standby();
                     } catch {}
-                    try { tick_n(120000); } catch {}
-                    try { periph_read(0x40002800, 4); } catch {}
-                    // Sleep drain: force-deliver (no poll needed — the
-                    // guest can't re-arm while asleep). The stale-poll
-                    // drop above guarantees nothing was delivered early,
-                    // so the queued magic is still here for IRQ62.
-                    try { wDeliverRx(true); } catch {}
+                    // Fast-forward: jump the virtual clock straight to
+                    // the next SysTick fire (one tick_n) instead of
+                    // creeping in 120000-instruction slices — each slice
+                    // returned from step() and the harness paid a full
+                    // step round-trip per slice. Falls back to the
+                    // 120000 slice when SysTick is not armed (RTC-alarm
+                    // wakes still land via the per-chunk RTC read +
+                    // pending check). The FIRST chunk keeps the legacy
+                    // semantics exactly (unclamped by the step budget,
+                    // floored at 120000): shipped firmware proves real
+                    // sleep by CYCCNT > 50k across the WFI (eth_feat WOL
+                    // phase — an exact jump to a tick 20k cycles out, or
+                    // a budget-clamped 20k slice, fails that proof while
+                    // sleeping perfectly; the pre-existing branch ignored
+                    // `n` entirely). Later chunks jump to the tick
+                    // within the remaining budget.
+                    let sleepAdv = 0;
+                    while (true) {
+                        const first = sleepAdv === 0;
+                        if (!first && sleepAdv >= n) break;
+                        let chunk = first ? 120000 : Math.min(120000, n - sleepAdv);
+                        if (typeof systick_next_delta === 'function') {
+                            try {
+                                const sd = Number(systick_next_delta());
+                                if (sd >= 0) {
+                                    chunk = first
+                                        ? Math.max(sd, 120000)
+                                        : Math.min(Math.max(sd, 1), n - sleepAdv);
+                                }
+                            } catch {}
+                        }
+                        try { tick_n(chunk); } catch {}
+                        sleepAdv += chunk;
+                        try { periph_read(0x40002800, 4); } catch {}
+                        // Sleep drain: force-deliver (no poll needed — the
+                        // guest can't re-arm while asleep). The stale-poll
+                        // drop above guarantees nothing was delivered early,
+                        // so the queued magic is still here for IRQ62.
+                        try { wDeliverRx(true); } catch {}
+                        if (has_pending_interrupt()) break;
+                    }
                     if (has_pending_interrupt()) {
                         try {
                             if (((wread32(0xE000ED10) >>> 0) >> 2) & 1) {
@@ -2862,7 +2910,7 @@ export async function createEmulator(opts) {
                         } catch {}
                         try { cpu.wake(); } catch {}
                     } else {
-                        instCount += 120000;
+                        instCount += sleepAdv;
                         return { instCount, stopped: false, pc: cpu.get_pc() };
                     }
                 }

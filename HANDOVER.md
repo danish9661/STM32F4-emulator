@@ -414,3 +414,37 @@ page-side sampling is the metric; <8% is noise on this box.
   shipped / off by default — the tuned TB path is as fast.
 - VENDOR_V 73, emulator.js v20, full battery green (`BATTERY_EXIT=0`,
   npmtest 134 s). All uncommitted; last commit `e299fd5`.
+
+---
+
+## 13. 2026-12-10 — delay-path batch (VAL + fused_delay + TB leaf + WFI ff)
+
+- SysTick VAL is a real down-counter (LOAD - phase), COUNTFLAG sticky
+  read-to-clear; 5 native pins. `systick_next_delta` export added.
+- `fused_delay` (interp): whole delay-iteration fusion incl. peeked
+  leaf bodies via exec16; pin `fused_delay_fires`.
+- TB leaf-inline: flat scan expands BL-to-leaf (SetConst LR + body +
+  tail/bx ticks, all formulas exact); callees peeked by
+  `WasmCpu::tb_translate_leaf*`. Delay sketch ~12x (0.16s vs 2.1s),
+  transcripts identical. Pin `leaf_inline_delay_loop`.
+- Pre-existing bug fixed: 2308b43 top-latch skip lacked a fallback
+  (hash-loop declined; direct eth 8 hits). Skipped-latch state now
+  restored as fallback -> direct eth 4988 hits/11.1M per 20M.
+- WFI ff: exact-to-tick chunks AFTER a legacy >=120k first chunk
+  (eth_feat CYCCNT>50k sleep proof depends on it).
+- VENDOR_V 75, emulator.js v21; full battery BATTERY_EXIT=0
+  (cargo 303, matrix-TB 176/176, npmtest, wasm). Uncommitted.
+
+---
+
+## 14. 2026-12-10 — browser pace control + page verification
+
+- Page delay verdict: warm time-to-done 0.42s vs ?notb=1 2.03s (~4.8x,
+  zero page errors); eth_http page-MIPS 1020 vs 67 off. The cdp_mips
+  arduino +5% reading was an artifact (probe stops after done, timing
+  the final while(1) spin) — time-to-done is the honest metric.
+- Pace: ?pace=N / topbar select, worker-side virtual-clock gate at
+  the board's maxClockMHz (all variants). pace=1 measured 0.98-0.99x,
+  pace=2 1.94x warm, unpaced ~4x on delays. Default = 1x realtime
+  (user choice; ?pace=max for unpaced). app.js v86, emu-worker v30,
+  browser 44/44 under the new default.

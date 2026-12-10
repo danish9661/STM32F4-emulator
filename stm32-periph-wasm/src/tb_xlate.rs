@@ -305,7 +305,7 @@ fn emit_exit_arm(c: &mut Code, e: &Exit, partial: u32, n_count: u32, cycle: u32)
 /// Returns the end halfword. Slots are collected for emitted Mem items.
 fn emit_body_walk(
     c: &mut Code,
-    items: &[(Item, usize)],
+    items: &[LeafEntry],
     exits: &[Exit],
     skips: &[Skip],
     start_hw: usize,
@@ -439,7 +439,8 @@ fn emit_body_walk(
             advanced
         }};
     }
-    for (it, size) in items.iter() {
+    for ent in items.iter() {
+        let (it, size) = (&ent.it, ent.size);
         // Drain every branch/hole that starts at the current halfword, so
         // the item below is emitted at its own address.
         loop {
@@ -457,13 +458,16 @@ fn emit_body_walk(
             slots.push(pack);
             slots.push(if wb == 1 { 0 } else { off as u32 });
         }
+        // pc/ilen come from the entry (leaf followers carry callee
+        // addresses; bhw is the caller-stream cursor and would resume
+        // mid-caller on a miss).
         emit_item(
             c,
             it,
             &ExecCount::Dynamic { n: n_count, cycle, partial },
             segs,
-            base_pc + (bhw as u32) * 2,
-            size * 2,
+            ent.pc,
+            ent.bytes,
         );
         partial += 1;
         bhw += size;
@@ -971,6 +975,10 @@ enum Item {
     MovConst { rd: u32, off: i32 },
     /// Stack-pointer adjust (push/pop decomposition; no flags). Flat only.
     SpAdj { delta: i32 },
+    /// Constant register write (leaf-inline BL sequence: sets LR to the
+    /// return address exactly as the BL arm does). Counts as the BL's
+    /// one instruction in every static/dynamic formula.
+    SetConst { reg: u32, val: u32 },
 }
 
 /// Slot pack for one memory item: base(5b: 0-14 reg, 15 = SP) |
@@ -1265,6 +1273,9 @@ fn emit_item(c: &mut Code, item: &Item, exec: &ExecCount, segs: &[(u32, u32, u32
             c.i32_add();
             c.global_set(reg_g(13));
         }
+        Item::SetConst { reg, val } => {
+            c.i32_const(val as i32).global_set(reg_g(reg));
+        }
     }
 }
 
@@ -1310,6 +1321,16 @@ fn classify(ops: &[u16], i: usize) -> Class {
                 idx: None,
                 sh: 0,
             },
+            1,
+        );
+    }
+    if cls == 0x4800 {
+        // LDR-literal T1: Rt = bits10:8 (0-7 by encoding), addr =
+        // Align(pc+4,4) + imm8*4 (MemConst emission; mirror mode
+        // miss-exits to the interpreter, sound). Leaf bodies
+        // (HAL_GetTick) start with this form.
+        return Class::Emit(
+            Item::MemConst { rt: ((op >> 8) & 7) as u32, off: ((op & 0xFF) as i32) * 4, size: 4 },
             1,
         );
     }
@@ -2506,7 +2527,7 @@ fn build_tree(
 }
 
 pub fn translate(ops: &[u16], segs_in: &[u32], base_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, base_pc, false)
+    translate_at_impl(ops, segs_in, base_pc, base_pc, false, &[])
 }
 
 /// Direct (shared-memory) translation. `segs_in` is a flat table of
@@ -2519,7 +2540,7 @@ pub fn translate(ops: &[u16], segs_in: &[u32], base_pc: u32) -> Block {
 /// the faulting item, and the driver resumes interpretation there — all
 /// preceding stores are already committed, so nothing is re-executed.
 pub fn translate_direct(ops: &[u16], segs_in: &[u32], base_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, base_pc, true)
+    translate_at_impl(ops, segs_in, base_pc, base_pc, true, &[])
 }
 
 /// Translate with an explicit entry point for mid-body submission
@@ -3355,12 +3376,41 @@ fn emit_tree(
 } // end emit_tree
 
 pub fn translate_at(ops: &[u16], segs_in: &[u32], base_pc: u32, entry_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, entry_pc, false)
+    translate_at_impl(ops, segs_in, base_pc, entry_pc, false, &[])
 }
 
 /// Mid-body entry, direct (shared-memory) mode. See `translate_direct`.
 pub fn translate_at_direct(ops: &[u16], segs_in: &[u32], base_pc: u32, entry_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, entry_pc, true)
+    translate_at_impl(ops, segs_in, base_pc, entry_pc, true, &[])
+}
+
+/// Leaf-inline variants (driver methods): `callees` maps guest addr ->
+/// peeked halfwords for BL targets in the window (plus their tail
+/// targets). A BL to a validated leaf expands inline in the flat scan
+/// (see try_expand_leaf); everything else is identical.
+pub fn translate_leaf(
+    ops: &[u16],
+    segs_in: &[u32],
+    base_pc: u32,
+    entry_pc: u32,
+    direct: bool,
+    callees: &[(u32, &[u16])],
+) -> Block {
+    translate_at_impl(ops, segs_in, base_pc, entry_pc, direct, callees)
+}
+
+/// Packed region shape for the leaf variants (bit0 = is_loop,
+/// exit_off << 1 — same packing as region_meta_direct).
+pub fn region_meta_leaf(
+    ops: &[u16],
+    segs_in: &[u32],
+    base_pc: u32,
+    entry_pc: u32,
+    direct: bool,
+    callees: &[(u32, &[u16])],
+) -> u32 {
+    let b = translate_leaf(ops, segs_in, base_pc, entry_pc, direct, callees);
+    (b.is_loop as u32) | ((b.exit_off as u32) << 1)
 }
 
 /// TRUE halfword starts of emitted items. The linear scan advances through
@@ -3370,7 +3420,7 @@ pub fn translate_at_direct(ops: &[u16], segs_in: &[u32], base_pc: u32, entry_pc:
 /// (caught by the skip differential, not review: skips silently never
 /// formed).
 fn item_starts_of(
-    items: &[(Item, usize)],
+    items: &[LeafEntry],
     exits: &[Exit],
     li: usize,
     lsize: usize,
@@ -3379,7 +3429,7 @@ fn item_starts_of(
     let mut hc = 0usize;
     let mut e2 = 0usize;
     let mut latched = false;
-    for (_, size) in items.iter() {
+    for e in items.iter() {
         loop {
             if e2 < exits.len() && exits[e2].hw == hc {
                 hc += exits[e2].size;
@@ -3394,7 +3444,9 @@ fn item_starts_of(
             break;
         }
         starts.push(hc);
-        hc += size;
+        // Leaf-body followers advance the caller stream by 0 (duplicate
+        // starts, one per expanded entry — counting stays per-entry).
+        hc += e.size;
     }
     starts
 }
@@ -3421,7 +3473,7 @@ fn item_starts_of(
 /// legacy nested candidate or decline the region (straight regions never
 /// execute, so declining is always sound).
 fn classify_body(
-    items: &[(Item, usize)],
+    items: &[LeafEntry],
     exits: &[Exit],
     lat: (usize, Option<u32>, usize, usize),
     base_pc: u32,
@@ -3434,7 +3486,7 @@ fn classify_body(
     // Prefix straddle (an item crossing t) is rejected by the latch arm
     // below; mirror that here so skips never form on it.
     for (i, &st) in item_starts.iter().enumerate() {
-        if st < t && st + items[i].1 > t {
+        if st < t && st + items[i].size > t {
             bad = true;
         }
     }
@@ -3470,6 +3522,11 @@ fn classify_body(
         let mut reach: HashSet<usize> = HashSet::new();
         reach.insert(t);
         let mut pos = t;
+        // Group walk: leaf-inline followers share the BL's start
+        // (size 0), so consume every entry at `pos` as one group and
+        // advance by the group's summed size (the BL's 2). Single-entry
+        // groups reproduce the old per-item walk exactly.
+        let mut ii = item_starts.iter().position(|&s| s >= t).unwrap_or(items.len());
         loop {
             if pos == li {
                 break;
@@ -3478,13 +3535,23 @@ fn classify_body(
                 bad = true; // overshoot: layout gap
                 break;
             }
-            if let Some(idx) = item_starts.iter().position(|&x| x == pos) {
+            let mut advance = 0usize;
+            let mut consumed = false;
+            while ii < items.len() && item_starts[ii] == pos {
                 if !reach.contains(&pos) {
                     bad = true;
                     break;
                 }
-                reach.insert(pos + items[idx].1);
-                pos += items[idx].1;
+                advance += items[ii].size;
+                ii += 1;
+                consumed = true;
+            }
+            if bad {
+                break;
+            }
+            if consumed {
+                reach.insert(pos + advance);
+                pos += advance;
                 continue;
             }
             if let Some(e) = exits.iter().find(|e| e.hw == pos) {
@@ -3527,12 +3594,155 @@ fn classify_body(
     Some(skips)
 }
 
+/// One emitted unit in the flat scan. `size` = halfwords this entry
+/// advances the CALLER stream (leaf-body entries are 0: they occupy no
+/// caller halfwords, so every position/count formula keeps working —
+/// each entry still counts as exactly one guest instruction);
+/// `bytes` = the insn's own byte size (emit_item ilen for the device
+/// fallback resume); `pc` = the insn's guest address (callee address
+/// for leaf-body entries — miss-exits resume the interpreter there,
+/// with LR already set to the return address by the SetConst entry).
+#[derive(Clone, Copy)]
+struct LeafEntry {
+    it: Item,
+    size: usize,
+    bytes: usize,
+    pc: u32,
+}
+
+/// 25-bit BL/B.W target (I-inversion form, mirror of the exec32 arms).
+pub(crate) fn branch25_target(pc: u32, o1: u16, o2: u16) -> u32 {
+    let s = ((o1 >> 10) & 1) as u32;
+    let j1 = ((o2 >> 13) & 1) as u32;
+    let j2 = ((o2 >> 11) & 1) as u32;
+    let off = sxN((s << 24) | ((j1 ^ s ^ 1) << 23) | ((j2 ^ s ^ 1) << 22)
+        | (((o1 & 0x3FF) as u32) << 12) | (((o2 & 0x7FF) as u32) << 1), 25);
+    pc.wrapping_add(4).wrapping_add(off as u32)
+}
+
+/// Unconditional tail-branch target at `ops[i]` (B.W wide or B.N), pc =
+/// that insn's guest address. Conditional forms decline.
+pub(crate) fn tail_branch_target(ops: &[u16], i: usize, pc: u32) -> Option<u32> {
+    let op = *ops.get(i)?;
+    if (op & 0xF800) == 0xE000 {
+        let imm = ((op & 0x7FF) << 1) as u32;
+        let off = sxN(imm, 12);
+        return Some(pc.wrapping_add(4).wrapping_add(off as u32));
+    }
+    if (op & 0xF800) == 0xF000 {
+        let o2 = *ops.get(i + 1)?;
+        if o2 & 0xC000 == 0x8000 && o2 & 0x1000 != 0 {
+            return Some(branch25_target(pc, op, o2));
+        }
+    }
+    None
+}
+
+/// Leaf-body write discipline: no item may write SP/LR/PC (LR is owned
+/// by the inline sequence — the callee must observe the return address
+/// the BL set, and a miss mid-body resumes with that LR in place).
+/// Stores read their data reg (LR included = the return address,
+/// exactly as on silicon after a BL) and are fine.
+fn leaf_item_writable_ok(it: &Item) -> bool {
+    match *it {
+        Item::Mem { rt, is_store, .. } => is_store || (rt != 13 && rt != 14),
+        Item::MemConst { rt, .. } => rt != 13 && rt != 14,
+        Item::AddHi { rd, .. } | Item::AddWImm { rd, .. } | Item::AddWReg { rd, .. }
+        | Item::Ubfx { rd, .. } => rd != 13 && rd != 14,
+        Item::SpAdj { .. } | Item::SetConst { .. } | Item::MovConst { .. } => false,
+        _ => true,
+    }
+}
+
+/// Try to expand a BL at caller halfword `hw` into inline leaf entries.
+/// The callee must be a leaf: straight-line classify()-emittable insns
+/// (plus at most ONE unconditional tail branch, followed) ending in
+/// `bx lr`, <= 8 insns total (tail + bx included, BL excluded) — the
+/// Arduino core's `yield` (bx lr) and `getCurrentMillis` (b.w to
+/// HAL_GetTick: ldr-lit; ldr; bx lr) shapes. `callees` maps guest addr
+/// -> peeked halfwords (built by the lib.rs driver methods from live
+/// memory; empty for the pure free-fn entry points, which decline).
+/// Entries: [SetConst LR=ret (the BL, size 2)] [body items (size 0)]
+/// [NOP tick for the tail branch / bx lr]. Every entry counts as one
+/// guest instruction in all scan formulas; positions advance only by
+/// the BL's own 2 halfwords. None = not an inlinable leaf (decline —
+/// the scan then treats the BL exactly as before: hole/stop).
+fn try_expand_leaf(
+    ops: &[u16],
+    hw: usize,
+    base_pc: u32,
+    callees: &[(u32, &[u16])],
+) -> Option<Vec<LeafEntry>> {
+    let o1 = *ops.get(hw)?;
+    if o1 & 0xF800 != 0xF000 {
+        return None;
+    }
+    let o2 = *ops.get(hw + 1)?;
+    if o2 & 0xC000 != 0xC000 || o2 & 0x1000 == 0 {
+        return None;
+    }
+    let bl_pc = base_pc.wrapping_add((hw as u32) * 2);
+    let target = branch25_target(bl_pc, o1, o2) & !1;
+    let lookup = |t: u32| -> Option<(u32, &[u16])> {
+        callees.iter().find(|(ct, _)| *ct == t).map(|(ct, s)| (*ct, *s))
+    };
+    let (mut slice_base, mut slice) = lookup(target)?;
+    let mut entries: Vec<LeafEntry> = Vec::with_capacity(10);
+    entries.push(LeafEntry {
+        it: Item::SetConst { reg: 14, val: bl_pc.wrapping_add(4) | 1 },
+        size: 2,
+        bytes: 4,
+        pc: bl_pc,
+    });
+    let mut idx = 0usize;
+    let mut tail_used = false;
+    let mut n_insn = 0usize;
+    loop {
+        if n_insn >= 8 {
+            return None;
+        }
+        let pc = slice_base.wrapping_add((idx as u32) * 2);
+        let op = *slice.get(idx)?;
+        if op == 0x4770 {
+            entries.push(LeafEntry { it: Item::Alu16(0xBF00), size: 0, bytes: 2, pc });
+            n_insn += 1;
+            break;
+        }
+        if !tail_used {
+            if let Some(tt) = tail_branch_target(slice, idx, pc) {
+                let bytes = if (op & 0xF800) == 0xF000 { 4 } else { 2 };
+                entries.push(LeafEntry { it: Item::Alu16(0xBF00), size: 0, bytes, pc });
+                n_insn += 1;
+                tail_used = true;
+                let (b2, s2) = lookup(tt & !1)?;
+                slice_base = b2;
+                slice = s2;
+                idx = 0;
+                continue;
+            }
+        }
+        match classify(slice, idx) {
+            Class::Emit(it, sz) => {
+                if !leaf_item_writable_ok(&it) {
+                    return None;
+                }
+                entries.push(LeafEntry { it, size: 0, bytes: sz * 2, pc });
+                n_insn += 1;
+                idx += sz;
+            }
+            _ => return None,
+        }
+    }
+    Some(entries)
+}
+
 fn translate_at_impl(
     ops: &[u16],
     segs_in: &[u32],
     base_pc: u32,
     entry_pc: u32,
     direct: bool,
+    callees: &[(u32, &[u16])],
 ) -> Block {
     // Segment table: flat [guest_base, size] pairs (SRAM + flash +
     // extra_ram, driver order). Mirror layout: scratch (dirty trailer
@@ -3608,7 +3818,7 @@ fn translate_at_impl(
     // (Exit lives at module level — shared with emit_body_walk.)
     // Latch: (li_hw, cond-or-None, t_hw, latch_size).
     let mut slots: Vec<u32> = Vec::new(); // flat [pack, off] per Mem item
-    let mut emitted: Vec<(Item, usize)> = Vec::new(); // (item, hw size), in order
+    let mut emitted: Vec<LeafEntry> = Vec::new(); // in scan order (leaf expansions included)
     let mut exits: Vec<Exit> = Vec::new();
     let mut latch: Option<(usize, Option<u32>, usize, usize)> = None;
     // A backward edge that does NOT close on the region top (a nested or
@@ -3620,13 +3830,26 @@ fn translate_at_impl(
     // exit jumps past it; then the NEXT backward edge that lands inside
     // the window is the enclosing loop's real latch (not a nested edge).
     let mut enclosing: Option<(usize, Option<u32>, usize, usize)> = None;
+    // Scan state at the skipped top latch (fallback when no enclosing
+    // latch forms — see the skip site). (latch, emitted.len, exits.len)
+    // captured BEFORE the latch is pushed as an exit.
+    let mut enclosing_state: Option<((usize, Option<u32>, usize, usize), usize, usize)> = None;
     let mut holes = 0usize;
     let mut hw = 0usize;
     let mut scan_hw = 0usize; // halfwords consumed (== hw while unbroken)
     while hw < ops.len() {
+        // Leaf-inline expansion first (BL to a validated leaf inside a
+        // loop body — the delay() shape): expands to ordinary entries
+        // (BL tick + body + tail/bx ticks) and advances by the BL only.
+        if let Some(entries) = try_expand_leaf(ops, hw, base_pc, callees) {
+            emitted.extend(entries);
+            hw += 2;
+            scan_hw = hw;
+            continue;
+        }
         match classify(ops, hw) {
             Class::Emit(it, size) => {
-                emitted.push((it, size));
+                emitted.push(LeafEntry { it, size, bytes: size * 2, pc: base_pc.wrapping_add((hw as u32) * 2) });
                 hw += size;
                 scan_hw = hw;
             }
@@ -3663,10 +3886,17 @@ fn translate_at_impl(
                             hw += size;
                             break;
                         }
-                        // Deliberately NOT a fallback: this latch was
-                        // abandoned for the enclosing region; keeping it
-                        // would shadow the later (correct) latch.
+                        // Abandoned for the enclosing region — but kept
+                        // as a FALLBACK: if no enclosing latch forms by
+                        // the window end (the common case: the forward
+                        // exit just leaves this loop, e.g. W_LumpNameHash,
+                        // most counted loops), restore the scan state at
+                        // this latch and validate the simple top latch
+                        // (selection block below). Without the fallback
+                        // the whole region declined (direct hits collapsed
+                        // after 2308b43; tb-xlate hash-loop pin caught it).
                         enclosing = Some((hw, Some(cc), t, size));
+                        enclosing_state = Some(((hw, Some(cc), t, size), emitted.len(), exits.len()));
                         exits.push(Exit { hw, cc: Some(cc), target, size, resume: false });
                         hw += size;
                         scan_hw = hw;
@@ -3781,7 +4011,7 @@ fn translate_at_impl(
     // same validation.
     let mut scan_end = scan_hw;
     let validate = |lat: (usize, Option<u32>, usize, usize),
-                    em: &[(Item, usize)],
+                    em: &[LeafEntry],
                     ex: &[Exit],
                     sk_end: &mut usize|
      -> Option<Vec<Skip>> {
@@ -3806,6 +4036,30 @@ fn translate_at_impl(
         match validate(lat, &emitted, &exits, &mut scan_end) {
             Some(sk) => skips = sk,
             None => latch = None,
+        }
+    }
+    if latch.is_none() {
+        // Enclosing-fallback: the top latch was skipped for a possible
+        // enclosing loop that never formed (window ended or its shape
+        // declined). Restore THAT scan state (before the latch became
+        // an exit) and validate the simple top latch — tried before the
+        // nested fallback: it is the outermost simple shape, and its
+        // truncate point is at/after the nested point, so the nested
+        // restore below can still truncate further if this declines.
+        if let Some((efb, fe, fx)) = enclosing_state {
+            emitted.truncate(fe);
+            exits.truncate(fx);
+            scan_hw = efb.0;
+            match validate(efb, &emitted, &exits, &mut scan_end) {
+                Some(sk) => {
+                    skips = sk;
+                    latch = Some(efb);
+                }
+                None => {
+                    latch = None;
+                    scan_end = scan_hw;
+                }
+            }
         }
     }
     if latch.is_none() {
@@ -3906,7 +4160,7 @@ fn translate_at_impl(
                 if st >= t {
                     break; // item starts at/after the top: body begins
                 }
-                if st + emitted[i].1 > t {
+                if st + emitted[i].size > t {
                     ok = false; // 32-bit item straddling the top: unsafe
                     break;
                 }
@@ -3926,8 +4180,7 @@ fn translate_at_impl(
                     }
                 }
                 let mut bn = n;
-                for (it, _) in emitted.iter().skip(n as usize) {
-                    let _ = it;
+                for _e in emitted.iter().skip(n as usize) {
                     bn += 1;
                 }
                 cyc += bn - n;
@@ -4005,7 +4258,8 @@ fn translate_at_impl(
         EntryMode::Mid { p_cost, .. } => (0, p_cost),
     };
     let mut n_out: u32 = 0;
-    for (k, (it, sz)) in emitted.iter().take(emit_upto).enumerate() {
+    for ent in emitted.iter().take(emit_upto) {
+        let (it, sz) = (&ent.it, ent.bytes);
         if let Item::Mem { base, off, size: msize, is_store, wb, .. } = *it {
             let pack = (if base == 13 { 15 } else { base })
                 | ((msize == 4) as u32) << 5
@@ -4013,17 +4267,16 @@ fn translate_at_impl(
             slots.push(pack);
             slots.push(if wb == 1 { 0 } else { off as u32 });
         }
-        // Exact item start (holes/branches before it are halfwords too):
-        // this pc is the kind-1 miss resume address, so a size-only walk
-        // would resume one instruction early.
-        let pshw = starts_all.get(k).copied().unwrap_or(0);
+        // Exact item pc (holes/branches before it are halfwords too, and
+        // leaf followers carry callee addresses): this pc is the kind-1
+        // miss resume address, so a size-only walk would resume wrong.
         emit_item(
             &mut c,
             it,
             &ExecCount::Static(n_out as usize),
             &segs,
-            base_pc + (pshw as u32) * 2,
-            *sz * 2,
+            ent.pc,
+            sz,
         );
         n_out += 1;
     }
@@ -5733,5 +5986,45 @@ mod flat_tests {
         let direct = translate_direct(&ops, &segs, base);
         assert!(direct.is_loop, "enclosing counted loop must form in direct mode");
         assert_eq!(direct.consumed, ops.len(), "tail must be inside the region");
+    }
+
+    /// Leaf-inline: the Arduino delay() loop [BL yield][BL getNow]
+    /// [SUBS][CMP][BCC->top] with callees supplied must form ONE loop
+    /// whose slots include the inlined `ldr r0,[r3,#0]` (pack
+    /// base3|word<<5 = 0x23, off 0). Without callees (pure forms) the
+    /// BLs stay holes and no such slot exists — the anti-vacuous pair.
+    #[test]
+    fn leaf_inline_delay_loop() {
+        use super::{translate_direct, translate_leaf};
+        // BL yield (off 0xFC) / BL getNow (off 0x108) / SUBS r3,r0,r5 /
+        // CMP r3,r4 / BCC -> top (imm -16 from origin P+16).
+        let ops: [u16; 7] = [0xF000, 0xF87E, 0xF000, 0xF884, 0x1B43, 0x42A3, 0xD3F8];
+        let base = 0x08003000u32;
+        let segs = [0x08000000u32, 0x100000, 0];
+        let yield_ops: [u16; 1] = [0x4770];
+        let getnow_ops: [u16; 2] = [0xF000, 0xB806]; // b.w -> +0x20
+        let hal_ops: [u16; 3] = [0x4B01, 0x6818, 0x4770]; // ldr-lit / ldr / bx lr
+        let callees: [(u32, &[u16]); 3] = [
+            (0x08003100, &yield_ops),
+            (0x08003110, &getnow_ops),
+            (0x08003120, &hal_ops),
+        ];
+        let has_slot = |slots: &[u32]| slots.windows(2).any(|w| w[0] == 0x23 && w[1] == 0);
+        let plain = translate_direct(&ops, &segs, base);
+        assert!(!has_slot(&plain.slots), "BLs must stay holes without callees");
+        let leaf = translate_leaf(&ops, &segs, base, base, true, &callees);
+        assert!(leaf.is_loop, "delay loop must form with leaves inlined");
+        assert_eq!(leaf.consumed, 7, "region covers the 7 submitted halfwords");
+        assert_eq!(leaf.exit_off, 7);
+        assert!(has_slot(&leaf.slots), "inlined ldr r0,[r3] must appear in slots");
+        // A nested-call callee must decline the expansion (BL inside).
+        let nested: [u16; 2] = [0xF000, 0xF87E];
+        let bad_callees: [(u32, &[u16]); 3] = [
+            (0x08003100, &yield_ops),
+            (0x08003110, &nested),
+            (0x08003120, &hal_ops),
+        ];
+        let bad = translate_leaf(&ops, &segs, base, base, true, &bad_callees);
+        assert!(!has_slot(&bad.slots), "nested-call leaf must not inline");
     }
 }

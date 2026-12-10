@@ -3801,6 +3801,74 @@ fn fused_poll_fires() {
     );
 }
 
+/// Fused Arduino delay() tail: [BL yield][BL getCurrentMillis]
+/// [SUBS r3,r0,r5][CMP r3,r4][BCC -> top], with the REAL core encodings
+/// (yield = bx lr; getCurrentMillis = b.w HAL_GetTick; HAL_GetTick =
+/// ldr r3,[pc,#4] / ldr r0,[r3] / bx lr — objdump of
+/// arduino_board.ino.elf). One fused dispatch must execute the whole
+/// 10-instruction iteration (2 BL + 1 bx + B.W + 2 ldr + bx + SUBS +
+/// CMP + BCC) with exact regs/flags/LR; fires==1 per iteration is the
+/// anti-vacuous pin (a declined shape would leave fires==0).
+#[test]
+fn fused_delay_fires() {
+    use crate::cpu::thumb::FUSED_DELAY_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    FUSED_DELAY_FIRES.swap(0, Ordering::Relaxed);
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    let p = 0x20002000u32;
+    // Loop: BL yield / BL getNow / SUBS r3,r0,r5 / CMP r3,r4 / BCC->P / NOP
+    let loop_ops: [u16; 7] = [0xF000, 0xF87E, 0xF000, 0xF884, 0x1B43, 0x42A3, 0xD3F8];
+    for (i, w) in loop_ops.iter().enumerate() {
+        mem.write16(p + (i as u32) * 2, *w);
+    }
+    mem.write16(p + 14, 0xBF00); // NOP after the loop
+    // yield @0x20002100: bx lr
+    mem.write16(0x20002100, 0x4770);
+    // getCurrentMillis @0x20002110: b.w HAL_GetTick
+    mem.write16(0x20002110, 0xF000);
+    mem.write16(0x20002112, 0xB806);
+    // HAL_GetTick @0x20002120: ldr r3,[pc,#4] / ldr r0,[r3,#0] / bx lr / nop / lit
+    mem.write16(0x20002120, 0x4B01);
+    mem.write16(0x20002122, 0x6818);
+    mem.write16(0x20002124, 0x4770);
+    mem.write16(0x20002126, 0xBF00);
+    mem.write32(0x20002128, 0x200001AC); // literal: &tick (Align(H+4,4)+4 = H+8)
+    mem.write32(0x200001AC, 1004); // tick var: start(1000) + 4
+    cpu.regs.r[5] = 1000; // start millis
+    cpu.regs.r[4] = 5; // delay ms
+    cpu.regs.r[15] = p | 1;
+    let sys = crate::sys();
+    // Iteration 1: now-start = 4 < 5 -> BCC taken, back to loop top.
+    let done = cpu.run(sys, &mut mem, 10);
+    assert_eq!(done, 10, "one iteration = 10 guest insns");
+    assert_eq!(cpu.regs.r[3], 4, "r3 = now - start");
+    assert_eq!(cpu.regs.r[0], 1004, "r0 = tick load");
+    assert_eq!(cpu.regs.r[15] & !1, p, "BCC taken back to loop top");
+    assert_eq!(cpu.regs.r[14], (p + 8) | 1, "LR = BL2 return (unfused end state)");
+    assert_eq!(
+        FUSED_DELAY_FIRES.load(Ordering::Relaxed), 1,
+        "iteration must fuse (BL-leaf shape)"
+    );
+    // Iteration 2: tick reaches the deadline -> fall through.
+    mem.write32(0x200001AC, 1005);
+    let done = cpu.run(sys, &mut mem, 10);
+    assert_eq!(done, 10);
+    assert_eq!(cpu.regs.r[3], 5);
+    assert_eq!(cpu.regs.r[15] & !1, p + 14, "BCC not taken: exit past loop");
+    assert_eq!(FUSED_DELAY_FIRES.load(Ordering::Relaxed), 2);
+    // Negative pin: a non-leaf callee (BL inside the leaf) must decline.
+    mem.write16(0x20002110, 0xF000);
+    mem.write16(0x20002112, 0xF87E); // getNow now BLs yield (nested call)
+    cpu.regs.r[15] = p | 1;
+    let before = FUSED_DELAY_FIRES.load(Ordering::Relaxed);
+    cpu.run(sys, &mut mem, 1); // executes BL1 unfused
+    assert_eq!(
+        FUSED_DELAY_FIRES.load(Ordering::Relaxed), before,
+        "nested-call leaf must decline the fusion"
+    );
+}
+
 /// Shared-memory translation, slice 1: region buffers never move at
 /// runtime. Growth happens only in load()/map_extra() (setup time);
 /// runtime writes never grow (unmapped writes BusFault instead). So a

@@ -299,6 +299,30 @@ impl FlatMemory {
         None
     }
 
+    /// Side-effect-free halfword peek for the TB leaf-inline peek (the
+    /// translator's callee fetch): plain flash/RAM/extra ranges only,
+    /// no fault latching, no MPU check (a miss just yields None and the
+    /// leaf declines). Never touches the model — producers use this at
+    /// submit time, where a latched fault would corrupt the run.
+    pub fn peek16(&self, addr: u32) -> Option<u16> {
+        if let Some(o) = self.flash_range(addr, 2) {
+            let o = o as usize;
+            return Some(u16::from_le_bytes([self.flash[o], self.flash[o + 1]]));
+        }
+        if let Some(o) = self.ram_range(addr, 2) {
+            let o = o as usize;
+            return Some(u16::from_le_bytes([self.ram[o], self.ram[o + 1]]));
+        }
+        for r in self.extra.iter() {
+            let o = (addr as u64).wrapping_sub(r.base as u64);
+            if o + 2 <= r.data.len() as u64 {
+                let o = o as usize;
+                return Some(u16::from_le_bytes([r.data[o], r.data[o + 1]]));
+            }
+        }
+        None
+    }
+
     /// Read one byte at `loc.off + delta`. `delta` must stay below the
     /// `len` the location was resolved with (the callers clamp by their
     /// own iteration count, which the validation is sized for).

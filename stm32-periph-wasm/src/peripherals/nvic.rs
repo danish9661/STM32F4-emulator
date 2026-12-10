@@ -17,6 +17,16 @@ pub mod irq {
 pub struct Nvic {
     pub systick_period: Option<u32>,
     pub last_systick_trigger: u64,
+    /// SysTick CSR COUNTFLAG: set when the counter reaches 0 (the fire
+    /// below), cleared by a CSR read (silicon read-to-clear).
+    pub systick_countflag: bool,
+    /// Instruction count at which COUNTFLAG was last cleared by a CSR
+    /// read. The live phase derivation in the SysTick read arm would
+    /// otherwise re-derive the flag on a second read at the same count
+    /// (possible in tests / frozen-clock probes); suppressing only at
+    /// the exact clear count keeps read-to-clear exact while letting a
+    /// later fire re-set it (the fire advances the count).
+    pub systick_cf_cleared_at: u64,
     pending: u128,
     in_interrupt: bool,
     enable: [u32; REG_WORDS],
@@ -30,6 +40,8 @@ impl Default for Nvic {
         Self {
             systick_period: None,
             last_systick_trigger: 0,
+            systick_countflag: false,
+            systick_cf_cleared_at: u64::MAX,
             pending: 0,
             in_interrupt: false,
             enable: [0; REG_WORDS],
@@ -217,9 +229,21 @@ impl Nvic {
             let delta = n.saturating_sub(self.last_systick_trigger);
             if delta > systick_period as u64 {
                 self.last_systick_trigger = n;
+                self.systick_countflag = true;
                 self.set_intr_pending(irq::SYSTICK);
             }
         }
+    }
+
+    /// Instructions until the next SysTick fire (the fire condition is
+    /// `delta > period`, so the next fire lands at last + period + 1).
+    /// None when SysTick is not armed. 0 = due now. Used by the driver's
+    /// WFI fast-forward to jump the virtual clock straight to the tick.
+    pub fn systick_next_delta(&self) -> Option<u64> {
+        let period = self.systick_period?;
+        let n = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        let fire_at = self.last_systick_trigger.saturating_add(period as u64).saturating_add(1);
+        Some(fire_at.saturating_sub(n))
     }
 
     pub fn is_in_interrupt(&self) -> bool {

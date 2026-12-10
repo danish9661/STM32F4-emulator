@@ -1006,6 +1006,18 @@ pub fn eth_pps_count() -> u32 { crate::peripherals::eth::eth_pps_count(sys()) }
 #[wasm_bindgen]
 pub fn eth_pps_level() -> bool { crate::peripherals::eth::eth_pps_level(sys()) }
 
+/// Instructions until the next SysTick fire, or -1 when SysTick is not
+/// armed. 0 = due at the current count. The driver's WFI fast-forward
+/// jumps the virtual clock straight to the tick instead of creeping
+/// in fixed slices.
+#[wasm_bindgen]
+pub fn systick_next_delta() -> i64 {
+    match sys().p.nvic.borrow().systick_next_delta() {
+        Some(d) => d.min(i64::MAX as u64) as i64,
+        None => -1,
+    }
+}
+
 /// Static-translation entry (test/driver helper, binary-translation
 /// project): translate a halfword run into an executable module
 /// (v1 ABI: r0-r7 + xpsr globals, 1-page memory, run()->consumed).
@@ -1796,6 +1808,57 @@ pub fn dcmi_set_sync(vsync: bool, hsync: bool, pclk_div: u32) {
 }
 
 use cpu::{Cpu, mem::{FlatMemory, Memory}};
+
+/// Collect callee peeks for leaf-inline translation: every BL target
+/// in the submitted window (decoded with tb_xlate's own math), plus
+/// the tail-branch target of each peeked callee (one level — the
+/// `getCurrentMillis -> b.w HAL_GetTick` shape). peek16 is
+/// side-effect-free (plain ranges only; unmapped targets simply
+/// yield short/absent slices and the leaf declines). Bounded: 24
+/// halfwords per target (leaves are <= 8 insns by validation).
+fn build_callees(mem: &FlatMemory, ops: &[u16], base_pc: u32) -> Vec<(u32, Vec<u16>)> {
+    let mut queue: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < ops.len() {
+        let op = ops[i];
+        if (op & 0xF800) == 0xF000 && i + 1 < ops.len() {
+            let o2 = ops[i + 1];
+            if o2 & 0xC000 == 0xC000 && o2 & 0x1000 != 0 {
+                let pc = base_pc.wrapping_add((i as u32) * 2);
+                queue.push(tb_xlate::branch25_target(pc, op, o2) & !1);
+            }
+        }
+        i += (crate::cpu::thumb::len(op) / 2) as usize;
+    }
+    let mut seen: Vec<u32> = Vec::new();
+    let mut out: Vec<(u32, Vec<u16>)> = Vec::new();
+    while let Some(t) = queue.pop() {
+        let t = t & !1;
+        if seen.contains(&t) {
+            continue;
+        }
+        seen.push(t);
+        let mut v: Vec<u16> = Vec::new();
+        let mut a = t;
+        for _ in 0..24 {
+            match mem.peek16(a) {
+                Some(h) => {
+                    v.push(h);
+                    a = a.wrapping_add(2);
+                }
+                None => break,
+            }
+        }
+        if let Some(tt) = tb_xlate::tail_branch_target(&v, 0, t) {
+            let tt = tt & !1;
+            if !seen.contains(&tt) {
+                queue.push(tt);
+            }
+        }
+        out.push((t, v));
+    }
+    out
+}
 #[wasm_bindgen]
 pub struct WasmCpu { cpu: Cpu, mem: FlatMemory }
 #[wasm_bindgen]
@@ -1958,6 +2021,39 @@ impl WasmCpu {
     /// blocks never touch the NVIC, so the TB driver checks this between
     /// runs and lets the interpreter deliver. See Cpu::pending_ready.
     pub fn pending_exception_ready(&self) -> bool { self.cpu.pending_ready(sys()) }
+    /// Leaf-inline translation (driver methods): peek every BL target
+    /// in the submitted window (plus its tail target, one level) from
+    /// live memory via peek16 (side-effect-free) and translate with
+    /// validated leaves expanded inline — the Arduino delay() shape
+    /// (BL yield / BL getCurrentMillis inside a counted loop). The
+    /// pure free-fn forms (bindings.tb_translate_*) stay leaf-blind
+    /// for the synthetic test harnesses.
+    pub fn tb_translate_leaf(
+        &self,
+        ops: &[u16],
+        segs: &[u32],
+        base_pc: u32,
+        entry_pc: u32,
+        direct: bool,
+    ) -> Vec<u8> {
+        let callees = build_callees(&self.mem, ops, base_pc);
+        let refs: Vec<(u32, &[u16])> = callees.iter().map(|(t, v)| (*t, &v[..])).collect();
+        tb_xlate::translate_leaf(ops, segs, base_pc, entry_pc, direct, &refs).bytes
+    }
+    /// Packed region shape for tb_translate_leaf (bit0 = is_loop,
+    /// exit_off << 1). Must agree with tb_translate_leaf (same peek).
+    pub fn tb_translate_leaf_meta(
+        &self,
+        ops: &[u16],
+        segs: &[u32],
+        base_pc: u32,
+        entry_pc: u32,
+        direct: bool,
+    ) -> u32 {
+        let callees = build_callees(&self.mem, ops, base_pc);
+        let refs: Vec<(u32, &[u16])> = callees.iter().map(|(t, v)| (*t, &v[..])).collect();
+        tb_xlate::region_meta_leaf(ops, segs, base_pc, entry_pc, direct, &refs)
+    }
     /// PC-trace control for differential debugging (see cpu::trace_*).
     pub fn trace_start(&mut self) { cpu::trace_start(); }
     pub fn trace_stop(&mut self) { cpu::trace_stop(); }

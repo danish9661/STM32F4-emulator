@@ -1150,6 +1150,269 @@ pub(crate) fn fused_poll(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc
 }
 
 #[cfg(test)]
+pub(crate) static FUSED_DELAY_FIRES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// One peeked leaf step: a 16-bit insn executed via exec16, or a tail
+/// branch (`tail != 0` = target) executed via branch().
+#[derive(Clone, Copy)]
+struct LeafStep {
+    pc: u32,
+    op: u16,
+    tail: u32,
+}
+
+struct LeafPeek {
+    steps: [LeafStep; 8],
+    n: usize,
+}
+
+/// 16-bit insns a fused leaf may contain: loads + reg/imm ALU + NOP —
+/// every arm exec16 executes exactly, none writes r13 (the caller's
+/// bank-sync skip stays exact), none stores (a leaf store could
+/// self-modify the peeked shape between peek and execute).
+fn leaf_allow16(op: u16) -> bool {
+    (op & 0xF800) == 0x0000 // LSLS-imm T1
+        || (0x2000..=0x3800).contains(&(op & 0xF800)) // MOVS/CMP/SUBS/ADDS imm8
+        || (op & 0xFE00) == 0x1800 || (op & 0xFE00) == 0x1A00 // ADD/SUB-reg T1
+        || (op & 0xFE00) == 0x1C00 || (op & 0xFE00) == 0x1E00 // ADD/SUB-imm3 T1
+        || (op & 0xFFC0) == 0x4280 // CMP-reg T1
+        || (op & 0xF800) == 0x4800 // LDR-literal T1
+        || (op & 0xF800) == 0x6800 || (op & 0xF800) == 0x7800 || (op & 0xF800) == 0x8800 // LDR/LDRB/LDRH imm
+        || op == 0xBF00 // NOP
+}
+
+/// Decode an unconditional tail branch at `pc` (B.W wide or B.N): Some
+/// (target) only for the unconditional forms. Mirror of the exec32
+/// B.W arm (I-inversion) and the exec16 B.N arm.
+fn decode_tail(mem: &FlatMemory, pc: u32, op: u16, addrs: &mut Vec<u32>) -> Option<u32> {
+    if (op & 0xF800) == 0xE000 {
+        let imm = sx(((op & 0x7FF) << 1) as u32, 12);
+        return Some(pc.wrapping_add(4).wrapping_add(imm));
+    }
+    if (op & 0xF800) == 0xF000 {
+        if !mem.is_mapped(pc.wrapping_add(2)) {
+            return None;
+        }
+        addrs.push(pc.wrapping_add(2));
+        let o2 = mem.fetch16(pc.wrapping_add(2));
+        if o2 & 0xC000 == 0x8000 && o2 & 0x1000 != 0 {
+            let s = (op >> 10) & 1;
+            let j1 = (o2 >> 13) & 1;
+            let j2 = (o2 >> 11) & 1;
+            let off = sx(((s as u32) << 24) | (((j1 ^ s ^ 1) as u32) << 23) | (((j2 ^ s ^ 1) as u32) << 22)
+                | (((op & 0x3FF) as u32) << 12) | (((o2 & 0x7FF) as u32) << 1), 25);
+            return Some(pc.wrapping_add(4).wrapping_add(off));
+        }
+    }
+    None
+}
+
+/// Peek a leaf function at `target`: straight-line 16-bit insns from
+/// the allowlist (plus at most ONE unconditional tail branch, followed)
+/// ending in `bx lr`. Total insns (incl. tail + bx) <= 8 — the Arduino
+/// core's `yield` (bx lr alone) and `getCurrentMillis` (b.w to
+/// HAL_GetTick: ldr-lit; ldr; bx lr) are the measured shapes. Records
+/// every fetched address in `addrs` for the caller's mapped/MPU gate.
+/// No side effects (fetch16 on mapped addrs only).
+fn peek_leaf(mem: &FlatMemory, target: u32, addrs: &mut Vec<u32>) -> Option<LeafPeek> {
+    let mut pk = LeafPeek { steps: [LeafStep { pc: 0, op: 0, tail: 0 }; 8], n: 0 };
+    let mut pc = target & !1;
+    let mut tail_used = false;
+    loop {
+        if pk.n >= 8 {
+            return None;
+        }
+        if !mem.is_mapped(pc) {
+            return None;
+        }
+        addrs.push(pc);
+        let op = mem.fetch16(pc);
+        if op == 0x4770 {
+            pk.steps[pk.n] = LeafStep { pc, op, tail: 0 };
+            pk.n += 1;
+            return Some(pk);
+        }
+        if !tail_used {
+            if let Some(t) = decode_tail(mem, pc, op, addrs) {
+                if !mem.is_mapped(t & !1) {
+                    return None;
+                }
+                pk.steps[pk.n] = LeafStep { pc, op, tail: t & !1 };
+                pk.n += 1;
+                tail_used = true;
+                pc = t & !1;
+                continue;
+            }
+        }
+        if len(op) != 2 || !leaf_allow16(op) {
+            return None;
+        }
+        pk.steps[pk.n] = LeafStep { pc, op, tail: 0 };
+        pk.n += 1;
+        pc = pc.wrapping_add(2);
+    }
+}
+
+/// Execute a peeked leaf one insn at a time via the real arms (exec16
+/// for the allowlisted insns incl. bx lr returning through the LR the
+/// caller set, branch() for the tail). False = a fault latched
+/// mid-leaf; the caller returns the ticks executed so far and the run
+/// loop's fault check stops — identical end state to unfused execution
+/// up to that insn.
+fn exec_leaf(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pk: &LeafPeek) -> bool {
+    for st in pk.steps[..pk.n].iter() {
+        if st.tail != 0 {
+            if !branch(c, sys, mem, st.tail | 1, st.pc, st.op, 0, 4) {
+                return false;
+            }
+        } else if !exec16(c, sys, mem, st.op, st.pc) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fused Arduino `delay()` tail: [BL leaf1] [BL leaf2] [SUBS-reg]
+/// [CMP-reg] [B.cond -> BL1] — the STM32 Arduino core's delay loop
+/// (objdump of arduino_board.ino.elf delay+0xc: `bl yield` /
+/// `bl getCurrentMillis` / `subs r3,r0,r5` / `cmp r3,r4` / `bcc.n`
+/// back; yield = `bx lr`, getCurrentMillis = `b.w HAL_GetTick`).
+/// Neither BL is translatable today (no loop region spans a call), so
+/// delay() ran pure-interpreter at full call/return + dispatch cost
+/// per iteration (~10 insns). This fusion executes ONE whole iteration
+/// (both leaf bodies inlined via peek + exec16, arm-for-arm) in one
+/// dispatch and charges the exact guest insn count (2 BLs + leaf insns
+/// incl. tail/bx + SUBS/CMP/BCC).
+///
+/// Exactness case as fused_poll: shape/mapped/MPU/trace/IT bails happen
+/// BEFORE any execution (all peeks are side-effect-free fetch16 on
+/// mapped addrs; MPU fetch checks cover every peeked addr). Leaf
+/// insns never write r13 (allowlist) so the bank-sync skip is exact;
+/// LR is set exactly as the BL arm sets it (the leaf bx lr returns
+/// through it, and the post-call LR matches unfused execution).
+/// Delivery runs once per fused iteration (10 insns of jitter —
+/// SysTick-scale timing unaffected, documented class).
+/// Returns ticks executed (10 for the measured shape), else 0.
+pub(crate) fn fused_delay(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+) -> u32 {
+    if op & 0xF800 != 0xF000 {
+        return 0;
+    }
+    let p2 = pc.wrapping_add(2);
+    if !mem.is_mapped(pc) || !mem.is_mapped(p2) {
+        return 0;
+    }
+    let o2 = mem.fetch16(p2);
+    // BL only: o2[15:14]==11 with bit12 set (the exec32 BL arm; BLX-imm
+    // has bit12 clear and faults there — decline so it stays loud).
+    if o2 & 0xC000 != 0xC000 || o2 & 0x1000 == 0 {
+        return 0;
+    }
+    let bl_target = |base: u32, o1: u16, o2w: u16| -> u32 {
+        let s = (o1 >> 10) & 1;
+        let j1 = (o2w >> 13) & 1;
+        let j2 = (o2w >> 11) & 1;
+        let off = sx(((s as u32) << 24) | (((j1 ^ s ^ 1) as u32) << 23) | (((j2 ^ s ^ 1) as u32) << 22)
+            | (((o1 & 0x3FF) as u32) << 12) | (((o2w & 0x7FF) as u32) << 1), 25);
+        base.wrapping_add(4).wrapping_add(off)
+    };
+    let t1 = bl_target(pc, op, o2);
+    let p4 = pc.wrapping_add(4);
+    let p6 = pc.wrapping_add(6);
+    let p8 = pc.wrapping_add(8);
+    let p10 = pc.wrapping_add(10);
+    let p12 = pc.wrapping_add(12);
+    if !(mem.is_mapped(p4) && mem.is_mapped(p6) && mem.is_mapped(p8)
+        && mem.is_mapped(p10) && mem.is_mapped(p12))
+    {
+        return 0;
+    }
+    let op1b = mem.fetch16(p4);
+    let o2b = mem.fetch16(p6);
+    if op1b & 0xF800 != 0xF000 || o2b & 0xC000 != 0xC000 || o2b & 0x1000 == 0 {
+        return 0;
+    }
+    let t2 = bl_target(p4, op1b, o2b);
+    let subs = mem.fetch16(p8);
+    if subs & 0xFE00 != 0x1A00 {
+        return 0; // SUBS-reg T1 only (the measured tail)
+    }
+    let cmp_op = mem.fetch16(p10);
+    if cmp_op & 0xFFC0 != 0x4280 {
+        return 0; // CMP-reg T1
+    }
+    let bcc = mem.fetch16(p12);
+    if bcc & 0xF000 != 0xD000 {
+        return 0;
+    }
+    let cc = (bcc >> 8) & 0xF;
+    if cc >= 14 {
+        return 0;
+    }
+    // Branch origin is the B.cond's own address (P+12) + 4 = P+16.
+    let target = pc.wrapping_add(16).wrapping_add(sx(((bcc & 0xFF) << 1) as u32, 9));
+    if target != pc {
+        return 0;
+    }
+    let mut addrs: Vec<u32> = vec![pc, p2, p4, p6, p8, p10, p12];
+    let leaf1 = match peek_leaf(mem, t1, &mut addrs) {
+        Some(x) => x,
+        None => return 0,
+    };
+    let leaf2 = match peek_leaf(mem, t2, &mut addrs) {
+        Some(x) => x,
+        None => return 0,
+    };
+    let ticks = 2 + (leaf1.n + leaf2.n) as u32 + 3;
+    if budget_left < ticks {
+        return 0;
+    }
+    if crate::system::is_mpu_enabled() {
+        for a in &addrs {
+            if sys.p.mpu_check(*a, 2, false, true).is_some() {
+                return 0;
+            }
+        }
+    }
+    // Execute ONE iteration arm-for-arm (see exec_leaf).
+    let mut done = 0u32;
+    c.regs.r[14] = p4 | 1; // BL1: LR = (P+4)|1 exactly as the BL arm
+    done += 1;
+    if !exec_leaf(c, sys, mem, &leaf1) {
+        return done;
+    }
+    done += leaf1.n as u32;
+    c.regs.r[14] = p8 | 1; // BL2 at P+4: LR = (P+8)|1
+    done += 1;
+    if !exec_leaf(c, sys, mem, &leaf2) {
+        return done;
+    }
+    done += leaf2.n as u32;
+    if !exec16(c, sys, mem, subs, p8) {
+        return done;
+    }
+    done += 1;
+    if !exec16(c, sys, mem, cmp_op, p10) {
+        return done;
+    }
+    done += 1;
+    if !exec16(c, sys, mem, bcc, p12) {
+        return done;
+    }
+    done += 1;
+    #[cfg(test)]
+    FUSED_DELAY_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    done
+}
+
+#[cfg(test)]
 pub(crate) static FUSED_MEMCOUNT_FIRES: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 

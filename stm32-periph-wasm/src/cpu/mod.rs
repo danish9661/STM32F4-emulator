@@ -1085,6 +1085,15 @@ impl Cpu {
                 && !trace_on
             {
                 thumb::fused_memcpy(self, sys, mem, pc, op, budget.saturating_sub(done))
+            } else if (op & 0xF800) == 0xF000
+                && self.it_n == 0
+                && !self.it_pred
+                && !trace_on
+            {
+                // Arduino delay() tail (BL leaf / BL leaf / SUBS / CMP /
+                // BCC): fused_delay rejects non-BL F000 shapes on its
+                // first fetch (wide ALU o2[15]=0, B.W o2[15:14]=10).
+                thumb::fused_delay(self, sys, mem, pc, op, budget.saturating_sub(done))
             } else {
                 0
             };

@@ -5952,3 +5952,75 @@ Versions VENDOR_V **73**, emulator.js v20, app.js v84, emu-worker v28,
 doom.js v104 / `__doomVer` 102, doom-worker v72. Both wasm targets
 rebuilt, `test_versions` PASS, full battery green (`BATTERY_EXIT=0`,
 npmtest 134 s). All uncommitted.
+
+## 51. Delay-path batch: SysTick VAL, fused_delay, TB leaf-inline, WFI ff (2026-12-10)
+
+Arduino `delay()`/`millis()` busy-waits were the last interpreter-bound
+shape (loop body = BL yield / BL getCurrentMillis / SUBS / CMP / BCC —
+two calls per iteration, no translatable region). Four fixes, all
+behind native pins + full battery (`BATTERY_EXIT=0`: cargo 303/303,
+TB=1 matrix 176/176, npmtest incl. browser, test:wasm):
+
+- **SysTick VAL down-counter** (`systick.rs` rewritten): VAL =
+  `LOAD - phase` from the NVIC reload stamp (was a LOAD/0 toggle);
+  COUNTFLAG is a real sticky (fire sets it; CSR read returns +
+  read-to-clears, with a cleared-at stamp so same-count re-reads
+  stay cleared); VAL write reloads + clears COUNTFLAG; ENABLE
+  0->1 re-stamps (no spurious first fire); disable freezes VAL.
+  5 native pins. This is the micros()/DHT22 correctness fix.
+- **`fused_delay`** (`thumb.rs`, interpreter): BL-entry fusion of one
+  whole delay iteration — peeks both leaves (allowlist 16-bit insns,
+  ONE tail branch followed, <=8 insns, ends bx lr; yield/getNow
+  shapes), executes via the real exec16 arms, charges the exact 10.
+  Fire-counter pin `fused_delay_fires` (real core encodings).
+  BL gate note: BL = o2&0xC000==0xC000 AND bit12 set (BLX is bit12
+  clear) — an inverted first cut was caught while hand-encoding.
+- **TB leaf-inline** (`tb_xlate.rs`): the flat scan expands a BL to a
+  validated leaf as ordinary entries (SetConst LR tick + body items
+  size 0 + tail/bx NOP ticks), so every count formula stays exact;
+  callee bytes come from `WasmCpu::tb_translate_leaf*` methods
+  peeking live memory (peek16, side-effect-free; tail targets one
+  level). classify gained LDR-literal -> MemConst (HAL_GetTick's
+  first insn). `classify_body`'s walk is now group-based (leaf
+  followers share the BL's start). Pure free fns stay leaf-blind.
+  Pin `leaf_inline_delay_loop` (slots carry the inlined ldr only
+  with callees; nested-call leaf declines). Measured on arduino_board
+  (delay(100)x6): TB wall 0.16-0.19s vs interp 2.03-2.32s (**~12x**,
+  transcripts byte-identical, 1797 hits).
+- **Pre-existing enclosing-latch bug fixed** (found by the battery,
+  reproduced on clean HEAD): 2308b43's direct-mode top-latch skip
+  had no fallback — when no enclosing latch formed, the region
+  declined (hash-loop pin + direct eth 8 hits). The skipped latch's
+  scan state is now recorded and restored as a fallback candidate
+  before the nested fallback. Direct eth recovered to 4988 hits /
+  11.1M translated per 20M.
+- **WFI fast-forward** (`emulator.js` step): sleeping chunks jump to
+  the next SysTick fire (`systick_next_delta` export) in one tick_n
+  within the remaining budget — BUT the first chunk keeps the legacy
+  unclamped >=120000 semantics: eth_feat's WOL proof measures
+  CYCCNT > 50k across WFI (an exact 20k jump or a budget-clamped
+  slice fails it while sleeping perfectly; caught by matrix).
+
+Versions: VENDOR_V **75**, emulator.js v21, `__doomVer` 102
+unchanged. Both wasm targets rebuilt. Uncommitted (no order given).
+
+## 52. Console pace control (2026-12-10)
+
+`?pace=N` / topbar Pace select (Max/4x/2x/1x/0.5x/0.25x; default Max =
+unpaced, historical behavior). The multiplier keys off the BOARD's
+`maxClockMHz` (F401 84M, F411 100M, F407 168M, F429 180M), so 1x is
+true realtime on every variant. Gate lives in the worker burst
+(emu-worker.js): virtual-inst target = bootInst + wallElapsed x
+clockHz x pace; bursts stop at the allowance; backlog beyond ~2
+frames of pace budget is dropped (rebase — slow-mo under load, never
+a catch-up sprint). The legacy (?noworker) loop mirrors it. The
+measure probe bypasses pace by design (it calls emu.step directly).
+
+Measured on the page (arduino_disco_f407vg, LED=ON->done segment,
+ratio = virtual/wall): pace=1 -> 0.98-0.99x (exact realtime);
+pace=2 -> 1.74x cold / 1.94x warm; unpaced ~4x on delays. eth_http
+at pace=1: 117 rounds/s live (140 MIPS vs 168 target in headless —
+rAF ~28fps hits the backlog-drop; 60Hz displays hold the full rate).
+Versions: app.js v86, emu-worker.js v30; test_versions PASS;
+test_browser 44/44. DEFAULT = 1x realtime (user choice 2026-12-10);
+?pace=max or pace=0 opts back into unpaced.

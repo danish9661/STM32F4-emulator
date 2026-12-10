@@ -1,33 +1,84 @@
-use crate::system::System;
+use crate::system::{System, INSTRUCTION_COUNT};
+use std::sync::atomic::Ordering;
 use super::Peripheral;
 
 pub struct SysTick {
     csr: u32,
     rvr: u32,
+    /// Last VAL value materialized while enabled (also the frozen value
+    /// read back while disabled — silicon holds the counter stopped).
     cvr: u32,
     calib: u32,
-    val_toggle: bool,
+}
+
+/// Live down-counter value for a given reload + last-reload stamp:
+/// `LOAD - phase`, phase = instructions since the last reload modulo
+/// (LOAD + 1). At the reload instant phase == 0 and VAL == LOAD; at
+/// phase == LOAD the counter sits at 0 (COUNTFLAG territory) and the
+/// next instruction fires + reloads. The NVIC fire path resets its
+/// stamp at the fire, so in practice phases stay within one period;
+/// the modulo only matters when ticks were dropped (large tick_n
+/// jumps with delivery off — maybe_set fires once and re-stamps).
+fn val_at(rvr: u32, last_reload: u64, now: u64) -> u32 {
+    if rvr == 0 {
+        return 0;
+    }
+    let elapsed = now.saturating_sub(last_reload);
+    let phase = elapsed % (rvr as u64 + 1);
+    rvr - phase as u32
 }
 
 impl SysTick {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "SysTick" || name == "STK" {
-            Some(Box::new(Self { csr: 0, rvr: 0, cvr: 0, calib: 0, val_toggle: false }))
+            Some(Box::new(Self { csr: 0, rvr: 0, cvr: 0, calib: 0 }))
         } else {
             None
         }
+    }
+
+    fn now() -> u64 {
+        INSTRUCTION_COUNT.load(Ordering::Relaxed)
     }
 }
 
 impl Peripheral for SysTick {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
         match offset {
-            0x00 => self.csr,
+            0x00 => {
+                // COUNTFLAG (bit 16): set by the NVIC fire path when the
+                // counter reaches 0, or live here when the phase sits at
+                // LOAD (counter at 0) but the model tick has not fired
+                // yet (mid-step reads). Read-to-clear (silicon); the
+                // cleared-at stamp stops the live derivation from
+                // re-setting it on a same-count re-read.
+                let now = Self::now();
+                let (flag, last, cleared_at) = {
+                    let n = sys.p.nvic.borrow();
+                    (n.systick_countflag, n.last_systick_trigger, n.systick_cf_cleared_at)
+                };
+                let phase_hit = if self.csr & 1 != 0 && self.rvr != 0 {
+                    let elapsed = now.saturating_sub(last);
+                    elapsed % (self.rvr as u64 + 1) == self.rvr as u64
+                } else {
+                    false
+                };
+                let show = (flag || phase_hit) && cleared_at != now;
+                if show {
+                    let mut n = sys.p.nvic.borrow_mut();
+                    n.systick_countflag = false;
+                    n.systick_cf_cleared_at = now;
+                }
+                (self.csr & 0x7) | ((show as u32) << 16)
+            }
             0x04 => self.rvr,
             0x08 => {
-                self.val_toggle = !self.val_toggle;
-                if self.val_toggle { self.cvr } else { self.rvr }
+                if self.csr & 1 != 0 {
+                    let last = sys.p.nvic.borrow().last_systick_trigger;
+                    self.cvr = val_at(self.rvr, last, Self::now());
+                }
+                self.cvr
             }
             0x0C => self.calib,
             _ => 0,
@@ -37,20 +88,122 @@ impl Peripheral for SysTick {
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
         match offset {
             0x00 => {
-                self.csr = value & 0x10007;
-                if value & 1 != 0 && self.rvr != 0 {
-                    sys.p.nvic.borrow_mut().systick_period = Some(self.rvr);
+                let was_enabled = self.csr & 1 != 0;
+                let enabled = value & 1 != 0;
+                if was_enabled && !enabled {
+                    // Freeze the counter at its live value (silicon:
+                    // disabling stops the down-count where it stands).
+                    let last = sys.p.nvic.borrow().last_systick_trigger;
+                    self.cvr = val_at(self.rvr, last, Self::now());
+                }
+                self.csr = value & 0x7;
+                let mut nvic = sys.p.nvic.borrow_mut();
+                if enabled && self.rvr != 0 {
+                    nvic.systick_period = Some(self.rvr);
+                    if !was_enabled {
+                        // 0->1 enable: silicon loads the counter from
+                        // LOAD; without re-stamping, a stale `last`
+                        // from a previous run fires a spurious tick on
+                        // the first model check.
+                        nvic.last_systick_trigger = Self::now();
+                    }
                 } else {
-                    sys.p.nvic.borrow_mut().systick_period = None;
+                    nvic.systick_period = None;
                 }
             }
             0x04 => self.rvr = value & 0x00FF_FFFF,
             0x08 => {
-                self.cvr = 0;
-                sys.p.nvic.borrow_mut().last_systick_trigger = crate::system::INSTRUCTION_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+                // Any write reloads the counter (VAL reads LOAD next)
+                // and clears COUNTFLAG.
+                self.cvr = self.rvr;
+                let mut nvic = sys.p.nvic.borrow_mut();
+                nvic.last_systick_trigger = Self::now();
+                nvic.systick_countflag = false;
             }
             0x0C => {}
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::test_dummy_system;
+
+    fn setup(rvr: u32) -> ::std::rc::Rc<crate::system::System> {
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0xE000_E014, 4, rvr); // RVR
+        sys.p.write(&sys, 0xE000_E010, 4, 0x7); // CSR: ENABLE|TICKINT|CLKSOURCE
+        sys
+    }
+
+    fn advance(n: u64) {
+        INSTRUCTION_COUNT.fetch_add(n, Ordering::Relaxed);
+    }
+
+    // NOTE: INSTRUCTION_COUNT is process-global; these pins assume the
+    // single-threaded battery (`--test-threads=1`, the repo convention
+    // for clock-sensitive pins). Elapsed assertions are computed from
+    // stamps taken inside the test, never from absolute counts.
+    #[test]
+    fn val_counts_down_from_load() {
+        let sys = setup(999);
+        // Enable stamped `last`; a VAL write re-stamps to the same
+        // instruction quantum, so VAL reads back LOAD exactly.
+        sys.p.write(&sys, 0xE000_E018, 4, 0);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 999);
+        advance(250);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 749);
+        advance(749);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 0);
+    }
+
+    #[test]
+    fn val_write_reloads_and_clears_countflag() {
+        let sys = setup(49);
+        sys.p.write(&sys, 0xE000_E018, 4, 0);
+        advance(49); // counter at 0: COUNTFLAG territory
+        sys.p.write(&sys, 0xE000_E018, 4, 0xDEAD); // any write reloads
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 49);
+        let csr = sys.p.read(&sys, 0xE000_E010, 4);
+        assert_eq!(csr & 0x10000, 0, "VAL write cleared COUNTFLAG");
+    }
+
+    #[test]
+    fn val_wraps_at_period() {
+        let sys = setup(99);
+        sys.p.write(&sys, 0xE000_E018, 4, 0);
+        advance(100); // one full period: counter has reloaded
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 99);
+        advance(1);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 98);
+    }
+
+    #[test]
+    fn csr_countflag_sets_at_zero_and_reads_clear() {
+        let sys = setup(49);
+        sys.p.write(&sys, 0xE000_E018, 4, 0);
+        advance(49); // phase == LOAD: counter at 0
+        let csr = sys.p.read(&sys, 0xE000_E010, 4);
+        assert_eq!(csr & 0x10000, 0x10000, "COUNTFLAG set at zero");
+        let csr2 = sys.p.read(&sys, 0xE000_E010, 4);
+        assert_eq!(csr2 & 0x10000, 0, "COUNTFLAG read-to-clear");
+    }
+
+    #[test]
+    fn disabled_val_holds_and_enable_restamps() {
+        let sys = setup(999);
+        sys.p.write(&sys, 0xE000_E018, 4, 0);
+        advance(100);
+        sys.p.write(&sys, 0xE000_E010, 4, 0x6); // ENABLE=0
+        let frozen = sys.p.read(&sys, 0xE000_E018, 4);
+        assert_eq!(frozen, 899);
+        advance(5000);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 899, "disabled: frozen");
+        // Re-enable must re-stamp (no spurious immediate fire / wrap):
+        // VAL restarts from LOAD, not from the stale phase.
+        sys.p.write(&sys, 0xE000_E010, 4, 0x7);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 999);
     }
 }

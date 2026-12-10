@@ -49,8 +49,8 @@
 //     status {text,cls} .. status line updates (same text as page setStatus)
 //     measureResult {id,mips,runs} reply to measure
 //     fault {info} ....... guest fault (faultInfo, for the fault panel)
-import * as bindings from './vendor/stm32_periph_wasm.js?v=74';
-import { createEmulator } from './emulator.js?v=20';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=75';
+import { createEmulator } from './emulator.js?v=21';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js';
 
@@ -108,6 +108,14 @@ let paused = false;
 let booted = false;
 let lastTickAt = 0, timer = null;
 let bootedUart = '';
+// Pace gate (cfg.pace = virtual-clock multiplier vs wall clock; 0 =
+// unpaced, the historical default). paceClockHz is the BOARD's silicon
+// clock (maxClockMHz — F401 84M, F411 100M, F407 168M, F429 180M), so
+// 1x means one virtual second per wall second on every variant.
+// Target: paceI0 + (now - paceT0) * clockHz * pace. Backlog beyond
+// ~2 frames of pace budget is dropped (rebase forward: slow-mo under
+// load, never a catch-up sprint — the doom-worker pattern).
+let paceMult = 0, paceClockHz = 168e6, paceT0 = 0, paceI0 = 0, paceInst = 0;
 
 const post = (msg, transfer) => self.postMessage(msg, transfer || []);
 const status = (text, cls) => post({ t: 'status', text, cls });
@@ -162,7 +170,7 @@ async function boot(c) {
         svdFile: c.svdFile,
         flash_size: c.flash_size,
         ram_size: c.ram_size,
-        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=74',
+        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=75',
         extra_mem: c.extraMem || [],
         uart_addr: c.uartAddr,
         enable_irqs: !!c.enable_irqs,
@@ -204,6 +212,9 @@ async function boot(c) {
     } catch {}
     booted = true;
     lastTickAt = performance.now();
+    paceMult = (typeof c.pace === 'number' && c.pace > 0) ? c.pace : 0;
+    paceClockHz = c.clockHz || 168e6;
+    paceT0 = performance.now(); paceI0 = 0; paceInst = 0;
     bootedUart = pushUart(emu.drainUart());
     scheduleLoop(YIELD_MS);
     post({ t: 'booted', uart: bootedUart });
@@ -277,6 +288,15 @@ function burst() {
     const t0 = performance.now();
     const fine = !!cfg.fineSteps;
     const maxSteps = fine ? BURST_FINE_STEPS : BURST_STEPS;
+    // Pace allowance for this burst (Infinity when unpaced).
+    let paceCap = Infinity;
+    const paceStart = paceInst;
+    if (paceMult > 0) {
+        const frameBudget = paceClockHz * paceMult / 60;
+        let allowed = paceI0 + (t0 - paceT0) / 1000 * paceClockHz * paceMult - paceInst;
+        if (allowed > frameBudget * 2) { paceI0 += allowed - frameBudget * 2; allowed = frameBudget * 2; }
+        paceCap = Math.max(0, Math.floor(allowed));
+    }
     let res = null, steps = 0, chunk = '';
     // Host-scripted devices (USB host, DCMI camera, ETH feat hooks) advance
     // per STEP: their scripts react to guest markers and drive model state
@@ -286,7 +306,7 @@ function burst() {
     // Per-step is also the node-harness cadence these were validated at.
     const hosted = !!(usbhost || cfg.dcmiPhases || featHooks);
     txFrames = [];
-    for (let s = 0; s < maxSteps; s++) {
+    for (let s = 0; s < maxSteps && paceInst - paceStart < paceCap; s++) {
         try {
             res = emu.step(fine ? 20000 : 100000);
         } catch (e) {
@@ -296,6 +316,7 @@ function burst() {
             return;
         }
         steps++;
+        paceInst = res.instCount;
         if (hosted) {
             chunk += pushUart(emu.drainUart());
             try { if (usbhost) usbhost.frame(uartBuf); } catch {}
@@ -307,7 +328,7 @@ function burst() {
     }
     chunk += pushUart(emu.drainUart());
     const st = gatherState();
-    st.inst = res ? res.instCount : 0;    st.pc = res ? res.pc >>> 0 : st.pc;
+    st.inst = res ? res.instCount : paceInst;    st.pc = res ? res.pc >>> 0 : st.pc;
     st.stopped = res ? !!res.stopped : false;
     st.steps = steps;
     // Device snapshots (change-gated; buffers transferred).
@@ -441,6 +462,10 @@ self.onmessage = async (e) => {
             case 'poke':
                 try { emu.write32(m.addr >>> 0, m.value >>> 0); } catch {}
                 break;
+            case 'setpace':
+                paceMult = (typeof m.pace === 'number' && m.pace > 0) ? m.pace : 0;
+                paceT0 = performance.now(); paceI0 = paceInst;
+                break;
             case 'reset':
                 try {
                     if (m.mode === 1 && typeof emu.setNrst === 'function') {
@@ -448,6 +473,7 @@ self.onmessage = async (e) => {
                     }
                     if (typeof emu.resetCpu === 'function') emu.resetCpu();
                     else emu.reset();
+                    paceT0 = performance.now(); paceI0 = paceInst;
                     uartBuf = ''; uartLen = 0;
                     post({ t: 'burst', state: gatherState(), uart: pushUart(emu.drainUart()), tx: [], fault: null });
                 } catch (err) { status('reset failed: ' + err.message, 'err'); }

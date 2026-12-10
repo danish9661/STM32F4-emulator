@@ -2,8 +2,8 @@
 // Preset + custom (.bin/.hex/.elf/.map) firmware loading, Run/Stop/Reset,
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=74';
-import { createEmulator } from './emulator.js?v=20';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=75';
+import { createEmulator } from './emulator.js?v=21';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js';
 import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=7';
@@ -554,6 +554,22 @@ const setBusy = (busy) => {
 // and the browser is a thin UI over WebSocket.  bridgeUrl is null in local
 // mode (the default).
 const params = new URLSearchParams(location.search);
+// Emulation pace vs real time: DEFAULT 1x realtime (user choice
+// 2026-12-10). ?pace=1 realtime, 2 = 2x, ...; ?pace=max (or 0) =
+// unpaced as-fast-as-possible. The multiplier keys off the BOARD's
+// silicon clock (maxClockMHz), so 1x is true realtime on every
+// variant (F401 84M, F411 100M, F407 168M, F429 180M). Worker-side
+// gate in emu-worker.js burst(); the legacy loop mirrors it below.
+let paceMult = (() => {
+    const raw = params.get('pace');
+    if (raw === 'max') return 0;
+    if (raw === null || raw === '') return 1;
+    const v = Number(raw);
+    if (Number.isFinite(v) && v === 0) return 0;
+    return (Number.isFinite(v) && v > 0) ? Math.min(v, 16) : 1;
+})();
+let paceClockHz = 168e6;
+let legacyPaceT0 = 0, legacyPaceI0 = 0, legacyPaceInst = 0;
 const bridgeUrl = params.get('bridge');
 
 // ── worker thread driver (Step-2 page-speed work) ──────────────────────────
@@ -709,7 +725,7 @@ const bootWorker = async (id) => {
     setStatus('booting (worker)…', 'stop');
     let svdXml = '';
     try {
-        svdXml = await fetch('vendor/' + board.svd + '?v=74').then((r) => r.text());
+        svdXml = await fetch('vendor/' + board.svd + '?v=75').then((r) => r.text());
     } catch (e) { setStatus('boot: SVD fetch failed', 'err'); return false; }
     if (id !== session) return false;
     try { if (emuWorker) emuWorker.terminate(); } catch {}
@@ -751,6 +767,9 @@ const bootWorker = async (id) => {
         tb_direct: !params.has('notb') ? !params.has('tbmirror') : null,
         // ?flat=1 runs the whole-program flat translator (A/B gate).
         flat: params.has('flat'),
+        // Pace multiplier vs wall clock (0 = unpaced) at this board's
+        // silicon clock (see paceMult above).
+        pace: paceMult, clockHz: (board.maxClockMHz || 168) * 1e6,
         // ?gate=N overrides the TB run-length gate (default 5000) for A/B.
         tbMinRun: params.has('gate') ? Number(params.get('gate')) : undefined,
         eth: ETH_RX_MAP[image.name],
@@ -772,7 +791,7 @@ const bootWorker = async (id) => {
     try { for (const w of WATCH) cfg.probes.push(w.addr >>> 0); } catch {}
     try { for (const t of TRACES) cfg.probes.push(t.addr >>> 0); } catch {}
     try { for (const [, a] of PERIPH_REGS) cfg.probes.push(a >>> 0); } catch {}
-    emuWorker = new Worker('emu-worker.js?v=29', { type: 'module' });
+    emuWorker = new Worker('emu-worker.js?v=30', { type: 'module' });
     emuWorker.onmessage = onWorkerMessage;
     emu = workerAdapter;
     netsim = null; usbhost = null; featHooks = null;
@@ -867,10 +886,10 @@ const boot = async () => {
         if (useWorker) { await bootWorker(id); return; }
         // Board variant per firmware preset (SVD + flash/RAM sizes), honoring
         // the board selector when the preset supports the selected board.
-        // NOTE (VENDOR_V): vendor asset versions (?v=74) must be bumped together
+        // NOTE (VENDOR_V): vendor asset versions (?v=75) must be bumped together
         // after every wasm-pack rebuild, or browsers keep the stale model.
         const { key: boardKey, board } = boardForSelection(image.name, boardSelectEl ? boardSelectEl.value : 'all');
-        const svdXml = await fetch('vendor/' + board.svd + '?v=74').then((r) => r.text());
+        const svdXml = await fetch('vendor/' + board.svd + '?v=75').then((r) => r.text());
         if (id !== session) return;
 
         netsim = gw.connected ? null : createNetSim();
@@ -895,7 +914,7 @@ const boot = async () => {
             svdFile: board.svd,
             flash_size: board.flash_size,
             ram_size: board.ram_size,
-            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=74',
+            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=75',
             extra_mem: image.extraMem,
             uart_addr: image.uartAddr,
             enable_irqs: IRQ_FIRMWARES.has(image.name),
@@ -928,6 +947,8 @@ const boot = async () => {
             },
         });
         if (id !== session) { emu.close(); return; }
+        paceClockHz = (board.maxClockMHz || 168) * 1e6;
+        legacyPaceT0 = performance.now(); legacyPaceI0 = 0; legacyPaceInst = 0;
         // Seed the model's audio source for audio_test (see makeAudioTestWav).
         if (image.name.startsWith('audio_test') && bindings.audio_load_wav) {
             try { bindings.audio_load_wav(makeAudioTestWav()); } catch (e) {}
@@ -1004,12 +1025,24 @@ const loop = async (id) => {
             // Bridge mode: each step() is a WS round trip — bursting would
             // stack latencies past the frame budget. Burst only locally.
             const burst = bridgeUrl ? 1 : 6;
+            // Legacy pace gate (mirrors the worker burst gate): spend
+            // at most the virtual-time allowance since the goal stamp.
+            let paceCap = Infinity;
+            const paceStartL = legacyPaceInst;
+            if (paceMult > 0) {
+                const fb = paceClockHz * paceMult / 60;
+                let allowed = legacyPaceI0 + (performance.now() - legacyPaceT0) / 1000 * paceClockHz * paceMult - legacyPaceInst;
+                if (allowed > fb * 2) { legacyPaceI0 += allowed - fb * 2; allowed = fb * 2; }
+                paceCap = Math.max(0, Math.floor(allowed));
+            }
             let res = null;
             for (let s = 0; s < burst; s++) {
+                if (legacyPaceInst - paceStartL >= paceCap) break;
                 res = await emu.step(fineSteps ? 20000 : undefined);
+                legacyPaceInst = res.instCount;
                 if (res.stopped) break;
             }
-            totalInst = res.instCount;
+            totalInst = res ? res.instCount : legacyPaceInst;
             stepsDone++;
         } catch (e) {
             setStatus('error: ' + e.message, 'err');
@@ -1068,6 +1101,20 @@ const loop = async (id) => {
     }
 };
 
+// Pace selector (?pace= also accepted): 0 = unpaced max, else the
+// virtual-clock multiplier vs wall time at this board's silicon clock.
+{
+    const sel = $('paceSelect');
+    if (sel) {
+        const want = String(paceMult);
+        if ([...sel.options].some((o) => o.value === want)) sel.value = want;
+        sel.addEventListener('change', () => {
+            paceMult = Number(sel.value) || 0;
+            if (workerActive) workerPost({ t: 'setpace', pace: paceMult });
+            legacyPaceT0 = performance.now(); legacyPaceI0 = legacyPaceInst;
+        });
+    }
+}
 $('btnRun').addEventListener('click', () => {
     if (!emu) return;
     if (running) {
@@ -1101,6 +1148,7 @@ const resetEmu = async () => {
     try {
         const r = emu.resetCpu ? emu.resetCpu() : emu.reset();
         if (r instanceof Promise) await r;
+        legacyPaceT0 = performance.now(); legacyPaceI0 = legacyPaceInst;
         uartBuf = uartChunks.join('');
         setStatus('reset — cpu back at vector table', 'run');
         return true;
