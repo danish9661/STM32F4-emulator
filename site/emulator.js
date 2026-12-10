@@ -1483,6 +1483,13 @@ export async function createEmulator(opts) {
         const noMetaCache = typeof process !== 'undefined' && process.env && process.env.TB_NOMETACACHE;
         let tbFirstErr = '';
         let tbDeviceCalls = 0, tbDeviceNotDevice = 0, tbDeviceErr = 0, tbDeviceIrq = 0, tbDeviceReset = 0;
+        // TB frozen-clock flush accounting (A-narrow): executed_before
+        // values handed to tbDevice during the CURRENT translated run,
+        // and how much of the run's instruction count has already been
+        // ticked into the shared clock by an in-run flush. Reset at
+        // every tbExecDirect/flatTry entry; the run-exit tick_n adds
+        // only the remainder, so total added == insts exactly once.
+        let tbClockTicked = 0, tbClockFlushes = 0, tbClockFlushed = 0;
 
 
         let tbPagesIn = 0, tbPagesOut = 0;
@@ -1574,6 +1581,7 @@ export async function createEmulator(opts) {
             missDev: tbMissDev, missMem: tbMissMem,
             deviceCalls: tbDeviceCalls, deviceNotDevice: tbDeviceNotDevice, deviceErr: tbDeviceErr,
             deviceIrq: tbDeviceIrq, deviceReset: tbDeviceReset,
+            clockFlushes: tbClockFlushes, clockFlushed: tbClockFlushed,
             direct: tbDirect,
 
 
@@ -1731,10 +1739,38 @@ export async function createEmulator(opts) {
         // a watchdog reset returns with the status bits so the translated
         // block stops after the instruction — same boundary the
         // interpreter would have taken the exception at.
-        const tbDevice = (addr, width, mode, value) => {
+        // Time registers whose model reads derive from the shared
+        // instruction clock: DWT CYCCNT and the SysTick CSR/RVR/VAL/CALIB
+        // window. Only these flush (A-narrow): every other device access
+        // keeps the run-boundary clock, so ETH/USART poll loops pay no
+        // extra tick sweep, while micros()/delayMicroseconds and DHT
+        // WAKE/bit waits — which poll CYCCNT or SysTick VAL inside the
+        // translated loop — observe progressing time.
+        const tbIsTimeReg = (a) => (a >= 0xE0001004 && a <= 0xE0001007)
+            || (a >= 0xE000E010 && a <= 0xE000E01F);
+        const tbDevice = (addr, width, mode, value, executedBefore) => {
             const NOT_DEVICE = 0x8, IRQ = 0x1, RESET = 0x2, ERROR = 0x4;
             const pack = (v, st) => (BigInt(st >>> 0) << 32n) | BigInt(v >>> 0);
             tbDeviceCalls++;
+            // A-narrow flush: advance the shared clock to the exact
+            // executed prefix BEFORE the model access, so the read (or
+            // write stamp) sees mid-run time. executedBefore counts
+            // instructions completed before this item; the item itself
+            // is accounted by the run-exit remainder (or the native
+            // step(1) after a NOT_DEVICE/ERROR exit), never here — so
+            // the total ticked per run is exactly `insts`.
+            if (executedBefore !== undefined && tbIsTimeReg(addr >>> 0)) {
+                try {
+                    const target = Number(executedBefore);
+                    const delta = target - tbClockTicked;
+                    if (delta > 0) {
+                        tick_n(delta >>> 0);
+                        tbClockTicked = target;
+                        tbClockFlushes++;
+                        tbClockFlushed += delta;
+                    }
+                } catch {}
+            }
             try {
                 const kind = (typeof bindings.tb_mem_kind === 'function')
                     ? bindings.tb_mem_kind(addr >>> 0) : 0;
@@ -2175,6 +2211,7 @@ export async function createEmulator(opts) {
                 for (const [r, nm] of HI) ex[nm].value = regs[r];
                 ex.xpsr.value = xpsr;
                 ex.sp.value = sp;
+                tbClockTicked = 0; // fresh run: no in-run flush yet
                 const ret = ex.run(budget | 0);
                 const insts = Number(ret & 0xFFFFFFFFn);
                 const kind = Number(ret >> 32n);
@@ -2192,7 +2229,10 @@ export async function createEmulator(opts) {
                     cpu.set_xpsr(ex.xpsr.value);
                 }
                 if (insts > 0) {
-                    try { tick_n(insts); } catch {}
+                    // Remainder only: in-run time-register flushes already
+                    // ticked tbClockTicked of these insts (see tbDevice).
+                    const rem = insts - tbClockTicked;
+                    if (rem > 0) { try { tick_n(rem); } catch {} }
                     tbTranslated += insts;
                     e.run = ((e.run | 0) + 1) | 0;
                     e.runInst = ((e.runInst | 0) + insts) | 0;
@@ -2281,6 +2321,7 @@ export async function createEmulator(opts) {
                 ex.xpsr.value = xpsr;
                 ex.sp.value = sp;
                 ex.tbFuel.value = 4096; // wasm call-stack bound (blocks/run)
+                tbClockTicked = 0; // fresh run: no in-run flush yet
                 const ret = ex.run(pc >>> 0, budget | 0);
                 const insts = Number(ret & 0xFFFFFFFFn);
                 const kind = Number(ret >> 32n);
@@ -2305,7 +2346,12 @@ export async function createEmulator(opts) {
                     try { cpu.set_sp(ex.sp.value >>> 0); } catch {}
                 }
                 if (insts > 0) {
-                    try { tick_n(insts); } catch {}
+                    // Remainder only (see tbExecDirectInner): in-run
+                    // time-register flushes already ticked tbClockTicked.
+                    // The miss path's native step(1) below publishes its
+                    // own instruction, keeping the total exact.
+                    const rem = insts - tbClockTicked;
+                    if (rem > 0) { try { tick_n(rem); } catch {} }
                     tbTranslated += insts;
                     tbHits++;
                 }

@@ -685,6 +685,24 @@ enum ExecCount {
     Flat,
 }
 
+/// Non-mutating executed-count for the device-access flush: identical to
+/// `emit_exec_count` for Static/Dynamic/Nested (pure reads), but the Flat
+/// arm must NOT commit ACC here — the block exit commits LTOT exactly
+/// once, and a second commit at the device item would double-count every
+/// flat instruction after a device access. Flat value = ACC + LTOT
+/// (prior committed blocks + this block so far), read-only.
+fn emit_exec_count_at(c: &mut Code, exec: &ExecCount) {
+    match *exec {
+        ExecCount::Flat => {
+            c.global_get(ACC_GLOBAL);
+            c.local_get(LTOT_LOCAL);
+            c.i64_extend_u();
+            c.i64_add();
+        }
+        _ => emit_exec_count(c, exec),
+    }
+}
+
 /// Run-total local (LTOT, l9): nested/call modules count EXACTLY by
 /// incrementing per executed item and accumulating call returns. Static
 /// formulas can't span dynamic skips/calls/nests, and LTOT makes every
@@ -820,7 +838,12 @@ fn emit_mmio_fallback(
     wb: u32,
     size: u32,
 ) {
-    // l3 = access address; call env.device(addr, width, mode, value).
+    // l3 = access address; call env.device(addr, width, mode, value,
+    // executed_before). executed_before is the exact count of instructions
+    // completed before this item (the same value a NOT_DEVICE exit would
+    // return) — the driver flushes the shared instruction clock to it
+    // before time-register reads (CYCCNT/SysTick VAL) so in-block polls
+    // observe progressing time instead of the run-boundary value.
     c.local_get(3);
     c.i32_const(size as i32);
     c.i32_const(is_store as i32);
@@ -829,6 +852,7 @@ fn emit_mmio_fallback(
     } else {
         c.i32_const(0);
     }
+    emit_exec_count_at(c, exec);
     c.call(DEVICE_IMPORT_IDX);
     c.local_set(10); // l10 = packed (status<<32 | value)
 
@@ -3235,7 +3259,7 @@ fn emit_tree(
     let run_ty = m.functype(&[I32], &[0x7E]); // (i32)->i64 run
     let callee_ty = m.functype(&[], &[0x7E]); // ()->i64 callees
     if is_direct(segs) {
-        let device_ty = m.functype(&[I32, I32, I32, I32], &[0x7E]);
+        let device_ty = m.functype(&[I32, I32, I32, I32, 0x7E], &[0x7E]);
         let device_idx = m.import_func("env", "device", device_ty);
         debug_assert_eq!(device_idx, DEVICE_IMPORT_IDX);
     }
@@ -4085,7 +4109,7 @@ fn translate_at_impl(
     let mut m = Module::new();
     let run_ty = m.functype(&[I32], &[0x7E]);
     if is_direct(&segs) {
-        let device_ty = m.functype(&[I32, I32, I32, I32], &[0x7E]);
+        let device_ty = m.functype(&[I32, I32, I32, I32, 0x7E], &[0x7E]);
         let device_idx = m.import_func("env", "device", device_ty);
         debug_assert_eq!(device_idx, DEVICE_IMPORT_IDX);
     }
@@ -4945,6 +4969,42 @@ mod tests {
         assert!(b3.is_loop);
         assert_eq!(b3.consumed, 65);
     }
+
+    #[test]
+    fn direct_device_import_carries_executed_before() {
+        // TB frozen-clock fix pin: the env.device import must be
+        // (i32 addr, i32 width, i32 mode, i32 value, i64 executed_before)
+        // -> i64, so the JS driver can flush the shared instruction
+        // clock to the exact executed prefix before a CYCCNT/SysTick
+        // read inside a translated loop. The old 4-param signature
+        // (60 04 7f7f7f7f 01 7e) must NOT appear for direct modules
+        // whose body reaches the device fallback (this loop does).
+        let ops: [u16; 80] = [
+            0xf8dc, 0x3618, 0xf013, 0x0f02, 0xd10c, 0x07db, 0xd427, 0xf3ce,
+            0x0309, 0xbb93, 0x608c, 0xf8dc, 0x3618, 0xf013, 0x0f02, 0xf10e,
+            0x0e01, 0xd0f2, 0xf8dc, 0x3618, 0x4a1e, 0x491f, 0xf023, 0x0302,
+            0xf8cc, 0x3618, 0xf8dc, 0x3620, 0xeb03, 0x0343, 0xeb02, 0x2343,
+            0x603b, 0xf8dc, 0x2624, 0xf8dc, 0x3620, 0x6032, 0xeb0c, 0x0cc3,
+            0x4a13, 0xf8cc, 0x1628, 0x2301, 0x4618, 0x6093, 0xbdf0, 0x6813,
+            0x061b, 0xd5fc, 0x6050, 0xf8dc, 0x3618, 0xf023, 0x0301, 0xf8cc,
+            0x3618, 0xf3ce, 0x0309, 0x2b00, 0xd0cc, 0xf10e, 0x0e01, 0x45ae,
+            0xd1be, 0x4a05, 0x6813, 0x061b, 0xd5fc, 0x2354, 0x6053, 0x2000,
+            0xbdf0, 0xbf00, 0x0008, 0x2000, 0x1000, 0x4001, 0x4b40, 0x004c,
+        ];
+        let segs: [u32; 3] = [0x2000_0000, 0, 0x2_0000];
+        let b = translate_at_direct(&ops, &segs, 0x0800_08f8, 0x0800_08f8);
+        assert!(b.is_loop);
+        let want: [u8; 9] = [0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7E, 1, 0x7E];
+        assert!(
+            b.bytes.windows(9).any(|w| w == want),
+            "device import type (.., i64 executed_before) missing from module"
+        );
+        let old: [u8; 8] = [0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7E];
+        assert!(
+            !b.bytes.windows(8).any(|w| w == old),
+            "stale 4-param device signature still emitted"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5769,7 +5829,7 @@ pub fn translate_flat(image: &[u8], segs_in: &[u32]) -> Option<FlatOut> {
     let disp_ty = m.functype(&[I32], &[0x7E]); // (pc) -> i64
     let covers_ty = m.functype(&[I32], &[I32]); // (pc) -> i32
     let block_ty = m.functype(&[], &[0x7E]); // () -> i64
-    let device_ty = m.functype(&[I32, I32, I32, I32], &[0x7E]);
+    let device_ty = m.functype(&[I32, I32, I32, I32, 0x7E], &[0x7E]);
     let device_idx = m.import_func("env", "device", device_ty);
     debug_assert_eq!(device_idx, DEVICE_IMPORT_IDX);
     m.import_memory("env", "memory", 1);

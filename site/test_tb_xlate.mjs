@@ -208,6 +208,39 @@ const DOOM_SEGS = new Uint32Array([0x08000000, 0x100000, 0]);
     check('synthetic-loop-at-top', (good & 1) === 1, `meta=0x${good.toString(16)}`);
 }
 
-if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6)`);
+// ── 5. Device-access executed_before accounting (TB frozen clock) ──────
+// Direct loop: ldr r0,[r1,#0] ; subs r0,r0,#1 ; bne back to ldr. r1 points
+// at a (simulated) time register; the host device service returns 3 on
+// every read, so the loop runs exactly 3 iterations (9 instructions).
+// The 5th import argument must be the exact executed-before count at
+// each device access: 0, 3, 6 — that is what lets the driver flush the
+// shared instruction clock mid-run so CYCCNT/SysTick polls inside a
+// translated loop observe progressing time (pre-fix: frozen at the
+// run-boundary value, MICROS500 read ~990 under TB).
+{
+    const ops = new Uint16Array([0x6808, 0x3801, 0xD1FC]);
+    const segs = new Uint32Array([0x20000000, 0x1000, 0]);
+    const bytes = bindings.tb_translate_direct(ops, segs, 0x08001000);
+    const seen = [];
+    let reads = 0;
+    const device = (addr, width, mode, value, executedBefore) => {
+        seen.push(Number(executedBefore));
+        return BigInt(3 - reads++); // status 0; values 3, 2, 1 -> exit on 3rd
+    };
+    const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), {
+        env: { memory: new WebAssembly.Memory({ initial: 1 }), device },
+    });
+    inst.exports.r1.value = 0xE0001004;
+    inst.exports.r0.value = 0;
+    const r = inst.exports.run(1000);
+    const insts = Number(r & 0xFFFFFFFFn), kind = Number(r >> 32n);
+    check('clock-device-executed-before', JSON.stringify(seen) === '[0,3,6]',
+        `seen=${JSON.stringify(seen)}`);
+    check('clock-device-count-exact', kind === 0 && insts === 9, `kind=${kind} insts=${insts}`);
+    check('clock-device-final-reg', (inst.exports.r0.value >>> 0) === 0,
+        `r0=${inst.exports.r0.value}`);
+}
+
+if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3)`);
 else console.log(`TB-XLATE FAIL ${fail} of ${pass + fail}`);
 process.exit(fail === 0 ? 0 : 1);
