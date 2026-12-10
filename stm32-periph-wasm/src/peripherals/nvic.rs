@@ -227,8 +227,21 @@ impl Nvic {
             // always holds, so saturating only removes the panic class: a
             // stale read then means "no time passed" and skips the fire.
             let delta = n.saturating_sub(self.last_systick_trigger);
-            if delta > systick_period as u64 {
-                self.last_systick_trigger = n;
+            // Fire condition is `delta > period` (a full cycle is
+            // period+1 instructions: LOAD..0 inclusive). Advance the
+            // stamp by WHOLE cycles only, never re-stamp to `n`:
+            // re-stamping absorbs the overshoot past the boundary into
+            // the phase, so a check that runs late (step-end tick after
+            // a large slice, fused bulk charge) permanently shifts
+            // VAL/COUNTFLAG phase. Whole-cycle advance preserves the
+            // phase exactly (VAL derives modulo the cycle, so it is
+            // invariant under this), and the residue delta < cycle
+            // keeps the next fire on the true boundary.
+            let cycle = systick_period as u64 + 1;
+            if delta >= cycle {
+                let periods = delta / cycle;
+                self.last_systick_trigger =
+                    self.last_systick_trigger.saturating_add(periods * cycle);
                 self.systick_countflag = true;
                 self.set_intr_pending(irq::SYSTICK);
             }
@@ -370,5 +383,87 @@ pub struct NvicWrapper;
 impl NvicWrapper {
     pub fn new(_name: &str) -> Option<Box<dyn Peripheral>> {
         None // NVIC is handled by shortcut in Peripherals::read/write, not as a peripheral slot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    // NOTE: INSTRUCTION_COUNT is process-global; these pins assume the
+    // single-threaded battery (`--test-threads=1`, the repo convention
+    // for clock-sensitive pins, same as systick.rs). Every test stamps
+    // `last_systick_trigger` from the live count, so assertions are
+    // relative to that stamp, never to absolute counts.
+
+    fn armed(period: u32) -> (Nvic, u64) {
+        let n0 = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        let mut nvic = Nvic::default();
+        nvic.systick_period = Some(period);
+        nvic.last_systick_trigger = n0;
+        (nvic, n0)
+    }
+
+    fn advance(n: u64) {
+        INSTRUCTION_COUNT.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Regression pin (DHT22/micros bug): a batched step that jumps the
+    /// virtual clock past TWO period boundaries in one slice must pend
+    /// SysTick + set COUNTFLAG, and the stamp must advance by whole
+    /// cycles only — the 50-instruction residue past the second
+    /// boundary is phase, not overshoot to absorb. Re-stamping to
+    /// `now` (the old behavior) would leave `last == n0 + 250` and
+    /// shift every later VAL/COUNTFLAG reading by the residue.
+    #[test]
+    fn batched_crossing_fires_once_with_phase_preserved() {
+        let (mut nvic, n0) = armed(99); // cycle = 100 instructions
+        advance(250); // one batched slice crossing boundaries at +100, +200
+        nvic.maybe_set_systick_intr_pending();
+        assert!(nvic.irq_pending(irq::SYSTICK), "SysTick pended");
+        assert!(nvic.systick_countflag, "COUNTFLAG set");
+        assert_eq!(
+            nvic.last_systick_trigger,
+            n0 + 200,
+            "stamp advanced by whole periods, residue 50 preserved"
+        );
+        assert_eq!(nvic.systick_next_delta(), Some(50), "next fire on the true boundary");
+        // A re-check at the same count must not fire/advance again.
+        nvic.clear_pending(irq::SYSTICK);
+        nvic.maybe_set_systick_intr_pending();
+        assert!(!nvic.irq_pending(irq::SYSTICK), "no double-fire on re-check");
+        assert_eq!(nvic.last_systick_trigger, n0 + 200);
+    }
+
+    /// Sub-period advance must not fire: at delta == period the counter
+    /// sits at 0 (VAL territory) but the fire lands on the NEXT
+    /// instruction (delta == period + 1 == one full cycle), exactly.
+    #[test]
+    fn sub_period_crossing_does_not_fire() {
+        let (mut nvic, n0) = armed(99); // cycle = 100 instructions
+        advance(99); // delta == period: counter at 0, no fire yet
+        nvic.maybe_set_systick_intr_pending();
+        assert!(!nvic.irq_pending(irq::SYSTICK), "no pend sub-period");
+        assert!(!nvic.systick_countflag, "no COUNTFLAG sub-period");
+        assert_eq!(nvic.last_systick_trigger, n0, "stamp untouched sub-period");
+        advance(1); // delta == cycle: the boundary itself fires
+        nvic.maybe_set_systick_intr_pending();
+        assert!(nvic.irq_pending(irq::SYSTICK), "pends at the boundary");
+        assert!(nvic.systick_countflag, "COUNTFLAG at the boundary");
+        assert_eq!(nvic.last_systick_trigger, n0 + 100, "stamp lands exactly on boundary");
+    }
+
+    /// Unarmed SysTick (period None) never pends, however far the
+    /// clock jumps — the mid-step check in Cpu::run must stay a no-op
+    /// for firmware that never enables SysTick.
+    #[test]
+    fn unarmed_never_fires() {
+        let mut nvic = Nvic::default();
+        assert_eq!(nvic.systick_period, None);
+        advance(10_000);
+        nvic.maybe_set_systick_intr_pending();
+        assert!(!nvic.irq_pending(irq::SYSTICK));
+        assert!(!nvic.systick_countflag);
     }
 }

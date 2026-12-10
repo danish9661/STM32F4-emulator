@@ -1130,6 +1130,25 @@ impl Cpu {
             let cross = (done >> 4).wrapping_sub(prev_done >> 4);
             if cross > 0 {
                 crate::system::INSTRUCTION_COUNT.fetch_add(cross as u64 * 16, Ordering::Relaxed);
+                // Mid-step SysTick pend (DHT22/micros() fix): the JS
+                // driver only runs System::tick() between step slices,
+                // so without this check VAL/CYCCNT advance mid-slice
+                // while the HAL tick stays stale — the guest's
+                // getCurrentMicros() m0/m1 guard then misreads by ~1ms
+                // and sub-100us bit timing sees garbage. Checking here
+                // pends within <=16 instructions of the true boundary
+                // (bulk fused charges check once per dispatch, still
+                // far inside a slice), and the per-instruction delivery
+                // below takes it immediately. Gated on deliver_irqs:
+                // with delivery off the ISR can never run mid-slice
+                // anyway, and System::tick()'s step-end check keeps
+                // the old behavior bit-identical (polling firmware
+                // pays only the predictable branch). When unarmed,
+                // maybe_set is one Option check + one atomic load.
+                // NOT full sys.tick(): no peripheral sweep per 16 insns.
+                if self.deliver_irqs {
+                    sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+                }
             }
             // Keep the inactive... no — keep the CURRENT stack bank in sync
             // with r13 after every thread-mode instruction. PUSH/POP/ADD-SP
