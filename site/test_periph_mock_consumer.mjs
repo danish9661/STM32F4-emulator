@@ -219,10 +219,12 @@ function t_usbhs() {
     ok((R(HS + 0x014) & (1 << 12)) !== 0, 'usbhs: HS USBRST latched');
     usb_hs_enumerated();
     ok((R(HS + 0x014) & (1 << 13)) !== 0, 'usbhs: HS ENUMDNE latched');
-    ok((R(HS + 0x808) & 6) === 0, 'usbhs: HS DSTS ENUMSPD=HS (0b00)');
-    // FS block reports FS speed — the two personalities stay independent.
+    ok((R(HS + 0x808) & 6) === 0, 'usbhs: HS DSTS ENUMSPD=HS (0b00, RM0090 OTG_HS)');
+    // FS block reports FS48 speed (0b11 per RM0090 OTG_FS DSTS — the
+    // generic DWC2 ENUMSPD_FS=0b01 is reserved on STM32) — the two
+    // personalities stay independent.
     usb_enumerated();
-    ok((R(USB + 0x808) & 6) === 6, 'usbhs: FS DSTS ENUMSPD=FS (0b11)');
+    ok((R(USB + 0x808) & 6) === 6, 'usbhs: FS DSTS ENUMSPD=FS48 (0b11, RM0090 OTG_FS)');
     // HS IN round-trip through the HS window.
     W(HS + 0x028, 0x00400040); // GNPTXFSIZ depth 64
     W(HS + 0x910, 4 | (1 << 19)); // DIEPTSIZ0: 4B,1pkt

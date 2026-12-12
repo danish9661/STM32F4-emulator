@@ -488,6 +488,12 @@ impl UsbFs {
     /// Enumeration done: ENUMDNE + DSTS speed. FS reports 0b11; an HS
     /// instance in FS mode reports HS speed 0b00 (the only observable
     /// difference — the device subset is register-compatible).
+    /// Encoding verified against RM0090 Rev 23 DSTS tables (OTG_FS and
+    /// OTG_HS, bits 2:1 ENUMSPD): 00 = High speed, 11 = Full speed (PHY
+    /// clock running at 48 MHz), 01/10 = Reserved on both controllers.
+    /// (The generic DWC2 kernel names ENUMSPD_FS=1 / ENUMSPD_FS48=3 —
+    /// STM32's dedicated FS PHY is the FS48 personality, hence 0b11;
+    /// 0b01 is reserved here. Do not "fix" FS to 0b01.)
     pub fn host_enumerated(&mut self, sys: &System) {
         self.gint_sticky |= 1 << 13; // ENUMDNE
         self.dsts = (self.dsts & !6) | if self.hs { 0 } else { 6 };
@@ -1124,7 +1130,8 @@ mod tests {
         }
         assert!(saw_fs, "FS slot registered");
         assert!(saw_hs, "HS slot registered at 0x40040000");
-        // HS enum reports HS speed (ENUMSPD 0b00), FS reports 0b11.
+        // HS enum reports HS speed (ENUMSPD 0b00), FS reports 0b11
+        // (FS48 — RM0090 DSTS ENUMSPD tables; see host_enumerated).
         sys.p.usb_hs_enumerated(sys);
         let hs_dsts = sys.p.read(sys, USB_HS_BASE + 0x808, 4);
         assert_eq!(hs_dsts & 6, 0, "HS ENUMSPD=HS, got {hs_dsts:#x}");
