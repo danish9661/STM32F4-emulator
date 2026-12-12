@@ -580,12 +580,22 @@ pub(crate) fn spi_tap_miso_pop(peri: &str) -> u8 {
 // them: a data group's length is only terminated by STOP).
 static I2C_TAP_TX: OnceLock<Mutex<std::collections::HashMap<String, Vec<u32>>>> = OnceLock::new();
 static I2C_TAP_RX: OnceLock<Mutex<std::collections::HashMap<String, Vec<u8>>>> = OnceLock::new();
+/// Per-peripheral count of front RX-queue bytes that are stale leftovers
+/// of a finished transaction (facade chunk fills the guest never read).
+/// Marked at STOP (everything queued by then belongs to the finished
+/// transaction), decremented as pops consume them, and discarded at the
+/// next read address phase — host prefills pushed AFTER the STOP sit
+/// behind the stale segment and survive (the prefill contract).
+static I2C_TAP_RX_STALE: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
 
 fn i2c_tap_tx() -> &'static Mutex<std::collections::HashMap<String, Vec<u32>>> {
     I2C_TAP_TX.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 fn i2c_tap_rx() -> &'static Mutex<std::collections::HashMap<String, Vec<u8>>> {
     I2C_TAP_RX.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn i2c_tap_rx_stale() -> &'static Mutex<std::collections::HashMap<String, usize>> {
+    I2C_TAP_RX_STALE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 pub fn i2c_tap_push_tx(peri: &str, v: u8) {
@@ -608,6 +618,7 @@ pub fn i2c_tap_take_tx(peri: &str) -> Vec<u32> {
 pub fn drain_tap_queues() {
     i2c_tap_tx().lock().unwrap().clear();
     i2c_tap_rx().lock().unwrap().clear();
+    i2c_tap_rx_stale().lock().unwrap().clear();
     spi_tap_events().lock().unwrap().clear();
     spi_tap_miso().lock().unwrap().clear();
     clear_fault_channels();
@@ -616,7 +627,53 @@ pub fn i2c_tap_rx_push(peri: &str, bytes: &[u8]) {
     i2c_tap_rx().lock().unwrap().entry(peri.to_string()).or_default().extend_from_slice(bytes);
 }
 pub(crate) fn i2c_tap_rx_pop(peri: &str) -> u8 {
-    i2c_tap_rx().lock().unwrap().get_mut(peri).and_then(|q| q.first().copied().map(|b| { q.remove(0); b })).unwrap_or(0xFF)
+    let b = i2c_tap_rx().lock().unwrap().get_mut(peri).and_then(|q| q.first().copied().map(|b| { q.remove(0); b }));
+    if b.is_some() {
+        if let Some(s) = i2c_tap_rx_stale().lock().unwrap().get_mut(peri) {
+            if *s > 0 { *s -= 1; }
+        }
+    }
+    b.unwrap_or(0xFF)
+}
+/// Mark every currently queued byte as stale (called at STOP): facade
+/// chunk fills the guest never read belong to the finished transaction.
+/// Host prefills pushed AFTER the STOP append behind the stale segment
+/// and are preserved by `i2c_tap_rx_clear_stale`.
+pub(crate) fn i2c_tap_rx_mark_stale(peri: &str) {
+    let len = i2c_tap_rx().lock().unwrap().get(peri).map(|q| q.len()).unwrap_or(0);
+    i2c_tap_rx_stale().lock().unwrap().insert(peri.to_string(), len);
+}
+/// Discard the stale front segment (see `i2c_tap_rx_mark_stale`). Called
+/// at each read address phase before the request marker fires.
+pub(crate) fn i2c_tap_rx_clear_stale(peri: &str) {
+    let stale = i2c_tap_rx_stale().lock().unwrap().get(peri).copied().unwrap_or(0);
+    if stale > 0 {
+        if let Some(q) = i2c_tap_rx().lock().unwrap().get_mut(peri) {
+            let n = stale.min(q.len());
+            q.drain(..n);
+        }
+        i2c_tap_rx_stale().lock().unwrap().insert(peri.to_string(), 0);
+    }
+}
+/// True when the JS tap queue for `peri` holds no bytes (absent == empty).
+/// Master-receiver clock-stretch decisions query this BEFORE pulling: an
+/// empty queue at pull time means the JS fill has not landed yet (facade
+/// drains taps between execute() calls), so the peripheral defers RXNE
+/// (silicon stretches SCL) instead of serving a phantom 0xFF as byte 0.
+pub(crate) fn i2c_tap_rx_is_empty(peri: &str) -> bool {
+    match i2c_tap_rx().lock().unwrap().get(peri) {
+        None => true,
+        Some(q) => q.is_empty(),
+    }
+}
+/// Drop queued-but-unconsumed tap bytes for `peri`. Called at each read
+/// address phase: leftovers from a previous transaction's chunk fill are
+/// stale-previous-register bytes and must never surface as this
+/// transaction's first bytes (silicon generates per-byte on demand).
+pub(crate) fn i2c_tap_rx_clear(peri: &str) {
+    if let Some(q) = i2c_tap_rx().lock().unwrap().get_mut(peri) {
+        q.clear();
+    }
 }
 
 // ── FSMC bank taps (JS memory-mapped device plumbing) ─────────────────────

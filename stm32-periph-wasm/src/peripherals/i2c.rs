@@ -93,6 +93,12 @@ pub struct I2c {
     /// receiver (false: master writes → slave receives) or transmitter
     /// (true: master reads → slave transmits).
     slave_active: Option<bool>,
+    /// Master-receiver clock-stretch pending: a tap-backed read byte was
+    /// requested while the JS tap queue was still empty (fill lands
+    /// between execute() calls). RXNE stays clear (silicon stretches SCL
+    /// in exactly this spot) and tick() completes the byte once data
+    /// arrives. Cleared on STOP/START/reset.
+    rx_pending: bool,
 }
 
 impl Default for I2c {
@@ -111,6 +117,7 @@ impl Default for I2c {
             slave_rx: std::collections::VecDeque::new(),
             slave_tx: std::collections::VecDeque::new(),
             slave_active: None,
+            rx_pending: false,
         }
     }
 }
@@ -129,6 +136,16 @@ impl I2c {
         self.sr1_read_with_addr = false;
         self.smbus_gencall = false;
         self.slave_active = None;
+        self.rx_pending = false;
+    }
+
+    /// True when the active device is a JS tap slave whose RX queue has
+    /// not been filled yet — the only case where a master-receiver pull
+    /// must defer (clock-stretch) instead of serving phantom 0xFF.
+    /// Regfile/eeprom devices answer synchronously and never defer.
+    fn tap_rx_empty(&self, idx: usize) -> bool {
+        self.devices[idx].name.contains("i2c-tap")
+            && crate::system::i2c_tap_rx_is_empty(&self.name)
     }
 
     /// STOP-condition unwind (guest-generated STOP on the master path).
@@ -143,9 +160,15 @@ impl I2c {
     /// A non-Active transaction (StartSent/AddrSent) has no tail to
     /// serve, so it falls back to Idle. The next START re-arms everything.
     fn stop_unwind(&mut self) {
+        // Everything queued by now belongs to the finished transaction:
+        // mark it stale so the next read address phase discards the
+        // unread remainder (host prefills after this STOP survive).
+        crate::system::i2c_tap_rx_mark_stale(&self.name);
         if !matches!(self.state, I2cState::Active { .. }) {
             self.state = I2cState::Idle;
             self.active_device = None;
+            // Deferred tap byte aborted with the transaction (no tail).
+            self.rx_pending = false;
         }
         self.sr1 &= !(SR1_ADDR | SR1_TIMEOUT);
         self.sr1_read_with_addr = false;
@@ -407,7 +430,12 @@ impl Peripheral for I2c {
                 // refill below re-asserts RXNE (+BTF per the BUF rule).
                 self.sr1 &= !(SR1_RXNE | SR1_BTF);
                 if let Some(idx) = self.active_device {
-                    if matches!(self.state, I2cState::Active { is_read: true }) {
+                    if matches!(self.state, I2cState::Active { is_read: true }) && self.tap_rx_empty(idx) {
+                        // Tap queue not filled yet (facade drains between
+                        // steps): clock-stretch — RXNE stays clear and
+                        // tick() completes the refill when data lands.
+                        self.rx_pending = true;
+                    } else if matches!(self.state, I2cState::Active { is_read: true }) {
                         // Drop the device borrow before feeding PEC (both
                         // touch &mut self — the borrow checker sees the RefMut
                         // destructor as a use of the immutable borrow).
@@ -469,10 +497,15 @@ impl Peripheral for I2c {
                         // for POS-positioned reads (CR1 bit 11: the HAL sets
                         // POS for its 2-byte BTF-wait flow); single-byte
                         // reads complete on RXNE alone and a spurious BTF
-                        // would over-read them.
-                        self.sr1 |= SR1_RXNE;
-                        if self.cr1 & (1 << 11) != 0 {
-                            self.sr1 |= SR1_BTF;
+                        // would over-read them. A clock-stretched first
+                        // byte (rx_pending) keeps RXNE clear until tick()
+                        // completes it — silicon holds RXNE low while SCL
+                        // is stretched waiting for the slave.
+                        if !self.rx_pending {
+                            self.sr1 |= SR1_RXNE;
+                            if self.cr1 & (1 << 11) != 0 {
+                                self.sr1 |= SR1_BTF;
+                            }
                         }
                     } else {
                         self.sr1 |= SR1_TXE;
@@ -677,14 +710,29 @@ impl Peripheral for I2c {
                                 // 0xFF on the very first byte). Non-tap
                                 // devices (eeprom/regfile) serve real data
                                 // and get no marker.
+                                // Clock-stretch: drop stale leftovers from a
+                                // previous transaction's chunk fill, announce
+                                // the read, and if the queue is still empty
+                                // defer the byte (rx_pending) instead of
+                                // serving phantom 0xFF — tick() completes it
+                                // once the facade fill lands between steps.
+                                self.rx_pending = false;
                                 if self.devices[idx].name.contains("i2c-tap") {
+                                    crate::system::i2c_tap_rx_clear_stale(&self.name);
                                     crate::system::i2c_tap_push_event(
                                         &self.name,
                                         (1 << 30) | ((addr & 0x7F) as u32),
                                     );
+                                    if crate::system::i2c_tap_rx_is_empty(&self.name) {
+                                        self.rx_pending = true;
+                                    } else {
+                                        let mut d = self.devices[idx].device.borrow_mut();
+                                        self.dr = d.read(sys, ()) as u32;
+                                    }
+                                } else {
+                                    let mut d = self.devices[idx].device.borrow_mut();
+                                    self.dr = d.read(sys, ()) as u32;
                                 }
-                                let mut d = self.devices[idx].device.borrow_mut();
-                                self.dr = d.read(sys, ()) as u32;
                             }
                             self.state = I2cState::AddrSent { is_read };
                         } else {
@@ -772,6 +820,54 @@ impl Peripheral for I2c {
     }
 
     fn tick(&mut self, sys: &System) {
+        // Clock-stretch completion: a tap-backed read byte was deferred
+        // because the JS fill had not landed at pull time. Once data is
+        // queued, complete the byte here (RXNE + the same BTF posture as
+        // the site that deferred: POS-addressed reads latch BTF with the
+        // byte, BUF-off streaming reads latch it per the DR-refill rule;
+        // the lag-BTF emulation below covers the rest).
+        if self.rx_pending {
+            let in_read = matches!(self.state, I2cState::Active { is_read: true })
+                || matches!(self.state, I2cState::AddrSent { is_read: true });
+            if in_read {
+                if let Some(idx) = self.active_device {
+                    if !self.tap_rx_empty(idx) {
+                        self.rx_pending = false;
+                        let from_addr = matches!(self.state, I2cState::AddrSent { .. });
+                        let nb = {
+                            let mut d = self.devices[idx].device.borrow_mut();
+                            d.read(sys, ()) as u8
+                        };
+                        if from_addr {
+                            self.dr = nb as u32;
+                            self.sr1 |= SR1_RXNE;
+                            if self.cr1 & (1 << 11) != 0 {
+                                self.sr1 |= SR1_BTF;
+                            }
+                        } else if self.cr1 & (1 << 5) != 0 && self.cr1 & (1 << 12) != 0 {
+                            self.cr1 &= !(1 << 12);
+                            if nb != self.pec_acc {
+                                self.sr1 |= SR1_PECERR;
+                            }
+                            self.sr1 |= SR1_RXNE;
+                            if self.cr2 & (1 << 10) == 0 {
+                                self.sr1 |= SR1_BTF;
+                            }
+                        } else {
+                            if self.cr1 & (1 << 5) != 0 {
+                                self.pec_feed(nb);
+                            }
+                            self.dr = nb as u32;
+                            self.sr1 |= SR1_RXNE;
+                            if self.cr2 & (1 << 10) == 0 {
+                                self.sr1 |= SR1_BTF;
+                            }
+                        }
+                        self.fire_interrupts(sys);
+                    }
+                }
+            }
+        }
         // Master-receiver lag BTF: silicon sets BTF once DR holds a byte
         // while the shift register completes the next one (the guest is a
         // byte behind). The model serves bytes instantly, so no lag forms
