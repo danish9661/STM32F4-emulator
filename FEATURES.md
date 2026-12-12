@@ -364,15 +364,17 @@ open.
   `src/engines/stm32f4-emu/vendor/`,
   `public/vendor/board-engines/stm32f4-emu/site/vendor/` and `public/wasm/`
   (glue + wasm + `emulator.js` + `stm32f4.js` always as one matched set).
-- Current mirrored build: wasm sha256
-  `b6273489eac84c6bd8c0381845f4463274ea4c6aab6842695f80eef40020a328`,
+- Current engine build (merged 2026-12-12, all four lanes):
+  wasm sha256
+  `8237be6b667a3dcf79237630b126a692a6190ffef92ba6bef6bad1c8f087dd8a`,
   facade `stm32f4.js` sha256
-  `83c4e415086ecdfa9d7208a405c0d59e9d9204564e6ea079f42038574544926b`
+  `098de0a0c46898e9c31705b448547c7c95157a970f1ad4dc8f80d4ecba9ca1fe`
   (I2C clock-stretch `514b5f9`, START address encoding `c2a5f15`, SPI
-  tap-index demux). **Pending re-mirror:** the mirrored sha will change
-  when the in-flight engine branches merge (`fix/f4-engine-a` +
-  `fix/f4-usb-b`) — re-verify all three mirror locations after that merge
-  and update this line.
-- Engine self-tests: `cargo test` in `stm32-periph-wasm` (307 `#[test]`
-  functions counted at `d530670`) plus the owner node tests
+  tap-index demux, per-address I2C RX queues + demux, SpiRegFile,
+  bus-reset config preservation). **Pending re-mirror:** copy this
+  build byte-identically into the three frontend locations above and
+  verify hashes there (frontend-lane work; the usbhost.js cadence fix
+  `707bdc8` likewise needs porting to any forked copy).
+- Engine self-tests: `cargo test` in `stm32-periph-wasm` (310 passed
+  single-threaded at the merge) plus the owner node tests
   (wire/regfile/spi_sd_arduino).
