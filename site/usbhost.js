@@ -1,14 +1,23 @@
 // In-browser USB host for the usb_cdc_test demo preset: plays the same
 // scripted enumeration + echo as site/test_usb.mjs, but event-driven —
-// one `frame(uartText)` call per rAF from the page loop advances the
-// script when the previous step completes. No gateway involved (USB has
-// no gateway backend; this is the netsim equivalent for USB).
+// `frame(uartText)` is called by the runner loop (emu-worker per step,
+// app.js per rAF) and drains every immediately-satisfiable script op
+// per call (see frame()). No gateway involved (USB has no gateway
+// backend; this is the netsim equivalent for USB).
 //
 // Phases mirror the node test: reset -> enum-done -> GET_DESCRIPTOR
 // (device/config/string) -> SET_ADDRESS -> SET_CONFIGURATION ->
 // SET_CONTROL_LINE_STATE -> SET_LINE_CODING -> 2x bulk echo. Takes block
 // phase advance until the firmware answers; status-stage ZLPs are
 // fire-and-forget (the firmware consumes them without replying).
+//
+// Descriptor-path remainder (Phase A, not implemented): this script is
+// CDC-ACM only. HID enumeration needs its report-descriptor string
+// types + an interrupt-IN EP1 report phase (GET_REPORT/SET_IDLE class
+// requests, HID-class SETUPs on EP0); MSC needs bulk-only transport
+// (CBW on EP1 OUT, CSW on EP1 IN, SCSI INQUIRY/READ(10) stages). The
+// model EP machinery (inject/take/status/stall) is class-agnostic, so
+// both are script additions here, not model work.
 
 const SETUPS = {
     dev: [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00],
@@ -91,48 +100,71 @@ export function createUsbHost(bindings, opts = {}) {
         if (liveBulk.length && uartText.includes('USB enum done')) {
             try { api.injectOut(1, U8(liveBulk.splice(0))); } catch (e) {}
         }
-        if (done || pc >= script.length) { done = true; return; }
-        const op = script[pc];
-        if (op.waitUart) {
-            if (uartText.includes(op.waitUart)) pc++;
-            return;
-        }
-        if (op.fire) { try { op.fire(); } catch (e) {} pc++; return; }
-        if (op.setup) {
-            try { api.injectSetup(U8(op.setup)); } catch (e) {}
-            pc++;
-            return;
-        }
-        if (op.out) {
-            try { api.injectOut(op.out.ep, U8(op.out.data)); } catch (e) {}
-            pc++;
-            return;
-        }
-        if (op.take !== undefined) {
-            let st = 0;
-            try { st = api.inStatus(op.take); } catch (e) {}
-            if (st === 2) { done = true; return; } // STALL: stop driving
-            if (st === 1) {
-                try { api.takeIn(op.take); } catch (e) {}
-                pc++;
+        // Drain-through: advance every immediately-satisfiable op in
+        // this call instead of one op per call. The guest polls
+        // USBRST/ENUMDNE/RXFLVL with 3M-iteration timeouts (~14M
+        // instructions each); one-op-per-call multiplied host latency
+        // by the script's op count, so a runner servicing frame() per
+        // burst/rAF (not per step) could starve a poll before
+        // enumerated() ever fired — GINTSTS then read 0x2001 (latch
+        // landed) while the guest had already failed. Measured in
+        // .pw-scratch/usb_cadence.mjs + usb_enumgate.mjs: per-step
+        // framing passes at any step size; per-burst framing failed
+        // at USBRST/ENUMDNE/RX gates before this change.
+        // The loop stops at the first op it cannot complete now, and
+        // right after an `out` op: the guest needs steps to consume
+        // the status OUT (and run its rx_drain) before the next SETUP
+        // status may enter the RXFIFO queue — draining would pop and
+        // discard that SETUP status word.
+        for (;;) {
+            if (done || pc >= script.length) { done = true; return; }
+            const op = script[pc];
+            if (op.waitUart) {
+                if (!uartText.includes(op.waitUart)) return;
+                pc++; continue;
             }
-            return;
+            if (op.fire) { try { op.fire(); } catch (e) {} pc++; continue; }
+            if (op.setup) {
+                try { api.injectSetup(U8(op.setup)); } catch (e) {}
+                pc++; continue;
+            }
+            if (op.out) {
+                try { api.injectOut(op.out.ep, U8(op.out.data)); } catch (e) {}
+                pc++; return; // stop-after-out (see above)
+            }
+            if (op.take !== undefined) {
+                let st = 0;
+                try { st = api.inStatus(op.take); } catch (e) {}
+                if (st === 2) { done = true; return; } // STALL: stop driving
+                if (st !== 1) return;
+                try { api.takeIn(op.take); } catch (e) {}
+                pc++; continue;
+            }
+            if (op.takeStall !== undefined) {
+                let st = 0;
+                try { st = api.inStatus(op.takeStall); } catch (e) {}
+                // The stall window is transient: the guest holds STALL
+                // for a 200k-iteration spin (~1.2M instructions), shorter
+                // than a burst-cadence frame interval, so polling the
+                // status alone can miss it entirely (pc stuck here, the
+                // next SETUP never injected, guest times out on RXFLVL —
+                // .pw-scratch/usb_rxprobe.mjs, b16). The guest prints
+                // 'USB stall set' immediately after asserting STALL, so
+                // the marker is proof of assertion; waitClear then waits
+                // for the actual clear (marker + status back to 0).
+                if (st !== 2 && !uartText.includes('USB stall set')) return;
+                pc++; continue; // handshake asserted — on to waitClear
+            }
+            if (op.waitClear) {
+                if (!uartText.includes(op.waitClear.marker)) return;
+                let st = 2, ost = 2;
+                try { st = api.inStatus(op.waitClear.ep); } catch (e) {}
+                try { ost = api.outStatus(op.waitClear.ep); } catch (e) {}
+                if (st === 2 || ost === 2) return;
+                pc++; continue; // cleared both dirs — continue enum
+            }
+            pc++;
         }
-        if (op.takeStall !== undefined) {
-            let st = 0;
-            try { st = api.inStatus(op.takeStall); } catch (e) {}
-            if (st === 2) pc++; // handshake asserted — advance to waitClear
-            return;
-        }
-        if (op.waitClear) {
-            if (!uartText.includes(op.waitClear.marker)) return;
-            let st = 2, ost = 2;
-            try { st = api.inStatus(op.waitClear.ep); } catch (e) {}
-            try { ost = api.outStatus(op.waitClear.ep); } catch (e) {}
-            if (st !== 2 && ost !== 2) pc++; // cleared both dirs — continue enum
-            return;
-        }
-        pc++;
     };
 
     return { frame, bulkOut, get done() { return done; } };
