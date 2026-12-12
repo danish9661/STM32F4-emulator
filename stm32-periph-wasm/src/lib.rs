@@ -1539,8 +1539,14 @@ pub fn spi_tap(peripheral: &str, cs: Option<String>, dc: Option<String>) {
         cs,
         dc,
     };
-    system::get_ext_devices().lock().unwrap().spi_taps
-        .push(std::rc::Rc::new(std::cell::RefCell::new(SpiTap::new(config))));
+    let mut ext = system::get_ext_devices().lock().unwrap();
+    // Tap index = registration order among taps on this peripheral; the
+    // facade assigns spec._tapIdx in the same order from opts.spi.
+    let tap_idx = ext.spi_taps.iter()
+        .filter(|t| t.borrow().config.peripheral == peripheral)
+        .count() as u32;
+    ext.spi_taps
+        .push(std::rc::Rc::new(std::cell::RefCell::new(SpiTap::with_idx(config, tap_idx))));
 }
 
 /// Drain all SPI tap events for a peripheral since the last call.

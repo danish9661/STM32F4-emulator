@@ -545,10 +545,12 @@ fn spi_tap_miso() -> &'static Mutex<std::collections::HashMap<String, Vec<u8>>> 
 }
 
 pub fn spi_tap_push_byte(peri: &str, v: u32) {
-    spi_tap_events().lock().unwrap().entry(peri.to_string()).or_default().push(v & 0x2FF);
+    // Preserve DC (bit 29), tap index (bits 28:24), legacy facade DC
+    // (bit 9) and the data byte (bits 7:0).
+    spi_tap_events().lock().unwrap().entry(peri.to_string()).or_default().push(v & 0x3FFF_02FF);
 }
-pub fn spi_tap_push_cs(peri: &str, asserted: bool) {
-    let e = 0x8000_0000u32 | (if asserted { 1 << 30 } else { 0 });
+pub fn spi_tap_push_cs(peri: &str, asserted: bool, tap_idx: u32) {
+    let e = 0x8000_0000u32 | (if asserted { 1 << 30 } else { 0 }) | ((tap_idx & 0x1F) << 24);
     spi_tap_events().lock().unwrap().entry(peri.to_string()).or_default().push(e);
 }
 pub fn spi_tap_take_events(peri: &str) -> Vec<u32> {

@@ -18,11 +18,19 @@ pub struct SpiTapConfig {
 pub struct SpiTap {
     pub config: SpiTapConfig,
     name: String,
+    /// Registration order among taps on the same peripheral (0-based).
+    /// Encoded into event bits 28:24 so the facade can demux the shared
+    /// per-peripheral event queue back to the owning spec.
+    pub tap_idx: u32,
 }
 
 impl SpiTap {
     pub fn new(config: SpiTapConfig) -> Self {
-        Self { config, name: String::new() }
+        Self { config, name: String::new(), tap_idx: 0 }
+    }
+
+    pub fn with_idx(config: SpiTapConfig, tap_idx: u32) -> Self {
+        Self { config, name: String::new(), tap_idx }
     }
 }
 
@@ -45,10 +53,11 @@ impl ExtDevice<(), u8> for SpiTap {
                 ev |= 1 << 29;
             }
         }
+        ev |= (self.tap_idx & 0x1F) << 24;
         crate::system::spi_tap_push_byte(&self.config.peripheral, ev);
     }
 
     fn cs_changed(&mut self, _sys: &System, asserted: bool) {
-        crate::system::spi_tap_push_cs(&self.config.peripheral, asserted);
+        crate::system::spi_tap_push_cs(&self.config.peripheral, asserted, self.tap_idx);
     }
 }
