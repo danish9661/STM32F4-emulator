@@ -522,3 +522,15 @@ page-side sampling is the metric; <8% is noise on this box.
   progress), pace@2x F401/F411/F429 quiet-window cells (D probe ready,
   deferred — box never quieted; attempt-3 pace-invariant ceiling under
   rivals recorded, not a verdict).
+- 2026-12-12 round 2: B2 merged (8eb60a7 ENUMSPD RM0090-verified
+  FS=0b11 correct, comment-only). A2 coded on fix/f4-engine-a (TIM
+  PSC+1 fix 2e2b0fa — zero JS expectation changes; NRF24 framing
+  c5249ca + spi_regfile_push_payload) — gated chain still running,
+  NOT yet merged. D2 pace@2x DEFERRED (3 attempts, never quiet;
+  attempt-3 pace-invariant ~73 MIPS ceiling under rivals recorded;
+  probe ready in wt-perf-d). FE lane DONE for build 94090f8b:
+  mirror copied to all 3 locations (sha-verified), runner.ts
+  drain-all port (707bdc8 analog), npm build PASS, committed
+  12bca45a on OpenHW-studio-frontend test/stm32f4-components and
+  pushed. NOTE: A2 merge will require vendor 78 rebuild + FE
+  re-mirror. EMU 9627ea0 already ancestor of wt-stm32f4-emu HEAD.
