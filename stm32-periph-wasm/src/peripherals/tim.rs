@@ -87,7 +87,11 @@ impl Timer {
     }
 
     fn prescaler(&self) -> u64 {
-        (self.psc as u64).max(1)
+        // Silicon law (RM0090 §18.4.1): the counter clocks at fCK/(PSC+1).
+        // (Was max(PSC,1) — off by one for every PSC>0; the PWM period
+        // probe at line ~345 and the JS buzzer/Pwm probes already used
+        // PSC+1, so advance() disagreed with every probe.)
+        self.psc as u64 + 1
     }
 
     /// Master-mode trigger output level (CR2 MMS[6:4]): the TRGO signal this
@@ -949,8 +953,8 @@ mod advanced_tests {
         t.write(&sys, 0x0C, 1); // UIE
         t.write(&sys, 0x00, 1); // CEN
         // 9 overflows, one per loop: each loop advances exactly one
-        // overflow worth of ticks (ARR+1 = 2, prescaler pass-through is
-        // max(1) so 2 clock ticks = 2 counter ticks = 1 overflow).
+        // overflow worth of ticks (ARR+1 = 2; PSC=0 divides by PSC+1=1,
+        // so 2 clock units = 2 counter ticks = 1 overflow).
         let mut uifs = 0;
         for _ in 0..9 {
             crate::system::INSTRUCTION_COUNT.fetch_add(2, Ordering::Relaxed);
@@ -961,6 +965,37 @@ mod advanced_tests {
             }
         }
         assert_eq!(uifs, 3, "9 overflows / (RCR=2 → every 3rd) = 3 UIFs, got {uifs}");
+    }
+
+    // PSC law (RM0090): counter rate = fCK/(PSC+1). Pins the fix from
+    // max(PSC,1): PSC=1 must HALVE the rate vs PSC=0, PSC=83 must divide
+    // by 84 (the servo-frame prescaler). advance() caps at 100 counted
+    // ticks per call, so increments are sized under the cap and exact-
+    // divisible (6972 = 83*84 separates /83 from /84: 84 vs 83 a call).
+    #[test]
+    fn prescaler_divides_by_psc_plus_one() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Timer::new("TIM2").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x2C, 0xFFFF); // ARR max: no overflow interference
+        t.write(&sys, 0x00, 1);      // CEN
+        // One measurement: set PSC, drain timebase, zero CNT, inject
+        // `inst` instruction-units in `calls` tick-separated chunks.
+        let measure = |t: &mut Timer, psc: u32, inst: u64, calls: u64| -> u32 {
+            t.write(&sys, 0x28, psc);
+            t.tick(&sys); // drain elapsed under the old PSC
+            t.write(&sys, 0x24, 0);
+            let chunk = inst / calls;
+            for _ in 0..calls {
+                crate::system::INSTRUCTION_COUNT.fetch_add(chunk, Ordering::Relaxed);
+                t.tick(&sys);
+            }
+            t.read(&sys, 0x24) // CNT read does not advance (0x24 arm)
+        };
+        assert_eq!(measure(t, 0, 50, 1), 50, "PSC=0: pass-through");
+        assert_eq!(measure(t, 1, 100, 1), 50, "PSC=1: half rate (pre-fix: 100)");
+        assert_eq!(measure(t, 83, 6972 * 2, 2), 83 * 2, "PSC=83: /84 (pre-fix: 168)");
     }
 
     // EGR software events: CC1G latches CC1IF (+IRQ), TG latches TIF
