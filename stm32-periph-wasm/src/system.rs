@@ -471,8 +471,17 @@ pub fn audio_source_next() -> Option<i16> {
     Some(s)
 }
 
+/// Hard cap on the TX capture FIFO: a guest streaming I2S TX with no JS
+/// consumer draining must not grow this without bound (2 MiB of u16).
+/// Newest samples drop past the cap (head preserved for comparison).
+const AUDIO_CAPTURE_MAX: usize = 1 << 20;
+
 pub fn audio_capture_push(v: u16) {
-    AUDIO_CAPTURE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().push(v);
+    let q = AUDIO_CAPTURE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut g = q.lock().unwrap();
+    if g.len() < AUDIO_CAPTURE_MAX {
+        g.push(v);
+    }
 }
 
 pub fn audio_take_capture() -> Vec<u16> {
@@ -535,12 +544,12 @@ pub fn adc_take_dma() -> Vec<u16> {
 // bits 7..0 = the shifted byte. Byte and CS events interleave in the order
 // the controller produced them.
 static SPI_TAP_EVENTS: OnceLock<Mutex<std::collections::HashMap<String, Vec<u32>>>> = OnceLock::new();
-static SPI_TAP_MISO: OnceLock<Mutex<std::collections::HashMap<String, Vec<u8>>>> = OnceLock::new();
+static SPI_TAP_MISO: OnceLock<Mutex<std::collections::HashMap<String, std::collections::VecDeque<u8>>>> = OnceLock::new();
 
 fn spi_tap_events() -> &'static Mutex<std::collections::HashMap<String, Vec<u32>>> {
     SPI_TAP_EVENTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-fn spi_tap_miso() -> &'static Mutex<std::collections::HashMap<String, Vec<u8>>> {
+fn spi_tap_miso() -> &'static Mutex<std::collections::HashMap<String, std::collections::VecDeque<u8>>> {
     SPI_TAP_MISO.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -557,7 +566,7 @@ pub fn spi_tap_take_events(peri: &str) -> Vec<u32> {
     spi_tap_events().lock().unwrap().get_mut(peri).map(std::mem::take).unwrap_or_default()
 }
 pub fn spi_tap_miso_push(peri: &str, bytes: &[u8]) {
-    spi_tap_miso().lock().unwrap().entry(peri.to_string()).or_default().extend_from_slice(bytes);
+    spi_tap_miso().lock().unwrap().entry(peri.to_string()).or_default().extend(bytes.iter().copied());
 }
 /// Drop stale queued MISO bytes for one peripheral without touching
 /// registrations (F1 `clearRx` parity). Pair with `spi_push_miso`: clear
@@ -572,7 +581,7 @@ pub fn spi_tap_miso_clear(peri: &str) {
     spi_tap_miso().lock().unwrap().remove(peri);
 }
 pub(crate) fn spi_tap_miso_pop(peri: &str) -> u8 {
-    spi_tap_miso().lock().unwrap().get_mut(peri).and_then(|q| q.first().copied().map(|b| { q.remove(0); b })).unwrap_or(0xFF)
+    spi_tap_miso().lock().unwrap().get_mut(peri).and_then(|q| q.pop_front()).unwrap_or(0xFF)
 }
 
 // ── I2C bus taps (JS hardware layer plumbing) ─────────────────────────────
@@ -581,7 +590,7 @@ pub(crate) fn spi_tap_miso_pop(peri: &str) -> u8 {
 // the JS device parser find transaction group boundaries (SSD1306 needs
 // them: a data group's length is only terminated by STOP).
 static I2C_TAP_TX: OnceLock<Mutex<std::collections::HashMap<String, Vec<u32>>>> = OnceLock::new();
-static I2C_TAP_RX: OnceLock<Mutex<std::collections::HashMap<String, Vec<u8>>>> = OnceLock::new();
+static I2C_TAP_RX: OnceLock<Mutex<std::collections::HashMap<String, std::collections::VecDeque<u8>>>> = OnceLock::new();
 /// Per-peripheral count of front RX-queue bytes that are stale leftovers
 /// of a finished transaction (facade chunk fills the guest never read).
 /// Marked at STOP (everything queued by then belongs to the finished
@@ -593,7 +602,7 @@ static I2C_TAP_RX_STALE: OnceLock<Mutex<std::collections::HashMap<String, usize>
 fn i2c_tap_tx() -> &'static Mutex<std::collections::HashMap<String, Vec<u32>>> {
     I2C_TAP_TX.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-fn i2c_tap_rx() -> &'static Mutex<std::collections::HashMap<String, Vec<u8>>> {
+fn i2c_tap_rx() -> &'static Mutex<std::collections::HashMap<String, std::collections::VecDeque<u8>>> {
     I2C_TAP_RX.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 fn i2c_tap_rx_stale() -> &'static Mutex<std::collections::HashMap<String, usize>> {
@@ -626,10 +635,10 @@ pub fn drain_tap_queues() {
     clear_fault_channels();
 }
 pub fn i2c_tap_rx_push(peri: &str, bytes: &[u8]) {
-    i2c_tap_rx().lock().unwrap().entry(peri.to_string()).or_default().extend_from_slice(bytes);
+    i2c_tap_rx().lock().unwrap().entry(peri.to_string()).or_default().extend(bytes.iter().copied());
 }
 pub(crate) fn i2c_tap_rx_pop(peri: &str) -> u8 {
-    let b = i2c_tap_rx().lock().unwrap().get_mut(peri).and_then(|q| q.first().copied().map(|b| { q.remove(0); b }));
+    let b = i2c_tap_rx().lock().unwrap().get_mut(peri).and_then(|q| q.pop_front());
     if b.is_some() {
         if let Some(s) = i2c_tap_rx_stale().lock().unwrap().get_mut(peri) {
             if *s > 0 { *s -= 1; }
@@ -687,12 +696,12 @@ pub(crate) fn i2c_tap_rx_clear(peri: &str) {
 // Reads are answered from FSMC_TAP_DATA, a JS-pushed queue (`fsmc_push_data`)
 // analogous to the SPI tap's MISO queue; an empty queue reads back 0.
 static FSMC_TAP_EVENTS: OnceLock<Mutex<std::collections::HashMap<usize, Vec<u32>>>> = OnceLock::new();
-static FSMC_TAP_DATA: OnceLock<Mutex<std::collections::HashMap<usize, Vec<u32>>>> = OnceLock::new();
+static FSMC_TAP_DATA: OnceLock<Mutex<std::collections::HashMap<usize, std::collections::VecDeque<u32>>>> = OnceLock::new();
 
 fn fsmc_tap_events() -> &'static Mutex<std::collections::HashMap<usize, Vec<u32>>> {
     FSMC_TAP_EVENTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-fn fsmc_tap_data() -> &'static Mutex<std::collections::HashMap<usize, Vec<u32>>> {
+fn fsmc_tap_data() -> &'static Mutex<std::collections::HashMap<usize, std::collections::VecDeque<u32>>> {
     FSMC_TAP_DATA.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -707,11 +716,11 @@ pub fn fsmc_tap_take_events(bank: usize) -> Vec<u32> {
     fsmc_tap_events().lock().unwrap().get_mut(&bank).map(std::mem::take).unwrap_or_default()
 }
 pub fn fsmc_tap_data_push(bank: usize, values: &[u32]) {
-    fsmc_tap_data().lock().unwrap().entry(bank).or_default().extend_from_slice(values);
+    fsmc_tap_data().lock().unwrap().entry(bank).or_default().extend(values.iter().copied());
 }
 pub(crate) fn fsmc_tap_data_pop(bank: usize) -> u32 {
     fsmc_tap_data().lock().unwrap().get_mut(&bank)
-        .and_then(|q| if q.is_empty() { None } else { Some(q.remove(0)) })
+        .and_then(|q| q.pop_front())
         .unwrap_or(0)
 }
 
