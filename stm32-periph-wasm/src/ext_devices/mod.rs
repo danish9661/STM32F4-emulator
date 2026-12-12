@@ -1,4 +1,5 @@
 pub mod spi_flash;
+pub mod spi_regfile;
 pub mod sd_card;
 pub mod i2c_eeprom;
 pub mod spi_tap;
@@ -7,6 +8,7 @@ pub mod i2c_regfile;
 pub mod fsmc_tap;
 
 pub use spi_flash::SpiFlash;
+pub use spi_regfile::SpiRegFile;
 pub use sd_card::SdCard;
 pub use i2c_eeprom::I2cEeprom;
 pub use spi_tap::SpiTap;
@@ -35,6 +37,9 @@ pub struct ExtDevices {
     /// SD cards in SPI mode (synchronous model-side protocol engine —
     /// see sd_card.rs for why the JS tap round-trip cannot serve them).
     pub spi_sds: Vec<Rc<RefCell<SdCard>>>,
+    /// Synchronous SPI register files (MFRC522/CC1101 framing; see
+    /// spi_regfile.rs — the readback path the JS tap cannot serve).
+    pub spi_regfiles: Vec<Rc<RefCell<SpiRegFile>>>,
     pub i2c_eeproms: Vec<Rc<RefCell<I2cEeprom>>>,
     /// Protocol-agnostic SPI bus taps: every byte shifted while the device
     /// is CS-selected is queued for the JS hardware layer, and bytes pushed
@@ -75,6 +80,15 @@ impl ExtDevices {
                 });
             }
         }
+        for d in &self.spi_regfiles {
+            if d.borrow().config.peripheral == peri_name {
+                result.push(SpiDeviceEntry {
+                    cs: d.borrow().config.cs.as_ref().map(|s| parse_pin(s)),
+                    device: d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>,
+                    name: format!("{} spi-regfile", peri_name),
+                });
+            }
+        }
         for d in &self.spi_taps {
             if d.borrow().config.peripheral == peri_name {
                 result.push(SpiDeviceEntry {
@@ -94,6 +108,11 @@ impl ExtDevices {
             .map(|d| d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>)
         .or_else(||
         self.spi_sds.iter()
+            .filter(|d| d.borrow().config.peripheral == peri_name)
+            .next()
+            .map(|d| d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>))
+        .or_else(||
+        self.spi_regfiles.iter()
             .filter(|d| d.borrow().config.peripheral == peri_name)
             .next()
             .map(|d| d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>))
