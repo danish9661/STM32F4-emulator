@@ -366,15 +366,15 @@ open.
   (glue + wasm + `emulator.js` + `stm32f4.js` always as one matched set).
 - Current engine build (merged 2026-12-12, all four lanes):
   wasm sha256
-  `8237be6b667a3dcf79237630b126a692a6190ffef92ba6bef6bad1c8f087dd8a`,
+  `94090f8b8c2d6f429f80b91366df665744c3623edeb829a51977bbe9d4bb8a59`,
   facade `stm32f4.js` sha256
-  `098de0a0c46898e9c31705b448547c7c95157a970f1ad4dc8f80d4ecba9ca1fe`
+  `2d5d6f608200ae622511d9a0aad4b05a4ea6ab7d4893337ae8a8fb17f250bc03`
   (I2C clock-stretch `514b5f9`, START address encoding `c2a5f15`, SPI
   tap-index demux, per-address I2C RX queues + demux, SpiRegFile,
   bus-reset config preservation). **Pending re-mirror:** copy this
   build byte-identically into the three frontend locations above and
   verify hashes there (frontend-lane work; the usbhost.js cadence fix
   `707bdc8` likewise needs porting to any forked copy).
-- Engine self-tests: `cargo test` in `stm32-periph-wasm` (310 passed
+- Engine self-tests: `cargo test` in `stm32-periph-wasm` (314 passed
   single-threaded at the merge) plus the owner node tests
   (wire/regfile/spi_sd_arduino).

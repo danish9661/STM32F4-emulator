@@ -512,3 +512,13 @@ page-side sampling is the metric; <8% is noise on this box.
   sha update after rebuild, pace@2x F401/F411/F429 quiet-window cells
   (D probe ready in wt-perf-d .pw-scratch), frontend mirror update
   (simulator repo lane).
+- 2026-12-12 round 2 merged: B2 ENUMSPD docs (8eb60a7, RM0090-verified
+  FS=0b11 correct, no functional change), A2 (66c405f TIM PSC+1 fix —
+  zero expectation changes needed; 4239d04 NRF24 SpiRegFile framing +
+  spi_regfile_push_payload), literals e5f058b (vendor 77, emulator 23).
+  Shipped rebuild + battery green (cargo 314/314, matrix-TB, npmtest
+  browser 44/44, wasm). New wasm sha 94090f8b..., facade 2d5d6f60....
+  Remaining: FE mirror copy + runner drain port (main lane, in
+  progress), pace@2x F401/F411/F429 quiet-window cells (D probe ready,
+  deferred — box never quieted; attempt-3 pace-invariant ceiling under
+  rivals recorded, not a verdict).

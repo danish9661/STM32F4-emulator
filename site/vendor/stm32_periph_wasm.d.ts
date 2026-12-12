@@ -225,13 +225,16 @@ export function add_software_spi(name: string, cs: string | null | undefined, cl
 export function add_spi_flash(peripheral: string, jedec_id: number, data: Uint8Array, cs?: string | null): void;
 
 /**
- * Add a synchronous SPI register file (MFRC522/CC1101 framing: address
- * byte bit7=read, bits6:0=addr, auto-inc data phase; the address-phase
- * transfer returns `status`). Must be called before init(). `size` is
- * the register count (<=128); `init` seeds the registers. Answers per
- * byte in the same transfer, unlike the JS tap (see spi_regfile.rs).
+ * Add a synchronous SPI register file. `framing`: 0 = MFRC522/CC1101
+ * (address byte bit7=read, bits6:0=addr, auto-inc data phase; the
+ * address-phase transfer returns `status`), 1 = nRF24L01+ (command
+ * byte, STATUS-first wire byte, R/W_REGISTER, payload FIFOs — queue
+ * RX payloads with `spi_regfile_push_payload`). Must be called before
+ * init(). `size` is the register count (<=128); `init` seeds the
+ * registers. Answers per byte in the same transfer, unlike the JS tap
+ * (see spi_regfile.rs).
  */
-export function add_spi_regfile(peripheral: string, cs: string | null | undefined, size: number, init: Uint8Array, status: number): void;
+export function add_spi_regfile(peripheral: string, cs: string | null | undefined, size: number, init: Uint8Array, status: number, framing: number): void;
 
 /**
  * Add an SD card in SPI mode (synchronous model-side protocol engine).
@@ -1052,6 +1055,13 @@ export function spi_push_miso(peripheral: string, bytes: Uint8Array): void;
 export function spi_regfile_get(peripheral: string, reg: number): number;
 
 /**
+ * Queue an RX payload on an NRF24-framed regfile (host = the air
+ * interface; STATUS RX_DR/RX_P_PIPE derive from the queue front).
+ * Works before or after init() — mutates the registered device.
+ */
+export function spi_regfile_push_payload(peripheral: string, pipe: number, data: Uint8Array): void;
+
+/**
  * Overwrite the SPI SD card image on `peripheral` with raw bytes
  * (filesystem seeding for FS-level tests). Truncates to the card size;
  * call after `add_spi_sd_card`, before or after init().
@@ -1446,7 +1456,7 @@ export interface InitOutput {
     readonly add_i2c_eeprom: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly add_software_spi: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly add_spi_flash: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
-    readonly add_spi_regfile: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+    readonly add_spi_regfile: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly add_spi_sd_card: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly audio_clear: () => void;
     readonly audio_load_wav: (a: number, b: number, c: number) => void;
@@ -1593,6 +1603,7 @@ export interface InitOutput {
     readonly spi_flash_debug: (a: number, b: number, c: number) => void;
     readonly spi_push_miso: (a: number, b: number, c: number, d: number) => void;
     readonly spi_regfile_get: (a: number, b: number, c: number) => number;
+    readonly spi_regfile_push_payload: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly spi_sd_load_image: (a: number, b: number, c: number, d: number) => void;
     readonly spi_slave_clock: (a: number, b: number) => number;
     readonly spi_slave_gate: (a: number) => number;
