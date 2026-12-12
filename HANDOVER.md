@@ -498,3 +498,17 @@ page-side sampling is the metric; <8% is noise on this box.
   SVDs; mock pins FS=0b11 — verify vs RM0090 before any change).
   JS-side verification of the reset split rides A's queued wasm
   rebuild (vendor bump at that merge). A/D still running.
+- 2026-12-12 merges done: B (707bdc8), C (56f113a), D (607fb5b+b12526b),
+  main usb follow-ups (9f215b6), D remainders (7c63e06), A cherry-picked
+  (d0ac24a i2c demux/per-address RX queues, a5c38d8 SpiRegFile; version
+  conflicts resolved to vendor 76 + app.js v88 + emu-worker v32 +
+  usbhost v1). A verdicts: I2C FIXED (20x20k+20x100k exact), SPI regfile
+  FIXED for MFRC/CC1101 framing (NRF24 cmd-aware variant remains;
+  frontend adoption pending), DHT-F429 GREEN-ON-MASTER (frontend runner
+  issue), ETH/combo/servo green-on-master. Flagged not changed: tim.rs
+  prescaler() = max(psc,1) vs psc+1 (deliberate decision needed).
+  Pending: shipped rebuild (vendor stays 76; carries usb.rs split) +
+  final battery via heavy gate (queued "f4-final-battery"), FEATURES
+  sha update after rebuild, pace@2x F401/F411/F429 quiet-window cells
+  (D probe ready in wt-perf-d .pw-scratch), frontend mirror update
+  (simulator repo lane).
