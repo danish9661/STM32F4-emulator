@@ -97,7 +97,7 @@ silicon but has no end-to-end proof yet (⏳).
 - **SPI master** with per-tap index demultiplexing: each registered device
   tap carries an index in the tap event stream so simultaneous devices on
   one bus each receive only their own bytes (engine branch, wasm
-  `e8130c73…`). Evidence: `spi1` (Nokia 5110 framebuffer fill),
+  `b6273489…`). Evidence: `spi1` (Nokia 5110 framebuffer fill),
   `spi3-readback` (SD raw commands, MCP3008 value present),
   SD-over-SPI in `stm32f4-sd.spec.js`.
 - **USART** ×6 (host-dependent subset exposed per chip) feed the board
@@ -197,7 +197,7 @@ dividers. Low-power sleep/stop modes are not yet modelled (⏳).
   `public/vendor/board-engines/stm32f4-emu/site/vendor/` and `public/wasm/`
   (glue + wasm + `emulator.js` + `stm32f4.js` always as one matched set).
 - Current mirrored build: wasm sha256
-  `b6273489eac84c6bd8c0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f00`,
+  `b6273489eac84c6bd8c0381845f4463274ea4c6aab6842695f80eef40020a328`,
   facade `stm32f4.js` sha256
   `83c4e415086ecdfa9d7208a405c0d59e9d9204564e6ea079f42038574544926b`
   (I2C clock-stretch `514b5f9`, START address encoding `c2a5f15`, SPI
