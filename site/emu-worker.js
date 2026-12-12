@@ -52,7 +52,7 @@
 import * as bindings from './vendor/stm32_periph_wasm.js?v=75';
 import { createEmulator } from './emulator.js?v=21';
 import { createNetSim } from './netsim.js';
-import { createUsbHost } from './usbhost.js';
+import { createUsbHost } from './usbhost.js?v=1';
 
 // Burst sizing mirrors the Step-1 page loop (6 x 100k, fine-step firmware
 // 6 x 20k; bridge mode never reaches the worker). Wall budget caps slow

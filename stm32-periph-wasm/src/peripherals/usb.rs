@@ -192,6 +192,39 @@ impl UsbFs {
         self.vbus_present = vbus;
     }
 
+    /// Bus reset (host signaling, harness `usb_reset`): session state is
+    /// cleared (queues, EP enables, address, stalls, SOF counters) but
+    /// firmware-programmed core CONFIG survives — silicon bus reset does
+    /// not clear GAHBCFG/GINTMSK/FIFO sizing/EP MPSIZ; only CSRST (the
+    /// full `reset_core` above, GRSTCTL path) does. Without this a
+    /// mid-session bus reset (re-enumeration) silently wiped the guest's
+    /// interrupt masks and FIFO programming.
+    fn reset_session(&mut self) {
+        let cfg = (
+            self.gotgctl, self.gahbcfg, self.gusbcfg, self.gintmsk,
+            self.rxfifo_depth, self.nptxfifo, self.ptxfifo, self.gccfg,
+            self.dcfg & !0x780, // DEVADDR (bits 10:7) is session state
+            self.diepmsk, self.doepmsk, self.daintmsk, self.dvbusdis,
+            self.dvbuspulse, self.die_pempmsk, self.pcgcctl,
+        );
+        let mut in_mpsiz = [0u32; N_EPS];
+        let mut out_mpsiz = [0u32; N_EPS];
+        for ep in 0..N_EPS {
+            in_mpsiz[ep] = self.in_ep[ep].ctl & 0x7FF;
+            out_mpsiz[ep] = self.out_ep[ep].ctl & 0x7FF;
+        }
+        self.reset_core();
+        (self.gotgctl, self.gahbcfg, self.gusbcfg, self.gintmsk,
+            self.rxfifo_depth, self.nptxfifo, self.ptxfifo, self.gccfg,
+            self.dcfg, self.diepmsk, self.doepmsk, self.daintmsk,
+            self.dvbusdis, self.dvbuspulse, self.die_pempmsk,
+            self.pcgcctl) = cfg;
+        for ep in 0..N_EPS {
+            self.in_ep[ep].ctl |= in_mpsiz[ep];
+            self.out_ep[ep].ctl |= out_mpsiz[ep];
+        }
+    }
+
     /// MPSIZ in bytes: EP0 field 0/1/2/3 means 64/32/16/8; other EPs use
     /// the raw field value (firmware always programs them explicitly).
     fn mpsiz(&self, ep: usize, out: bool) -> u32 {
@@ -443,9 +476,10 @@ impl UsbFs {
 
     // ---- host-side API (driven by the test harness) ----
 
-    /// Bus reset from the host: fresh session, USBRST latched.
+    /// Bus reset from the host: fresh session (config preserved, see
+    /// `reset_session`), USBRST latched.
     pub fn host_reset(&mut self, sys: &System) {
-        self.reset_core();
+        self.reset_session();
         self.gint_sticky |= 1 << 12; // USBRST
         sys.p.nvic.borrow_mut().clear_pending(self.irq());
         self.update_irq(sys);
@@ -946,6 +980,45 @@ mod tests {
                 assert_eq!(usb.read(sys, 0x010) & 1, 0, "CSRST self-clears");
                 assert_eq!(usb.in_status(0), 0, "queues flushed");
                 assert_eq!(usb.read(sys, 0x014) & (1 << 12), 0, "no USBRST yet");
+                return;
+            }
+        }
+        panic!("USB slot missing");
+    }
+
+    /// Bus reset (host_reset) preserves firmware-programmed config
+    /// (GINTMSK/GAHBCFG/FIFO depth/EP MPSIZ) while clearing session
+    /// state (queues, EP enables, address) and latching USBRST —
+    /// silicon does not clear core config on bus reset (only CSRST
+    /// does, pinned by csrst_self_clears_and_flushes above).
+    #[test]
+    fn bus_reset_preserves_config_clears_session() {
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        for slot in &sys.p.peripherals {
+            if slot.start == 0x5000_0000 {
+                let mut u = slot.peripheral.borrow_mut();
+                let usb = u.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+                // Program config + session state.
+                usb.write(sys, 0x018, 0x0000_1234); // GINTMSK
+                usb.write(sys, 0x008, 0x0000_00F1); // GAHBCFG
+                usb.write(sys, 0x028, 0x00400040); // GNPTXFSIZ depth 64
+                usb.write(sys, 0x900, (1 << 15) | 17); // DIEPCTL0: USBACTEP | MPSIZ 17
+                let ctl1_before = usb.read(sys, 0x920); // DIEPCTL1
+                usb.write(sys, 0x920, ctl1_before | (33 << 0) | (1 << 31)); // MPSIZ 33 + EPENA
+                usb.inject_setup(sys, &[0, 1, 2, 3, 4, 5, 6, 7]); // session RX state
+                usb.host_reset(sys);
+                // Config preserved.
+                assert_eq!(usb.read(sys, 0x018), 0x0000_1234, "GINTMSK preserved");
+                assert_eq!(usb.read(sys, 0x008), 0x0000_00F1, "GAHBCFG preserved");
+                assert_eq!(usb.read(sys, 0x028), 0x00400040, "GNPTXFSIZ preserved");
+                assert_eq!(usb.read(sys, 0x900) & 0x7FF, 17, "EP0 MPSIZ preserved");
+                // Session cleared: EP1 enable gone, MPSIZ kept, USBRST set.
+                assert_eq!(usb.read(sys, 0x920) & (1 << 31), 0, "EP1 EPENA cleared");
+                assert_eq!(usb.read(sys, 0x920) & 0x7FF, 33, "EP1 MPSIZ preserved");
+                assert_ne!(usb.read(sys, 0x014) & (1 << 12), 0, "USBRST latched");
+                assert_eq!(usb.in_status(0), 0, "no stale IN");
                 return;
             }
         }

@@ -5,7 +5,7 @@
 import * as bindings from './vendor/stm32_periph_wasm.js?v=75';
 import { createEmulator } from './emulator.js?v=21';
 import { createNetSim } from './netsim.js';
-import { createUsbHost } from './usbhost.js';
+import { createUsbHost } from './usbhost.js?v=1';
 import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=7';
 import { FIRMWARES } from './firmware.js?v=27';
 import { parseIntelHex, parseElf, parseMap } from './loaders.js';
@@ -791,7 +791,7 @@ const bootWorker = async (id) => {
     try { for (const w of WATCH) cfg.probes.push(w.addr >>> 0); } catch {}
     try { for (const t of TRACES) cfg.probes.push(t.addr >>> 0); } catch {}
     try { for (const [, a] of PERIPH_REGS) cfg.probes.push(a >>> 0); } catch {}
-    emuWorker = new Worker('emu-worker.js?v=30', { type: 'module' });
+    emuWorker = new Worker('emu-worker.js?v=31', { type: 'module' });
     emuWorker.onmessage = onWorkerMessage;
     emu = workerAdapter;
     netsim = null; usbhost = null; featHooks = null;

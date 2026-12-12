@@ -448,3 +448,53 @@ page-side sampling is the metric; <8% is noise on this box.
   pace=2 1.94x warm, unpaced ~4x on delays. Default = 1x realtime
   (user choice; ?pace=max for unpaced). app.js v86, emu-worker v30,
   browser 44/44 under the new default.
+
+---
+
+## 15. 2026-12-12 — OpenHW multi-agent resume (A/B/C split)
+
+- Status doc: OPENHW-INTEGRATION-STATUS.md (snapshot at STOP-ALL-WORK;
+  this checkout master d530670 already includes fad6581 VecDeque/audio,
+  e357ab0 SPI demux, 514b5f9/c2a5f15 I2C fixes, a74c773 SysTick pend).
+- Spawned (worktrees off d530670, local commits only, heavy-gate briefs):
+  - A `fix/f4-engine-a` (.pw-scratch/wt-fix-a): I2C ordering, SPI readback
+    counts, DHT22-F429, ETH-RX audit, bus-combo audit, servo verdict.
+  - B `fix/f4-usb-b` (.pw-scratch/wt-usb-b): USB ENUMDNE trace (cadence/bits).
+  - Main (C): Phase A audit verdicts + Phase B pace/RSS first cell.
+- Phase B first resumed cell (F401 blinky_nucleo_f401, pace default 1x,
+  HEAVY CLAIM 10d0c1c3): ratio 0.67x UNDER concurrent sub-agent load
+  (quiet-window rule) — verdict deferred to a quiet window; F407 pace
+  mechanism already proven 0.97-1.02x (§52).
+- RSS curve (chrome TREE sum, 2s samples): 1315 -> 1439 -> 1701 MB and
+  rising at window end. Above the 1024 MB watchdog cap from sample 1
+  (tree-total; status doc renderer-only baseline 1050-1160 MB). Cap NOT
+  raised — owner recalibration on logged curves.
+- Phase A engine verdicts: ADC injected = native pins exist (adc.rs JSQR
+  sequence), guest cell is frontend-spec work; DAC/DMA2D/SDIO-depth/
+  RTC-alarm+backup (BKPR modeled, tamper-erased) already have engine
+  firmware+cells; JPEG = N/A-by-silicon on F4; LTDC touch = no silicon
+  touch block (F429 disco touch is external FT5336 over I2C taps);
+  ETH static-IP needs no engine change (guest-side config; lwip_demo
+  covers TCP/UDP/DNS/HTTP engine paths); CAN FD = classic-only on F4
+  (document). USB descriptors beyond CDC: B auditing.
+- 2026-12-12 (later): user directed full FEATURES.md loop with
+  multi-agent execution. Spawned C `docs/f4-features-loop`
+  (.pw-scratch/wt-feat-c, FEATURES.md ONLY: pace/performance section,
+  FPU/DMA2D/JPEG/RTC rows, ETH ✅ flips, USB root-cause note,
+  SDIO/LTDC-touch/DAC/ADC-injected verdicts) and D `perf/f4-ramcpu`
+  (.pw-scratch/wt-perf-d, site/app.js render paths + probes: RAM audit,
+  framebuffer-copy profile, pace@2x per-variant quiet-window cells +
+  RSS curves). A/B unchanged. Merge order at integration: A -> B ->
+  D (code) -> C (doc, rebase sha line last). Main owns version bumps
+  at merge (vendor/emulator/app literals) + final battery.
+- 2026-12-12 merges: B merged (ff 707bdc8: usbhost per-call drain fix +
+  cadence cells; root cause = ENUMDNE ~14M-inst poll budget vs burst
+  framing latency, no model bit bug). C cherry-picked (56f113a
+  FEATURES loop). Main follow-ups coded, awaiting heavy gate:
+  usb.rs bus-reset preserves config (reset_session; CSRST still full
+  wipe) + native pin bus_reset_preserves_config_clears_session;
+  usbhost.js imports versioned ?v=1, app.js v87, emu-worker v31
+  (test_versions PASS). ENUMSPD left as-is (no encoding table in repo
+  SVDs; mock pins FS=0b11 — verify vs RM0090 before any change).
+  JS-side verification of the reset split rides A's queued wasm
+  rebuild (vendor bump at that merge). A/D still running.
