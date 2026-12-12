@@ -687,7 +687,10 @@ const workerAdapter = {
     rtc: null, // assigned at bootWorker
     uc: { mem_read: (addrBig, len) => {
         // LTDC scanout window only (the one mem_read render path).
-        const addr = Number(addrBig >>> 0), n = Number(len);
+        // addrBig arrives as BigInt (renderLtdc passes BigInt(...)): `>>>`
+        // on a BigInt throws TypeError, which silently disabled LTDC paint
+        // in worker mode (renderLtdc catches and repaints forever).
+        const addr = typeof addrBig === 'bigint' ? Number(BigInt.asUintN(32, addrBig)) : (addrBig >>> 0), n = Number(len);
         if (wLtdcInfo && wLtdcPx) {
             const cfbar = wLtdcInfo[3] >>> 0;
             const pitch = (wLtdcInfo[4] >>> 16) || 0;
