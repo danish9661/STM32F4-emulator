@@ -578,7 +578,9 @@ impl Peripheral for I2c {
                     // repeated START mid-transaction restarts it too.
                     self.pec_acc = 0;
                     self.cr1 &= !(1 << 8);
-                    crate::system::i2c_tap_push_event(&self.name, (1 << 31) | (1 << 30));
+                    // START event deferred to address match (below), where
+                    // the 7-bit address is known and encoded at bits 14:8
+                    // so facade consumers can demux multi-slave buses.
                     self.fire_interrupts(sys);
                 }
 
@@ -680,6 +682,13 @@ impl Peripheral for I2c {
 
                         if let Some(idx) = found {
                             self.active_device = Some(idx);
+                            // START event with the matched 7-bit address at
+                            // bits 14:8 (consumers demux multi-slave buses
+                            // by it; legacy consumers test bits 31:30 only).
+                            crate::system::i2c_tap_push_event(
+                                &self.name,
+                                (1 << 31) | (1 << 30) | (((addr & 0x7F) as u32) << 8),
+                            );
                             self.devices[idx].device.borrow_mut().reset();
                             // PEC covers the address byte too (silicon
                             // includes ADDR+R/W in the CRC when ENPEC set).
@@ -1117,7 +1126,7 @@ mod tests {
         w(&sys, I2C1 + 0x10, 0xAB); // data byte
         w(&sys, I2C1, 1 | (1 << 9)); // STOP
         let ev = crate::system::i2c_tap_take_tx("I2C1");
-        assert!(ev.iter().any(|&v| v == (1 << 31) | (1 << 30)), "START edge");
+        assert!(ev.iter().any(|&v| v == (1 << 31) | (1 << 30) | (0x3C << 8)), "START edge with addr");
         assert!(!ev.iter().any(|&v| (v & 0x4000_0000) != 0 && (v & 0x8000_0000) == 0),
             "no read marker on a write transaction");
         // Read transaction: START -> ADDR(R) -> latch. The marker must be
@@ -1150,7 +1159,8 @@ mod tests {
     fn drain_tap_queues_clears_stale_events() {
         let sys = system_with_tap();
         let _ = crate::system::i2c_tap_take_tx("I2C1");
-        w(&sys, I2C1, 1 | (1 << 8)); // START (edge event lands on I2C1)
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0x78); // 0x3C write — match stages the START event
         assert!(!crate::system::i2c_tap_take_tx("I2C1").is_empty(), "setup staged an event");
         w(&sys, I2C1, 1 | (1 << 8)); // another edge
         crate::system::drain_tap_queues();

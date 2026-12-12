@@ -203,16 +203,16 @@ function parseI2c(events, push, spec) {
     const periph = spec.peripheral;
     for (const v of events) {
         if (v & 0x80000000) {
-            if (v & 0x40000000) { // START
+            if (v & 0x40000000) { // START (bits 14:8 = matched 7-bit addr)
                 st.started = true;
-                if (spec.onStart) spec.onStart(spec.address, false);
+                if (spec.onStart) spec.onStart((v >> 8) & 0x7F, false);
             } else { // STOP
                 if (st.started && spec.onStop) spec.onStop(periph);
                 st.started = false;
             }
         } else if (v & 0x40000000) { // read-request marker (never a data byte)
             if (spec.onRead) {
-                const bytes = spec.onRead(spec.address);
+                const bytes = spec.onRead(v & 0x7F);
                 if (bytes && bytes.length) push(bytes);
             }
         } else {
