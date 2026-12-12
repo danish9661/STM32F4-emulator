@@ -442,6 +442,9 @@ applySmooth();
 function appendUart(chunk) {
     if (!chunk || window.__noUart) return;
     uartBuf += chunk.replace(/\r/g, '');
+    // Amortized cap (was uncapped + full re-render per chunk): trim to
+    // half when past 200k so the slice cost amortizes.
+    if (uartBuf.length > 200000) uartBuf = uartBuf.slice(-100000);
     const el = $('uart');
     el.textContent = uartBuf;
     el.scrollTop = el.scrollHeight;

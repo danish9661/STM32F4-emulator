@@ -123,7 +123,10 @@ const status = (text, cls) => post({ t: 'status', text, cls });
 function pushUart(chunk) {
     if (!chunk) return '';
     uartBuf += chunk; uartLen += chunk.length;
-    if (uartLen > 200000) { uartBuf = uartBuf.slice(-200000); uartLen = 200000; }
+    // Amortized trim (slice to HALF the cap): slicing to the cap on
+    // every chunk past it is O(cap) per chunk — the quadratic class
+    // sub-agent D fixed page-side in appendUart.
+    if (uartLen > 200000) { uartBuf = uartBuf.slice(-100000); uartLen = 100000; }
     return chunk;
 }
 
