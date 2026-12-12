@@ -239,29 +239,23 @@ const setStatus = (text, cls) => {
     dotEl.className = 'dot ' + cls;
 };
 
-let uartChunks = [], uartLen = 0, httpRounds = 0;
+let httpRounds = 0;
+// Rope append (uartBuf += chunk): a V8 cons-string, O(1) amortized. The
+// previous chunks-array + join-per-append copied the whole retained
+// 200k chars (and shifted the chunk array) on EVERY chunk — measured
+// 249ms per 400KB streamed at 100B chunks, 5.3s at 10B chunks, vs
+// ~1-4ms / 43ms for the rope (.pw-scratch/uart_bench_d.mjs, sub-agent D).
+// Trimming to the last 200k now happens in paintUart (once per paint);
+// between paints the buffer can exceed the cap, bounded by the 4x hard
+// trim below. Every reader sees the identical current text.
 const appendUart = (chunk, paint = true) => {
     if (!chunk) return;
     // Incremental HTTP-round count (was: full-buffer regex every stats
     // refresh — a 200k scan per frame on UART-heavy firmware).
     const m = chunk.match(/=== HTTP \d+b ===/g);
     if (m) httpRounds += m.length;
-    uartChunks.push(chunk);
-    uartLen += chunk.length;
-    // Keep last 200k chars without repeatedly copying 200k string (old: uartBuf+=chunk; slice)
-    while (uartLen > 200000) {
-        const first = uartChunks[0];
-        const excess = uartLen - 200000;
-        if (first.length <= excess) {
-            uartLen -= first.length;
-            uartChunks.shift();
-        } else {
-            uartChunks[0] = first.slice(excess);
-            uartLen = 200000;
-            break;
-        }
-    }
-    uartBuf = uartChunks.join('');
+    uartBuf += chunk;
+    if (uartBuf.length > 800000) uartBuf = uartBuf.slice(-200000);
     uartDirty = true;
     // DOM paint is throttled by the caller (per-frame full rewrites of a
     // 200k string + autoscroll layout are the page's biggest UI cost);
@@ -275,6 +269,7 @@ const appendUart = (chunk, paint = true) => {
 const paintUart = () => {
     if (!uartDirty) return;
     uartDirty = false;
+    if (uartBuf.length > 200000) uartBuf = uartBuf.slice(-200000);
     lastUartPaint = performance.now();
     const wasAtBottom = uartEl.scrollTop + uartEl.clientHeight >= uartEl.scrollHeight - 8;
     uartEl.textContent = uartBuf;
@@ -496,7 +491,7 @@ $('btnBoot').addEventListener('click', async () => {
         setBusy(false);
         $('btnRun').textContent = 'Run';
         setStatus('loading firmware…', 'stop');
-        uartEl.textContent = uartBuf = ''; uartChunks = []; uartLen = 0; httpRounds = 0;
+        uartEl.textContent = uartBuf = ''; httpRounds = 0;
         framesEl.textContent = ''; frameBuf.length = 0;
         totalInst = 0; stepsDone = 0;
         t0 = lastT = performance.now(); lastInst = 0;
@@ -655,7 +650,10 @@ const onWorkerMessage = (e) => {
             wBuzzer = st.buzzer || null; wRtc = st.rtc || null;
             if (typeof st.pps === 'number') { wPps = st.pps; wPpsLevel = st.ppsLevel; }
             if (typeof st.dma === 'number') wDma = st.dma;
-            if (st.spk && st.spk.length) wSpkQueue.push(st.spk);
+            // Cap the page-side audio FIFO (mirrors the emulator-side ring
+            // cap): while the tab is hidden rAF renders stop but the worker
+            // keeps posting bursts, and each burst parks another chunk here.
+            if (st.spk && st.spk.length) { wSpkQueue.push(st.spk); if (wSpkQueue.length > 64) wSpkQueue.shift(); }
         }
         if (burstResolve) { const r = burstResolve; burstResolve = null; r(m); }
     } else if (m.t === 'status') {
@@ -824,7 +822,7 @@ const boot = async () => {
     gpioDrivenHigh.clear();
 
     const fw = image.flash;
-    uartEl.textContent = uartBuf = ''; uartChunks = []; uartLen = 0; httpRounds = 0;
+    uartEl.textContent = uartBuf = ''; httpRounds = 0;
     framesEl.textContent = ''; frameBuf.length = 0;
     totalInst = 0; stepsDone = 0;
     t0 = lastT = performance.now(); lastInst = 0;
@@ -1149,7 +1147,7 @@ const resetEmu = async () => {
         const r = emu.resetCpu ? emu.resetCpu() : emu.reset();
         if (r instanceof Promise) await r;
         legacyPaceT0 = performance.now(); legacyPaceI0 = legacyPaceInst;
-        uartBuf = uartChunks.join('');
+        // uartBuf is already the current text (rope append) — nothing to re-join.
         setStatus('reset — cpu back at vector table', 'run');
         return true;
     } catch (e) { setStatus('reset failed: ' + e.message, 'err'); return false; }
@@ -1204,7 +1202,7 @@ if (btnPcapStop) btnPcapStop.addEventListener('click', () => {
     setStatus(`pcap: stopped — ${pcapFrames.length} frames buffered`, 'stop');
 });
 if (btnPcapDl) btnPcapDl.addEventListener('click', () => pcapDownload());
-$('btnClear').addEventListener('click', () => { uartEl.textContent = uartBuf = ''; uartChunks = []; uartLen = 0; httpRounds = 0; });
+$('btnClear').addEventListener('click', () => { uartEl.textContent = uartBuf = ''; httpRounds = 0; });
 $('btnGw').addEventListener('click', connectGateway);
 
 const sendRx = (term) => {
@@ -1540,6 +1538,7 @@ const LTDC = 0x40016800;
 const ltdcCanvas = $('ltdcCanvas'), ltdcInfo = $('ltdcInfo');
 let ltdcCtx = ltdcCanvas.getContext('2d');
 let ltdcCacheKey = '';
+let ltdcImg = null; // reused ImageData (recreated only on size change)
 let ltdcOff = document.createElement('canvas');
 
 const renderLtdc = async () => {
@@ -1580,31 +1579,53 @@ const renderLtdc = async () => {
             return;
         }
         // Read (only the used width bytes per line — the model guest RAM is
-        // byte-exact, so no opacity/color-key handling beyond the format).
+        // byte-exact, so no opacity/color-key handling beyond the format)
+        // and convert row-by-row straight into a reused ImageData buffer:
+        // no intermediate full-frame copy. ARGB8888 uses a Uint32 R/B byte
+        // swap (~1.7x the scalar loop at 480x272+; the 64x32 firmware frame
+        // is 0.02ms either way). Full-buffer equivalence vs the old scalar
+        // path is pinned in .pw-scratch/ltdc_equiv_d.mjs (sub-agent D).
         const rowBytes = Math.min(w * bpp, pitch || w * bpp);
-        const bytes = new Uint8Array(w * lines * bpp);
-        for (let y = 0; y < lines; y++) {
-            const row = emu.uc.mem_read(BigInt(cfbar + y * pitch), rowBytes);
-            bytes.set(new Uint8Array(row.buffer, row.byteOffset, rowBytes), y * w * bpp);
-        }
         ltdcOff.width = w; ltdcOff.height = lines;
         const octx = ltdcOff.getContext('2d');
-        const img = octx.createImageData(w, lines);
-        const d = img.data;
-        for (let i = 0, p = 0; i < w * lines; i++) {
-            if (pf === 2) {
-                const v = bytes[p] | (bytes[p + 1] << 8); p += 2;
-                d[i * 4] = ((v >> 11) & 0x1F) << 3;
-                d[i * 4 + 1] = ((v >> 5) & 0x3F) << 2;
-                d[i * 4 + 2] = (v & 0x1F) << 3;
-                d[i * 4 + 3] = 255;
-            } else {
-                d[i * 4] = bytes[p + 2]; d[i * 4 + 1] = bytes[p + 1];
-                d[i * 4 + 2] = bytes[p]; d[i * 4 + 3] = bytes[p + 3];
-                p += 4;
+        if (!ltdcImg || ltdcImg.width !== w || ltdcImg.height !== lines) ltdcImg = octx.createImageData(w, lines);
+        const d = ltdcImg.data;
+        if (pf === 2) {
+            for (let y = 0; y < lines; y++) {
+                const r = emu.uc.mem_read(BigInt(cfbar + y * pitch), rowBytes);
+                let i = y * w;
+                const rowEnd = (y + 1) * w;
+                for (let p = 0; p + 1 < r.length && i < rowEnd; p += 2, i++) {
+                    const v = r[p] | (r[p + 1] << 8);
+                    d[i * 4] = ((v >> 11) & 0x1F) << 3;
+                    d[i * 4 + 1] = ((v >> 5) & 0x3F) << 2;
+                    d[i * 4 + 2] = (v & 0x1F) << 3;
+                    d[i * 4 + 3] = 255;
+                }
+                for (; i < rowEnd; i++) { d[i * 4] = 0; d[i * 4 + 1] = 0; d[i * 4 + 2] = 0; d[i * 4 + 3] = 255; } // short-row tail (misprogrammed pitch)
+            }
+        } else {
+            const d32 = new Uint32Array(d.buffer, d.byteOffset, w * lines);
+            for (let y = 0; y < lines; y++) {
+                const row = emu.uc.mem_read(BigInt(cfbar + y * pitch), rowBytes);
+                const rb = row instanceof Uint8Array ? row : new Uint8Array(row.buffer, row.byteOffset, rowBytes);
+                const base = y * w;
+                if (rb.byteOffset % 4 === 0 && rb.length >= w * 4) {
+                    const r32 = new Uint32Array(rb.buffer, rb.byteOffset, w);
+                    for (let x = 0; x < w; x++) {
+                        const v = r32[x];
+                        d32[base + x] = ((v & 0x00ff00ff) << 16) | ((v >>> 16) & 0x00ff00ff) | (v & 0xff00ff00);
+                    }
+                } else { // unaligned shim buffer: scalar fallback (never taken on current shims)
+                    for (let x = 0; x < w; x++) {
+                        const p = x * 4;
+                        d[(base + x) * 4] = rb[p + 2]; d[(base + x) * 4 + 1] = rb[p + 1];
+                        d[(base + x) * 4 + 2] = rb[p]; d[(base + x) * 4 + 3] = rb[p + 3];
+                    }
+                }
             }
         }
-        octx.putImageData(img, 0, 0);
+        octx.putImageData(ltdcImg, 0, 0);
         ltdcCtx.imageSmoothingEnabled = false;
         ltdcCtx.drawImage(ltdcOff, 0, 0, ltdcCanvas.width, ltdcCanvas.height);
         ltdcInfo.textContent = `layer0 ${w}×${lines} ${pf === 2 ? 'RGB565' : 'ARGB8888'} @ ${hex32(cfbar)}`;
