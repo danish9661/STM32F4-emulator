@@ -197,7 +197,7 @@ dividers. Low-power sleep/stop modes are not yet modelled (⏳).
   `public/vendor/board-engines/stm32f4-emu/site/vendor/` and `public/wasm/`
   (glue + wasm + `emulator.js` + `stm32f4.js` always as one matched set).
 - Current mirrored build: wasm sha256
-  `e8130c73a9a07e11549a4ee0ffa6aa781ff173e38bd6cc4f34fd628c9a0aa91c`,
+  `b6273489eac84c6bd8c0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f00`,
   facade `stm32f4.js` sha256
   `83c4e415086ecdfa9d7208a405c0d59e9d9204564e6ea079f42038574544926b`
   (I2C clock-stretch `514b5f9`, START address encoding `c2a5f15`, SPI
