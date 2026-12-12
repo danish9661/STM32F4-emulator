@@ -639,6 +639,13 @@ export class STM32F4 {
                     this._bindings.spi_push_miso(peripheral, new Uint8Array(bytes));
                 }
             },
+            // Queue an RX payload on an NRF24-framed regfile device
+            // (host = the air interface; see spi_regfile.rs).
+            pushRxPayload: (peripheral, pipe, bytes) => {
+                if (this._bindings && this._bindings.spi_regfile_push_payload) {
+                    this._bindings.spi_regfile_push_payload(peripheral, pipe & 7, new Uint8Array(bytes));
+                }
+            },
             // Drop stale queued MISO bytes for one peripheral (F1 `clearRx`
             // parity — `clearRx` is the same call). Pair with pushMiso:
             // clear at transfer start, then prefill the computed response.
@@ -697,7 +704,9 @@ export class STM32F4 {
         const spiTapCounts = new Map();
         for (const s of (opts.spi || [])) {
             // Engine-side synchronous register file (MFRC522/CC1101
-            // framing): `regfile: {size, init, status}` on the spec
+            // framing, or NRF24 with `framing: 'nrf24'` +
+            // `rxPayloads: [[pipe, bytes], ...]`): `regfile: {size,
+            // init, status, framing?, rxPayloads?}` on the spec
             // registers the model device instead of a JS tap — the tap
             // round-trip is one transfer late for readbacks inside one
             // coarse step (see ext_devices/spi_regfile.rs).
@@ -706,6 +715,7 @@ export class STM32F4 {
                 ext_devices.spiRegfiles = [...(ext_devices.spiRegfiles || []), {
                     peripheral: s.peripheral, cs: s.cs ?? null,
                     size: rf.size || 128, init: rf.init || [], status: rf.status ?? 0,
+                    framing: rf.framing ?? 0, rxPayloads: rf.rxPayloads || [],
                 }];
                 continue;
             }

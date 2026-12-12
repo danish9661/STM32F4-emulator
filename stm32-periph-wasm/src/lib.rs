@@ -1589,13 +1589,16 @@ pub fn add_spi_sd_card(peripheral: &str, blocks: u32, cs: Option<String>) {
         .push(std::rc::Rc::new(std::cell::RefCell::new(card)));
 }
 
-/// Add a synchronous SPI register file (MFRC522/CC1101 framing: address
-/// byte bit7=read, bits6:0=addr, auto-inc data phase; the address-phase
-/// transfer returns `status`). Must be called before init(). `size` is
-/// the register count (<=128); `init` seeds the registers. Answers per
-/// byte in the same transfer, unlike the JS tap (see spi_regfile.rs).
+/// Add a synchronous SPI register file. `framing`: 0 = MFRC522/CC1101
+/// (address byte bit7=read, bits6:0=addr, auto-inc data phase; the
+/// address-phase transfer returns `status`), 1 = nRF24L01+ (command
+/// byte, STATUS-first wire byte, R/W_REGISTER, payload FIFOs — queue
+/// RX payloads with `spi_regfile_push_payload`). Must be called before
+/// init(). `size` is the register count (<=128); `init` seeds the
+/// registers. Answers per byte in the same transfer, unlike the JS tap
+/// (see spi_regfile.rs).
 #[wasm_bindgen]
-pub fn add_spi_regfile(peripheral: &str, cs: Option<String>, size: u32, init: &[u8], status: u8) {
+pub fn add_spi_regfile(peripheral: &str, cs: Option<String>, size: u32, init: &[u8], status: u8, framing: u8) {
     use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig};
     let config = SpiRegFileConfig {
         peripheral: peripheral.to_string(),
@@ -1603,6 +1606,7 @@ pub fn add_spi_regfile(peripheral: &str, cs: Option<String>, size: u32, init: &[
         size: size as usize,
         init: init.to_vec(),
         status,
+        framing,
     };
     let dev = SpiRegFile::new(config);
     system::get_ext_devices().lock().unwrap().spi_regfiles
@@ -1623,6 +1627,22 @@ pub fn spi_regfile_get(peripheral: &str, reg: u8) -> u8 {
         }
     }
     0xFF
+}
+
+/// Queue an RX payload on an NRF24-framed regfile (host = the air
+/// interface; STATUS RX_DR/RX_P_PIPE derive from the queue front).
+/// Works before or after init() — mutates the registered device.
+#[wasm_bindgen]
+pub fn spi_regfile_push_payload(peripheral: &str, pipe: u8, data: &[u8]) {
+    let ext = system::get_ext_devices();
+    let mut g = ext.lock().unwrap();
+    for d in g.spi_regfiles.iter() {
+        let mut d = d.borrow_mut();
+        if d.config.peripheral == peripheral {
+            d.push_rx_payload(pipe, data);
+            return;
+        }
+    }
 }
 
 /// Overwrite the SPI SD card image on `peripheral` with raw bytes

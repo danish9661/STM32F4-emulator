@@ -99,7 +99,7 @@ export async function createEmulator(opts) {
         get_next_pending_interrupt, set_intr_pending, has_pending_interrupt, pwr_wakeup, pwr_enter_standby, pwr_wakeup_standby, uart_rx_byte, systick_next_delta,
         flash_is_programming, flash_take_erase, flash_erase_applied,
         dma2d_take_job, dma2d_job_done, dma2d_convert, dma2d_blend,
-        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile,
+        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile, spi_regfile_push_payload,
         fsmc_tap, fsmc_take_events, fsmc_push_data,
         dcmi_feed_frame, dcmi_clear,
         i2c_register_slave, i2c_take_events, i2c_push_rx, i2c_push_rx_addr, drain_tap_queues,
@@ -413,16 +413,24 @@ export async function createEmulator(opts) {
     for (const cfg of (ext_devices.i2c_eeprom || [])) {
         add_i2c_eeprom(cfg.peripheral, cfg.address, cfg.data);
     }
-    // Synchronous SPI register files (MFRC522/CC1101 framing — the
-    // readback path the JS tap cannot serve at coarse steps, same
-    // structural reason as spi_sd above). Same before-init() rule.
-    // `ext_devices.spiRegfiles: [{peripheral, cs, size, init, status}]`.
-    // Guarded for older wasm bundles without the export.
+    // Synchronous SPI register files (MFRC522/CC1101 framing, or NRF24
+    // with framing:'nrf24' — the readback path the JS tap cannot serve
+    // at coarse steps, same structural reason as spi_sd above). Same
+    // before-init() rule. `ext_devices.spiRegfiles: [{peripheral, cs,
+    // size, init, status, framing, rxPayloads}]` where rxPayloads is
+    // `[[pipe, bytes], ...]` seeding the NRF24 RX FIFO.
+    // Guarded for older wasm bundles without the exports.
     for (const cfg of (ext_devices.spiRegfiles || [])) {
         try {
             if (typeof add_spi_regfile === 'function') {
+                const framing = cfg.framing === 'nrf24' || cfg.framing === 1 ? 1 : 0;
                 add_spi_regfile(cfg.peripheral, cfg.cs ?? null, cfg.size || 128,
-                    new Uint8Array(cfg.init || []), cfg.status ?? 0);
+                    new Uint8Array(cfg.init || []), cfg.status ?? 0, framing);
+                if (typeof spi_regfile_push_payload === 'function') {
+                    for (const p of (cfg.rxPayloads || [])) {
+                        spi_regfile_push_payload(cfg.peripheral, p[0] ?? 0, new Uint8Array(p[1] || []));
+                    }
+                }
             }
         } catch {}
     }
