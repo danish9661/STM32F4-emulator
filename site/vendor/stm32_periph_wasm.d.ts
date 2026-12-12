@@ -225,6 +225,15 @@ export function add_software_spi(name: string, cs: string | null | undefined, cl
 export function add_spi_flash(peripheral: string, jedec_id: number, data: Uint8Array, cs?: string | null): void;
 
 /**
+ * Add a synchronous SPI register file (MFRC522/CC1101 framing: address
+ * byte bit7=read, bits6:0=addr, auto-inc data phase; the address-phase
+ * transfer returns `status`). Must be called before init(). `size` is
+ * the register count (<=128); `init` seeds the registers. Answers per
+ * byte in the same transfer, unlike the JS tap (see spi_regfile.rs).
+ */
+export function add_spi_regfile(peripheral: string, cs: string | null | undefined, size: number, init: Uint8Array, status: number): void;
+
+/**
  * Add an SD card in SPI mode (synchronous model-side protocol engine).
  * Must be called before init(). `blocks` = 512-byte blocks (erased 0xFF);
  * the card answers CMD0/8/55/41/58/16/13/9/10/17/18/24 synchronously per
@@ -749,6 +758,14 @@ export function i2c_pec(base: number): number;
 export function i2c_push_rx(peripheral: string, bytes: Uint8Array): void;
 
 /**
+ * Queue bytes for ONE tapped slave address on a shared bus (the slave at
+ * `address` pops these first; the legacy `i2c_push_rx` queue is the
+ * fallback). Multi-slave buses must use this (or the facade's demuxed
+ * push) or one slave's chunk fill is served to another.
+ */
+export function i2c_push_rx_addr(peripheral: string, address: number, bytes: Uint8Array): void;
+
+/**
  * Read one register of the first matching regfile on a peripheral.
  */
 export function i2c_regfile_get(peripheral: string, offset: number): number;
@@ -1027,6 +1044,12 @@ export function spi_flash_debug(peripheral: string): Uint32Array;
  * Push bytes the JS device answers on the MISO line (read transactions).
  */
 export function spi_push_miso(peripheral: string, bytes: Uint8Array): void;
+
+/**
+ * Read one register of an SPI regfile on `peripheral` (harness probe;
+ * 0xFF when no regfile is registered there).
+ */
+export function spi_regfile_get(peripheral: string, reg: number): number;
 
 /**
  * Overwrite the SPI SD card image on `peripheral` with raw bytes
@@ -1423,6 +1446,7 @@ export interface InitOutput {
     readonly add_i2c_eeprom: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly add_software_spi: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly add_spi_flash: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly add_spi_regfile: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly add_spi_sd_card: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly audio_clear: () => void;
     readonly audio_load_wav: (a: number, b: number, c: number) => void;
@@ -1518,6 +1542,7 @@ export interface InitOutput {
     readonly i2c_arm_smbus_alert: (a: number, b: number) => void;
     readonly i2c_pec: (a: number) => number;
     readonly i2c_push_rx: (a: number, b: number, c: number, d: number) => void;
+    readonly i2c_push_rx_addr: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly i2c_regfile_get: (a: number, b: number, c: number) => number;
     readonly i2c_regfile_set: (a: number, b: number, c: number, d: number) => void;
     readonly i2c_register_regfile: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
@@ -1567,6 +1592,7 @@ export interface InitOutput {
     readonly spi_fault_modf: (a: number) => void;
     readonly spi_flash_debug: (a: number, b: number, c: number) => void;
     readonly spi_push_miso: (a: number, b: number, c: number, d: number) => void;
+    readonly spi_regfile_get: (a: number, b: number, c: number) => number;
     readonly spi_sd_load_image: (a: number, b: number, c: number, d: number) => void;
     readonly spi_slave_clock: (a: number, b: number) => number;
     readonly spi_slave_gate: (a: number) => number;

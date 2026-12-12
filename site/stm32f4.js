@@ -205,19 +205,28 @@ function parseSpi(events, push, spec) {
 function parseI2c(events, push, spec) {
     const st = spec._st || (spec._st = { started: false });
     const periph = spec.peripheral;
+    // Multi-slave demux: specs on one bus share the event stream, so every
+    // START re-evaluates `started` for THIS spec's address (a START to
+    // another slave closes this spec too — repeated START without STOP
+    // must not leak the new slave's bytes into this device's onWrite).
+    // Specs without an address keep the legacy match-everything behavior.
+    const mine = (addr) => spec.address === undefined || spec.address === null || addr === spec.address;
     for (const v of events) {
         if (v & 0x80000000) {
             if (v & 0x40000000) { // START (bits 14:8 = matched 7-bit addr)
-                st.started = true;
-                if (spec.onStart) spec.onStart((v >> 8) & 0x7F, false);
+                const addr = (v >> 8) & 0x7F;
+                st.started = mine(addr);
+                if (st.started && spec.onStart) spec.onStart(addr, false);
             } else { // STOP
                 if (st.started && spec.onStop) spec.onStop(periph);
                 st.started = false;
             }
         } else if (v & 0x40000000) { // read-request marker (never a data byte)
+            const addr = v & 0x7F;
+            if (!mine(addr)) continue;
             if (spec.onRead) {
-                const bytes = spec.onRead(v & 0x7F);
-                if (bytes && bytes.length) push(bytes);
+                const bytes = spec.onRead(addr);
+                if (bytes && bytes.length) push(bytes, spec.address);
             }
         } else {
             if (!st.started) continue;
@@ -655,8 +664,14 @@ export class STM32F4 {
             // specs: array of { peripheral, address, onStart?, onWrite?, onRead?, onStop? }
             specs: this._i2cSpecs,
             // Pre-supply read responses (master reads pop from this queue).
-            pushRx: (peripheral, bytes) => {
-                if (this._bindings && this._bindings.i2c_push_rx) {
+            // Optional `address` routes the bytes to that slave's own
+            // queue (multi-slave buses: the shared legacy queue would
+            // serve one device's chunk to another); without it (or on
+            // older bundles) the legacy per-bus queue is used.
+            pushRx: (peripheral, bytes, address) => {
+                if (address !== undefined && address !== null && this._bindings && this._bindings.i2c_push_rx_addr) {
+                    this._bindings.i2c_push_rx_addr(peripheral, address & 0x7F, new Uint8Array(bytes));
+                } else if (this._bindings && this._bindings.i2c_push_rx) {
                     this._bindings.i2c_push_rx(peripheral, new Uint8Array(bytes));
                 }
             },
@@ -681,6 +696,19 @@ export class STM32F4 {
         const i2cDevs = [...(ext_devices.i2cDevices || [])];
         const spiTapCounts = new Map();
         for (const s of (opts.spi || [])) {
+            // Engine-side synchronous register file (MFRC522/CC1101
+            // framing): `regfile: {size, init, status}` on the spec
+            // registers the model device instead of a JS tap — the tap
+            // round-trip is one transfer late for readbacks inside one
+            // coarse step (see ext_devices/spi_regfile.rs).
+            if (s.regfile) {
+                const rf = s.regfile;
+                ext_devices.spiRegfiles = [...(ext_devices.spiRegfiles || []), {
+                    peripheral: s.peripheral, cs: s.cs ?? null,
+                    size: rf.size || 128, init: rf.init || [], status: rf.status ?? 0,
+                }];
+                continue;
+            }
             // Registration order per peripheral must match the Rust
             // tap_idx assignment (spi_tap() calls happen in this order).
             const peri = s.peripheral;

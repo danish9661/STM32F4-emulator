@@ -99,10 +99,10 @@ export async function createEmulator(opts) {
         get_next_pending_interrupt, set_intr_pending, has_pending_interrupt, pwr_wakeup, pwr_enter_standby, pwr_wakeup_standby, uart_rx_byte, systick_next_delta,
         flash_is_programming, flash_take_erase, flash_erase_applied,
         dma2d_take_job, dma2d_job_done, dma2d_convert, dma2d_blend,
-        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image,
+        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile,
         fsmc_tap, fsmc_take_events, fsmc_push_data,
         dcmi_feed_frame, dcmi_clear,
-        i2c_register_slave, i2c_take_events, i2c_push_rx, drain_tap_queues,
+        i2c_register_slave, i2c_take_events, i2c_push_rx, i2c_push_rx_addr, drain_tap_queues,
         i2c_register_regfile, i2c_regfile_get, i2c_regfile_set,
          audio_take_capture, can_inject, tim_inject_capture,
         gpio_read_output, gpio_read_input, gpio_set_input,
@@ -412,6 +412,19 @@ export async function createEmulator(opts) {
     }
     for (const cfg of (ext_devices.i2c_eeprom || [])) {
         add_i2c_eeprom(cfg.peripheral, cfg.address, cfg.data);
+    }
+    // Synchronous SPI register files (MFRC522/CC1101 framing — the
+    // readback path the JS tap cannot serve at coarse steps, same
+    // structural reason as spi_sd above). Same before-init() rule.
+    // `ext_devices.spiRegfiles: [{peripheral, cs, size, init, status}]`.
+    // Guarded for older wasm bundles without the export.
+    for (const cfg of (ext_devices.spiRegfiles || [])) {
+        try {
+            if (typeof add_spi_regfile === 'function') {
+                add_spi_regfile(cfg.peripheral, cfg.cs ?? null, cfg.size || 128,
+                    new Uint8Array(cfg.init || []), cfg.status ?? 0);
+            }
+        } catch {}
     }
     // QSPI flash backend. MUST run before init_svd(): the QUADSPI peripheral
     // binds its flash image at construction time (Qspi::new clones the global
@@ -794,7 +807,16 @@ export async function createEmulator(opts) {
     for (const d of i2cDevices) {
         if (!i2cGroups.has(d.peripheral)) i2cGroups.set(d.peripheral, []);
         i2cGroups.get(d.peripheral).push(
-            (events) => d.handler(events, (bytes) => i2c_push_rx(d.peripheral, bytes)));
+            (events) => d.handler(events, (bytes, addr) => {
+                // Address-aware push (facade demux passes spec.address):
+                // one slave's fill must never enter another slave's queue
+                // on a shared bus. Older bundles lack the export — legacy.
+                if (addr !== undefined && addr !== null && typeof i2c_push_rx_addr === 'function') {
+                    i2c_push_rx_addr(d.peripheral, addr & 0x7F, bytes);
+                } else {
+                    i2c_push_rx(d.peripheral, bytes);
+                }
+            }));
     }
     const processI2cBus = () => {
         for (const [peri, fns] of i2cGroups) {

@@ -1589,6 +1589,42 @@ pub fn add_spi_sd_card(peripheral: &str, blocks: u32, cs: Option<String>) {
         .push(std::rc::Rc::new(std::cell::RefCell::new(card)));
 }
 
+/// Add a synchronous SPI register file (MFRC522/CC1101 framing: address
+/// byte bit7=read, bits6:0=addr, auto-inc data phase; the address-phase
+/// transfer returns `status`). Must be called before init(). `size` is
+/// the register count (<=128); `init` seeds the registers. Answers per
+/// byte in the same transfer, unlike the JS tap (see spi_regfile.rs).
+#[wasm_bindgen]
+pub fn add_spi_regfile(peripheral: &str, cs: Option<String>, size: u32, init: &[u8], status: u8) {
+    use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig};
+    let config = SpiRegFileConfig {
+        peripheral: peripheral.to_string(),
+        cs,
+        size: size as usize,
+        init: init.to_vec(),
+        status,
+    };
+    let dev = SpiRegFile::new(config);
+    system::get_ext_devices().lock().unwrap().spi_regfiles
+        .push(std::rc::Rc::new(std::cell::RefCell::new(dev)));
+}
+
+/// Read one register of an SPI regfile on `peripheral` (harness probe;
+/// 0xFF when no regfile is registered there).
+#[wasm_bindgen]
+pub fn spi_regfile_get(peripheral: &str, reg: u8) -> u8 {
+    let ext = system::get_ext_devices();
+    let g = ext.lock().unwrap();
+    for d in g.spi_regfiles.iter() {
+        let d = d.borrow();
+        if d.config.peripheral == peripheral {
+            let regs = d.regs();
+            return regs.get(reg as usize).copied().unwrap_or(0xFF);
+        }
+    }
+    0xFF
+}
+
 /// Overwrite the SPI SD card image on `peripheral` with raw bytes
 /// (filesystem seeding for FS-level tests). Truncates to the card size;
 /// call after `add_spi_sd_card`, before or after init().
@@ -1644,6 +1680,15 @@ pub fn drain_tap_queues() {
 #[wasm_bindgen]
 pub fn i2c_push_rx(peripheral: &str, bytes: &[u8]) {
     system::i2c_tap_rx_push(peripheral, bytes);
+}
+
+/// Queue bytes for ONE tapped slave address on a shared bus (the slave at
+/// `address` pops these first; the legacy `i2c_push_rx` queue is the
+/// fallback). Multi-slave buses must use this (or the facade's demuxed
+/// push) or one slave's chunk fill is served to another.
+#[wasm_bindgen]
+pub fn i2c_push_rx_addr(peripheral: &str, address: u8, bytes: &[u8]) {
+    system::i2c_tap_rx_push_addr(peripheral, address & 0x7F, bytes);
 }
 
 // ── I2C register-file devices (DS3231 RTC) ─────────────────────────────────

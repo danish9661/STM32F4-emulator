@@ -145,7 +145,15 @@ impl I2c {
     /// Regfile/eeprom devices answer synchronously and never defer.
     fn tap_rx_empty(&self, idx: usize) -> bool {
         self.devices[idx].name.contains("i2c-tap")
-            && crate::system::i2c_tap_rx_is_empty(&self.name)
+            && crate::system::i2c_tap_rx_is_empty(&self.name, self.devices[idx].address)
+    }
+
+    /// Address of the active tap device (0xFF legacy when none active).
+    fn active_tap_addr(&self) -> u8 {
+        self.active_device
+            .filter(|&idx| self.devices[idx].name.contains("i2c-tap"))
+            .map(|idx| self.devices[idx].address)
+            .unwrap_or(crate::system::I2C_TAP_LEGACY_ADDR)
     }
 
     /// STOP-condition unwind (guest-generated STOP on the master path).
@@ -163,7 +171,9 @@ impl I2c {
         // Everything queued by now belongs to the finished transaction:
         // mark it stale so the next read address phase discards the
         // unread remainder (host prefills after this STOP survive).
-        crate::system::i2c_tap_rx_mark_stale(&self.name);
+        // Per-address: only the active tap slave's queue (plus legacy).
+        let tap_addr = self.active_tap_addr();
+        crate::system::i2c_tap_rx_mark_stale(&self.name, tap_addr);
         if !matches!(self.state, I2cState::Active { .. }) {
             self.state = I2cState::Idle;
             self.active_device = None;
@@ -727,12 +737,12 @@ impl Peripheral for I2c {
                                 // once the facade fill lands between steps.
                                 self.rx_pending = false;
                                 if self.devices[idx].name.contains("i2c-tap") {
-                                    crate::system::i2c_tap_rx_clear_stale(&self.name);
+                                    crate::system::i2c_tap_rx_clear_stale(&self.name, addr);
                                     crate::system::i2c_tap_push_event(
                                         &self.name,
                                         (1 << 30) | ((addr & 0x7F) as u32),
                                     );
-                                    if crate::system::i2c_tap_rx_is_empty(&self.name) {
+                                    if crate::system::i2c_tap_rx_is_empty(&self.name, addr) {
                                         self.rx_pending = true;
                                     } else {
                                         let mut d = self.devices[idx].device.borrow_mut();

@@ -29,7 +29,8 @@ impl ExtDevice<(), u8> for I2cTap {
     }
 
     fn read(&mut self, _sys: &System, _addr: ()) -> u8 {
-        crate::system::i2c_tap_rx_pop(&self.config.peripheral)
+        // Own-address queue first (multi-slave buses), legacy second.
+        crate::system::i2c_tap_rx_pop(&self.config.peripheral, self.config.address)
     }
 
     fn write(&mut self, _sys: &System, _addr: (), v: u8) {

@@ -590,23 +590,32 @@ pub(crate) fn spi_tap_miso_pop(peri: &str) -> u8 {
 // the JS device parser find transaction group boundaries (SSD1306 needs
 // them: a data group's length is only terminated by STOP).
 static I2C_TAP_TX: OnceLock<Mutex<std::collections::HashMap<String, Vec<u32>>>> = OnceLock::new();
-static I2C_TAP_RX: OnceLock<Mutex<std::collections::HashMap<String, std::collections::VecDeque<u8>>>> = OnceLock::new();
-/// Per-peripheral count of front RX-queue bytes that are stale leftovers
-/// of a finished transaction (facade chunk fills the guest never read).
-/// Marked at STOP (everything queued by then belongs to the finished
-/// transaction), decremented as pops consume them, and discarded at the
-/// next read address phase — host prefills pushed AFTER the STOP sit
-/// behind the stale segment and survive (the prefill contract).
-static I2C_TAP_RX_STALE: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
+/// RX queues keyed by (peripheral, slave address); address 0xFF is the
+/// legacy per-bus queue (`i2c_push_rx` without an address). Per-address
+/// queues keep one slave's chunk fill from being served to another slave
+/// on the same bus (observed: slave B's read returned slave A's leftover
+/// bytes). A tap read pops its own address queue first, then legacy.
+static I2C_TAP_RX: OnceLock<Mutex<std::collections::HashMap<(String, u8), std::collections::VecDeque<u8>>>> = OnceLock::new();
+pub(crate) const I2C_TAP_LEGACY_ADDR: u8 = 0xFF;
+/// Per-(peripheral,address) count of front RX-queue bytes that are stale
+/// leftovers of a finished transaction (facade chunk fills the guest
+/// never read). Marked at STOP (everything queued by then belongs to the
+/// finished transaction), decremented as pops consume them, and
+/// discarded at the next read address phase — host prefills pushed AFTER
+/// the STOP sit behind the stale segment and survive (prefill contract).
+static I2C_TAP_RX_STALE: OnceLock<Mutex<std::collections::HashMap<(String, u8), usize>>> = OnceLock::new();
 
 fn i2c_tap_tx() -> &'static Mutex<std::collections::HashMap<String, Vec<u32>>> {
     I2C_TAP_TX.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-fn i2c_tap_rx() -> &'static Mutex<std::collections::HashMap<String, std::collections::VecDeque<u8>>> {
+fn i2c_tap_rx() -> &'static Mutex<std::collections::HashMap<(String, u8), std::collections::VecDeque<u8>>> {
     I2C_TAP_RX.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-fn i2c_tap_rx_stale() -> &'static Mutex<std::collections::HashMap<String, usize>> {
+fn i2c_tap_rx_stale() -> &'static Mutex<std::collections::HashMap<(String, u8), usize>> {
     I2C_TAP_RX_STALE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn i2c_rx_key(peri: &str, addr: u8) -> (String, u8) {
+    (peri.to_string(), addr)
 }
 
 pub fn i2c_tap_push_tx(peri: &str, v: u8) {
@@ -635,55 +644,83 @@ pub fn drain_tap_queues() {
     clear_fault_channels();
 }
 pub fn i2c_tap_rx_push(peri: &str, bytes: &[u8]) {
-    i2c_tap_rx().lock().unwrap().entry(peri.to_string()).or_default().extend(bytes.iter().copied());
+    i2c_tap_rx_push_addr(peri, I2C_TAP_LEGACY_ADDR, bytes);
 }
-pub(crate) fn i2c_tap_rx_pop(peri: &str) -> u8 {
-    let b = i2c_tap_rx().lock().unwrap().get_mut(peri).and_then(|q| q.pop_front());
+pub fn i2c_tap_rx_push_addr(peri: &str, addr: u8, bytes: &[u8]) {
+    i2c_tap_rx().lock().unwrap().entry(i2c_rx_key(peri, addr)).or_default().extend(bytes.iter().copied());
+}
+/// Pop one byte for the slave at `addr`: its own queue first, then the
+/// legacy per-bus queue (single-device callers that push without an
+/// address keep working unchanged).
+pub(crate) fn i2c_tap_rx_pop(peri: &str, addr: u8) -> u8 {
+    let (b, src) = {
+        let mut m = i2c_tap_rx().lock().unwrap();
+        let own = m.get_mut(&i2c_rx_key(peri, addr)).and_then(|q| q.pop_front());
+        match own {
+            Some(v) => (Some(v), addr),
+            None => (m.get_mut(&i2c_rx_key(peri, I2C_TAP_LEGACY_ADDR)).and_then(|q| q.pop_front()),
+                       I2C_TAP_LEGACY_ADDR),
+        }
+    };
     if b.is_some() {
-        if let Some(s) = i2c_tap_rx_stale().lock().unwrap().get_mut(peri) {
+        // Decrement the stale segment of the queue the byte came from.
+        if let Some(s) = i2c_tap_rx_stale().lock().unwrap().get_mut(&i2c_rx_key(peri, src)) {
             if *s > 0 { *s -= 1; }
         }
     }
     b.unwrap_or(0xFF)
 }
-/// Mark every currently queued byte as stale (called at STOP): facade
-/// chunk fills the guest never read belong to the finished transaction.
-/// Host prefills pushed AFTER the STOP append behind the stale segment
-/// and are preserved by `i2c_tap_rx_clear_stale`.
-pub(crate) fn i2c_tap_rx_mark_stale(peri: &str) {
-    let len = i2c_tap_rx().lock().unwrap().get(peri).map(|q| q.len()).unwrap_or(0);
-    i2c_tap_rx_stale().lock().unwrap().insert(peri.to_string(), len);
-}
-/// Discard the stale front segment (see `i2c_tap_rx_mark_stale`). Called
-/// at each read address phase before the request marker fires.
-pub(crate) fn i2c_tap_rx_clear_stale(peri: &str) {
-    let stale = i2c_tap_rx_stale().lock().unwrap().get(peri).copied().unwrap_or(0);
-    if stale > 0 {
-        if let Some(q) = i2c_tap_rx().lock().unwrap().get_mut(peri) {
-            let n = stale.min(q.len());
-            q.drain(..n);
-        }
-        i2c_tap_rx_stale().lock().unwrap().insert(peri.to_string(), 0);
+/// Mark every currently queued byte for `addr` (and the legacy queue —
+/// legacy bytes carry no address, so a STOP anywhere retires them) as
+/// stale (called at STOP): facade chunk fills the guest never read
+/// belong to the finished transaction. Host prefills pushed AFTER the
+/// STOP append behind the stale segment and are preserved by
+/// `i2c_tap_rx_clear_stale`.
+pub(crate) fn i2c_tap_rx_mark_stale(peri: &str, addr: u8) {
+    for a in [addr, I2C_TAP_LEGACY_ADDR] {
+        let len = i2c_tap_rx().lock().unwrap().get(&i2c_rx_key(peri, a)).map(|q| q.len()).unwrap_or(0);
+        i2c_tap_rx_stale().lock().unwrap().insert(i2c_rx_key(peri, a), len);
+        if a == I2C_TAP_LEGACY_ADDR { break; }
     }
 }
-/// True when the JS tap queue for `peri` holds no bytes (absent == empty).
+/// Discard the stale front segments (see `i2c_tap_rx_mark_stale`).
+/// Called at each read address phase before the request marker fires.
+pub(crate) fn i2c_tap_rx_clear_stale(peri: &str, addr: u8) {
+    for a in [addr, I2C_TAP_LEGACY_ADDR] {
+        let key = i2c_rx_key(peri, a);
+        let stale = i2c_tap_rx_stale().lock().unwrap().get(&key).copied().unwrap_or(0);
+        if stale > 0 {
+            if let Some(q) = i2c_tap_rx().lock().unwrap().get_mut(&key) {
+                let n = stale.min(q.len());
+                q.drain(..n);
+            }
+            i2c_tap_rx_stale().lock().unwrap().insert(key, 0);
+        }
+        if a == I2C_TAP_LEGACY_ADDR { break; }
+    }
+}
+/// True when the JS tap queues for `peri`/`addr` hold no bytes (absent
+/// == empty; both the address queue and the legacy queue are consulted).
 /// Master-receiver clock-stretch decisions query this BEFORE pulling: an
 /// empty queue at pull time means the JS fill has not landed yet (facade
 /// drains taps between execute() calls), so the peripheral defers RXNE
 /// (silicon stretches SCL) instead of serving a phantom 0xFF as byte 0.
-pub(crate) fn i2c_tap_rx_is_empty(peri: &str) -> bool {
-    match i2c_tap_rx().lock().unwrap().get(peri) {
-        None => true,
-        Some(q) => q.is_empty(),
-    }
+pub(crate) fn i2c_tap_rx_is_empty(peri: &str, addr: u8) -> bool {
+    let m = i2c_tap_rx().lock().unwrap();
+    let own_empty = m.get(&i2c_rx_key(peri, addr)).map(|q| q.is_empty()).unwrap_or(true);
+    let legacy_empty = m.get(&i2c_rx_key(peri, I2C_TAP_LEGACY_ADDR)).map(|q| q.is_empty()).unwrap_or(true);
+    own_empty && legacy_empty
 }
-/// Drop queued-but-unconsumed tap bytes for `peri`. Called at each read
-/// address phase: leftovers from a previous transaction's chunk fill are
-/// stale-previous-register bytes and must never surface as this
-/// transaction's first bytes (silicon generates per-byte on demand).
-pub(crate) fn i2c_tap_rx_clear(peri: &str) {
-    if let Some(q) = i2c_tap_rx().lock().unwrap().get_mut(peri) {
+/// Drop queued-but-unconsumed tap bytes for `peri`/`addr` (and legacy).
+pub(crate) fn i2c_tap_rx_clear(peri: &str, addr: u8) {
+    let mut m = i2c_tap_rx().lock().unwrap();
+    if let Some(q) = m.get_mut(&i2c_rx_key(peri, addr)) {
         q.clear();
+    }
+    if addr != I2C_TAP_LEGACY_ADDR {
+        if let Some(q) = m.get_mut(&i2c_rx_key(peri, I2C_TAP_LEGACY_ADDR)) {
+            q.clear();
+        }
     }
 }
 
