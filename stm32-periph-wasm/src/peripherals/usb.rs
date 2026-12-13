@@ -667,7 +667,12 @@ impl UsbFs {
         self.update_irq(sys);
     }
 
-    /// Inject an 8-byte SETUP packet to EP0 (status 6 + STUP interrupt).
+    /// Inject an 8-byte SETUP packet to EP0 (status 6). STUP is
+    /// DEFERRED until the guest pops the SETUP status word from
+    /// GRXSTSP (see the 0x020 read arm): HAL_PCD_IRQHandler services
+    /// OEPINT (STUP -> SetupStageCallback) *before* the RXFLVL pop in
+    /// the same invocation, so a pre-set STUP made it dispatch an
+    /// all-zero setup and stall EP0 (PYBV11, step-traced).
     pub fn inject_setup(&mut self, sys: &System, data: &[u8]) {
         if self.rx_data.len() + 8 > USB_QUEUE_CAP {
             return; // RX staging full: drop the packet (see USB_QUEUE_CAP)
@@ -677,7 +682,6 @@ impl UsbFs {
         }
         self.rx_status
             .push_back(Self::rx_status_word(0, 8, 0, 6)); // SETUP received
-        self.out_ep[0].int |= 1 << 3; // STUP
         self.update_irq(sys);
     }
 
@@ -1143,7 +1147,18 @@ impl Peripheral for UsbFs {
             0x014 => self.gintsts(),
             0x018 => self.gintmsk,
             0x01C => *self.rx_status.front().unwrap_or(&0), // GRXSTSR peek
-            0x020 => self.rx_status.pop_front().unwrap_or(0), // GRXSTSP pop
+            0x020 => {
+                // GRXSTSP pop: popping a SETUP status word (PKTSTS==6)
+                // raises DOEPINT0.STUP now (deferred from inject_setup,
+                // q.v.) so OEPINT-driven setup callbacks always see the
+                // FIFO-filled buffer.
+                let w = self.rx_status.pop_front().unwrap_or(0);
+                if (w >> 17) & 0xF == 6 {
+                    self.out_ep[0].int |= 1 << 3; // STUP
+                    self.update_irq(sys);
+                }
+                w
+            }
             0x024 => self.rxfifo_depth,
             0x028 => self.nptxfifo,
             0x02C => {
@@ -1872,7 +1887,12 @@ mod tests {
             usb.write(sys, 0x018, 1 << 19); // GINTMSK: OEPINT
             usb.write(sys, 0x008, 1); // GAHBCFG: global int unmask
             usb.inject_setup(sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]);
-            assert_ne!(usb.read(sys, 0x014) & (1 << 19), 0, "OEPINT asserts on STUP-only DOEPINT");
+            // STUP deferred until the SETUP status word is popped
+            // (HAL services OEPINT before the RXFLVL pop in one
+            // invocation; pre-set STUP dispatched an empty setup).
+            assert_eq!(usb.read(sys, 0x014) & (1 << 19), 0, "OEPINT clear before GRXSTSP pop");
+            assert_eq!(usb.read(sys, 0x020), (6 << 17) | (8 << 4), "SETUP status word popped");
+            assert_ne!(usb.read(sys, 0x014) & (1 << 19), 0, "OEPINT asserts on STUP after pop");
         });
     }
 
