@@ -145,7 +145,10 @@ impl SpiRegFile {
                     self.regs[idx] = v;
                     self.ptr = self.ptr.wrapping_add(1);
                 }
-                0xA0 | 0xB0 => self.tx_stage.push(v),
+                // Silicon payload width is 32 bytes; guest clocking more
+                // in one CS assertion stages nothing beyond that (and
+                // bounds guest-driven staging growth).
+                0xA0 | 0xB0 => { if self.tx_stage.len() < 32 { self.tx_stage.push(v); } }
                 _ => {}
             }
             self.reply.push_back(0x00);
@@ -160,7 +163,12 @@ impl SpiRegFile {
     /// it (host = the air interface). STATUS RX_DR/RX_P_PIPE derive
     /// from the queue front.
     pub fn push_rx_payload(&mut self, pipe: u8, data: &[u8]) {
-        self.rx_fifo.push_back((pipe & 0x07, data.to_vec()));
+        // Silicon RX FIFO depth is 3 payloads: pushes beyond that are
+        // dropped (drop-newest), which also bounds host-driven retention
+        // when the guest never pops.
+        if self.rx_fifo.len() < 3 {
+            self.rx_fifo.push_back((pipe & 0x07, data.to_vec()));
+        }
     }
 
     /// Queued TX payloads (W_TX_PAYLOAD commits), oldest first.
@@ -225,7 +233,12 @@ impl ExtDevice<(), u8> for SpiRegFile {
                 // Commit staged TX payload; pop a read RX payload.
                 if (self.nrf_cmd == 0xA0 || self.nrf_cmd == 0xB0) && !self.tx_stage.is_empty() {
                     let p = std::mem::take(&mut self.tx_stage);
-                    self.tx_fifo.push_back(p);
+                    // Silicon TX FIFO depth is 3 (see TX_FULL in
+                    // nrf_status): commits beyond that drop, bounding
+                    // guest-driven FIFO growth when FLUSH_TX never comes.
+                    if self.tx_fifo.len() < 3 {
+                        self.tx_fifo.push_back(p);
+                    }
                 }
                 if self.rx_pop_pending {
                     self.rx_fifo.pop_front();
@@ -350,5 +363,29 @@ mod tests {
         dev.write(&sys, (), 0x00);
         assert_eq!(dev.read(&sys, ()), 0xA0, "pointer wraps mod size");
         dev.cs_changed(&sys, false);
+    }
+
+    // Retention caps (round-6 audit): host RX pushes, guest TX staging,
+    // and guest TX commits are all bounded at silicon FIFO depths so a
+    // non-draining peer cannot grow the device without limit.
+    #[test]
+    fn fifo_caps_bound_retention() {
+        let mut dev = nrf_dev(vec![0; 32]);
+        let sys = test_dummy_system();
+        // RX: pushes beyond depth 3 drop; front order preserved.
+        for p in 0..5u8 { dev.push_rx_payload(p, &[p]); }
+        assert_eq!(dev.rx_fifo.len(), 3, "rx fifo capped at silicon depth");
+        assert_eq!(dev.rx_fifo[0].0, 0, "oldest payload kept");
+        // TX stage: payload wider than 32B truncates at the silicon width.
+        let mut bytes = vec![0xA0u8];
+        bytes.extend(std::iter::repeat(0xAB).take(40));
+        let _ = xfer(&mut dev, &sys, &bytes);
+        assert_eq!(dev.tx_payloads().len(), 1);
+        assert_eq!(dev.tx_payloads()[0].len(), 32, "tx payload capped at 32B");
+        // TX FIFO: commits beyond depth 3 drop.
+        for _ in 0..4 {
+            let _ = xfer(&mut dev, &sys, &[0xA0, 0x01]);
+        }
+        assert_eq!(dev.tx_payloads().len(), 3, "tx fifo capped at silicon depth");
     }
 }

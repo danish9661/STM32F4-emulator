@@ -27,6 +27,20 @@ pub const EXC_RETURN_HANDLER_FP: u32 = 0xFFFFFFE1;
 /// enabled, every executed instruction appends its PC. Bounded by the
 /// harness (enable late, drain early); a runaway buffer just costs memory.
 static TRACE_ON: AtomicBool = AtomicBool::new(false);
+
+/// TB-translation active flag (driver sets it when translated blocks are
+/// enabled): gates `fused_memcntdn` OFF so the interpreter steps the
+/// stack-counter loop instruction-by-instruction and chunk-end PCs land
+/// on loop boundaries where TB submits can engage (the fusion otherwise
+/// eats whole delay calls per dispatch and starves TB submits — Round 5
+/// analysis; TB-off firmware keeps the fusion win untouched).
+static TB_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Set/clear the TB-active fusion gate (driver, at createEmulator when
+/// translated blocks are on).
+pub fn set_tb_active(v: bool) {
+    TB_ACTIVE.store(v, Ordering::Relaxed);
+}
 static TRACE_BUF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Enable PC tracing. Cheap when off (one atomic load per instruction).
@@ -119,6 +133,37 @@ pub struct Cpu {
     /// firmware (and the plain JS driver stepping loop) must run full
     /// budgets, where pending model IRQs never stop execution.
     pub deliver_irqs: bool,
+    /// Cortex-M0+ (ARMv6-M) strict mode: Thumb-1 only. Every 32-bit
+    /// encoding and every v7-M-only 16-bit surface (CBZ/CBNZ, CPS-f,
+    /// MRS/MSR BASEPRI/FAULTMASK) is a HardFault; all synchronous faults
+    /// (undef, bus, align, MPU) collapse to HardFault vector 3 with the
+    /// SHCSR fault enables inert (no MemManage/BusFault/UsageFault
+    /// vectors exist on ARMv6-M). Interpreter fusions stand down (three
+    /// of the five shapes are wide-insn loops). Default false: the v7-M
+    /// decoder and fault ladder run bit-identically. Set via the
+    /// `set_m0_strict` wasm export; survives `reset()` like
+    /// `deliver_irqs` (a mode, not per-boot state).
+    pub m0_strict: bool,
+    /// Core identity for dual-core phase 2 (WB55): 0 = CPU1 (CM4),
+    /// 1 = CPU2 (CM0+). Set by lib.rs at CPU2 creation (`core_id = 1`);
+    /// CPU1 objects keep the `new()` default 0. Exception selection
+    /// (pending bits, enable, priority, pend/take, active state) reads
+    /// THIS core's NVIC via `nvic_cell` — a field, not the
+    /// `current_core` atomic, because nested delivery inside
+    /// `take_exception`/`exception_return` must keep selecting the
+    /// running core even across slice boundaries and re-entry, where
+    /// a global bracket is exactly the thing that can be stale. (The
+    /// SCB/SysTick MMIO windows still dispatch by `current_core` —
+    /// `cpu2_step` brackets the whole slice, and every model read
+    /// inside a slice happens under that bracket; see Peripherals.)
+    pub core_id: u8,
+    /// VFP double-precision (fpv5, sz=1 encodings, D0-D31) present.
+    /// Default false: every DP encoding takes the loud `fault()` path
+    /// (FPU-less/SP-only profile) and the SP decoder runs bit-identical.
+    /// A mode, not per-boot state: survives `reset()` like `m0_strict`.
+    /// Chip-to-flag wiring is the driver's later slice (no wasm export
+    /// here by design).
+    pub fp_dp: bool,
     /// Halted in WFI/WFE (low-power). JS advances virtual time and wakes
     /// via `wake()` when an interrupt is pending. Only set when
     /// `deliver_irqs` is on; otherwise WFI is a nop.
@@ -128,7 +173,25 @@ pub struct Cpu {
     /// rule — an ISR running means a later WFE must not nap). Single-core,
     /// so no cross-core event fabric is needed.
     pub event_register: bool,
+    /// ART-lite fetch state (see the run-loop fetch hook): the buffered
+    /// and prefetched 128-bit flash lines (pc>>4; ART_INVALID = none —
+    /// real line ids are ≤ 0x0FFFFFFF so the sentinel never collides),
+    /// stall cycles charged but not yet published, and the ppm
+    /// fractional carry for cycle publication. Timing-only state: never
+    /// affects executed-instruction accounting (`done`/`cycles`).
+    pub art_line: u32,
+    pub art_next: u32,
+    pub art_stall_cycles: u64,
+    pub ppm_carry: i64,
 }
+
+/// Sentinel for "no buffered/prefetched ART line".
+pub const ART_INVALID: u32 = u32::MAX;
+/// Flash fetch window for ART accounting (F4 flash lives at
+/// 0x0800_0000, max 2MB on F429ZI). Fetches outside it (SRAM, EXTRAM)
+/// never stall — silicon's ART only fronts the internal flash.
+const ART_FLASH_MIN: u32 = 0x0800_0000;
+const ART_FLASH_MAX: u32 = 0x0820_0000;
 
 impl Cpu {
     pub fn new(sp: u32, pc: u32) -> Self {
@@ -157,8 +220,15 @@ impl Cpu {
             it_stack: Vec::new(),
             fp_stack: Vec::new(),
             deliver_irqs: false,
+            m0_strict: false,
+            fp_dp: false,
+            core_id: 0,
             sleeping: false,
             event_register: false,
+            art_line: ART_INVALID,
+            art_next: ART_INVALID,
+            art_stall_cycles: 0,
+            ppm_carry: 0,
         }
     }
     pub fn reset(&mut self, sp: u32, pc: u32) {
@@ -174,6 +244,10 @@ impl Cpu {
         self.fp_stack.clear();
         self.sleeping = false;
         self.event_register = false;
+        self.art_line = ART_INVALID;
+        self.art_next = ART_INVALID;
+        self.art_stall_cycles = 0;
+        self.ppm_carry = 0;
         crate::system::set_cpu_context(true, false);
         crate::system::set_current_ipsr(0);
         // A reboot must not inherit a deferred fault from the old run.
@@ -222,12 +296,20 @@ impl Cpu {
         }
     }
 
+    /// This core's NVIC cell (phase 2): CPU1 -> `nvic`, CPU2 -> `nvic2`.
+    /// Every delivery-path NVIC touch in this file (and the one
+    /// SEVONPEND probe in thumb.rs) goes through here so selection is
+    /// keyed on the Cpu object, never on the slice bracket.
+    pub(crate) fn nvic_cell<'a>(&self, sys: &'a WasmSystem) -> &'a std::cell::RefCell<crate::peripherals::nvic::Nvic> {
+        if self.core_id == 1 { &sys.p.nvic2 } else { &sys.p.nvic }
+    }
+
     /// Programmed priority of an exception (lower number = more urgent).
     /// Fixed -2/-1 for NMI/HardFault; SHPR bytes for system handlers;
     /// NVIC IPR bytes for external IRQs. Raw bytes throughout: firmware
     /// writes its shifted values to both IPR and BASEPRI, so raw compare
     /// orders identically to silicon's top-bits compare.
-    fn exc_priority(sys: &WasmSystem, irq: i32) -> i32 {
+    fn exc_priority(&self, sys: &WasmSystem, irq: i32) -> i32 {
         match irq {
             -14 => -2, // NMI
             -13 => -1, // HardFault
@@ -239,7 +321,7 @@ impl Cpu {
             -4 => ((sys.p.read(sys, 0xE000ED20, 4)) & 0xFF) as i32,       // DebugMon
             -2 => ((sys.p.read(sys, 0xE000ED20, 4) >> 16) & 0xFF) as i32, // PendSV
             -1 => ((sys.p.read(sys, 0xE000ED20, 4) >> 24) & 0xFF) as i32, // SysTick
-            _ if irq >= 0 => sys.p.nvic.borrow().ext_priority(irq) as i32,
+            _ if irq >= 0 => self.nvic_cell(sys).borrow().ext_priority(irq) as i32,
             _ => 0, // reserved system slots (-3,-6..-9): never generated
         }
     }
@@ -257,8 +339,8 @@ impl Cpu {
     /// Only the group decides preemption and BASEPRI masking (silicon
     /// rule); the subpriority only tie-breaks simultaneously-pending
     /// exceptions of the same group.
-    fn exc_group(sys: &WasmSystem, irq: i32) -> i32 {
-        let raw = Self::exc_priority(sys, irq);
+    fn exc_group(&self, sys: &WasmSystem, irq: i32) -> i32 {
+        let raw = self.exc_priority(sys, irq);
         if raw < 0 {
             raw
         } else {
@@ -267,8 +349,8 @@ impl Cpu {
     }
 
     /// Subpriority (tie-break within a group): the low PRIGROUP+1 bits.
-    fn exc_sub(sys: &WasmSystem, irq: i32) -> u32 {
-        let raw = Self::exc_priority(sys, irq);
+    fn exc_sub(&self, sys: &WasmSystem, irq: i32) -> u32 {
+        let raw = self.exc_priority(sys, irq);
         if raw < 0 {
             return 0;
         }
@@ -291,7 +373,7 @@ impl Cpu {
     /// (idle, lower than any programmable 0..255) in thread mode.
     fn execution_priority(&self, sys: &WasmSystem) -> i32 {
         match self.exc_stack.last() {
-            Some(e) => Self::exc_group(sys, e.irq),
+            Some(e) => self.exc_group(sys, e.irq),
             None => 256,
         }
     }
@@ -302,10 +384,17 @@ impl Cpu {
         if irq == -14 {
             return false;
         }
+        // ARMv6-M strict: only PRIMASK exists. FAULTMASK/BASEPRI are
+        // inert (the decoder gates every write to them), and the fixed
+        // -1/-2 handlers keep the v7 grouping below (HardFault is not
+        // PRIMASK-maskable).
+        if self.m0_strict {
+            return self.exc_group(sys, irq) >= 0 && self.regs.primask != 0;
+        }
         if self.regs.faultmask {
             return true;
         }
-        let group = Self::exc_group(sys, irq);
+        let group = self.exc_group(sys, irq);
         if group < 0 {
             return false;
         }
@@ -326,18 +415,19 @@ impl Cpu {
     /// instruction.
     fn select_pending(&self, sys: &WasmSystem) -> Option<i32> {
         let exec_prio = self.execution_priority(sys);
-        let bits = sys.p.nvic.borrow().pending_bits();
+        let bits = self.nvic_cell(sys).borrow().pending_bits();
         let mut best: Option<(i32, u32, i32)> = None; // (group, sub, irq)
-        let mut b = bits;
+        for half in 0..2 {
+        let mut b = bits[half];
         while b != 0 {
-            let bit = b.trailing_zeros() as i32;
-            b &= !(1u128 << bit);
+            let bit = half as i32 * 128 + b.trailing_zeros() as i32;
+            b &= !(1u128 << b.trailing_zeros());
             let irq = bit - 16;
             // Enabled gate (external IRQs need ISER; system always on).
             let enabled = if irq < 0 {
                 true
             } else {
-                sys.p.nvic.borrow().is_enabled(irq)
+                self.nvic_cell(sys).borrow().is_enabled(irq)
             };
             if !enabled {
                 continue;
@@ -346,11 +436,11 @@ impl Cpu {
             if self.exception_masked(sys, irq) {
                 continue;
             }
-            let group = Self::exc_group(sys, irq);
+            let group = self.exc_group(sys, irq);
             if group >= exec_prio {
                 continue;
             }
-            let sub = Self::exc_sub(sys, irq);
+            let sub = self.exc_sub(sys, irq);
             let better = match best {
                 None => true,
                 Some((bg, bs, bi)) => (group, sub, irq) < (bg, bs, bi),
@@ -358,6 +448,7 @@ impl Cpu {
             if better {
                 best = Some((group, sub, irq));
             }
+        }
         }
         best.map(|(_, _, irq)| irq)
     }
@@ -386,12 +477,12 @@ impl Cpu {
             return;
         }
         // External synchronous raises must be enabled; else pend and wait.
-        if irq >= 0 && !sys.p.nvic.borrow().is_enabled(irq) {
-            sys.p.nvic.borrow_mut().set_intr_pending(irq);
+        if irq >= 0 && !self.nvic_cell(sys).borrow().is_enabled(irq) {
+            self.nvic_cell(sys).borrow_mut().set_intr_pending(irq);
             return;
         }
         let blocked =
-            self.exception_masked(sys, irq) || Self::exc_group(sys, irq) >= self.execution_priority(sys);
+            self.exception_masked(sys, irq) || self.exc_group(sys, irq) >= self.execution_priority(sys);
         if blocked {
             if irq == -13 || irq == -14 {
                 // Even HardFault is blocked (FAULTMASK): silicon lockup.
@@ -401,7 +492,7 @@ impl Cpu {
             self.raise_sync(sys, mem, -13);
             return;
         }
-        sys.p.nvic.borrow_mut().take_pending_irq(irq);
+        self.nvic_cell(sys).borrow_mut().take_pending_irq(irq);
         self.take_exception(sys, mem, irq);
     }
 
@@ -562,7 +653,7 @@ impl Cpu {
         }
         // (CPU privilege context was already published as handler-privileged
         // before the stacking pre-validation above.)
-        sys.p.nvic.borrow_mut().set_in_interrupt(true);
+        self.nvic_cell(sys).borrow_mut().set_in_interrupt(true);
         // Load handler PC through VTOR (model SCB, default 0x08000000).
         let vtor = sys.p.read(sys, 0xE000ED08, 4);
         let handler = mem.read32(vtor.wrapping_add(vector * 4));
@@ -595,17 +686,19 @@ impl Cpu {
             self.fault = Some(CpuFault { pc, op1: 0x4770, op2: 0, len: 2 });
             return false;
         }
-        // The top entry owns the top frame: FType must agree with the
-        // recorded frame size (silicon INVPC), and a return needs a frame.
-        let recorded_ext = match self.exc_stack.last() {
-            Some(e) => e.fp_ext,
-            None => {
-                Self::latch_invpc(sys);
-                self.raise_sync(sys, mem, Self::usage_target(sys));
-                return self.fault.is_none();
-            }
-        };
-        if extended != recorded_ext {
+        // A return needs a live entry. The frame SIZE, however, follows
+        // the EXC_RETURN's own FType bit — not the size recorded for the
+        // current entry. A software context switch (NuttX's common
+        // handler: restore the next task's registers from its saved
+        // context, MSR its stack pointer, `bx lr` with the EXC_RETURN
+        // loaded from that context) legitimately returns through a
+        // frame of a different size than the entry that interrupted the
+        // outgoing task; silicon has no recorded-size register to
+        // disagree with, it just pops what FType names from the stack
+        // SPSEL names. (PX4 fmuv3: basic entry + crafted E9 pop faulted
+        // INVPC here at the handler's `bx lr`.) The recorded fp_ext
+        // still drives tail-chain frame reuse below.
+        if self.exc_stack.last().is_none() {
             Self::latch_invpc(sys);
             self.raise_sync(sys, mem, Self::usage_target(sys));
             return self.fault.is_none();
@@ -641,7 +734,7 @@ impl Cpu {
             sys.p.write(sys, 0xE000EF38, 4, saved.fpcar);
         }
         let returned = self.exc_stack.pop().unwrap();
-        sys.p.nvic.borrow_mut().clear_active(returned.irq);
+        self.nvic_cell(sys).borrow_mut().clear_active(returned.irq);
         Self::clear_shcsr_active(sys, returned.irq);
         // Tail-chain: a ready exception reuses this frame instead of paying
         // unstack + re-stack (silicon skips both). Only when the incoming
@@ -651,7 +744,8 @@ impl Cpu {
         // any_pending() first: the return path is cold (one EXC_RETURN per
         // handler run) but the scan is not free, and DOOM-class polling
         // firmware still pays it on every SVC-less handler return.
-        if self.deliver_irqs && sys.p.nvic.borrow().any_pending() {
+        let tail_pend = self.deliver_irqs && self.nvic_cell(sys).borrow().any_pending();
+        if tail_pend {
             if let Some(irq) = self.select_pending(sys) {
                 let fpccr = sys.p.read(sys, 0xE000EF34, 4);
                 let need_fp = self.regs.control & 4 != 0 && fpccr & (1 << 31) != 0;
@@ -759,7 +853,7 @@ impl Cpu {
                 }
             }
             crate::system::set_cpu_context(true, false);
-            sys.p.nvic.borrow_mut().set_in_interrupt(true);
+            self.nvic_cell(sys).borrow_mut().set_in_interrupt(true);
             // Exception return sets the event register (a WFE sequenced
             // after this return must not nap).
             self.event_register = true;
@@ -781,7 +875,7 @@ impl Cpu {
         // Thread privilege follows CONTROL.nPRIV from here on (handlers
         // always return to unprivileged-safe state only via explicit MSR).
         crate::system::set_cpu_context((self.regs.control & 1) == 0, false);
-        sys.p.nvic.borrow_mut().set_in_interrupt(false);
+        self.nvic_cell(sys).borrow_mut().set_in_interrupt(false);
         self.event_register = true;
         self.regs.r[15] = retpc | 1;
         // SLEEPONEXIT (SCR bit 1): a return to thread naps the core until
@@ -806,13 +900,16 @@ impl Cpu {
         self.ipsr = 0;
         crate::system::set_cpu_context((self.regs.control & 1) == 0, false);
         crate::system::set_current_ipsr(0);
-        sys.p.nvic.borrow_mut().set_in_interrupt(false);
+        self.nvic_cell(sys).borrow_mut().set_in_interrupt(false);
     }
 
     /// Latch UFSR.INVPC (attempted return with a bad EXC_RETURN/frame).
+    /// INVPC is CFSR bit 18 (UFSR bit 2, per the SVD field map) — the old
+    /// `1 << 10` latched BFSR.IMPRECISERR instead, which is how a PX4
+    /// INVPC presented as a mystery "PRECISERR" with BFARVALID clear.
     fn latch_invpc(sys: &WasmSystem) {
         let cfsr = sys.p.read(sys, 0xE000ED28, 4);
-        sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 10));
+        sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 18));
     }
 
     /// SHCSR active bit for a system handler (MemManage bit 0, BusFault 1,
@@ -871,7 +968,7 @@ impl Cpu {
         to_psp: bool,
         fp_ext: bool,
     ) {
-        sys.p.nvic.borrow_mut().take_pending_irq(irq);
+        self.nvic_cell(sys).borrow_mut().take_pending_irq(irq);
         self.it_stack.push(SavedIt {
             cond: self.it_cond,
             mask: self.it_mask,
@@ -921,7 +1018,7 @@ impl Cpu {
         }
         sys.p.dwt_count_exc(sys);
         crate::system::set_cpu_context(true, irq == -13 || irq == -14);
-        sys.p.nvic.borrow_mut().set_in_interrupt(true);
+        self.nvic_cell(sys).borrow_mut().set_in_interrupt(true);
         let vtor = sys.p.read(sys, 0xE000ED08, 4);
         let handler = mem.read32(vtor.wrapping_add(vector * 4));
         self.regs.r[15] = handler | 1;
@@ -931,6 +1028,12 @@ impl Cpu {
     /// fetch) + BFARVALID + BFAR, then route by SHCSR.BUSFAULTENA
     /// (default escalates to HardFault).
     fn raise_bus(&mut self, sys: &WasmSystem, mem: &mut FlatMemory, addr: u32, exec: bool) {
+        // ARMv6-M strict: no BusFault vector and no SHCSR.BUSFAULTENA —
+        // every bus error is a HardFault, BFSR/BFAR stay zero.
+        if self.m0_strict {
+            self.raise_sync(sys, mem, -13);
+            return;
+        }
         let bfsr = if exec { (1 << 8) | (1 << 15) } else { (1 << 9) | (1 << 15) };
         let cfsr = sys.p.read(sys, 0xE000ED28, 4);
         sys.p.write(sys, 0xE000ED28, 4, cfsr | bfsr);
@@ -948,6 +1051,13 @@ impl Cpu {
     /// is discarded first (a synchronous raise supersedes it).
     fn raise_memmanage(&mut self, sys: &WasmSystem, mem: &mut FlatMemory, addr: u32, exec: bool) {
         let _ = crate::system::take_mpu_fault();
+        // ARMv6-M strict: no MemManage vector / SHCSR.MEMFAULTENA — an
+        // MPU denial (M0+ MPU is optional) escalates straight to
+        // HardFault, MMFSR/MMFAR untouched.
+        if self.m0_strict {
+            self.raise_sync(sys, mem, -13);
+            return;
+        }
         let (bits, mar) = if exec {
             (1 << 0, Some(addr)) // IACCVIOL + MMARVALID
         } else {
@@ -976,6 +1086,7 @@ impl Cpu {
                 break;
             }
             let trace_on = TRACE_ON.load(Ordering::Relaxed);
+            let tb_on = TB_ACTIVE.load(Ordering::Relaxed);
             // Deferred MPU data fault from the previous instruction (see
             // mem.rs): raise before fetching the next one. Takes precedence
             // over new interrupt delivery (the fault is older).
@@ -998,6 +1109,17 @@ impl Cpu {
             // no fault address register, so only presence matters).
             if crate::system::align_fault_pending() {
                 if crate::system::take_align_fault().is_some() {
+                    // ARMv6-M strict: no UsageFault vector / UNALIGNED
+                    // latch — straight to HardFault. (usage_target's
+                    // other callers are 32-bit-only arms the exec32
+                    // gate already rejects in strict mode.)
+                    if self.m0_strict {
+                        self.raise_sync(sys, mem, -13);
+                        if self.fault.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
                     let cfsr = sys.p.read(sys, 0xE000ED28, 4);
                     sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
                     self.raise_sync(sys, mem, Self::usage_target(sys));
@@ -1018,6 +1140,14 @@ impl Cpu {
                     continue;
                 }
             }
+            // MDMA linked-list fetch queued by a previous instruction's
+            // ISR-read latch: service_sync_dma drains the descriptor
+            // fetch (guest-RAM read + next block stage/copy) here so
+            // read-only poll loops progress without a peripheral
+            // store. One relaxed peek in the common case.
+            if crate::system::mdma_link_pending() {
+                mem.service_sync_dma();
+            }
             let pc = self.regs.r[15] & !1;
             if trace_on {
                 TRACE_BUF.lock().unwrap().push(pc);
@@ -1031,6 +1161,36 @@ impl Cpu {
                     break;
                 }
                 continue;
+            }
+            // ART-lite fetch accounting (interpreter path only): when the
+            // fetch crosses into a 128-bit flash line that is neither the
+            // buffered line nor the prefetched next line, charge LATENCY
+            // wait-state cycles (flushed into INSTRUCTION_COUNT by
+            // publish_cycles at the chunk boundaries). Hits are free;
+            // the prefetched line exists only under PRFTEN. ICEN is not
+            // modeled distinctly in v1 (the line buffer + prefetch buffer
+            // behave the same either way; only the cache array differs,
+            // and there is no data cache at all — D-cache effects are out
+            // of scope, data reads never stall). Translated blocks
+            // (tb_*) never pass through here and pay no ART stalls.
+            // Fast path: sequential flash fetches cost one compare
+            // (line == art_line); the ACR mirror atomic loads only on a
+            // line change. LATENCY=0 charges nothing, so the reset state
+            // is bit-identical to having no ART model at all.
+            let line = pc >> 4;
+            if line != self.art_line && pc >= ART_FLASH_MIN && pc < ART_FLASH_MAX {
+                if line == self.art_next {
+                    self.art_line = line;
+                    self.art_next = if crate::system::flash_acr() & (1 << 8) != 0 { line.wrapping_add(1) } else { ART_INVALID };
+                } else {
+                    let acr = crate::system::flash_acr();
+                    let lat = acr & 0xF;
+                    if lat != 0 {
+                        self.art_stall_cycles += lat as u64;
+                    }
+                    self.art_line = line;
+                    self.art_next = if acr & (1 << 8) != 0 { line.wrapping_add(1) } else { ART_INVALID };
+                }
             }
             let op = mem.fetch16(pc);
             let l = thumb::len(op);
@@ -1059,7 +1219,13 @@ impl Cpu {
             // Fused members return their instruction count (spin 2, poll
             // 3, memcpy 4), else 0. done/cycles scale by it — the chunk publisher
             // and model clock stay exact.
-            let fused_n = if (op & 0xF800) == 0x3800
+            // ARMv6-M strict stands every fusion down: memcntdn (CMP.W),
+            // memcpy (wide LDRB/STRB) and delay (BL leaves) are
+            // wide-insn shapes, and spin/poll gate with them for one
+            // predictable branch instead of five.
+            let fused_n = if self.m0_strict {
+                0
+            } else if (op & 0xF800) == 0x3800
                 && self.it_n == 0
                 && !self.it_pred
                 && !trace_on
@@ -1075,6 +1241,7 @@ impl Cpu {
                 && self.it_n == 0
                 && !self.it_pred
                 && !trace_on
+                && !tb_on
             {
                 thumb::fused_memcntdn(self, sys, mem, pc, op, budget.saturating_sub(done))
             } else if (op & 0xF800) == 0xF800
@@ -1129,7 +1296,7 @@ impl Cpu {
             // is exact for any fused_n, including 0.
             let cross = (done >> 4).wrapping_sub(prev_done >> 4);
             if cross > 0 {
-                crate::system::INSTRUCTION_COUNT.fetch_add(cross as u64 * 16, Ordering::Relaxed);
+                self.publish_cycles(cross as u64 * 16);
                 // Mid-step SysTick pend (DHT22/micros() fix): the JS
                 // driver only runs System::tick() between step slices,
                 // so without this check VAL/CYCCNT advance mid-slice
@@ -1147,7 +1314,7 @@ impl Cpu {
                 // maybe_set is one Option check + one atomic load.
                 // NOT full sys.tick(): no peripheral sweep per 16 insns.
                 if self.deliver_irqs {
-                    sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+                    self.nvic_cell(sys).borrow_mut().maybe_set_systick_intr_pending();
                 }
             }
             // Keep the inactive... no — keep the CURRENT stack bank in sync
@@ -1177,20 +1344,53 @@ impl Cpu {
             // stack the next PC.)
             // Hot-path shape: deliver_irqs is false for polling firmware
             // (DOOM, eth_http) so this is one predictable branch; when on,
-            // any_pending() (one u128 compare, no borrow) skips the full
-            // priority scan in the common nothing-pending case. Both are
-            // required: skipping the scan on deliver_off alone still pays
-            // select_pending's borrow+walk for every IRQ-driven firmware.
-            if self.deliver_irqs && crate::system::any_pending() {
+            // any_pending() (one u128 compare) skips the full priority
+            // scan in the common nothing-pending case. Per-core cell
+            // since phase 2: the global ANY_PENDING mirror is published
+            // by whichever NVIC mutated last (a CPU2 pend/clear would
+            // clobber CPU1's pending truth), so the gate reads this
+            // core's own cell — one RefCell borrow, only when delivery
+            // is on. Both gates are required: skipping the scan on
+            // deliver_off alone still pays select_pending's
+            // borrow+walk for every IRQ-driven firmware.
+            let pend_any = self.deliver_irqs && self.nvic_cell(sys).borrow().any_pending();
+            if pend_any {
                 if let Some(irq) = self.select_pending(sys) {
                     // Bind first: `if let` would extend the borrow_mut guard
                     // through the body and take_exception would re-borrow.
-                    sys.p.nvic.borrow_mut().take_pending_irq(irq);
+                    self.nvic_cell(sys).borrow_mut().take_pending_irq(irq);
                     self.take_exception(sys, mem, irq);
                 }
             }
         }
-        crate::system::INSTRUCTION_COUNT.fetch_add((done & 15) as u64, Ordering::Relaxed);
+        self.publish_cycles((done & 15) as u64);
         done
+    }
+
+    /// Publish executed cycles (+ pending ART stall cycles) to the shared
+    /// virtual clock, scaled by the oscillator ppm
+    /// (`system::clock_ppm`, default 0). The fractional remainder carries
+    /// across publishes, so the long-run rate is exact:
+    /// published_total = floor(raw_total * (1e6 + ppm) / 1e6). With
+    /// ppm=0, no stalls and no carry this is exactly the old
+    /// `INSTRUCTION_COUNT.fetch_add(inst_delta)` — bit-identical.
+    /// Executed-instruction accounting (`done`, `self.cycles`, step
+    /// budgets) never sees stalls or ppm; only the cycle clock does.
+    fn publish_cycles(&mut self, inst_delta: u64) {
+        let raw = inst_delta + std::mem::take(&mut self.art_stall_cycles);
+        let ppm = crate::system::clock_ppm() as i64;
+        if ppm == 0 && self.ppm_carry == 0 {
+            if raw != 0 {
+                crate::system::INSTRUCTION_COUNT.fetch_add(raw, Ordering::Relaxed);
+            }
+            return;
+        }
+        let scale = (1_000_000 + ppm).max(0);
+        let total = raw as i64 * scale + self.ppm_carry;
+        let published = total.div_euclid(1_000_000);
+        self.ppm_carry = total.rem_euclid(1_000_000);
+        if published > 0 {
+            crate::system::INSTRUCTION_COUNT.fetch_add(published as u64, Ordering::Relaxed);
+        }
     }
 }

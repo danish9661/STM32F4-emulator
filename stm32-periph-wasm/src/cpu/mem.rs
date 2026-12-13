@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub trait Memory {
     fn read8(&self, addr: u32) -> u8;
@@ -54,8 +55,236 @@ fn qspi_mmap_byte(addr: u32) -> u8 {
     ((w >> ((addr & 3) * 8)) & 0xFF) as u8
 }
 
+// ================= Functional I/D caches (Cortex-M7 class, opt-in) =================
+//
+// Geometry — STM32F746 (RM0385, Cortex-M7 cache section: 32 KiB I-cache +
+// 32 KiB D-cache) with the PM0253 CCSIDR field layout (Tables 80/81):
+//   256 sets x 4 ways x 32-byte lines = 32 KiB per cache.
+// CCSIDR fields: [31:28] policy WT,WB,RA,WA; [27:13] NumSets-1;
+// [12:3] Associativity-1; [2:0] LineSize = log2(line bytes) - 4 = 1.
+// D-cache is write-back, read/write-allocate (policy 0b0111); the I-cache
+// is read-allocate only (0b0101). Named constants: a second chip geometry
+// is a one-place change later (chip-selectable geometry is future work).
+pub const CACHE_SETS: usize = 256;
+pub const CACHE_WAYS: usize = 4;
+pub const CACHE_LINE: usize = 32;
+const CACHE_LINE_SHIFT: u32 = 5; // log2(32)
+const CACHE_SET_MASK: u32 = (CACHE_SETS as u32) - 1;
+const CACHE_TAG_SHIFT: u32 = CACHE_LINE_SHIFT + 8; // 5 + log2(256 sets)
+
+/// CCSIDR value for the selected cache (PM0253 Tables 80/81 layout).
+pub const fn cache_ccsidr(instr: bool) -> u32 {
+    let policy: u32 = if instr { 0b0101 } else { 0b0111 };
+    (policy << 28)
+        | (((CACHE_SETS as u32) - 1) << 13)
+        | (((CACHE_WAYS as u32) - 1) << 3)
+        | 1 // LineSize: log2(32 bytes) - 4
+}
+
+// Enable state. CACHE_MASTER is the host opt-in (`set_cache_enabled`, the
+// future `set_caches_enabled` wasm export); the two mirrors track CCR.DC
+// (bit 16) / CCR.IC (bit 17) writes in the SCB model (scb.rs). The ACTIVE
+// flags are what the hot paths test: one Relaxed load each, exactly the
+// MPU_ON precedent — with caches off the only cost is that load plus a
+// predicted-not-taken branch.
+static CACHE_MASTER: AtomicBool = AtomicBool::new(false);
+static CACHE_DC_MIRROR: AtomicBool = AtomicBool::new(false);
+static CACHE_IC_MIRROR: AtomicBool = AtomicBool::new(false);
+static CACHE_DC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CACHE_IC_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Bumped on every host enable so lines filled under an older enable
+/// session can never be hit again (dirty lines left behind by a disable
+/// are lost, like silicon software that disables DC without cleaning).
+static CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn cache_refresh_active() {
+    CACHE_DC_ACTIVE.store(
+        CACHE_MASTER.load(Ordering::Relaxed) && CACHE_DC_MIRROR.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    CACHE_IC_ACTIVE.store(
+        CACHE_MASTER.load(Ordering::Relaxed) && CACHE_IC_MIRROR.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+}
+
+/// Host opt-in for the functional cache model (default off).
+pub fn set_cache_enabled(v: bool) {
+    CACHE_MASTER.store(v, Ordering::Relaxed);
+    if v {
+        CACHE_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+    cache_refresh_active();
+}
+
+/// CCR.DC mirror (called from the SCB model on CCR writes).
+pub fn set_dc_cache_on(v: bool) {
+    CACHE_DC_MIRROR.store(v, Ordering::Relaxed);
+    cache_refresh_active();
+}
+
+/// CCR.IC mirror (called from the SCB model on CCR writes).
+pub fn set_ic_cache_on(v: bool) {
+    CACHE_IC_MIRROR.store(v, Ordering::Relaxed);
+    cache_refresh_active();
+}
+
+/// True while the host enabled the cache model at all (CCSIDR/CLIDR/CTR
+/// read RAZ with it off, like an M4 without caches — PM0253 §4.5.3).
+pub fn caches_master_on() -> bool {
+    CACHE_MASTER.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn dc_active() -> bool {
+    CACHE_DC_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn ic_active() -> bool {
+    CACHE_IC_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Either cache consulting (fused executors that bulk-copy through
+/// read_range/write_range must decline while this holds — those paths are
+/// the DMA/debug bypass, not CPU-coherent).
+pub fn caches_active() -> bool {
+    dc_active() || ic_active()
+}
+
+// MMIO cache maintenance (SCB registers at 0xE000EF50+, core_cm7.h
+// SCB_Type offsets 0x250..0x278) reaches us through the SCB model's write
+// arm, which cannot touch FlatMemory. Ops therefore queue here (only
+// while the master is on — with nothing resident they are no-ops) and
+// drain at the next cache access, before that access observes state:
+// single-threaded, so no guest-observable difference vs immediate apply.
+static CACHE_MAINT_QUEUE: std::sync::Mutex<Vec<(u32, u32, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Fast-path mirror of "queue non-empty" (drain runs per cached byte;
+/// the Mutex is only taken when maintenance is actually pending).
+static CACHE_Q_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Queue one maintenance op (CRm, op2, value) from the SCB MMIO path.
+pub fn queue_cache_maint(crm: u32, op2: u32, val: u32) {
+    CACHE_MAINT_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((crm, op2, val));
+    CACHE_Q_PENDING.store(true, Ordering::Relaxed);
+}
+
+/// Queued-op count (test/diagnostic visibility).
+pub(crate) fn cache_maint_queue_len() -> usize {
+    CACHE_MAINT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn take_cache_maint_queue() -> Vec<(u32, u32, u32)> {
+    let q = std::mem::take(&mut *CACHE_MAINT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+    CACHE_Q_PENDING.store(false, Ordering::Relaxed);
+    q
+}
+
+/// SCB-relative MMIO offset (0x250-based, CMSIS SCB_Type) -> the cp15
+/// (CRm, op2) pair with the same semantics. None = accept-and-ignore
+/// (BPIALL 0x278: no branch predictor is modeled; reserved holes).
+///   0x250 ICIALLU  -> (5,0)    0x258 ICIMVAU  -> (5,1)
+///   0x25C DCIMVAC  -> (6,1)    0x260 DCISW    -> (6,2)
+///   0x264 DCCMVAU  -> (11,1)   0x268 DCCMVAC  -> (10,1)
+///   0x26C DCCSW    -> (10,2)   0x270 DCCIMVAC -> (14,1)
+///   0x274 DCCISW   -> (14,2)   0x278 BPIALL   -> (none)
+pub fn cache_mmio_op(scb_offset: u32) -> Option<(u32, u32)> {
+    match scb_offset {
+        0x250 => Some((5, 0)),
+        0x258 => Some((5, 1)),
+        0x25C => Some((6, 1)),
+        0x260 => Some((6, 2)),
+        0x264 => Some((11, 1)),
+        0x268 => Some((10, 1)),
+        0x26C => Some((10, 2)),
+        0x270 => Some((14, 1)),
+        0x274 => Some((14, 2)),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct CacheLine {
+    tag: u32,
+    valid: bool,
+    dirty: bool,
+    data: [u8; CACHE_LINE],
+}
+
+impl CacheLine {
+    fn invalid() -> Self {
+        Self { tag: 0, valid: false, dirty: false, data: [0; CACHE_LINE] }
+    }
+}
+
+struct CacheState {
+    ic: Vec<CacheLine>,
+    dc: Vec<CacheLine>,
+    ic_rr: [u16; CACHE_SETS],
+    dc_rr: [u16; CACHE_SETS],
+    /// Dirty D-cache lines evicted by a fill that ran under `&self`
+    /// (read8/fetch16 cannot write the backing Vec). They hold the newest
+    /// bytes for their line until the next `&mut` entry flushes them;
+    /// fills and DMA-bypass reads overlay them (memory truth = Vec +
+    /// spill, exactly what an eager writeback would have produced).
+    spill: Vec<(u32, [u8; CACHE_LINE])>,
+    gen: u64,
+}
+
+impl CacheState {
+    fn new() -> Self {
+        Self {
+            ic: vec![CacheLine::invalid(); CACHE_SETS * CACHE_WAYS],
+            dc: vec![CacheLine::invalid(); CACHE_SETS * CACHE_WAYS],
+            ic_rr: [0; CACHE_SETS],
+            dc_rr: [0; CACHE_SETS],
+            spill: Vec::new(),
+            gen: 0,
+        }
+    }
+    fn reset_to(&mut self, gen: u64) {
+        for l in self.ic.iter_mut().chain(self.dc.iter_mut()) {
+            l.valid = false;
+            l.dirty = false;
+        }
+        self.spill.clear();
+        self.gen = gen;
+    }
+}
+
+#[inline]
+fn cache_line_split(addr: u32) -> (usize, u32, usize) {
+    (
+        ((addr >> CACHE_LINE_SHIFT) & CACHE_SET_MASK) as usize,
+        addr >> CACHE_TAG_SHIFT,
+        (addr & (CACHE_LINE as u32 - 1)) as usize,
+    )
+}
+
+#[inline]
+fn cache_line_base(set: usize, tag: u32) -> u32 {
+    (tag << CACHE_TAG_SHIFT) | ((set as u32) << CACHE_LINE_SHIFT)
+}
+
+/// Record a pending writeback, replacing any older entry for the same
+/// line (a line can be cleaned, rewritten and evicted again while one
+/// spill entry is live; memory truth must be the NEWEST bytes).
+fn spill_push(spill: &mut Vec<(u32, [u8; CACHE_LINE])>, base: u32, data: [u8; CACHE_LINE]) {
+    spill.retain(|(b, _)| *b != base);
+    spill.push((base, data));
+}
+
 pub(crate) fn is_periph(addr: u32) -> bool {
-    (addr >= 0x40000000 && addr < 0x51000000)
+    // Covers the F4 AHB/APB space, USB OTG (0x50000000), and the WB55
+    // AHB4 block @0x58000000.. (RCC/PWR/IPCC/HSEM/RNG/AES2/PKA) — holes
+    // read benign-0 per the documented policy; the FSMC window starts
+    // at 0x60000000 so the ranges stay disjoint.
+    (addr >= 0x40000000 && addr < 0x60000000)
         // Full FSMC window (banks 1-4 every 0x10000000 up to 0xA0000000):
         // untapped banks must reach the model (inert 0), not the bus-fault
         // arms — the fsmc_test BANK4 probe depends on it.
@@ -66,6 +295,20 @@ pub(crate) fn is_periph(addr: u32) -> bool {
         || (addr >= 0xA0000000 && addr < 0xA2000000)
         || (addr >= 0xE0000000 && addr < 0xE1000000)
 }
+
+/// Factory OTP / system-memory window: ST devices carry one-time-
+/// programmable data (device UID, version fields) at 0x1FFF7000..
+/// 0x1FFF8000 (F4 UID at 0x1FFF7A10; WB55 OTP read by Flipper's
+/// furi_hal_version_get_otp_version at 0x1FFF7000). Silicon reads it
+/// as mapped memory; our model returns 0 (no per-device OTP contents
+/// are modeled — firmware branches on version/UID fields must tolerate
+/// the all-zero device, exactly as on a blank-OTP part). Writes are
+/// ignored (factory-programmed, read-only here). Reads stay precise-
+/// BusFault-free; wild memory elsewhere keeps the §25 fault arms.
+pub(crate) const OTP_BASE: u32 = 0x1FFF_7000;
+pub(crate) const OTP_END: u32 = 0x1FFF_8000;
+#[inline]
+pub(crate) fn is_otp(addr: u32) -> bool { addr >= OTP_BASE && addr < OTP_END }
 
 /// Flat guest memory for the WASM-native CPU: flash + main SRAM + any number
 /// of extra RAM/ROM regions (doom's EXTRAM at 0xC0000000, the WAD image at
@@ -105,6 +348,10 @@ pub struct FlatMemory {
     /// mirror's replacement) keys its cache on this: any bump drops all
     /// translations. Setup-time only in practice (load/map_extra).
     pub layout_version: u64,
+    /// Functional I/D cache arrays (opt-in, see the cache section above).
+    /// Interior mutability because read8/fetch16 take `&self`; the borrow
+    /// is only taken when a cache is active (the OFF path never touches it).
+    cache: std::cell::RefCell<CacheState>,
 }
 
 impl FlatMemory {
@@ -118,6 +365,7 @@ impl FlatMemory {
             bad: Cell::new(None),
             write_seq: 0,
             layout_version: 0,
+            cache: std::cell::RefCell::new(CacheState::new()),
         }
     }
 
@@ -160,6 +408,318 @@ impl FlatMemory {
         self.extra
             .iter()
             .position(|r| addr >= r.base && (addr - r.base) < r.data.len() as u32)
+    }
+
+    // ---- Functional cache internals (consulted only when active) ----
+    //
+    // Cacheable space is main flash + main SRAM only (the ranges the fast
+    // paths serve). Extra regions, peripheral space, the FSMC window and
+    // the QSPI mmap window bypass entirely — device memory is never
+    // cached, like silicon. DMA and debugger bulk paths
+    // (read_range/write_range, service_sync_dma) also bypass to the true
+    // memory (Vec + spill overlay) with NO snooping: that non-coherence
+    // is the silicon failure mode this model exists to reproduce.
+
+    /// True when `[addr, addr+size)` is cacheable (main flash or SRAM).
+    #[inline]
+    fn cacheable(&self, addr: u32, size: u32) -> bool {
+        self.flash_range(addr, size).is_some() || self.ram_range(addr, size).is_some()
+    }
+
+    /// True-memory byte for a cacheable address: backing Vec overlaid
+    /// with pending writebacks (spill). Caller guarantees cacheable.
+    fn raw_read8(&self, addr: u32) -> u8 {
+        if dc_active() {
+            let c = self.cache.borrow();
+            for (base, data) in &c.spill {
+                if addr.wrapping_sub(*base) < CACHE_LINE as u32 {
+                    return data[(addr - *base) as usize];
+                }
+            }
+        }
+        if let Some(o) = self.flash_range(addr, 1) {
+            self.flash[o]
+        } else if let Some(o) = self.ram_range(addr, 1) {
+            self.ram[o]
+        } else {
+            0
+        }
+    }
+
+    /// Writeback target byte for a cacheable address (clean/flush paths).
+    fn raw_write8(&mut self, addr: u32, v: u8) {
+        if let Some(o) = self.flash_range(addr, 1) {
+            self.flash[o] = v;
+        } else if let Some(o) = self.ram_range(addr, 1) {
+            self.ram[o] = v;
+        }
+        self.note_write();
+    }
+
+    /// Flush every pending writeback (spill) to the backing Vec. Called
+    /// at `&mut` entries that write the Vec directly (DMA flush below,
+    /// write_range, flash-program fallthrough) so a late writeback can
+    /// never clobber newer memory contents.
+    fn flush_spill(&mut self) {
+        if self.cache.borrow().spill.is_empty() {
+            return;
+        }
+        let spill = std::mem::take(&mut self.cache.borrow_mut().spill);
+        for (base, data) in &spill {
+            for i in 0..CACHE_LINE {
+                self.raw_write8(base.wrapping_add(i as u32), data[i]);
+            }
+        }
+    }
+
+    /// Flat index of the line for `addr` in `dc`, filling on a miss
+    /// (write-allocate: a dirty victim spills its bytes, never lost).
+    fn dc_ensure_line(&self, addr: u32) -> usize {
+        let (set, tag, _) = cache_line_split(addr);
+        let gen = CACHE_GEN.load(Ordering::Relaxed);
+        {
+            let c = self.cache.borrow();
+            if c.gen == gen {
+                for w in 0..CACHE_WAYS {
+                    let idx = set * CACHE_WAYS + w;
+                    if c.dc[idx].valid && c.dc[idx].tag == tag {
+                        return idx;
+                    }
+                }
+            }
+        }
+        // Miss: gather fill bytes from memory truth BEFORE taking the
+        // mutable borrow (raw_read8 borrows the cache immutably).
+        let base = addr & !(CACHE_LINE as u32 - 1);
+        let mut buf = [0u8; CACHE_LINE];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.raw_read8(base.wrapping_add(i as u32));
+        }
+        let mut c = self.cache.borrow_mut();
+        if c.gen != gen {
+            c.reset_to(gen);
+        }
+        for w in 0..CACHE_WAYS {
+            let idx = set * CACHE_WAYS + w;
+            if c.dc[idx].valid && c.dc[idx].tag == tag {
+                return idx; // unreachable single-threaded; kept honest
+            }
+        }
+        let way = (c.dc_rr[set] as usize) % CACHE_WAYS;
+        c.dc_rr[set] = c.dc_rr[set].wrapping_add(1);
+        let idx = set * CACHE_WAYS + way;
+        if c.dc[idx].valid && c.dc[idx].dirty {
+            let vb = cache_line_base(set, c.dc[idx].tag);
+            let data = c.dc[idx].data;
+            spill_push(&mut c.spill, vb, data);
+        }
+        c.dc[idx] = CacheLine { tag, valid: true, dirty: false, data: buf };
+        idx
+    }
+
+    /// I-cache twin of dc_ensure_line (read-allocate, no dirty/spill).
+    fn ic_ensure_line(&self, addr: u32) -> usize {
+        let (set, tag, _) = cache_line_split(addr);
+        let gen = CACHE_GEN.load(Ordering::Relaxed);
+        {
+            let c = self.cache.borrow();
+            if c.gen == gen {
+                for w in 0..CACHE_WAYS {
+                    let idx = set * CACHE_WAYS + w;
+                    if c.ic[idx].valid && c.ic[idx].tag == tag {
+                        return idx;
+                    }
+                }
+            }
+        }
+        let base = addr & !(CACHE_LINE as u32 - 1);
+        let mut buf = [0u8; CACHE_LINE];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.raw_read8(base.wrapping_add(i as u32));
+        }
+        let mut c = self.cache.borrow_mut();
+        if c.gen != gen {
+            c.reset_to(gen);
+        }
+        for w in 0..CACHE_WAYS {
+            let idx = set * CACHE_WAYS + w;
+            if c.ic[idx].valid && c.ic[idx].tag == tag {
+                return idx;
+            }
+        }
+        let way = (c.ic_rr[set] as usize) % CACHE_WAYS;
+        c.ic_rr[set] = c.ic_rr[set].wrapping_add(1);
+        let idx = set * CACHE_WAYS + way;
+        c.ic[idx] = CacheLine { tag, valid: true, dirty: false, data: buf };
+        idx
+    }
+
+    /// Apply queued MMIO maintenance ops in order (see the queue notes).
+    fn drain_cache_maint(&self) {
+        if !CACHE_Q_PENDING.load(Ordering::Relaxed) {
+            return;
+        }
+        for (crm, op2, val) in take_cache_maint_queue() {
+            self.cache_cp15_maint(crm, op2, val);
+        }
+    }
+
+    fn dc_read_byte(&self, addr: u32) -> u8 {
+        self.drain_cache_maint();
+        let (_, _, off) = cache_line_split(addr);
+        let idx = self.dc_ensure_line(addr);
+        self.cache.borrow().dc[idx].data[off]
+    }
+
+    fn dc_write_byte(&self, addr: u32, v: u8) {
+        self.drain_cache_maint();
+        let (_, _, off) = cache_line_split(addr);
+        let idx = self.dc_ensure_line(addr);
+        let mut c = self.cache.borrow_mut();
+        c.dc[idx].data[off] = v;
+        c.dc[idx].dirty = true;
+    }
+
+    fn ic_read_byte(&self, addr: u32) -> u8 {
+        self.drain_cache_maint();
+        let (_, _, off) = cache_line_split(addr);
+        let idx = self.ic_ensure_line(addr);
+        self.cache.borrow().ic[idx].data[off]
+    }
+
+    /// Clean (write back, keep valid) the D-line holding `addr`.
+    /// Spill-based (`&self`-safe): the dirty bytes move to the spill
+    /// (memory truth for every reader) and land in the Vec at the next
+    /// `&mut` flush point — indistinguishable from an eager writeback.
+    fn dc_clean_addr(&self, addr: u32) {
+        let (set, tag, _) = cache_line_split(addr);
+        let base = addr & !(CACHE_LINE as u32 - 1);
+        let mut c = self.cache.borrow_mut();
+        for w in 0..CACHE_WAYS {
+            let idx = set * CACHE_WAYS + w;
+            if c.dc[idx].valid && c.dc[idx].tag == tag && c.dc[idx].dirty {
+                c.dc[idx].dirty = false;
+                let data = c.dc[idx].data;
+                spill_push(&mut c.spill, base, data);
+                return;
+            }
+        }
+        // No resident dirty line: clean is a no-op (an older spill entry
+        // for this base, if any, already is the memory truth).
+    }
+
+    /// Invalidate the D-line holding `addr`, dropping dirty data (the
+    /// silicon-true loss on invalidate-without-clean).
+    /// Invalidate the resident D-line holding `addr` (dirty data lost).
+    /// Spill entries are NOT touched: they are writebacks that already
+    /// committed (an eviction cannot be un-written by a later
+    /// invalidate, on silicon or here).
+    fn dc_invalidate_addr(&self, addr: u32) {
+        let (set, tag, _) = cache_line_split(addr);
+        let mut c = self.cache.borrow_mut();
+        for w in 0..CACHE_WAYS {
+            let idx = set * CACHE_WAYS + w;
+            if c.dc[idx].valid && c.dc[idx].tag == tag {
+                c.dc[idx].valid = false;
+                c.dc[idx].dirty = false;
+            }
+        }
+    }
+
+    fn dc_setway(&self, val: u32, clean: bool) {
+        // CMSIS setway word: way in [31:30], set in [12:5] (core_cm7.h
+        // SCB_DCISW_SET_Msk = 0x1FF<<5; our 256 sets use bits [12:5]).
+        let way = ((val >> 30) & 0x3) as usize;
+        let set = ((val >> 5) & (CACHE_SET_MASK)) as usize;
+        let idx = set * CACHE_WAYS + way.min(CACHE_WAYS - 1);
+        let base = cache_line_base(set, self.cache.borrow().dc[idx].tag);
+        if clean {
+            self.dc_clean_addr(base);
+        }
+        let mut c = self.cache.borrow_mut();
+        c.dc[idx].valid = false;
+        c.dc[idx].dirty = false;
+    }
+
+    /// Clean-only set-way (DCCSW): write back, keep the line valid.
+    fn dc_setway_clean(&self, val: u32) {
+        let way = ((val >> 30) & 0x3) as usize;
+        let set = ((val >> 5) & (CACHE_SET_MASK)) as usize;
+        let idx = set * CACHE_WAYS + way.min(CACHE_WAYS - 1);
+        let base = cache_line_base(set, self.cache.borrow().dc[idx].tag);
+        self.dc_clean_addr(base);
+    }
+
+    /// Cache maintenance by (CRm, op2) — the shared core of the cp15
+    /// MCR path (thumb.rs patch) and the SCB MMIO path (scb.rs queue).
+    /// Returns false for an unimplemented pair so the decoder raises
+    /// UNDEFINED like silicon. Encodings GAS-probed with
+    /// -mcpu=cortex-m7 (`mcr p15,0,r0,c7,cX,n`):
+    ///   ICIALLU (5,0)  ICIVAC (5,1)   DCIVAC (6,1)  DCCVAC (10,1)
+    ///   DCCVAU (11,1)  DCCIVAC (14,1) DCISW (6,2)   DCCISW (14,2)
+    ///   DCZVA (14,3)   DCCSW (10,2)
+    /// `&self` by spill design (see dc_clean_addr). Works whether or not
+    /// the caches are currently active (firmware cleans before enabling);
+    /// a no-op line-wise when nothing is resident.
+    pub fn cache_cp15_maint(&self, crm: u32, op2: u32, val: u32) -> bool {
+        match (crm, op2) {
+            (5, 0) => {
+                // ICIALLU: invalidate all I-cache lines
+                let mut c = self.cache.borrow_mut();
+                for l in c.ic.iter_mut() {
+                    l.valid = false;
+                }
+                true
+            }
+            (5, 1) => {
+                // ICIVAC: invalidate I-line by address
+                let (set, tag, _) = cache_line_split(val);
+                let mut c = self.cache.borrow_mut();
+                for w in 0..CACHE_WAYS {
+                    let idx = set * CACHE_WAYS + w;
+                    if c.ic[idx].valid && c.ic[idx].tag == tag {
+                        c.ic[idx].valid = false;
+                    }
+                }
+                true
+            }
+            (6, 1) => {
+                self.dc_invalidate_addr(val); // DCIVAC
+                true
+            }
+            (10, 1) | (11, 1) => {
+                // DCCVAC / DCCVAU (PoU == PoC on this single-core model)
+                self.dc_clean_addr(val);
+                true
+            }
+            (14, 1) => {
+                // DCCIVAC: clean + invalidate by address
+                self.dc_clean_addr(val);
+                self.dc_invalidate_addr(val);
+                true
+            }
+            (6, 2) => {
+                self.dc_setway(val, false); // DCISW
+                true
+            }
+            (10, 2) => {
+                self.dc_setway_clean(val); // DCCSW
+                true
+            }
+            (14, 2) => {
+                self.dc_setway(val, true); // DCCISW
+                true
+            }
+            (14, 3) => {
+                // DCZVA: zero the D-line at val (allocated dirty)
+                let idx = self.dc_ensure_line(val);
+                let mut c = self.cache.borrow_mut();
+                c.dc[idx].data = [0; CACHE_LINE];
+                c.dc[idx].dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Fast-path gate: plain flash/RAM access with the MPU off and no
@@ -217,7 +777,9 @@ impl FlatMemory {
     /// the same plain path and therefore still exact (a read cannot have
     /// effects, and no access can leave the validated region).
     pub fn plain_readable(&self, addr: u32, len: u32) -> bool {
-        if !self.fast_plain() {
+        if !self.fast_plain() || dc_active() {
+            // Fused executors read raw memory through plain locations;
+            // with the D-cache active that would bypass dirty lines.
             return false;
         }
         if len == 0 {
@@ -262,7 +824,7 @@ impl FlatMemory {
     /// list in between (fused runs allocate nothing).
     #[inline]
     pub fn plain_loc(&self, addr: u32, len: u32) -> Option<PlainLoc> {
-        if !self.fast_plain() {
+        if !self.fast_plain() || dc_active() {
             return None;
         }
         if let Some(o) = self.flash_range(addr, len) {
@@ -284,7 +846,7 @@ impl FlatMemory {
     /// erase/program events with their own error arms, never plain).
     #[inline]
     pub fn plain_loc_writable(&self, addr: u32, len: u32) -> Option<PlainLoc> {
-        if !self.fast_plain() {
+        if !self.fast_plain() || dc_active() {
             return None;
         }
         if let Some(o) = self.ram_range(addr, len) {
@@ -305,6 +867,11 @@ impl FlatMemory {
     /// leaf declines). Never touches the model — producers use this at
     /// submit time, where a latched fault would corrupt the run.
     pub fn peek16(&self, addr: u32) -> Option<u16> {
+        if ic_active() {
+            // TB leaf peeking must see what fetch sees (possibly stale
+            // I-cache bytes); decline so the translator stands down.
+            return None;
+        }
         if let Some(o) = self.flash_range(addr, 2) {
             let o = o as usize;
             return Some(u16::from_le_bytes([self.flash[o], self.flash[o + 1]]));
@@ -377,7 +944,41 @@ impl FlatMemory {
     /// plain paths have no side effects, and anything else never reaches
     /// here (ranges are disjoint by construction; MPU-on and UNALIGN_TRP
     /// are gated out by fast_plain).
+    /// DMA/debug bulk read: true memory truth (backing Vec overlaid with
+    /// pending D-cache writebacks), NEVER D-cache contents — DMA does not
+    /// snoop, which is exactly the coherency failure this model exposes.
+    /// (CPU-side fused executors must not use this when caches are active;
+    /// plain_loc/plain_readable decline instead. The fused memcpy bulk
+    /// arm checks caches_active() via the thumb.rs patch hunk.)
     pub fn read_range(&self, addr: u32, out: &mut [u8]) -> bool {
+        if dc_active() {
+            // Guest maintenance issued since the last access must land
+            // (as spill/writebacks) before DMA observes memory truth.
+            self.drain_cache_maint();
+        }
+        if !self.read_range_inner(addr, out) {
+            return false;
+        }
+        if dc_active() {
+            let c = self.cache.borrow();
+            if !c.spill.is_empty() {
+                for (base, data) in &c.spill {
+                    let lo = addr.max(*base);
+                    let hi = addr
+                        .wrapping_add(out.len() as u32)
+                        .min(base.wrapping_add(CACHE_LINE as u32));
+                    if lo < hi {
+                        let n = (hi - lo) as usize;
+                        out[(lo - addr) as usize..(lo - addr) as usize + n]
+                            .copy_from_slice(&data[(lo - base) as usize..(lo - base) as usize + n]);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn read_range_inner(&self, addr: u32, out: &mut [u8]) -> bool {
         if out.is_empty() {
             return true;
         }
@@ -401,6 +1002,14 @@ impl FlatMemory {
                 return true;
             }
         }
+        // OTP window: a whole-range read inside it is all-zero (same
+        // contents contract as the per-byte read8 arm).
+        if addr >= OTP_BASE
+            && (addr as u64) + len as u64 <= OTP_END as u64
+        {
+            out.fill(0);
+            return true;
+        }
         false
     }
 
@@ -410,6 +1019,14 @@ impl FlatMemory {
     /// periph/QSPI/MPU/unmapped keep the exact per-byte path. Same
     /// no-observable-difference contract as read_range.
     pub fn write_range(&mut self, addr: u32, data: &[u8]) -> bool {
+        if dc_active() {
+            // DMA/debug write to true memory: pending D writebacks land
+            // first (they are older), then the bulk copy. D-cache lines
+            // are NOT touched (no snoop): a CPU-resident line keeps its
+            // (possibly stale) bytes until guest maintenance runs.
+            self.drain_cache_maint();
+            self.flush_spill();
+        }
         if data.is_empty() {
             return true;
         }
@@ -453,6 +1070,13 @@ impl FlatMemory {
     /// in flash or RAM go there; bytes landing anywhere else create (or
     /// extend) an extra region, so ELF segments / WAD images just work.
     pub fn load(&mut self, data: &[u8], base: u32) {
+        if dc_active() || ic_active() {
+            // A fresh image invalidates everything (setup-time operation;
+            // pending writebacks are dropped with the old image).
+            let gen = CACHE_GEN.load(Ordering::Relaxed);
+            self.cache.borrow_mut().reset_to(gen);
+            let _ = take_cache_maint_queue();
+        }
         for (i, &b) in data.iter().enumerate() {
             let a = base.wrapping_add(i as u32);
             if self.in_flash(a) {
@@ -496,6 +1120,10 @@ impl FlatMemory {
     }
 
     fn read_ram_byte(&self, addr: u32) -> u8 {
+        if dc_active() && self.in_ram(addr) {
+            // DMA source read: memory truth incl. pending writebacks.
+            return self.raw_read8(addr);
+        }
         if self.in_ram(addr) {
             self.ram[(addr - self.ram_base) as usize]
         } else if let Some(idx) = self.extra_idx(addr) {
@@ -524,8 +1152,32 @@ impl FlatMemory {
     /// the very next instructions — only an inline move satisfies that, the
     /// way the pre-latch model behaved. Peripheral transfers stay staged:
     /// their data path lives in the JS driver.
-    fn service_sync_dma(&mut self) {
-        loop {
+    pub(super) fn service_sync_dma(&mut self) {
+        if dc_active() {
+            // Land pending writebacks before raw DMA moves so a deferred
+            // flush can never clobber DMA-written bytes afterwards.
+            self.flush_spill();
+        }
+        // MDMA linked-list descriptor fetches queued by the MDMA
+        // ISR-read latch (a peripheral cannot read guest RAM): read the
+        // 36-byte descriptor through the DMA bulk view (bus-master
+        // truth, spill-overlayed like every DMA read) and let the model
+        // load channel registers + stage the next block — the loop
+        // below copies it when it is a MemCopy; peripheral blocks stay
+        // queued for the JS driver. A declined read latches TEIF/TELD.
+        if crate::system::mdma_link_pending() {
+            crate::sys().drain_mdma_link_fetches_with(|addr, buf| self.read_range(addr, buf));
+        }
+        // Snapshot budget: only transfers queued at entry drain here.
+        // A CIRC completion re-stages its next copy inside
+        // mark_dma_completed (dma.rs flip) — draining that inline
+        // would loop forever inside one guest store (silicon loops
+        // at bus rate, but the guest must run to observe TCIF / clear
+        // EN). The requeued copy waits for the next peripheral store
+        // (this drain) or the JS driver's next wProcessDma pass,
+        // matching the MDMA block-repeat cadence.
+        let budget = crate::sys().pending_dma_count();
+        for _ in 0..budget {
             let t = match crate::sys().take_memcopy_dma_transfer() {
                 Some(t) => t,
                 None => break,
@@ -562,7 +1214,7 @@ impl FlatMemory {
     /// return earlier; anything else falls to the bus-fault bad-arms.
     #[inline]
     fn mapped(&self, addr: u32) -> bool {
-        is_qspi_mmap(addr) || is_periph(addr) || self.in_flash(addr) || self.in_ram(addr) || self.extra_idx(addr).is_some()
+        is_qspi_mmap(addr) || is_periph(addr) || is_otp(addr) || self.in_flash(addr) || self.in_ram(addr) || self.extra_idx(addr).is_some()
     }
 
     /// CCR.UNALIGN_TRP gate for multi-byte normal-memory accesses. Skipped
@@ -609,6 +1261,12 @@ impl FlatMemory {
 
 impl Memory for FlatMemory {
     fn read8(&self, addr: u32) -> u8 {
+        if dc_active() && self.cacheable(addr, 1) {
+            if self.mpu_deny(addr, 1, false) {
+                return 0;
+            }
+            return self.dc_read_byte(addr);
+        }
         // Fast path first (flash/RAM only — disjoint from every device
         // window, so no device access can be stolen here).
         if self.fast_plain() {
@@ -636,8 +1294,15 @@ impl Memory for FlatMemory {
                 return 0;
             }
             // Single width-1 model read (mirrors the JS memReadHook, which
-            // takes the low byte). The model aligns internally.
-            return crate::sys().p.read(crate::sys(), addr, 1) as u8;
+            // takes the low byte). Register ranges: ask for the ALIGNED
+            // word and extract the lane here — the model's own
+            // `word << lane` encoding truncates the high bytes in a u32
+            // (WB-USB COUNT-regs bug: read16 at +2 returned the low half).
+            // One model read either way, so side effects are identical.
+            let reg = crate::peripherals::Peripherals::is_register(addr);
+            let v = crate::sys().p.read(crate::sys(), if reg { addr & !3 } else { addr }, 1);
+            let off = if reg { addr & 3 } else { 0 };
+            return (v >> (8 * off)) as u8;
         }
         // Unmapped addresses keep the legacy behavior (bad-address latch
         // + 0) and never raise MPU faults; only mapped memory is checked.
@@ -657,6 +1322,11 @@ impl Memory for FlatMemory {
             }
             let r = &self.extra[idx];
             r.data[(addr - r.base) as usize]
+        } else if is_otp(addr) {
+            if self.mpu_deny(addr, 1, false) {
+                return 0;
+            }
+            0 // factory OTP window: modeled contents are all-zero
         } else {
             // Unmapped memory: legacy bad-address latch plus a precise
             // BusFault (silicon faults wild accesses; the 0-return alone
@@ -668,6 +1338,11 @@ impl Memory for FlatMemory {
         }
     }
     fn fetch16(&self, addr: u32) -> u16 {
+        if ic_active() && self.cacheable(addr, 2) {
+            let lo = self.ic_read_byte(addr) as u16;
+            let hi = self.ic_read_byte(addr.wrapping_add(1)) as u16;
+            return lo | (hi << 8);
+        }
         // Fast path needs NO gate: the slow path performs no MPU or
         // unaligned checks either (execute permission belongs to the
         // loop-top XN check). Pure range math, zero global touches.
@@ -682,7 +1357,10 @@ impl Memory for FlatMemory {
         if is_periph(addr) {
             // No MPU data check: the loop-top XN check owns execute
             // permission (and reports the correct IACCVIOL-class fault).
-            return crate::sys().p.read(crate::sys(), addr, 2) as u16;
+            let reg = crate::peripherals::Peripherals::is_register(addr);
+            let v = crate::sys().p.read(crate::sys(), if reg { addr & !3 } else { addr }, 2);
+            let off = if reg { addr & 3 } else { 0 };
+            return (v >> (8 * off)) as u16;
         }
         // Bounds-checked per byte (a fetch straddling a region end faults
         // on the first unmapped byte instead of panicking the host).
@@ -700,6 +1378,19 @@ impl Memory for FlatMemory {
         self.mapped(addr)
     }
     fn read16(&self, addr: u32) -> u16 {
+        if dc_active() && self.cacheable(addr, 2) {
+            if self.mpu_deny(addr, 2, false) {
+                return 0;
+            }
+            if (crate::system::unalign_trp() || crate::system::is_mpu_enabled())
+                && self.unaligned_deny(addr, 2)
+            {
+                return 0;
+            }
+            let lo = self.dc_read_byte(addr) as u16;
+            let hi = self.dc_read_byte(addr.wrapping_add(1)) as u16;
+            return lo | (hi << 8);
+        }
         if self.fast_plain() {
             if let Some(o) = self.flash_range(addr, 2) {
                 // SAFETY: read16 range-validated [o, o+2).
@@ -723,7 +1414,10 @@ impl Memory for FlatMemory {
             if self.mpu_deny(addr, 2, false) {
                 return 0;
             }
-            return crate::sys().p.read(crate::sys(), addr, 2) as u16;
+            let reg = crate::peripherals::Peripherals::is_register(addr);
+            let v = crate::sys().p.read(crate::sys(), if reg { addr & !3 } else { addr }, 2);
+            let off = if reg { addr & 3 } else { 0 };
+            return (v >> (8 * off)) as u16;
         }
         if self.unaligned_deny(addr, 2) {
             return 0;
@@ -733,6 +1427,21 @@ impl Memory for FlatMemory {
         lo | (hi << 8)
     }
     fn read32(&self, addr: u32) -> u32 {
+        if dc_active() && self.cacheable(addr, 4) {
+            if self.mpu_deny(addr, 4, false) {
+                return 0;
+            }
+            if (crate::system::unalign_trp() || crate::system::is_mpu_enabled())
+                && self.unaligned_deny(addr, 4)
+            {
+                return 0;
+            }
+            let mut v = 0u32;
+            for i in 0..4 {
+                v |= (self.dc_read_byte(addr.wrapping_add(i)) as u32) << (8 * i);
+            }
+            return v;
+        }
         // Single range check + one LE load replaces four read8 calls
         // (each with its own region walk + MPU probe).
         if self.fast_plain() {
@@ -748,7 +1457,10 @@ impl Memory for FlatMemory {
             if self.mpu_deny(addr, 4, false) {
                 return 0;
             }
-            return crate::sys().p.read(crate::sys(), addr, 4);
+            let reg = crate::peripherals::Peripherals::is_register(addr);
+            let v = crate::sys().p.read(crate::sys(), if reg { addr & !3 } else { addr }, 4);
+            let off = if reg { addr & 3 } else { 0 };
+            return v >> (8 * off);
         }
         if self.unaligned_deny(addr, 4) {
             return 0;
@@ -760,6 +1472,19 @@ impl Memory for FlatMemory {
         b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
     fn write8(&mut self, addr: u32, v: u8) {
+        if dc_active() {
+            if self.ram_range(addr, 1).is_some() {
+                if self.mpu_deny(addr, 1, true) {
+                    return;
+                }
+                self.dc_write_byte(addr, v);
+                self.note_write();
+                return;
+            }
+            // Flash program stores and every other direct-Vec arm below
+            // must not be clobbered by a deferred writeback afterwards.
+            self.flush_spill();
+        }
         // Fast path is RAM-only: flash stores need the protection +
         // program-error arms below, so they stay on the slow path (flash
         // writes are erase/program events, never hot).
@@ -817,6 +1542,10 @@ impl Memory for FlatMemory {
             let r = &mut self.extra[idx];
             r.data[(addr - r.base) as usize] = v;
             self.note_write();
+        } else if is_otp(addr) {
+            // Factory OTP window is read-only here: stores drop (after
+            // the MPU gate, so RX-mapped OTP still faults like silicon).
+            let _ = self.mpu_deny(addr, 1, true);
         } else {
             // Unmapped store: bad-address latch plus a precise BusFault
             // (read arm documents the split with peripheral holes).
@@ -825,6 +1554,20 @@ impl Memory for FlatMemory {
         }
     }
     fn write16(&mut self, addr: u32, v: u16) {
+        if dc_active() && self.ram_range(addr, 2).is_some() {
+            if self.mpu_deny(addr, 2, true) {
+                return;
+            }
+            if (crate::system::unalign_trp() || crate::system::is_mpu_enabled())
+                && self.unaligned_deny(addr, 2)
+            {
+                return;
+            }
+            self.dc_write_byte(addr, (v & 0xFF) as u8);
+            self.dc_write_byte(addr.wrapping_add(1), (v >> 8) as u8);
+            self.note_write();
+            return;
+        }
         if self.fast_plain() {
             if let Some(o) = self.ram_range(addr, 2) {
                 let b = v.to_le_bytes();
@@ -855,6 +1598,21 @@ impl Memory for FlatMemory {
         self.write8(addr + 1, (v >> 8) as u8);
     }
     fn write32(&mut self, addr: u32, v: u32) {
+        if dc_active() && self.ram_range(addr, 4).is_some() {
+            if self.mpu_deny(addr, 4, true) {
+                return;
+            }
+            if (crate::system::unalign_trp() || crate::system::is_mpu_enabled())
+                && self.unaligned_deny(addr, 4)
+            {
+                return;
+            }
+            for i in 0..4 {
+                self.dc_write_byte(addr.wrapping_add(i as u32), ((v >> (8 * i)) & 0xFF) as u8);
+            }
+            self.note_write();
+            return;
+        }
         if self.fast_plain() {
             if let Some(o) = self.ram_range(addr, 4) {
                 let b = v.to_le_bytes();
@@ -893,6 +1651,30 @@ impl Memory for FlatMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OTP window (Flipper WB55 `furi_hal_version_get_otp_version`
+    /// reads 0x1FFF7000; F4 UID lives at 0x1FFF7A10): mapped, reads 0
+    /// at every width, writes ignored, bulk reads zero-fill — and the
+    /// window edges are exact (just outside stays unmapped).
+    #[test]
+    fn otp_window_zero_reads_and_ignored_writes() {
+        let mut m = FlatMemory::new(1024, 0x20000);
+        assert!(is_otp(OTP_BASE) && is_otp(OTP_END - 1));
+        assert!(!is_otp(OTP_BASE - 1) && !is_otp(OTP_END));
+        assert!(m.is_mapped(0x1FFF7000) && m.is_mapped(0x1FFF7FFC));
+        assert!(!m.is_mapped(0x1FFF6FFF) && !m.is_mapped(0x1FFF8000));
+        assert_eq!(m.read8(0x1FFF7000), 0);
+        assert_eq!(m.read16(0x1FFF7002), 0);
+        assert_eq!(m.read32(0x1FFF7A10), 0); // F4 UID seat
+        assert_eq!(m.read32(0x1FFF7FFC), 0); // last word in window
+        m.write8(0x1FFF7000, 0xA5);
+        m.write32(0x1FFF7A10, 0xDEAD_BEEF);
+        assert_eq!(m.read8(0x1FFF7000), 0, "OTP stores are ignored");
+        assert_eq!(m.read32(0x1FFF7A10), 0, "OTP stores are ignored");
+        let mut buf = [0xFFu8; 16];
+        assert!(m.read_range(0x1FFF7A10, &mut buf), "whole-range OTP read");
+        assert_eq!(buf, [0u8; 16]);
+    }
 
     /// Bulk range fast path must be bit-identical to the per-byte path
     /// (content assertions only — never the taken/not-taken bool, so a
@@ -974,5 +1756,292 @@ mod tests {
         assert_eq!(m.write_seq, s0 + 2);
         assert!(m.write_range(xaddr, &[9, 9]));
         assert_eq!(m.write_seq, s0 + 3);
+    }
+
+    // ---- Functional cache pins (opt-in; every pin restores OFF) ----
+    //
+    // Run single-threaded (`--test-threads=1`): the enable flags are
+    // process globals, like MPU_ENABLED.
+
+    struct CacheGuard;
+    impl CacheGuard {
+        fn on(dc: bool, ic: bool) -> Self {
+            set_ic_cache_on(ic);
+            set_dc_cache_on(dc);
+            set_cache_enabled(true);
+            Self
+        }
+    }
+    impl Drop for CacheGuard {
+        fn drop(&mut self) {
+            set_dc_cache_on(false);
+            set_ic_cache_on(false);
+            set_cache_enabled(false);
+        }
+    }
+
+    fn dma_read32(m: &FlatMemory, addr: u32) -> u32 {
+        // The DMA/debug bypass view of memory (read_range truth).
+        let mut buf = [0u8; 4];
+        assert!(m.read_range(addr, &mut buf), "dma read_range declined");
+        u32::from_le_bytes(buf)
+    }
+
+    #[test]
+    fn cache_disabled_is_coherent() {
+        set_dc_cache_on(false);
+        set_ic_cache_on(false);
+        set_cache_enabled(false);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        m.write32(0x20001000, 0xDEAD_BEEF);
+        assert_eq!(m.read32(0x20001000), 0xDEAD_BEEF);
+        assert_eq!(dma_read32(&m, 0x20001000), 0xDEAD_BEEF);
+        m.write16(0x20002000, 0x2001);
+        assert_eq!(m.fetch16(0x20002000), 0x2001);
+        m.write16(0x20002000, 0x2002);
+        assert_eq!(m.fetch16(0x20002000), 0x2002, "no caches: fetch sees stores");
+    }
+
+    #[test]
+    fn icache_stale_exec_then_invalidate() {
+        let _g = CacheGuard::on(false, true);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        let x = 0x20002000u32; // executable RAM
+        m.write16(x, 0x2001); // movs r0, #1
+        m.write16(x + 2, 0x4770); // bx lr
+        assert_eq!(m.fetch16(x), 0x2001, "first fetch fills the I-cache line");
+        // Store NEW code over X through the data path (D-cache off here,
+        // so the store lands in memory; the I-cache line is untouched —
+        // M7 has no I/D coherence).
+        m.write16(x, 0x2002);
+        assert_eq!(m.fetch16(x), 0x2001, "STALE: old code still fetched");
+        // ICCIVAC (c7, c5, 1) by address -> new code runs.
+        assert!(m.cache_cp15_maint(5, 1, x));
+        assert_eq!(m.fetch16(x), 0x2002, "after ICIVAC the new code is fetched");
+        // ICIALLU (c7, c5, 0) invalidates the whole I-cache.
+        m.write16(x, 0x2003);
+        assert_eq!(m.fetch16(x), 0x2002, "stale again before ICIALLU");
+        assert!(m.cache_cp15_maint(5, 0, 0));
+        assert_eq!(m.fetch16(x), 0x2003);
+        // Unknown maintenance opcodes decline (decoder faults them).
+        assert!(!m.cache_cp15_maint(7, 7, x));
+    }
+
+    #[test]
+    fn dcache_dma_stale_clean_and_loss() {
+        let _g = CacheGuard::on(true, false);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        let w = 0x20003000u32;
+        // Memory truth starts at OLD (direct Vec poke = firmware load).
+        m.ram[(w - 0x20000000) as usize..(w - 0x20000000) as usize + 4]
+            .copy_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+        m.write32(w, 0xBBBB_BBBB); // dirty in D-cache, memory stale
+        assert_eq!(dma_read32(&m, w), 0xAAAA_AAAA, "DMA sees OLD (no snoop)");
+        assert_eq!(m.read32(w), 0xBBBB_BBBB, "CPU sees its dirty line");
+        // DCCIVAC (c7, c14, 1): clean + invalidate -> DMA sees NEW.
+        assert!(m.cache_cp15_maint(14, 1, w));
+        assert_eq!(dma_read32(&m, w), 0xBBBB_BBBB);
+        assert_eq!(m.read32(w), 0xBBBB_BBBB);
+        // Invalidate-without-clean (DCIVAC c7,c6,1) LOSES the write.
+        m.write32(w, 0xCCCC_CCCC);
+        assert!(m.cache_cp15_maint(6, 1, w));
+        assert_eq!(dma_read32(&m, w), 0xBBBB_BBBB, "write lost on invalidate");
+        assert_eq!(m.read32(w), 0xBBBB_BBBB);
+        // DCCVAC (c7,c10,1) cleans but KEEPS the line: a later DMA write
+        // to memory is invisible to the CPU (clean-stale, no snoop).
+        m.write32(w, 0xDDDD_DDDD);
+        assert!(m.cache_cp15_maint(10, 1, w));
+        assert_eq!(dma_read32(&m, w), 0xDDDD_DDDD);
+        assert!(m.write_range(w, &0x1111_1111u32.to_le_bytes()));
+        assert_eq!(m.read32(w), 0xDDDD_DDDD, "kept line stays CPU-visible, DMA invisible");
+        // DCCVAU (c7,c11,1) = clean here too (PoU == PoC single core).
+        m.write32(w, 0xEEEE_EEEE);
+        assert!(m.cache_cp15_maint(11, 1, w));
+        assert_eq!(dma_read32(&m, w), 0xEEEE_EEEE);
+    }
+
+    #[test]
+    fn cache_ccsidr_geometry_and_setway_evicts_one_line() {
+        for instr in [false, true] {
+            let v = cache_ccsidr(instr);
+            let sets = ((v >> 13) & 0x7FFF) + 1;
+            let ways = ((v >> 3) & 0x3FF) + 1;
+            let line = 1u32 << ((v & 7) + 4);
+            assert_eq!((sets, ways, line), (256, 4, 32), "CCSIDR fields (instr={})", instr);
+            assert_eq!(sets * ways * line, 32 * 1024);
+        }
+        let _g = CacheGuard::on(true, false);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        // A and B share set 0 (addr bits [12:5] == 0), distinct tags.
+        let a = 0x20004000u32;
+        let b = 0x20006000u32;
+        m.write32(a, 0x1111_1111); // first fill of set 0 -> way 0
+        m.write32(b, 0x2222_2222); // second fill -> way 1
+        // DCISW (c7,c6,2) on (way=0, set=0): evicts ONLY A's line.
+        assert!(m.cache_cp15_maint(6, 2, 0));
+        assert_eq!(dma_read32(&m, a), 0, "A's dirty write was dropped");
+        assert_eq!(m.read32(a), 0, "A refills from (old) memory");
+        assert_eq!(dma_read32(&m, b), 0, "B still dirty-in-cache (DMA stale)");
+        assert_eq!(m.read32(b), 0x2222_2222, "sibling line untouched by DCISW");
+        assert!(m.cache_cp15_maint(14, 1, b)); // DCCIVAC B
+        assert_eq!(dma_read32(&m, b), 0x2222_2222);
+        // DCCISW (c7,c14,2) cleans the addressed set/way before dropping.
+        m.write32(a, 0x3333_3333); // refills some way of set 0 (rr continues)
+        assert_eq!(dma_read32(&m, a), 0, "dirty again");
+        // Find A's current way by trying the clean+invalidate per way is
+        // overkill; instead clean by address then DCISW that way.
+        assert!(m.cache_cp15_maint(14, 1, a));
+        assert_eq!(dma_read32(&m, a), 0x3333_3333);
+    }
+
+    #[test]
+    fn cache_bypass_ranges_never_cached() {
+        let _g = CacheGuard::on(true, true);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        m.map_extra(0xC0000000, 0x10000);
+        // Only main flash + main SRAM are cacheable.
+        assert!(m.cacheable(0x08000000, 4));
+        assert!(m.cacheable(0x20000000, 4));
+        assert!(!m.cacheable(0x40020014, 4), "peripheral space (GPIOA ODR)");
+        assert!(!m.cacheable(0x90000000, 4), "QSPI mmap window");
+        assert!(!m.cacheable(0x60000000, 4), "FSMC window");
+        assert!(!m.cacheable(0xC0000000, 4), "extra regions bypass");
+        // Bulk paths decline device ranges without touching the model
+        // (globals-free classification — the live GPIO coherence follows
+        // from the branch structure: the cache arms only fire on
+        // cacheable() ranges).
+        let mut buf = [0u8; 4];
+        assert!(!m.read_range(0x40020014, &mut buf));
+        assert!(!m.write_range(0x40020014, &[1, 2, 3, 4]));
+        // Extra-region accesses stay coherent through the bypass.
+        m.write32(0xC0001000, 0xCAFE_F00D);
+        assert_eq!(m.read32(0xC0001000), 0xCAFE_F00D);
+        // Flash LOADS consult the D-cache too (flash stores keep their
+        // program/protection arms — bypassed, never write-allocated).
+        m.flash[0x1000] = 0x34;
+        m.flash[0x1001] = 0x12;
+        assert_eq!(m.read16(0x08001000), 0x1234);
+        m.flash[0x1000] = 0x99; // host-side poke (DMA-class writer)
+        assert_eq!(m.read16(0x08001000), 0x1234, "flash line now clean-stale in D-cache");
+    }
+
+    #[test]
+    fn cache_eviction_spill_reaches_memory() {
+        let _g = CacheGuard::on(true, false);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        // Five dirty lines in set 0 (tags stride 0x2000): the 5th fill
+        // evicts way 0 (round-robin) into the spill.
+        let base = 0x20004000u32;
+        for i in 0..5u32 {
+            m.write32(base + i * 0x2000, 0xA000_0000 + i);
+        }
+        // A &mut bulk write flushes the spill before its own copy.
+        assert!(m.write_range(0x20008000, &[0x5A]));
+        assert_eq!(dma_read32(&m, base), 0xA000_0000, "evicted line writeback landed");
+        assert_eq!(m.read32(base + 4 * 0x2000), 0xA000_0004);
+    }
+
+    #[test]
+    fn cache_mmio_decode_map() {
+        // CMSIS core_cm7.h SCB_Type offsets -> cp15 (CRm, op2) pairs.
+        assert_eq!(cache_mmio_op(0x250), Some((5, 0))); // ICIALLU
+        assert_eq!(cache_mmio_op(0x258), Some((5, 1))); // ICIMVAU
+        assert_eq!(cache_mmio_op(0x25C), Some((6, 1))); // DCIMVAC
+        assert_eq!(cache_mmio_op(0x260), Some((6, 2))); // DCISW
+        assert_eq!(cache_mmio_op(0x264), Some((11, 1))); // DCCMVAU
+        assert_eq!(cache_mmio_op(0x268), Some((10, 1))); // DCCMVAC
+        assert_eq!(cache_mmio_op(0x26C), Some((10, 2))); // DCCSW
+        assert_eq!(cache_mmio_op(0x270), Some((14, 1))); // DCCIMVAC
+        assert_eq!(cache_mmio_op(0x274), Some((14, 2))); // DCCISW
+        assert_eq!(cache_mmio_op(0x278), None); // BPIALL: not modeled
+        assert_eq!(cache_mmio_op(0x254), None); // reserved hole
+        assert_eq!(cache_mmio_op(0x290), None); // ITCMCR etc: not cache maint
+    }
+
+    #[test]
+    fn cache_mmio_queue_applies_before_access() {
+        let _g = CacheGuard::on(true, false);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        let w = 0x20004000u32; // set 0
+        // Drain any leftovers from other pins first (shared process queue).
+        let _ = m.read32(w);
+        assert_eq!(cache_maint_queue_len(), 0);
+        m.write32(w, 0x1357_9BDF);
+        assert_eq!(dma_read32(&m, w), 0, "dirty: DMA stale before maint");
+        // Queue a DCCIMVAC (the SCB MMIO 0x270 op) — applies at next access.
+        queue_cache_maint(14, 1, w);
+        assert_eq!(cache_maint_queue_len(), 1);
+        assert_eq!(dma_read32(&m, w), 0x1357_9BDF, "drained clean landed for DMA");
+        assert_eq!(cache_maint_queue_len(), 0);
+        // Queued DCIVAC loses the next dirty write, observed via CPU read.
+        m.write32(w, 0x2468_ACE0);
+        queue_cache_maint(6, 1, w);
+        assert_eq!(m.read32(w), 0x1357_9BDF, "queued invalidate dropped the write");
+    }
+
+    #[test]
+    fn dcache_clean_setway_keeps_line() {
+        let _g = CacheGuard::on(true, false);
+        let mut m = FlatMemory::new(0x10000, 0x20000);
+        let w = 0x20004000u32; // set 0, first fill -> way 0
+        m.write32(w, 0x0BAD_F00D);
+        assert_eq!(dma_read32(&m, w), 0);
+        // DCCSW (c7,c10,2) on (way=0,set=0): cleans, keeps valid.
+        assert!(m.cache_cp15_maint(10, 2, 0));
+        assert_eq!(dma_read32(&m, w), 0x0BAD_F00D, "cleaned bytes reach memory truth");
+        assert!(m.write_range(w, &0xFEED_FACEu32.to_le_bytes()));
+        assert_eq!(m.read32(w), 0x0BAD_F00D, "line kept: CPU still reads it, DMA write invisible");
+    }
+
+    /// Perf pill (ignored by default): blinky boot + 20M-instruction runs
+    /// OFF vs ON, printed for the report. Run:
+    ///   cargo test --release cache_perf_pill -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "perf pill"]
+    fn cache_perf_pill() {
+        use crate::cpu::Cpu;
+        use std::time::Instant;
+        let bin = include_bytes!("../../../firmware/blinky/blinky.bin");
+        let sp = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]);
+        let pc = u32::from_le_bytes([bin[4], bin[5], bin[6], bin[7]]);
+        let sys = crate::system::WasmSystem::new_svd(include_str!(
+            "../../../site/vendor/stm32f407.svd"
+        ));
+        crate::init_svd_for_test(sys);
+        let sys = crate::sys();
+        let mut cpu = Cpu::new(sp, pc | 1);
+        let mut mem = FlatMemory::new(0x100000, 0x20000);
+        mem.load(bin, 0x08000000);
+        // Warm boot to the delay loop.
+        let _ = cpu.run(sys, &mut mem, 2_000_000);
+        let run20 = |cpu: &mut Cpu, mem: &mut FlatMemory| -> f64 {
+            let t = Instant::now();
+            let _ = cpu.run(sys, mem, 20_000_000);
+            20_000_000f64 / t.elapsed().as_secs_f64() / 1e6
+        };
+        set_dc_cache_on(false);
+        set_ic_cache_on(false);
+        set_cache_enabled(false);
+        let off: Vec<f64> = (0..3).map(|_| run20(&mut cpu, &mut mem)).collect();
+        set_ic_cache_on(true);
+        set_dc_cache_on(true);
+        set_cache_enabled(true);
+        let on: Vec<f64> = (0..3).map(|_| run20(&mut cpu, &mut mem)).collect();
+        set_dc_cache_on(false);
+        set_ic_cache_on(false);
+        set_cache_enabled(false);
+        let med = |v: &Vec<f64>| {
+            let mut s = v.clone();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s[1]
+        };
+        println!(
+            "cache pill: OFF {:.2} MIPS {:?} | ON {:.2} MIPS {:?} | ratio {:.3}",
+            med(&off),
+            off,
+            med(&on),
+            on,
+            med(&on) / med(&off)
+        );
     }
 }

@@ -38,3 +38,24 @@ impl Peripheral for Crc {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // STM32 CRC32 (non-reflected, init 0xFFFF_FFFF): known vector from
+    // comprehensive_test's guest CHECK + reset/IDR contract.
+    #[test]
+    fn crc32_word_reset_and_idr() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Crc::new("CRC").unwrap();
+        let c = boxed.as_any_mut().downcast_mut::<Crc>().unwrap();
+        assert_eq!(c.read(&sys, 0x00), 0xFFFF_FFFF, "power-on DR");
+        c.write(&sys, 0x00, 0x3132_3334); // "1234"
+        assert_eq!(c.read(&sys, 0x00), 0xA695_C4AA, "CRC32 of 0x31323334");
+        c.write(&sys, 0x04, 0xDE);
+        assert_eq!(c.read(&sys, 0x04), 0xDE, "IDR round-trip");
+        c.write(&sys, 0x08, 1); // CR.RESET
+        assert_eq!(c.read(&sys, 0x00), 0xFFFF_FFFF, "reset value");
+    }
+}

@@ -7,8 +7,21 @@ use super::Peripheral;
 /// also serves OTG_HS in FS mode (`UsbHsFs` wrapper at 0x40040000, IRQ 77):
 /// the HS controller in FS mode is register-compatible with FS for the
 /// device subset this model covers, so the wrapper reuses the core with a
-/// different IRQ line and HS-speed ENUMSPD. Host mode (both controllers)
-/// is out of scope (host-only registers read 0).
+/// different IRQ line and HS-speed ENUMSPD.
+/// Minimal host mode (this slice): when firmware sets GUSBCFG FHMOD
+/// (bit 29), the same window exposes DWC2 host registers — HCSIZ (0x400,
+/// channel count 12), HPRT0 (0x440), HAINT/HAINTMSK (0x520/0x524) and 12
+/// channels at 0x500+n*0x20 (HCCHAR/HCINTMSK/HCINT/HCTSIZ/HDMA). With
+/// FHMOD=0 every host offset reads 0 and writes are ignored exactly as
+/// before (device behavior byte-identical; the device tests are the
+/// regression net). Host transfers complete whole-blob like device IN:
+/// the harness plays the attached device (`usb_host_attach` /
+/// `usb_host_in_data` / `usb_host_take_out` / `usb_host_stall` in lib.rs),
+/// IN bytes land in the DFIFO window reads with XFRSIZ residue + PID
+/// toggle + XFRC/CHHLT like silicon, OUT bytes are staged from DFIFO
+/// writes and drained by the harness. Absent by design: HNP/SRP, periodic
+/// (isochronous/interrupt) scheduling, DMA engine (HDMA stores only —
+/// data moves through the FIFO window), split transfers, VBUS pulsing.
 ///
 /// Coverage is the functional subset a polling CDC firmware needs:
 /// - Core: GOTGCTL/GOTGINT/GAHBCFG/GUSBCFG/GRSTCTL (CSRST + TX/RX flush,
@@ -29,16 +42,75 @@ use super::Peripheral;
 /// completes on short-packet or when the armed XFRSIZ drains. EP0 needs
 /// no arming (always enabled after reset). Everything undecided is
 /// lenient (accept, never NAK-drop) and documented at the spot.
-/// SOF generation, suspend/resume, VBUS sensing (BSVLD), DMA, GNPINNAK
-/// gating and host channels are out of scope.
+/// SOF generation, suspend/resume, VBUS sensing (BSVLD), DMA and GNPINNAK
+/// gating for the device subset are modelled as documented above; host
+/// mode is the minimal slice after the FHMOD paragraph at the top.
 pub const USB_IRQ: i32 = 67; // OTG_FS_IRQn
 /// OTG_HS global interrupt (HS controller in FS mode). The HS core shares
 /// the FS device register subset; only the IRQ line and the base differ.
 pub const USB_HS_IRQ: i32 = 77; // OTG_HS_IRQn
 /// HS controller base (SVD OTG_HS_GLOBAL): same 0x5000 window shape as FS.
 pub const USB_HS_BASE: u32 = 0x4004_0000;
+/// H7 second OTG core base (SVD OTG2_HS_GLOBAL @0x40080000; DFIFO pages at
+/// model offsets +0x1000+n*0x1000 like every other DWC2 seat). This is the
+/// FS-capable core on STM32H743/H745 (the F4-style seat at 0x50000000 is
+/// LTDC silicon there): FS personality (ENUMSPD=FS, 12 Mbit/s ULPI report),
+/// IRQ 101 (OTG_FS global, per the H7 SVD interrupt attached to
+/// OTG2_HS_GLOBAL).
+pub const USB_OTG2_BASE: u32 = 0x4008_0000;
+pub const USB_OTG2_IRQ: i32 = 101; // OTG_FS_IRQn (H7 OTG2 global)
 
 const N_EPS: usize = 4;
+
+/// Retention bound per USB byte queue (device RXFIFO staging, per-EP TX
+/// data, host channel OUT staging, host IN pending): 64KiB, drop-newest
+/// past the cap. Silicon FIFOs are small and backpressure through
+/// NPTXFE/XFRSIZ accounting; these queues are drained by the guest or
+/// the harness, and an undrained queue (guest DFIFO spam, host injecting
+/// faster than the guest reads) must not grow the wasm heap unboundedly.
+const USB_QUEUE_CAP: usize = 1 << 16;
+
+/// Host channels modelled (silicon F4 DWC2 host channel count, reported
+/// in HCSIZ): channels live at 0x500+n*0x20 for n in 0..N_HC.
+const N_HC: usize = 12;
+
+/// HCCHAR bits (RM0090): MPSIZ[10:0] EPNUM[14:11] EPDIR[15] EPTYPE[19:18]
+/// CHENA[30] CHDIS[31].
+const HC_MPSIZ: u32 = 0x7FF;
+const HC_EPDIR: u32 = 1 << 15;
+const HC_CHENA: u32 = 1 << 30;
+const HC_CHDIS: u32 = 1 << 31;
+/// HCINT bits modeled: XFRC[0] CHHLT[1] STALL[3].
+const HCI_XFRC: u32 = 1 << 0;
+const HCI_CHHLT: u32 = 1 << 1;
+const HCI_STALL: u32 = 1 << 3;
+/// HCTSIZ fields: XFRSIZ[18:0] PKTCNT[28:19] PID[30:29]
+/// (PID: 0=DATA0, 2=DATA1 — flipped per completed packet here).
+const HCT_XFRSIZ: u32 = 0x7FFFF;
+/// HPRT0 bits modeled: PRTCONN[0] PRTEN[1] PRTENA[3] PRTRST[12]
+/// PRTSPD[18:17] (0=HS, 1=FS, 2=LS — harness-set via usb_host_attach).
+const HPR_CONN: u32 = 1 << 0;
+const HPR_EN: u32 = 1 << 1;
+const HPR_ENA: u32 = 1 << 3;
+const HPR_RST: u32 = 1 << 12;
+/// Port-reset duration in virtual instructions (silicon resets for
+/// >=50ms; the model completes after a short tick-count delay like the
+/// PHY auto-negotiation timing — firmware polls PRTEN/PRTRST either way).
+const HPR_RST_DELAY: u64 = 20_000;
+
+/// One host channel's register file. `armed` tracks CHENA between the
+/// HCCHAR write that sets it and completion/halt; OUT staging bytes are
+/// the guest's DFIFO writes for this channel (drained by the harness).
+#[derive(Default, Clone)]
+struct UsbHc {
+    ch: u32,
+    int: u32,
+    intmsk: u32,
+    tsiz: u32,
+    dma: u32,
+    armed: bool,
+    out_staged: VecDeque<u8>,
+}
 
 #[derive(Default, Clone)]
 struct UsbEp {
@@ -110,6 +182,23 @@ pub struct UsbFs {
     in_ready: [Option<Vec<u8>>; N_EPS], // completed IN blob (empty = ZLP)
     in_stall: [bool; N_EPS],            // STALL handshake pending (IN)
     out_stall: [bool; N_EPS],           // STALL handshake pending (OUT)
+    // ---- minimal host mode (FHMOD=1; inert while FHMOD=0) ----
+    hc: [UsbHc; N_HC],
+    haintmsk: u32,
+    /// DFIFO bytes delivered by completed host IN transfers (guest reads
+    /// them back through the 0x1000 FIFO window in host mode).
+    host_fifo: VecDeque<u8>,
+    /// Harness-queued IN answers keyed by USB endpoint address
+    /// (bit 7 = IN, bits 3:0 = EPNUM), drained at channel completion.
+    host_in_pending: Vec<(u32, VecDeque<u8>)>,
+    /// Harness-armed STALLs keyed by endpoint address index
+    /// ((addr>>7)&1)*16 + (addr&0xF): [0..16] OUT, [16..32] IN.
+    host_stall: [bool; 32],
+    /// HPRT0 live state: attach (harness cable) + reset-in-flight.
+    hprt_conn: bool,
+    hprt_en: bool,
+    hprt_speed: u32, // 0=HS 1=FS 2=LS (HPRT PRTSPD encoding)
+    hprt_reset_at: Option<u64>,
 }
 
 impl Default for UsbFs {
@@ -151,6 +240,15 @@ impl Default for UsbFs {
             in_ready: Default::default(),
             in_stall: [false; N_EPS],
             out_stall: [false; N_EPS],
+            hc: Default::default(),
+            haintmsk: 0,
+            host_fifo: VecDeque::new(),
+            host_in_pending: Vec::new(),
+            host_stall: [false; 32],
+            hprt_conn: false,
+            hprt_en: false,
+            hprt_speed: 1, // FS until the harness attaches otherwise
+            hprt_reset_at: None,
         };
         // EP0 is active out of reset (USBACTEP); MPSIZ field 0 reads as 64.
         u.in_ep[0].ctl = 1 << 15;
@@ -169,8 +267,26 @@ impl UsbFs {
             u.irq = USB_HS_IRQ;
             u.hs = true;
             Some(Box::new(u))
+        } else if name == "USB_OTG2_HS" {
+            // H7 OTG2 core (0x40080000): the FS core — FS personality
+            // (hs=false: ENUMSPD reports FS, ULPI rate 12), IRQ 101.
+            let mut u = Self::default();
+            u.irq = USB_OTG2_IRQ;
+            Some(Box::new(u))
         } else {
             None
+        }
+    }
+
+    /// Shared-core constructor for fragmented seats (mod.rs from_svd):
+    /// pages of the FS span split around SVD-owned neighbors (H743
+    /// LTDC/WWDG) each get a UsbFsFrag slot over ONE core (the
+    /// FdcanRam pattern), so registers and the free FIFO pages stay
+    /// one device.
+    pub fn new_rc(name: &str) -> Option<std::rc::Rc<std::cell::RefCell<Self>>> {
+        match name {
+            "USB_OTG_FS" => Some(std::rc::Rc::new(std::cell::RefCell::new(Self::default()))),
+            _ => None,
         }
     }
 
@@ -264,11 +380,37 @@ impl UsbFs {
         (ep & 0xF) | ((bcnt & 0x7FFF) << 4) | ((dpid & 3) << 19) | ((pktsts & 0xF) << 21)
     }
 
+    /// FHMOD (GUSBCFG bit 29, stored value): host registers exposed.
+    /// The GUSBCFG read path ORs the ULPI rate into bits 31:20, whose bit
+    /// 29 overlaps FHMOD — on the HS personality the readback therefore
+    /// shows bit 29 set in device mode too. Mode selection always keys
+    /// off the STORED bit, never the readback composition.
+    fn host_mode(&self) -> bool {
+        self.gusbcfg & (1 << 29) != 0
+    }
+
+    /// HAINT live value: bit n set when channel n has unmasked HCINT.
+    fn haint(&self) -> u32 {
+        let mut v = 0u32;
+        for (n, c) in self.hc.iter().enumerate() {
+            if c.int & c.intmsk != 0 {
+                v |= 1 << n;
+            }
+        }
+        v
+    }
+
     /// GINTSTS live value: stored W1C bits plus computed RXFLVL/NPTXFE/
-    /// IEPINT/OEPINT/SOF/ESUSP/CMOD(device=1). SOF latches in tick(); ESUSP
-    /// mirrors DSTS SUSPSTS.
+    /// IEPINT/OEPINT/SOF/ESUSP/CMOD(device=1, host=0)/HCHINT. SOF latches
+    /// in tick(); ESUSP mirrors DSTS SUSPSTS.
     fn gintsts(&self) -> u32 {
-        let mut v = self.gint_sticky | (1 << 0); // CMOD = device
+        let mut v = self.gint_sticky;
+        if !self.host_mode() {
+            v |= 1 << 0; // CMOD = device (host mode reads 0)
+        }
+        if self.host_mode() && self.haint() & self.haintmsk != 0 {
+            v |= 1 << 17; // HCHINT: masked host-channel interrupt live
+        }
         if !self.rx_status.is_empty() {
             v |= 1 << 4; // RXFLVL
         }
@@ -502,6 +644,9 @@ impl UsbFs {
 
     /// Inject an 8-byte SETUP packet to EP0 (status 6 + STUP interrupt).
     pub fn inject_setup(&mut self, sys: &System, data: &[u8]) {
+        if self.rx_data.len() + 8 > USB_QUEUE_CAP {
+            return; // RX staging full: drop the packet (see USB_QUEUE_CAP)
+        }
         for b in data.iter().take(8) {
             self.rx_data.push_back(*b);
         }
@@ -523,6 +668,9 @@ impl UsbFs {
             self.out_stall[ep] = true;
             self.update_irq(sys);
             return;
+        }
+        if self.rx_data.len() + data.len() > USB_QUEUE_CAP {
+            return; // RX staging full: drop the packet (see USB_QUEUE_CAP)
         }
         for b in data {
             self.rx_data.push_back(*b);
@@ -599,6 +747,233 @@ impl UsbFs {
             return (0, 0);
         }
         (self.dma_moved_in[ep], self.dma_moved_out[ep])
+    }
+
+    // ---- minimal host mode (FHMOD=1) ----
+
+    /// Endpoint-address key for a channel: (EPDIR<<7)|EPNUM, the USB
+    /// wire convention the harness exports use.
+    fn hc_ep_addr(ch: u32) -> u32 {
+        (((ch & HC_EPDIR) >> 15) << 7) | ((ch >> 11) & 0xF)
+    }
+
+    fn host_stall_idx(ep_addr: u32) -> usize {
+        (((ep_addr >> 7) & 1) * 16 + (ep_addr & 0xF)) as usize
+    }
+
+    /// HPRT0 live value (host mode only; reads 0 in device mode).
+    fn hprt0(&self) -> u32 {
+        let mut v = (self.hprt_speed & 3) << 17; // PRTSPD
+        if self.hprt_conn {
+            v |= HPR_CONN;
+        }
+        if self.hprt_en {
+            v |= HPR_EN | HPR_ENA;
+        }
+        if self.hprt_reset_at.is_some() {
+            v |= HPR_RST;
+        }
+        v
+    }
+
+    /// Port-reset completion (tick path): PRTRST self-clears after the
+    /// instruction-count delay; with a device attached the port enables
+    /// (PRTEN+PRTENA+PRTCONN), otherwise it stays disabled — firmware
+    /// polling PRTEN sees exactly the silicon sequence, shortened.
+    fn tick_host(&mut self, sys: &System) {
+        if let Some(at) = self.hprt_reset_at {
+            if crate::system::instruction_count() >= at {
+                self.hprt_reset_at = None;
+                self.hprt_en = self.hprt_conn;
+                self.update_irq(sys);
+            }
+        }
+    }
+
+    /// Complete an armed IN channel from harness-queued answer bytes
+    /// (whole-blob = one packet simplification, mirroring device IN):
+    /// deliver min(queued, XFRSIZ) into the DFIFO read queue, decrement
+    /// XFRSIZ/PKTCNT, flip the HCTSIZ PID DATA0<->DATA1, raise
+    /// XFRC+CHHLT and drop CHENA like silicon. A harness-armed STALL
+    /// answers STALL+CHHLT instead and moves nothing.
+    fn host_complete_in(&mut self, sys: &System, ch: usize) {
+        let addr = Self::hc_ep_addr(self.hc[ch].ch);
+        if self.host_stall[Self::host_stall_idx(addr)] {
+            self.hc[ch].int |= HCI_STALL | HCI_CHHLT;
+            self.hc[ch].ch &= !HC_CHENA;
+            self.hc[ch].armed = false;
+            self.update_irq(sys);
+            return;
+        }
+        let xfrsiz = self.hc[ch].tsiz & HCT_XFRSIZ;
+        let mut delivered = 0u32;
+        if let Some((_, q)) = self.host_in_pending.iter_mut().find(|(a, _)| *a == addr) {
+            let n = (xfrsiz as usize).min(q.len());
+            for _ in 0..n {
+                self.host_fifo.push_back(q.pop_front().unwrap());
+            }
+            delivered = n as u32;
+        }
+        let mut t = self.hc[ch].tsiz;
+        t = (t & !HCT_XFRSIZ) | (xfrsiz.saturating_sub(delivered));
+        let pktcnt = (t >> 19) & 0x3FF;
+        t = (t & !(0x3FF << 19)) | (pktcnt.saturating_sub(1) << 19);
+        // PID toggle: DATA0(0) <-> DATA1(2); other encodings reset to DATA0.
+        let pid = (t >> 29) & 3;
+        let npid = if pid == 0 { 2 } else { 0 };
+        t = (t & !(3 << 29)) | (npid << 29);
+        self.hc[ch].tsiz = t;
+        self.hc[ch].int |= HCI_XFRC | HCI_CHHLT;
+        self.hc[ch].ch &= !HC_CHENA;
+        self.hc[ch].armed = false;
+        self.update_irq(sys);
+    }
+
+    /// Harness: attach a device at `speed` (HPRT PRTSPD encoding:
+    /// 0=HS, 1=FS, 2=LS; other values clamp to FS). Sets PRTCONN; the
+    /// port enables only after firmware drives a reset (HPRT PRTRST).
+    pub fn host_attach(&mut self, sys: &System, speed: u32) {
+        self.hprt_conn = true;
+        self.hprt_speed = match speed {
+            0 | 1 | 2 => speed,
+            _ => 1,
+        };
+        self.update_irq(sys);
+    }
+
+    /// Harness: the attached device answers IN on `ep_addr` (bit7=IN)
+    /// with `data`. Queued until the matching channel is armed (or
+    /// completes it immediately when already armed).
+    pub fn host_in_data(&mut self, sys: &System, ep_addr: u32, data: &[u8]) {
+        match self.host_in_pending.iter_mut().find(|(a, _)| *a == ep_addr) {
+            Some((_, q)) => {
+                let room = USB_QUEUE_CAP.saturating_sub(q.len());
+                q.extend(data.iter().copied().take(room));
+            }
+            None => {
+                // Bound distinct pending addresses too (host-invented
+                // ep_addrs must not grow the Vec without limit).
+                if self.host_in_pending.len() < 16 && data.len() <= USB_QUEUE_CAP {
+                    self.host_in_pending
+                        .push((ep_addr, data.iter().copied().collect()));
+                }
+            }
+        }
+        // Complete any already-armed matching IN channel now.
+        let mut done: Option<usize> = None;
+        for (n, c) in self.hc.iter().enumerate() {
+            if c.armed && c.ch & HC_EPDIR != 0 && Self::hc_ep_addr(c.ch) == ep_addr {
+                done = Some(n);
+                break;
+            }
+        }
+        if let Some(ch) = done {
+            self.host_complete_in(sys, ch);
+        }
+    }
+
+    /// Harness: drain staged OUT bytes for `ep_addr` (bit7=0). Drains up
+    /// to XFRSIZ staged guest bytes (short packet completes leniently,
+    /// like device OUT), decrements residue, flips PID, raises
+    /// XFRC+CHHLT. A harness-armed STALL refuses the transfer instead.
+    /// Returns empty when nothing is armed.
+    pub fn host_take_out(&mut self, sys: &System, ep_addr: u32) -> Vec<u8> {
+        let mut found: Option<usize> = None;
+        for (n, c) in self.hc.iter().enumerate() {
+            if c.armed && c.ch & HC_EPDIR == 0 && Self::hc_ep_addr(c.ch) == ep_addr {
+                found = Some(n);
+                break;
+            }
+        }
+        let Some(ch) = found else {
+            return Vec::new();
+        };
+        if self.host_stall[Self::host_stall_idx(ep_addr)] {
+            self.hc[ch].int |= HCI_STALL | HCI_CHHLT;
+            self.hc[ch].ch &= !HC_CHENA;
+            self.hc[ch].armed = false;
+            self.update_irq(sys);
+            return Vec::new();
+        }
+        let xfrsiz = self.hc[ch].tsiz & HCT_XFRSIZ;
+        let n = (xfrsiz as usize).min(self.hc[ch].out_staged.len());
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.hc[ch].out_staged.pop_front().unwrap());
+        }
+        let mut t = self.hc[ch].tsiz;
+        t = (t & !HCT_XFRSIZ) | (xfrsiz.saturating_sub(n as u32));
+        let pktcnt = (t >> 19) & 0x3FF;
+        t = (t & !(0x3FF << 19)) | (pktcnt.saturating_sub(1) << 19);
+        let pid = (t >> 29) & 3;
+        let npid = if pid == 0 { 2 } else { 0 };
+        t = (t & !(3 << 29)) | (npid << 29);
+        self.hc[ch].tsiz = t;
+        self.hc[ch].int |= HCI_XFRC | HCI_CHHLT;
+        self.hc[ch].ch &= !HC_CHENA;
+        self.hc[ch].armed = false;
+        self.update_irq(sys);
+        out
+    }
+
+    /// Harness: arm/clear a STALL answer on `ep_addr`. The next
+    /// completion attempt in that direction reports STALL (HCINT) and
+    /// moves nothing, until cleared — the host-side mirror of the
+    /// device CTL STALL bit.
+    pub fn host_stall(&mut self, ep_addr: u32, stall: bool) {
+        self.host_stall[Self::host_stall_idx(ep_addr)] = stall;
+    }
+
+    fn read_hc(&mut self, ch: usize, off: u32) -> u32 {
+        match off {
+            0x00 => self.hc[ch].ch,
+            0x04 => self.hc[ch].intmsk,
+            0x08 => self.hc[ch].int,
+            0x10 => self.hc[ch].tsiz,
+            0x14 => self.hc[ch].dma,
+            _ => 0,
+        }
+    }
+
+    fn write_hc(&mut self, sys: &System, ch: usize, off: u32, value: u32) {
+        match off {
+            0x00 => {
+                let was_ena = self.hc[ch].ch & HC_CHENA != 0;
+                // CHDIS+CHENA halts the channel (silicon halt sequence).
+                if value & HC_CHDIS != 0 && value & HC_CHENA != 0 {
+                    self.hc[ch].ch = value & !HC_CHENA;
+                    self.hc[ch].armed = false;
+                    self.hc[ch].int |= HCI_CHHLT;
+                    self.update_irq(sys);
+                    return;
+                }
+                self.hc[ch].ch = value;
+                let ena = value & HC_CHENA != 0;
+                self.hc[ch].armed = ena;
+                if ena && !was_ena && value & HC_EPDIR != 0 {
+                    // IN arm: complete now if the harness already queued
+                    // an answer (or a STALL) for this endpoint.
+                    let addr = Self::hc_ep_addr(value);
+                    let queued = self
+                        .host_in_pending
+                        .iter()
+                        .any(|(a, q)| *a == addr && !q.is_empty());
+                    if queued || self.host_stall[Self::host_stall_idx(addr)] {
+                        self.host_complete_in(sys, ch);
+                        return;
+                    }
+                }
+                self.update_irq(sys);
+            }
+            0x04 => self.hc[ch].intmsk = value,
+            0x08 => {
+                self.hc[ch].int &= !value; // HCINT W1C
+                self.update_irq(sys);
+            }
+            0x10 => self.hc[ch].tsiz = value,
+            0x14 => self.hc[ch].dma = value,
+            _ => {}
+        }
     }
 
     fn read_ep_in(&mut self, _sys: &System, ep: usize, off: u32) -> u32 {
@@ -715,6 +1090,8 @@ impl Peripheral for UsbFs {
         // enumerated + out of suspend + VBUS present). Gated inside
         // tick_sof so unenumerated/suspended sessions cost one branch.
         self.tick_sof(sys, crate::system::instruction_count());
+        // Host port-reset completion (no-op unless a reset is in flight).
+        self.tick_host(sys);
     }
 
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
@@ -728,7 +1105,13 @@ impl Peripheral for UsbFs {
             // link rate there (480 = HS ULPI, 12 = FS) so firmware sizing
             // DMA/FIFO budgets by rate observes the harness contract
             // without a second read path. All other bits read stored.
-            0x00C => (self.gusbcfg & 0x000F_FFFF) | (self.ulpi_rate_mbps() << 20),
+            0x00C => {
+                (self.gusbcfg & 0x000F_FFFF)
+                    | (self.ulpi_rate_mbps() << 20)
+                    // FHMOD (bit 29) reads back from the stored value in
+                    // host mode (see host_mode() on the rate-field overlap).
+                    | (self.gusbcfg & (1 << 29))
+            }
             // GRSTCTL reads AHBIDL set (always idle here).
             0x010 => self.grstctl | (1 << 31),
             0x014 => self.gintsts(),
@@ -744,6 +1127,48 @@ impl Peripheral for UsbFs {
             0x038 => self.gccfg,
             0x03C => 0, // CID: informational only
             0x100 => 0, // HPTXFSIZ (host-only)
+            // ---- host block (FHMOD=1 only; reads 0 in device mode) ----
+            0x400 => {
+                if self.host_mode() {
+                    N_HC as u32 // HCSIZ: host channel count
+                } else {
+                    0
+                }
+            }
+            0x440 => {
+                if self.host_mode() {
+                    self.hprt0()
+                } else {
+                    0
+                }
+            }
+            // HAINT/HAINTMSK literals precede the channel range: at the
+            // briefed DWC2 offsets (HAINT 0x520, HAINTMSK 0x524,
+            // HCCHARn 0x500+n*0x20) they alias channel 1's first two
+            // registers. The aggregate registers win; channel 1's
+            // HCCHAR/HCINTMSK are shadowed (use ch0/ch2+ for transfers).
+            0x520 => {
+                if self.host_mode() {
+                    self.haint()
+                } else {
+                    0
+                }
+            }
+            0x524 => {
+                if self.host_mode() {
+                    self.haintmsk
+                } else {
+                    0
+                }
+            }
+            o if (0x500..0x500 + (N_HC as u32) * 0x20).contains(&o) => {
+                if self.host_mode() {
+                    let ch = ((o - 0x500) / 0x20) as usize;
+                    self.read_hc(ch, (o - 0x500) % 0x20)
+                } else {
+                    0
+                }
+            }
             0x104 => self.ptxfifo[0],
             0x108 => self.ptxfifo[1],
             0x10C => self.ptxfifo[2],
@@ -792,6 +1217,20 @@ impl Peripheral for UsbFs {
                     return 0;
                 }
                 if ep == 0 {
+                    // Host mode: DFIFO reads pop completed IN bytes;
+                    // device mode: RXFIFO pop (see below).
+                    if self.host_mode() {
+                        let n = crate::system::periph_access_width().unwrap_or(4).min(4);
+                        let mut v = 0u32;
+                        for i in 0..n {
+                            if let Some(b) = self.host_fifo.pop_front() {
+                                v |= (b as u32) << (8 * i);
+                            } else {
+                                break;
+                            }
+                        }
+                        return v;
+                    }
                     // RXFIFO pop (LE, zero-padded tail). Width-aware: the
                     // bus layer passes the access width through `size`, and
                     // the FIFO POP MUST consume exactly that many bytes —
@@ -866,6 +1305,26 @@ impl Peripheral for UsbFs {
             0x104 => self.ptxfifo[0] = value,
             0x108 => self.ptxfifo[1] = value,
             0x10C => self.ptxfifo[2] = value,
+            // ---- host block writes (FHMOD=1 only; ignored in device mode) ----
+            0x440 => {
+                if self.host_mode() && value & HPR_RST != 0 {
+                    self.hprt_reset_at = Some(
+                        crate::system::instruction_count() + HPR_RST_DELAY,
+                    );
+                }
+            }
+            0x524 => {
+                if self.host_mode() {
+                    self.haintmsk = value;
+                    self.update_irq(sys);
+                }
+            }
+            o if (0x500..0x500 + (N_HC as u32) * 0x20).contains(&o) => {
+                if self.host_mode() {
+                    let ch = ((o - 0x500) / 0x20) as usize;
+                    self.write_hc(sys, ch, (o - 0x500) % 0x20, value);
+                }
+            }
             0x800 => self.dcfg = value,
             0x804 => {
                 let prev = self.dctl;
@@ -924,14 +1383,76 @@ impl Peripheral for UsbFs {
                 if ep >= N_EPS || sub != 0 {
                     return;
                 }
+                if self.host_mode() {
+                    // DFIFO write: stage LE bytes into the first armed
+                    // OUT channel for the harness to drain. No armed OUT
+                    // channel — the bytes go nowhere (lenient drop; a
+                    // broken guest program reads back empty drains).
+                    for c in self.hc.iter_mut() {
+                        if c.armed && c.ch & HC_EPDIR == 0 {
+                            for i in 0..4 {
+                                if c.out_staged.len() < USB_QUEUE_CAP {
+                                    c.out_staged.push_back(((value >> (8 * i)) & 0xFF) as u8);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    self.update_irq(sys);
+                    return;
+                }
                 // Word push into the addressed TX FIFO (LE bytes).
                 for i in 0..4 {
-                    self.tx_data[ep].push_back(((value >> (8 * i)) & 0xFF) as u8);
+                    if self.tx_data[ep].len() < USB_QUEUE_CAP {
+                        self.tx_data[ep].push_back(((value >> (8 * i)) & 0xFF) as u8);
+                    }
                 }
                 self.update_irq(sys);
             }
             _ => {}
         }
+    }
+}
+
+/// One 0x1000 page of a fragmented FS seat (see UsbFs::new_rc): forwards
+/// accesses to the shared core at `off_base + offset`, so a FIFO page
+/// seated at 0x50002000 still drives model offset 0x2000 (EP1 DFIFO).
+/// Tick forwards too (idempotent at a fixed instruction count: SOF
+/// advances by elapsed delta, port-reset clears once), so ticking the
+/// core once per fragment slot is harmless.
+pub struct UsbFsFrag {
+    core: std::rc::Rc<std::cell::RefCell<UsbFs>>,
+    off_base: u32,
+}
+
+impl UsbFsFrag {
+    pub fn new(core: std::rc::Rc<std::cell::RefCell<UsbFs>>, off_base: u32) -> Box<dyn Peripheral> {
+        Box::new(Self { core, off_base })
+    }
+
+    pub fn core_rc(&self) -> std::rc::Rc<std::cell::RefCell<UsbFs>> {
+        self.core.clone()
+    }
+}
+
+impl Peripheral for UsbFsFrag {
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        let mut c = self.core.borrow_mut();
+        c.read(sys, self.off_base + offset)
+    }
+
+    fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        let mut c = self.core.borrow_mut();
+        c.write(sys, self.off_base + offset, value);
+    }
+
+    fn tick(&mut self, sys: &System) {
+        let mut c = self.core.borrow_mut();
+        c.tick(sys);
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
@@ -1305,5 +1826,192 @@ mod tests {
         sys.p.write(sys, 0x5000_0000 + 0x900, 4, (ctl2 | (1 << 26) | (1 << 31)) & !(1 << 31) | (1 << 31));
         let (moved_in2, _) = sys.p.usb_dma_progress(0);
         assert_eq!(moved_in2, 4, "counter frozen with DMAEN off");
+    }
+
+    // ---- minimal host mode pins (FHMOD=1) ----
+
+    /// Run `f` against the FS UsbFs in a fresh test system (same slot
+    /// walk the older tests inline).
+    fn with_fs_usb<F: FnOnce(&mut UsbFs, &crate::system::System)>(f: F) {
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        for slot in &sys.p.peripherals {
+            if slot.start == 0x5000_0000 {
+                let mut u = slot.peripheral.borrow_mut();
+                let usb = u.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+                f(usb, sys);
+                return;
+            }
+        }
+        panic!("USB slot missing");
+    }
+
+    #[test]
+    fn fhmod0_host_regs_read_zero_device_intact() {
+        with_fs_usb(|usb, sys| {
+            // FHMOD=0 (reset state): host window reads 0, CMOD = device.
+            assert_eq!(usb.read(sys, 0x400), 0, "HCSIZ reads 0 in device mode");
+            assert_eq!(usb.read(sys, 0x440), 0, "HPRT reads 0 in device mode");
+            assert_eq!(usb.read(sys, 0x520), 0, "HAINT reads 0 in device mode");
+            assert_eq!(usb.read(sys, 0x500), 0, "HCCHAR0 reads 0 in device mode");
+            assert_ne!(usb.read(sys, 0x014) & 1, 0, "CMOD=device bit0 set");
+            assert_eq!(usb.read(sys, 0x014) & (1 << 17), 0, "no HCHINT in device mode");
+        });
+    }
+
+    #[test]
+    fn fhmod_set_exposes_host_regs_clears_cmod() {
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29); // GUSBCFG FHMOD
+            assert_ne!(usb.read(sys, 0x00C) & (1 << 29), 0, "FHMOD readback");
+            assert_eq!(usb.read(sys, 0x400), 12, "HCSIZ reports 12 channels");
+            assert_eq!(usb.read(sys, 0x014) & 1, 0, "CMOD=host bit0 clear");
+        });
+    }
+
+    #[test]
+    fn host_reset_sequence_enables_port() {
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29);
+            usb.host_attach(sys, 1); // harness attaches an FS device
+            let mut v = usb.read(sys, 0x440);
+            assert_ne!(v & super::HPR_CONN, 0, "PRTCONN after attach");
+            assert_eq!(v & super::HPR_EN, 0, "not enabled before reset");
+            usb.write(sys, 0x440, super::HPR_RST); // firmware drives reset
+            assert_ne!(usb.read(sys, 0x440) & super::HPR_RST, 0, "PRTRST latched");
+            crate::system::INSTRUCTION_COUNT
+                .fetch_add(30_000, std::sync::atomic::Ordering::Relaxed);
+            usb.tick(sys);
+            v = usb.read(sys, 0x440);
+            assert_eq!(v & super::HPR_RST, 0, "PRTRST self-cleared");
+            assert_ne!(v & super::HPR_EN, 0, "PRTEN set");
+            assert_ne!(v & super::HPR_ENA, 0, "PRTENA set");
+            assert_ne!(v & super::HPR_CONN, 0, "PRTCONN held");
+            assert_eq!((v >> 17) & 3, 1, "PRTSPD = FS");
+        });
+    }
+
+    #[test]
+    fn host_in_completion_residue_toggle_xfrc() {
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29);
+            usb.host_attach(sys, 1);
+            usb.write(sys, 0x440, super::HPR_RST);
+            crate::system::INSTRUCTION_COUNT
+                .fetch_add(30_000, std::sync::atomic::Ordering::Relaxed);
+            usb.tick(sys);
+            // Arm ch0: IN EP0, MPSIZ 64. HCTSIZ: XFRSIZ 64, PKTCNT 1.
+            usb.write(sys, 0x500, (1 << 15) | (1 << 30) | 64);
+            usb.write(sys, 0x510, 64 | (1 << 19));
+            usb.write(sys, 0x504, 0xFFFF_FFFF); // HCINTMSK ch0
+            usb.write(sys, 0x524, 0xFFFF_FFFF); // HAINTMSK
+            usb.write(sys, 0x018, 1 << 17); // GINTMSK HCHINT
+            usb.write(sys, 0x008, 1); // GAHBCFG GEA
+            // Device answers 4 bytes on EP0-IN (0x80).
+            usb.host_in_data(sys, 0x80, &[1, 2, 3, 4]);
+            let t = usb.read(sys, 0x510);
+            assert_eq!(t & super::HCT_XFRSIZ, 60, "XFRSIZ residue 64-4");
+            assert_eq!((t >> 19) & 0x3FF, 0, "PKTCNT decremented");
+            assert_eq!((t >> 29) & 3, 2, "PID flipped DATA0->DATA1");
+            let hcint = usb.read(sys, 0x508);
+            assert_ne!(hcint & super::HCI_XFRC, 0, "XFRC set");
+            assert_ne!(hcint & super::HCI_CHHLT, 0, "CHHLT set");
+            assert_eq!(usb.read(sys, 0x500) & super::HC_CHENA, 0, "CHENA dropped");
+            assert_ne!(usb.read(sys, 0x520) & 1, 0, "HAINT ch0 live");
+            assert_ne!(usb.read(sys, 0x014) & (1 << 17), 0, "HCHINT in GINTSTS");
+            // DFIFO window reads deliver the IN bytes (width pops 4).
+            crate::system::set_access_width(4);
+            assert_eq!(usb.read(sys, 0x1000), 0x0403_0201, "DFIFO IN bytes");
+            crate::system::set_access_width(4);
+        });
+    }
+
+    #[test]
+    fn host_out_staging_drains_with_residue() {
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29);
+            usb.host_attach(sys, 1);
+            // Arm ch2 (ch1's HCCHAR is shadowed by HAINT, see read path):
+            // OUT EP1 (EPNUM=1), MPSIZ 64. HCTSIZ2: XFRSIZ 8, PKTCNT 1.
+            usb.write(sys, 0x540, (1 << 11) | (1 << 30) | 64);
+            usb.write(sys, 0x550, 8 | (1 << 19));
+            // Guest stages "ABCD" via DFIFO writes.
+            crate::system::set_access_width(4);
+            usb.write(sys, 0x1000, 0x4443_4241);
+            crate::system::set_access_width(4);
+            let out = usb.host_take_out(sys, 0x01);
+            assert_eq!(out, vec![0x41, 0x42, 0x43, 0x44], "staged OUT drained");
+            let t = usb.read(sys, 0x550);
+            assert_eq!(t & super::HCT_XFRSIZ, 4, "XFRSIZ residue 8-4");
+            assert_eq!((t >> 29) & 3, 2, "PID flipped on OUT completion");
+            let hcint = usb.read(sys, 0x548);
+            assert_ne!(hcint & super::HCI_XFRC, 0, "XFRC set on OUT");
+            assert_eq!(
+                usb.read(sys, 0x540) & super::HC_CHENA,
+                0,
+                "CHENA dropped after drain"
+            );
+            // Second drain: nothing armed anymore.
+            assert!(usb.host_take_out(sys, 0x01).is_empty(), "disarmed drains empty");
+        });
+    }
+
+    #[test]
+    fn host_stall_reports_stall_moves_nothing() {
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29);
+            usb.host_attach(sys, 1);
+            usb.host_stall(0x80, true); // device STALLs EP0-IN
+            // Arm ch0 IN EP0 — completion attempt answers STALL.
+            usb.write(sys, 0x510, 64 | (1 << 19));
+            usb.write(sys, 0x500, (1 << 15) | (1 << 30) | 64);
+            let hcint = usb.read(sys, 0x508);
+            assert_ne!(hcint & super::HCI_STALL, 0, "STALL latched");
+            assert_ne!(hcint & super::HCI_CHHLT, 0, "CHHLT latched");
+            assert_eq!(hcint & super::HCI_XFRC, 0, "no XFRC on STALL");
+            assert_eq!(
+                usb.read(sys, 0x510) & super::HCT_XFRSIZ,
+                64,
+                "XFRSIZ untouched on STALL"
+            );
+            crate::system::set_access_width(4);
+            assert_eq!(usb.read(sys, 0x1000), 0, "no DFIFO bytes on STALL");
+            crate::system::set_access_width(4);
+        });
+    }
+
+    // Retention caps (round-6 audit): guest DFIFO spam and repeated host
+    // injection must not grow the byte queues past USB_QUEUE_CAP.
+    #[test]
+    fn queue_caps_bound_retention() {
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        let mut found = false;
+        for slot in &sys.p.peripherals {
+            if slot.start == 0x5000_0000 {
+                found = true;
+                let mut u = slot.peripheral.borrow_mut();
+                let usb = u.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+                // Guest DFIFO spam on EP0 TX: stops at the cap.
+                for _ in 0..(super::USB_QUEUE_CAP / 4 + 64) {
+                    usb.write(sys, 0x1000, 0xAABBCCDD);
+                }
+                assert_eq!(usb.tx_data[0].len(), super::USB_QUEUE_CAP, "tx_data capped");
+                // Host OUT injection past the cap drops whole packets.
+                let pkt = vec![0x5Au8; 1024];
+                for _ in 0..(super::USB_QUEUE_CAP / 1024 + 8) {
+                    usb.inject_out(sys, 0, &pkt);
+                }
+                assert!(usb.rx_data.len() <= super::USB_QUEUE_CAP, "rx_data capped: {}", usb.rx_data.len());
+                // Host IN staging: per-address extend truncates at the cap.
+                usb.host_in_data(sys, 0x81, &vec![0x33u8; super::USB_QUEUE_CAP]);
+                usb.host_in_data(sys, 0x81, &[0x44u8; 16]);
+                let q = usb.host_in_pending.iter().find(|(a, _)| *a == 0x81).map(|(_, q)| q.len());
+                assert_eq!(q, Some(super::USB_QUEUE_CAP), "host_in_pending capped");
+            }
+        }
+        assert!(found, "USB slot registered in new_wasm map");
     }
 }

@@ -20,6 +20,9 @@ const firmwares = [
     ['eth_http_f429', 'firmware/eth_http/eth_http_f429.bin', 'eth_http_f429.bin'],
     ['eth_dhcp_f429', 'firmware/eth_dhcp/eth_dhcp_f429.bin', 'eth_dhcp_f429.bin'],
     ['eth_test_f429', 'firmware/eth_test/eth_test_f429.bin', 'eth_test_f429.bin'],
+    ['eth_http_f746', 'firmware/eth_http/eth_http_f746.bin', 'eth_http_f746.bin'],
+    ['eth_dhcp_f746', 'firmware/eth_dhcp/eth_dhcp_f746.bin', 'eth_dhcp_f746.bin'],
+    ['eth_test_f746', 'firmware/eth_test/eth_test_f746.bin', 'eth_test_f746.bin'],
     ['eth_feat_test', 'firmware/eth_feat_test/eth_feat_test.bin', 'eth_feat_test.bin'],
     ['eth_feat_test_f429', 'firmware/eth_feat_test/eth_feat_test_f429.bin', 'eth_feat_test_f429.bin'],
     ['eth_adv', 'firmware/eth_adv/eth_adv.bin', 'eth_adv.bin'],
@@ -36,6 +39,15 @@ const firmwares = [
     ['blinky_nucleo_f401', 'firmware/blinky_nucleo_f401/blinky_nucleo_f401.bin', 'blinky_nucleo_f401.bin'],
     ['blinky_nucleo_f411', 'firmware/blinky_nucleo_f411/blinky_nucleo_f411.bin', 'blinky_nucleo_f411.bin'],
     ['blinky_f429', 'firmware/blinky_f429/blinky_f429.bin', 'blinky_f429.bin'],
+    ['blinky_f746', 'firmware/blinky_f746/blinky_f746.bin', 'blinky_f746.bin'],
+    ['blinky_wb55', 'firmware/blinky_wb55/blinky_wb55.bin', 'blinky_wb55.bin'],
+    ['blinky_f103', 'firmware/blinky_f103/blinky_f103.bin', 'blinky_f103.bin'],
+    ['blinky_g474', 'firmware/blinky_g474/blinky_g474.bin', 'blinky_g474.bin'],
+    ['blinky_h743', 'firmware/blinky_h743/blinky_h743.bin', 'blinky_h743.bin'],
+    ['fpdp_h743', 'firmware/fpdp_h743/fpdp_h743.bin', 'fpdp_h743.bin'],
+    ['blinky_f207', 'firmware/blinky_f207/blinky_f207.bin', 'blinky_f207.bin'],
+    ['blinky_l476', 'firmware/blinky_l476/blinky_l476.bin', 'blinky_l476.bin'],
+    ['blinky_f303', 'firmware/blinky_f303/blinky_f303.bin', 'blinky_f303.bin'],
     ['blinky_f407ve', 'firmware/blinky/blinky.bin', 'blinky.bin'],
     ['blinky_f407ze', 'firmware/blinky/blinky.bin', 'blinky.bin'],
     // Arduino per-board validation (same sketch, 8 targets — Serial prints +
@@ -107,6 +119,8 @@ const firmwares = [
     ['mpu_test', 'firmware/mpu_test/mpu_test.bin', 'mpu_test.bin'],
     // USB OTG FS device: CDC-ACM echo, enumerated by a harness host
     ['usb_cdc_test', 'firmware/usb_cdc_test/usb_cdc_test.bin', 'usb_cdc_test.bin'],
+    ['usb_hid_test', 'firmware/usb_hid_test/usb_hid_test.bin', 'usb_hid_test.bin'],
+    ['usb_msc_test', 'firmware/usb_msc_test/usb_msc_test.bin', 'usb_msc_test.bin'],
     // USB CDC LIVE echo: same enum, echo loop never ends (console serial-input peer)
     ['usb_cdc_live', 'firmware/usb_cdc_live/usb_cdc_live.bin', 'usb_cdc_live.bin'],
     // board-family builds (matrix-verified; see site/test_board_matrix.mjs)

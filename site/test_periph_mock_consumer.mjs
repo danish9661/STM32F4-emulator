@@ -41,7 +41,7 @@ const {
     usb_hs_inject_setup, usb_hs_inject_out, usb_hs_take_in,
     usb_set_vbus, usb_dma_progress, usb_uframe, usb_hs_uframe,
     usb_ulpi_rate, usb_hs_ulpi_rate,
-    eth_pps_count, eth_pps_level, eth_tx_wire_busy,
+    eth_pps_count, eth_pps_level, eth_tx_wire_busy, mco_level,
     gpio_set_input, i2c_arm_arb_loss, i2c_pec, i2c_arm_smbus_alert,
     i2c_register_regfile,
     can_inject_fd, can_fd_byte, can_fd_len, can_fd_cost, can_note_error,
@@ -531,7 +531,11 @@ function t_rng() {
     const d2 = R(RNG + 8);
     ok(d1 !== 0, 'rng: DR nonzero after tick (regen-on-tick)', `d1=0x${d1.toString(16)}`);
     ok(d1 !== d2, 'rng: DR advances across ticks', `d1=0x${d1.toString(16)} d2=0x${d2.toString(16)}`);
-    ok((R(RNG + 4) & 0x40) !== 0 || true, 'rng: (DRDY informational)');
+    // Silicon SR seats (RM0090): DRDY@0 set after regen, cleared by DR read.
+    tick_n(1000);
+    ok((R(RNG + 4) & 1) !== 0, 'rng: DRDY@0 set after tick (silicon seat)');
+    void R(RNG + 8);
+    ok((R(RNG + 4) & 1) === 0, 'rng: DR read clears DRDY');
     W(RNG, 0); // clean
 }
 
@@ -562,6 +566,43 @@ function t_rcc() {
     tick_n(1000);
     ok((R(RCC) & (1 << 17)) !== 0, 'rcc: HSERDY returns after re-enable + window');
     ok(((R(RCC + 0x08) >> 2) & 3) === 1, 'rcc: SWS follows SW again once alive');
+    // CSS: HSE dies with HSEON+CSSON+CSSIE → CSSF (CIR bit23) latched;
+    // CIR w1c clears it. (The IRQ5 pend itself is pinned natively —
+    // the mock has no raw NVIC-pending probe.)
+    W(RCC, R(RCC) | (1 << 19)); // CSSON
+    W(RCC + 0x0C, 1 << 24); // CSSIE
+    rcc_inject_failure(1, true);
+    ok((R(RCC + 0x0C) & (1 << 23)) !== 0, 'rcc: CSSF latched on HSE failure (CSSON+CSSIE)');
+    ok(((R(RCC + 0x08) >> 2) & 3) === 0, 'rcc: SWS=HSI fallback under CSS');
+    W(RCC + 0x0C, 1 << 23); // w1c CSSF
+    ok((R(RCC + 0x0C) & (1 << 23)) === 0, 'rcc: CSSF w1c-cleared via CIR');
+    rcc_inject_failure(1, false); // HSE alive again
+    // No CSSF when CSSON=0 (failure still falls back — pinned above).
+    W(RCC, R(RCC) & ~(1 << 19)); // CSSON off
+    W(RCC + 0x0C, 1 << 24);
+    rcc_inject_failure(1, true);
+    ok((R(RCC + 0x0C) & (1 << 23)) === 0, 'rcc: no CSSF when CSSON=0');
+    rcc_inject_failure(1, false); // alive again for the cleanup below
+    // MCO2 (PC9): SYSCLK/2 wave on IDR while PC9 is AF0-muxed;
+    // mco_level(2) is the ungated scope probe. SW=HSE here, so
+    // SYSCLK = HSE (8 MHz nominal) and the phase law is count-based.
+    const GPIOC = 0x40020800; // SVD base (0x40020400 is GPIOB)
+    gpio_set_input(2, 9, false);
+    W(GPIOC + 0x14, R(GPIOC + 0x14) & ~(1 << 9)); // ODR bit9 low
+    const cfgrNow = R(RCC + 0x08);
+    W(RCC + 0x08, (cfgrNow & ~(3 << 30) & ~(7 << 27)) | (4 << 27)); // MCO2=SYSCLK, PRE=÷2
+    W(GPIOC + 0x00, (R(GPIOC + 0x00) & ~(3 << 18)) | (2 << 18)); // PC9 = AF
+    W(GPIOC + 0x24, R(GPIOC + 0x24) & ~(0xF << 4)); // PC9 AF0
+    const mcoSeen = [false, false], idrSeen = [false, false];
+    for (let i = 0; i < 24; i++) {
+        tick_n(1);
+        mcoSeen[mco_level(2) ? 1 : 0] = true;
+        idrSeen[(R(GPIOC + 0x10) >> 9) & 1] = true;
+    }
+    ok(mcoSeen[0] && mcoSeen[1], 'rcc: mco_level(2) toggles (SYSCLK/2)');
+    ok(idrSeen[0] && idrSeen[1], 'rcc: PC9 IDR mirrors MCO2 while AF0-muxed');
+    W(GPIOC + 0x00, R(GPIOC + 0x00) & ~(3 << 18)); // PC9 back to input
+    ok(((R(GPIOC + 0x10) >> 9) & 1) === 0, 'rcc: PC9 IDR mirror gated off when unmuxed');
     W(RCC + 0x08, cfgr & ~3); // back to HSI (clean)
     W(RCC, R(RCC) & ~(1 << 24)); // PLL off
     ok((R(RCC) & (1 << 25)) === 0, 'rcc: PLLRDY drops with PLLON');
@@ -968,13 +1009,13 @@ function t_entropy() {
     ok(rng_entropy_avail() === 2, 'entropy: pool holds 2');
     tick_n(1000);
     ok(R(RNG + 8) === 0xDEADBEEF, 'entropy: first pooled word', `dr=0x${R(RNG + 8).toString(16)}`);
-    ok((R(RNG + 4) & (1 << 5)) === 0, 'entropy: SECS clear on pooled word');
+    ok((R(RNG + 4) & (1 << 2)) === 0, 'entropy: SECS clear on pooled word');
     tick_n(1000);
     ok(R(RNG + 8) === 0x12345678, 'entropy: second pooled word FIFO');
     ok(rng_entropy_avail() === 0, 'entropy: pool drained');
     tick_n(1000);
     void R(RNG + 8);
-    ok((R(RNG + 4) & (1 << 5)) !== 0, 'entropy: SECS set on LCG fallback');
+    ok((R(RNG + 4) & (1 << 2)) !== 0, 'entropy: SECS set on LCG fallback');
     W(RNG, 0); // clean
 }
 

@@ -120,6 +120,13 @@ impl Dbgmcu {
             0x423 => 0x1000_6423,
             0x431 => 0x1000_6431,
             0x419 => 0x1000_6419,
+            // STM32F2 (F205/F207/F215/F217) DEV_ID 0x411; REV_ID 0x1001
+            // is the same unverified assumption the generic fallback
+            // below would produce — pinned explicitly so a future
+            // silicon-verified F2 REV_ID is a one-line change here.
+            0x411 => 0x1001_6411,
+            0x446 => 0x1000_6446, // STM32F303xE (xC devices report 0x422)
+            0x450 => 0x1000_6450, // STM32H743 (DEV_ID exact; REV_ID half provisional)
             other => (self.idcode & !0xFFF) | (other as u32),
         };
     }
@@ -221,7 +228,7 @@ mod idcode_tests {
         let mut boxed = Dbgmcu::new("DBGMCU").unwrap();
         let d = boxed.as_any_mut().downcast_mut::<Dbgmcu>().unwrap();
         assert_eq!(d.read(&sys, 0x00), 0x1001_6413, "F407 default IDCODE");
-        for (dev, want) in [(0x423u16, 0x1000_6423u32), (0x431, 0x1000_6431), (0x419, 0x1000_6419), (0x413, 0x1001_6413u32)] {
+        for (dev, want) in [(0x423u16, 0x1000_6423u32), (0x431, 0x1000_6431), (0x419, 0x1000_6419), (0x413, 0x1001_6413u32), (0x411, 0x1001_6411u32), (0x446, 0x1000_6446u32), (0x450, 0x1000_6450u32)] {
             d.set_idcode(dev);
             assert_eq!(d.read(&sys, 0x00), want, "DEV_ID {dev:#x}");
         }

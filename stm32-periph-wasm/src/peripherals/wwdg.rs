@@ -12,7 +12,9 @@ pub struct Wwdg {
 
 impl Wwdg {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "WWDG" {
+        // WWDG1/WWDG2 = H745 names for the same block (H743 SVD also
+        // names its WWDG "WWDG1" — previously a benign hole there too).
+        if name == "WWDG" || name == "WWDG1" || name == "WWDG2" {
             Some(Box::new(Wwdg { cr: 0x7F, cfr: 0x7F, sr: 0, last_tick: 0, initialized: false }))
         } else { None }
     }

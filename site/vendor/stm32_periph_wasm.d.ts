@@ -16,6 +16,25 @@ export class TbFlatOut {
 export class WasmCpu {
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * Create/reset CPU2 at (pc, sp) — the M0+ reset vector, read by the
+     * driver from its image's vector table. Argument order is (pc, sp)
+     * to mirror `cpu2_step` naming; the Thumb bit on pc is OR'd in.
+     * CPU2 starts M0-strict (see `cpu2_m0_strict`) with exception
+     * delivery mirroring CPU1's mode, selecting nvic2/SCB2/SysTick2
+     * via its `core_id` (phase 2). Idempotent: a second call resets
+     * the existing CPU2.
+     */
+    cpu2_set_pc_sp(pc: number, sp: number): void;
+    /**
+     * Run CPU2 for up to `budget` instructions against the shared
+     * memory; returns executed instructions (0 when CPU2 was never
+     * created). Sets `current_core()==1` around the slice so NVIC
+     * MMIO dispatches to CPU2's view, then restores 0. The run
+     * publishes to the shared INSTRUCTION_COUNT itself (Cpu::run), so
+     * callers must NOT tick_n the returned count (same rule as step()).
+     */
+    cpu2_step(budget: number): number;
     fault_len(): number;
     /**
      * Packed fault detail: op1 | op2<<16 | len<<... (see fault_op2/fault_len).
@@ -33,6 +52,16 @@ export class WasmCpu {
      */
     flash_fill_erase(start: number, len: number): void;
     /**
+     * Current DP profile state (driver/board wiring readback).
+     */
+    get_fp_dp(): boolean;
+    /**
+     * Current CPU2 DP profile state (driver/board wiring readback).
+     * Mirrors `get_fp_dp` for CPU1; reports the pending flag before
+     * CPU2 creation, the live instance value afterwards.
+     */
+    get_fp_dp2(): boolean;
+    /**
      * FPSCR (cumulative flags, RMode, FZ/DN).
      */
     get_fpscr(): number;
@@ -44,6 +73,12 @@ export class WasmCpu {
      */
     get_it_n(): number;
     get_pc(): number;
+    /**
+     * CPU2's live program counter (Thumb bit set), or 0xFFFF_FFFF
+     * when CPU2 was never created. Probes assert each core executes
+     * inside its own flash bank (CM7 bank1 / CM4 bank2 on H745).
+     */
+    get_pc2(): number;
     get_primask(): number;
     get_regs(): Uint32Array;
     /**
@@ -108,17 +143,47 @@ export class WasmCpu {
     region_offsets(): Uint32Array;
     reset_cpu(sp: number, pc: number): void;
     /**
+     * Opt-in functional I/D cache model (Cortex-M7 class): when on, the
+     * memory path consults line-buffered I/D caches and SCB maintenance
+     * (MMIO + cp15) actually cleans/invalidates; DMA paths bypass (no
+     * snoop), so missing maintenance reproduces the silicon stale-data
+     * failure. Off by default (byte-identical coherent path).
+     */
+    set_caches_enabled(v: boolean): void;
+    /**
      * Enable/disable inline guest exception delivery (NVIC SysTick, ETH,
      * USART RX, SVC, PendSV...). Off by default (polling-only: pending
      * model IRQs never stop execution).
      */
     set_deliver_irqs(v: boolean): void;
     /**
+     * Enable the double-precision FPU profile (Cortex-M7 class: DP
+     * arithmetic + D16-D31 file, fpv5-d16). Off by default (M4F
+     * single-precision profile — DP instructions fault loudly);
+     * the H7 board wiring turns it on per chip. Survives `reset`
+     * like `m0_strict`.
+     */
+    set_fp_dp(v: boolean): void;
+    /**
+     * Set CPU2's double-precision FPU profile (mirror of
+     * `set_m0_strict2` / CPU1's `set_fp_dp`). May be called before
+     * `cpu2_set_pc_sp` (applied at creation) or after (applies live).
+     * Default false (M4F single-precision profile).
+     */
+    set_fp_dp2(v: boolean): void;
+    /**
      * Debugger poke for FPSCR, under the same write mask the guest VMSR
      * uses (NZCVQC + AHP/DN/FZ/RMode + enables/flags; STRIDE/LEN/reserved
      * stay zero).
      */
     set_fpscr(v: number): void;
+    set_m0_strict(v: boolean): void;
+    /**
+     * Set CPU2's M0-strict mode (independent of CPU1's `set_m0_strict`).
+     * May be called before `cpu2_set_pc_sp` (the value is applied at
+     * creation) or after (applies live). Default true.
+     */
+    set_m0_strict2(v: boolean): void;
     /**
      * Write PC (TB-driver fallthrough advance; Thumb bit preserved).
      */
@@ -147,6 +212,12 @@ export class WasmCpu {
      * Debugger poke for one S register (out of range is ignored).
      */
     set_sreg(i: number, v: number): void;
+    /**
+     * TB-active fusion gate: while translated blocks are enabled, the
+     * interpreter's stack-counter fusion stands down so chunk-end PCs
+     * land on loop boundaries where TB submits engage (see cpu::TB_ACTIVE).
+     */
+    set_tb_active(v: boolean): void;
     /**
      * Write xPSR (TB-driver sync-back; translated flag writes are exact).
      */
@@ -308,7 +379,23 @@ export function can_inject_fd(id: number, data: Uint8Array, brs: boolean): void;
  */
 export function can_note_error(base: number, lec: number, recover: boolean): void;
 
+/**
+ * Harness = a bus collision on CEC: abort any in-flight
+ * transmission (ARBLOST + TXERR latch, TXSOM cleared).
+ */
+export function cec_abort_tx(): void;
+
+/**
+ * Harness = the HDMI-CEC peer: feed one received frame (header +
+ * data bytes) into the CEC RX queue. Bytes land in RXDR one per
+ * CEC bit period with RXP/RXEND flags (see cec.rs). Returns the
+ * number of bytes accepted (0 while CECEN=0 or no CEC present).
+ */
+export function cec_feed_frame(bytes: Uint8Array): number;
+
 export function clear_watchdog_reset_flags(): void;
+
+export function clock_ppm(): number;
 
 /**
  * Harness = a trigger arrival on DAC channel `ch` from source `src`
@@ -340,6 +427,13 @@ export function dcmi_feed_frame(w: number, h: number, pixels: Uint8Array): void;
  * pixels-per-tick (16/div, min 1). Defaults (true, true, 1) = free-run.
  */
 export function dcmi_set_sync(vsync: boolean, hsync: boolean, pclk_div: number): void;
+
+/**
+ * Host/JS-driven DFSDM modulator feed: push up to 64 serialized
+ * bits (LSB first) onto DFSDM channel `channel` (0..8),
+ * mirroring `spdifrx_feed_bits`. Filters decimate per FCR.
+ */
+export function dfsdm_feed_bits(channel: number, bits: bigint, n: number): void;
 
 /**
  * Blend FG over BG ("over" operator) into the output mode. `fg_alpha`
@@ -654,6 +748,20 @@ export function eth_tx_sarc(): number;
 export function eth_tx_wire_busy(len: number): void;
 
 /**
+ * Inject an FDCAN frame from an external transmitter into one node
+ * (`node` 1/2; 0 = all FDCAN nodes), through the real filter+FIFO
+ * path (can_inject analogue). Classic frames carry up to 8 bytes;
+ * `fd=true` frames up to 64 with `brs` marking the data rate.
+ */
+export function fdcan_inject(node: number, id: number, data: Uint8Array, ext: boolean, rtr: boolean, fd: boolean, brs: boolean): void;
+
+/**
+ * Harness error event on FDCAN node `node` (1/2): TEC+8, LEC latched
+ * (DLEC when `data_phase`); `recover=true` models bus-off recovery.
+ */
+export function fdcan_note_error(node: number, lec: number, data_phase: boolean, recover: boolean): void;
+
+/**
  * Called by the JS driver after it applied the queued erase to guest memory;
  * clears BSY/EOP so the firmware's busy-wait can proceed.
  */
@@ -737,6 +845,17 @@ export function gpio_set_input(port: number, pin: number, value: boolean): void;
  * Check if any interrupt is pending (non-consuming).
  */
 export function has_pending_interrupt(): boolean;
+
+/**
+ * Harness HRTIM fault input pin (flt 0..5 = FLT1..6 level).
+ */
+export function hrtim_fault_input(flt: number, level: boolean): void;
+
+/**
+ * Physical HRTIM output level (timer 0=A..5=F, out 0/1) after
+ * enable/deadtime/fault/polarity — the scope probe (no MMIO exists).
+ */
+export function hrtim_output(timer: number, out: number): number;
 
 /**
  * Harness = the other master: arm arbitration loss on the next address
@@ -846,9 +965,9 @@ export function init_svd(svd_xml: string): void;
 
 /**
  * Initialize from SVD + chip name for per-chip identity (DBGMCU IDCODE
- * DEV_ID: pass 'stm32f401' | 'stm32f411' | 'stm32f407' | 'stm32f429';
- * unknown names keep the F407 default). Must be called after adding all
- * ext devices, like init_svd.
+ * DEV_ID: pass 'stm32f401' | 'stm32f411' | 'stm32f407' | 'stm32f429' |
+ * 'stm32f746'; unknown names keep the F407 default). Must be called after
+ * adding all ext devices, like init_svd.
  */
 export function init_svd_chip(svd_xml: string, chip: string): void;
 
@@ -875,6 +994,15 @@ export function itm_take_port(port: number): Uint8Array;
 export function iwdg_reset_flag(): boolean;
 
 /**
+ * Host/JS-driven LPTIM external pulse: one CK1 (counter mode,
+ * CKSEL=1) or encoder (ENC=1) step on LPTIM `name` ("LPTIM1"/
+ * "LPTIM2"). `dir` >= 0 counts up, < 0 down (encoder mode;
+ * counter mode counts up regardless). PRESC divides the train.
+ * Mirrors `tim_encoder_step`.
+ */
+export function lptim_ext_pulse(name: string, dir: number): void;
+
+/**
  * CLUT entry (scope probe for the LTDC LUT-indexed render path).
  */
 export function ltdc_clut_entry(layer: number, idx: number): number;
@@ -893,6 +1021,31 @@ export function ltdc_get_scanline(): number;
  * Indexed framebuffer byte → ARGB8888 through the layer CLUT.
  */
 export function ltdc_lut_pixel(layer: number, pf: number, byte: number): number;
+
+/**
+ * MCO output level (n=1: MCO1/PA8, n=2: MCO2/PC9): the square wave
+ * the RCC CFGR MCO select + prescaler produces from the
+ * instruction-count clock (nominal source rates — silicon tolerances
+ * approximated). Scope probe like eth_pps_level: ungated by pin mux
+ * (the GPIO IDR mirror is the gated, guest-visible path).
+ */
+export function mco_level(n: number): boolean;
+
+/**
+ * Harness = the requesting peripheral: assert an MDMA hardware
+ * request on `channel` (the TSEL-selected source fired; the harness
+ * IS the request mux — no fabric exists between peripherals).
+ * Returns true iff a block was staged. No-op when the channel is
+ * disabled, in SWRM=1 software mode, busy, or awaiting a linked-list
+ * descriptor fetch. See peripherals/mdma.rs.
+ */
+export function mdma_trigger(channel: number): boolean;
+
+/**
+ * As `mdma_trigger`, but only fires when `tsel` equals the channel's
+ * programmed TBR.TSEL (the mux decode pin).
+ */
+export function mdma_trigger_source(channel: number, tsel: number): boolean;
 
 export function periph_read(addr: number, width: number): number;
 
@@ -1012,12 +1165,29 @@ export function sdio_fault_data_crc(): void;
 export function sdio_read_block(block: number): Uint8Array;
 
 /**
+ * Oscillator tolerance in ppm, applied only to the cycle publication
+ * in the CPU run loop (INSTRUCTION_COUNT): +100000 = virtual clock
+ * runs 10% fast vs instruction pace, -100000 = 10% slow. 0 (default,
+ * and per-instance reset) is the exact nominal clock. Scales every
+ * cycle-derived model as a group; executed-instruction budgets and
+ * the JS pace gate (instruction-based) are unaffected.
+ */
+export function set_clock_ppm(ppm: number): void;
+
+/**
  * Set a pending interrupt in the NVIC. Negative `irq` values select system
  * exceptions (SVC = -5, PENDSV = -2, SYSTICK = -1) and are always deliverable.
  * Used by the FreeRTOS path: the Rust core synthesizes these exceptions
  * with exact inline entry/return.
  */
 export function set_intr_pending(irq: number): void;
+
+/**
+ * Harness = the S/PDIF source: feed up to 64 biphase-mark line
+ * samples (bit 0 first, 2 per bit cell) into the SPDIFRX decoder.
+ * Longer streams are fed in successive calls.
+ */
+export function spdifrx_feed_bits(bits: bigint, n: number): void;
 
 /**
  * Drop stale queued MISO bytes for one peripheral (F1 `clearRx` parity).
@@ -1097,6 +1267,19 @@ export function spi_take_events(peripheral: string): Uint32Array;
  * each byte event (1 = data) so the JS device can parse TFT-style traffic.
  */
 export function spi_tap(peripheral: string, cs?: string | null, dc?: string | null): void;
+
+/**
+ * Host/JS-driven SWPMI wire peer: deliver one received byte to
+ * SWPMI `name` ("SWPMI1") — the peer byte lands in the RX FIFO
+ * (RFL/RDR), mirroring `lptim_ext_pulse`. Transmitted bytes are
+ * drained with `swpmi_take_tx`.
+ */
+export function swpmi_inject_byte(name: string, byte: number): void;
+
+/**
+ * Drain transmitted bytes queued by SWPMI `name` (the wire log).
+ */
+export function swpmi_take_tx(name: string): Uint8Array;
 
 /**
  * Instructions until the next SysTick fire, or -1 when SysTick is not
@@ -1246,6 +1429,13 @@ export function tim_oc_mode(name: string, ch: number): number;
 export function tim_pwm_pulse_us(name: string, ch: number, clock_hz: number): number;
 
 /**
+ * Live complementary (OCxN) PWM pulse width in microseconds for
+ * channel `ch` on timer `name` (dead-time-shaped; 0 unless the
+ * complementary output is enabled and MOE is set).
+ */
+export function tim_pwm_pulse_us_n(name: string, ch: number, clock_hz: number): number;
+
+/**
  * Whether a TX break is queued on the USART at `base` (scope probe).
  */
 export function uart_break_pending(base: number): boolean;
@@ -1326,6 +1516,34 @@ export function usb_dma_progress(ep: number): BigUint64Array;
  * Simulate enumeration-done at full speed (ENUMDNE + FS speed in DSTS).
  */
 export function usb_enumerated(): void;
+
+/**
+ * Harness: attach a device to the host port at `speed` (HPRT PRTSPD
+ * encoding: 0=HS, 1=FS, 2=LS; other values clamp to FS). Sets PRTCONN;
+ * the port enables after guest firmware drives HPRT PRTRST.
+ */
+export function usb_host_attach(speed: number): void;
+
+/**
+ * Harness: the attached device answers IN on `ep_addr` (USB endpoint
+ * address: bit 7 = IN, bits 3:0 = EPNUM) with `data`. Completes the
+ * armed matching channel (XFRSIZ residue, PID toggle, XFRC/CHHLT) or
+ * queues until firmware arms it.
+ */
+export function usb_host_in_data(ep_addr: number, data: Uint8Array): void;
+
+/**
+ * Harness: arm/clear a STALL answer on `ep_addr`. The next completion
+ * attempt in that direction reports HCINT STALL and moves nothing.
+ */
+export function usb_host_stall(ep_addr: number, stall: boolean): void;
+
+/**
+ * Harness: drain guest-staged OUT bytes for `ep_addr` (bit 7 = 0) from
+ * the armed OUT channel. Completes the channel (residue, PID toggle,
+ * XFRC/CHHLT). Empty when nothing is armed.
+ */
+export function usb_host_take_out(ep_addr: number): Uint8Array;
 
 /**
  * Internal-DMA progress on the HS block.
@@ -1437,6 +1655,45 @@ export function usb_uframe(): number;
  */
 export function usb_ulpi_rate(): number;
 
+/**
+ * Mark enumeration done on the WB block (FNR frame counter starts).
+ */
+export function usbwb_enumerated(): void;
+
+/**
+ * WB IN transfer status: 0 none, 1 data ready, 2 STALL handshake.
+ */
+export function usbwb_in_status(ep: number): number;
+
+/**
+ * Inject an OUT data packet to a WB endpoint.
+ */
+export function usbwb_inject_out(ep: number, data: Uint8Array): void;
+
+/**
+ * Inject an 8-byte SETUP packet to WB EP0.
+ */
+export function usbwb_inject_setup(data: Uint8Array): void;
+
+/**
+ * WB OUT transfer status: 0 none, 2 STALL handshake.
+ */
+export function usbwb_out_status(ep: number): number;
+
+/**
+ * WB55 USB device (F1-style @0x40006800; see peripherals/usb_wb.rs)
+ * host-side test API: the harness plays USB host exactly like `usb_*`
+ * above, against the WB block instead of the DWC2 OTG block.
+ * Simulate a USB bus reset on the WB block (ISTR.RESET latched).
+ */
+export function usbwb_reset(): void;
+
+/**
+ * Drain a completed WB device-to-host IN blob (empty = none pending;
+ * check usbwb_in_status first to tell a ZLP apart).
+ */
+export function usbwb_take_in(ep: number): Uint8Array;
+
 export function wwdg_reset_flag(): boolean;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -1468,12 +1725,16 @@ export interface InitOutput {
     readonly can_inject: (a: number, b: number, c: number, d: number) => void;
     readonly can_inject_fd: (a: number, b: number, c: number, d: number) => void;
     readonly can_note_error: (a: number, b: number, c: number) => void;
+    readonly cec_abort_tx: () => void;
+    readonly cec_feed_frame: (a: number, b: number) => number;
     readonly clear_watchdog_reset_flags: () => void;
+    readonly clock_ppm: () => number;
     readonly dac_hw_trigger: (a: number, b: number, c: number) => void;
     readonly dac_underrun: (a: number) => number;
     readonly dcmi_clear: () => void;
     readonly dcmi_feed_frame: (a: number, b: number, c: number, d: number) => void;
     readonly dcmi_set_sync: (a: number, b: number, c: number) => void;
+    readonly dfsdm_feed_bits: (a: number, b: bigint, c: number) => void;
     readonly dma2d_blend: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
     readonly dma2d_convert: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly dma2d_job_done: () => void;
@@ -1532,6 +1793,8 @@ export interface InitOutput {
     readonly eth_tx_jabber_limit: () => number;
     readonly eth_tx_sarc: () => number;
     readonly eth_tx_wire_busy: (a: number) => void;
+    readonly fdcan_inject: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+    readonly fdcan_note_error: (a: number, b: number, c: number, d: number) => void;
     readonly flash_erase_applied: () => void;
     readonly flash_is_programming: () => number;
     readonly flash_rdp_level: () => number;
@@ -1548,6 +1811,8 @@ export interface InitOutput {
     readonly gpio_read_output: (a: number, b: number) => number;
     readonly gpio_set_input: (a: number, b: number, c: number) => void;
     readonly has_pending_interrupt: () => number;
+    readonly hrtim_fault_input: (a: number, b: number) => void;
+    readonly hrtim_output: (a: number, b: number) => number;
     readonly i2c_arm_arb_loss: (a: number) => void;
     readonly i2c_arm_smbus_alert: (a: number, b: number) => void;
     readonly i2c_pec: (a: number) => number;
@@ -1571,10 +1836,14 @@ export interface InitOutput {
     readonly itm_port_pending: (a: number) => number;
     readonly itm_take_port: (a: number, b: number) => void;
     readonly iwdg_reset_flag: () => number;
+    readonly lptim_ext_pulse: (a: number, b: number, c: number) => void;
     readonly ltdc_clut_entry: (a: number, b: number) => number;
     readonly ltdc_get_frame_count: () => number;
     readonly ltdc_get_scanline: () => number;
     readonly ltdc_lut_pixel: (a: number, b: number, c: number) => number;
+    readonly mco_level: (a: number) => number;
+    readonly mdma_trigger: (a: number) => number;
+    readonly mdma_trigger_source: (a: number, b: number) => number;
     readonly periph_read: (a: number, b: number) => number;
     readonly periph_write: (a: number, b: number, c: number) => void;
     readonly pwr_enter_standby: () => void;
@@ -1596,7 +1865,9 @@ export interface InitOutput {
     readonly sdio_card_irq: (a: number) => void;
     readonly sdio_fault_data_crc: () => void;
     readonly sdio_read_block: (a: number, b: number) => void;
+    readonly set_clock_ppm: (a: number) => void;
     readonly set_intr_pending: (a: number) => void;
+    readonly spdifrx_feed_bits: (a: bigint, b: number) => void;
     readonly spi_clear_miso: (a: number, b: number) => void;
     readonly spi_fault_crc: (a: number) => void;
     readonly spi_fault_modf: (a: number) => void;
@@ -1610,6 +1881,8 @@ export interface InitOutput {
     readonly spi_slave_select: (a: number, b: number) => void;
     readonly spi_take_events: (a: number, b: number, c: number) => void;
     readonly spi_tap: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+    readonly swpmi_inject_byte: (a: number, b: number, c: number) => void;
+    readonly swpmi_take_tx: (a: number, b: number, c: number) => void;
     readonly systick_next_delta: () => bigint;
     readonly tb_flat_build: (a: number, b: number, c: number, d: number) => number;
     readonly tb_mem_kind: (a: number) => number;
@@ -1637,6 +1910,7 @@ export interface InitOutput {
     readonly tim_moe: (a: number, b: number) => number;
     readonly tim_oc_mode: (a: number, b: number, c: number) => number;
     readonly tim_pwm_pulse_us: (a: number, b: number, c: number, d: number) => number;
+    readonly tim_pwm_pulse_us_n: (a: number, b: number, c: number, d: number) => number;
     readonly uart_break_pending: (a: number) => number;
     readonly uart_break_tx: (a: number) => void;
     readonly uart_fault_rx: (a: number, b: number, c: number) => void;
@@ -1652,6 +1926,10 @@ export interface InitOutput {
     readonly uart_tx_len: (a: number) => number;
     readonly usb_dma_progress: (a: number, b: number) => void;
     readonly usb_enumerated: () => void;
+    readonly usb_host_attach: (a: number) => void;
+    readonly usb_host_in_data: (a: number, b: number, c: number) => void;
+    readonly usb_host_stall: (a: number, b: number) => void;
+    readonly usb_host_take_out: (a: number, b: number) => void;
     readonly usb_hs_dma_progress: (a: number, b: number) => void;
     readonly usb_hs_enumerated: () => void;
     readonly usb_hs_in_status: (a: number) => number;
@@ -1672,15 +1950,27 @@ export interface InitOutput {
     readonly usb_take_in: (a: number, b: number) => void;
     readonly usb_uframe: () => number;
     readonly usb_ulpi_rate: () => number;
+    readonly usbwb_enumerated: () => void;
+    readonly usbwb_in_status: (a: number) => number;
+    readonly usbwb_inject_out: (a: number, b: number, c: number) => void;
+    readonly usbwb_inject_setup: (a: number, b: number) => void;
+    readonly usbwb_out_status: (a: number) => number;
+    readonly usbwb_reset: () => void;
+    readonly usbwb_take_in: (a: number, b: number) => void;
+    readonly wasmcpu_cpu2_set_pc_sp: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_cpu2_step: (a: number, b: number) => number;
     readonly wasmcpu_fault_len: (a: number) => number;
     readonly wasmcpu_fault_op1: (a: number) => number;
     readonly wasmcpu_fault_op2: (a: number) => number;
     readonly wasmcpu_fault_pc: (a: number) => number;
     readonly wasmcpu_flash_fill_erase: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_get_fp_dp: (a: number) => number;
+    readonly wasmcpu_get_fp_dp2: (a: number) => number;
     readonly wasmcpu_get_fpscr: (a: number) => number;
     readonly wasmcpu_get_ipsr: (a: number) => number;
     readonly wasmcpu_get_it_n: (a: number) => number;
     readonly wasmcpu_get_pc: (a: number) => number;
+    readonly wasmcpu_get_pc2: (a: number) => number;
     readonly wasmcpu_get_primask: (a: number) => number;
     readonly wasmcpu_get_regs: (a: number, b: number) => void;
     readonly wasmcpu_get_regs_bulk: (a: number, b: number) => void;
@@ -1700,13 +1990,19 @@ export interface InitOutput {
     readonly wasmcpu_read8: (a: number, b: number) => number;
     readonly wasmcpu_region_offsets: (a: number, b: number) => void;
     readonly wasmcpu_reset_cpu: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_set_caches_enabled: (a: number, b: number) => void;
     readonly wasmcpu_set_deliver_irqs: (a: number, b: number) => void;
+    readonly wasmcpu_set_fp_dp: (a: number, b: number) => void;
+    readonly wasmcpu_set_fp_dp2: (a: number, b: number) => void;
     readonly wasmcpu_set_fpscr: (a: number, b: number) => void;
+    readonly wasmcpu_set_m0_strict: (a: number, b: number) => void;
+    readonly wasmcpu_set_m0_strict2: (a: number, b: number) => void;
     readonly wasmcpu_set_pc: (a: number, b: number) => void;
     readonly wasmcpu_set_reg: (a: number, b: number, c: number) => void;
     readonly wasmcpu_set_regs_bulk: (a: number, b: number, c: number) => void;
     readonly wasmcpu_set_sp: (a: number, b: number) => void;
     readonly wasmcpu_set_sreg: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_set_tb_active: (a: number, b: number) => void;
     readonly wasmcpu_set_xpsr: (a: number, b: number) => void;
     readonly wasmcpu_sleeping: (a: number) => number;
     readonly wasmcpu_step: (a: number, b: number) => number;

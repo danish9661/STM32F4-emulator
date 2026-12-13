@@ -32,6 +32,12 @@ pub struct GpioPorts {
     pub write_callbacks: [Vec<(u8, Box<dyn FnMut(&System, bool)>)>; NUM_PORTS],
     // Input state set from external (JS bridge)
     input_state: [u16; NUM_PORTS],
+    // Tri-state mask: pins the harness has ever driven via
+    // set_input_pin. Undriven input pins resolve through their
+    // internal pull (PUPDR) on IDR reads; driven pins read the
+    // harness level (an external driver always wins over a weak
+    // internal pull, on silicon and here).
+    input_driven: [u16; NUM_PORTS],
     // Output state from ODR writes
     output_state: [u16; NUM_PORTS],
 }
@@ -46,6 +52,7 @@ impl Default for GpioPorts {
             read_callbacks,
             write_callbacks,
             input_state: [0; NUM_PORTS],
+            input_driven: [0; NUM_PORTS],
             output_state: [0; NUM_PORTS],
         };
         g.register_eth_mirrors();
@@ -138,6 +145,7 @@ impl GpioPorts {
     }
 
     pub fn set_input_pin(&mut self, port: u8, pin: u8, value: bool) {
+        self.input_driven[port as usize] |= 1 << pin;
         if value {
             self.input_state[port as usize] |= 1 << pin;
         } else {
@@ -153,9 +161,51 @@ impl GpioPorts {
         (self.output_state[port as usize] >> pin) & 1 != 0
     }
 
+    /// Raw pad level peek for analog consumers (COMP pin inputs):
+    /// input|output state WITHOUT the read callbacks. Callbacks may
+    /// borrow sibling named fields (the ETH mirrors read SYSCFG PMC),
+    /// which panics when the caller runs under the SYSCFG borrow —
+    /// exactly the F3 COMP-in-SYSCFG case. Mirror pins are ETH
+    /// activity, not analog pad inputs, so excluding them is right.
+    pub fn pin_level_raw(&self, port: u8, pin: u8) -> bool {
+        (self.input_state[port as usize] | self.output_state[port as usize]) >> pin & 1 != 0
+    }
+
     pub fn read_port(&mut self, sys: &System, port: u8) -> u16 {
+        self.read_port_inner(sys, port, None)
+    }
+
+    /// IDR read path: `read_port` plus internal pull resolution.
+    /// An undriven pin in input mode (MODER=00) reads its PUPDR pull
+    /// (01 = pull-up → 1, 10 = pull-down → 0); a harness-driven pin
+    /// reads the driven level regardless of pull. Needed by real
+    /// strap-read code (PX4 board-ID: configure pull-down, read;
+    /// configure pull-up, read — an undriven pulled-up pin MUST
+    /// read 1 or the strap decodes wrong). Internal consumers
+    /// (EXTI/SPI/CS/COMP pad peeks) keep `read_port`'s raw levels.
+    pub fn read_port_idr(&mut self, sys: &System, port: u8, mode: u32, pupd: u32) -> u16 {
+        self.read_port_inner(sys, port, Some((mode, pupd)))
+    }
+
+    fn read_port_inner(&mut self, sys: &System, port: u8, pulls: Option<(u32, u32)>) -> u16 {
         // A pin driven as output (ODR/BSRR) reads back as that level on STM32.
         let mut v = self.input_state[port as usize] | self.output_state[port as usize];
+        if let Some((mode, pupd)) = pulls {
+            let driven = self.input_driven[port as usize];
+            for pin in 0..16u8 {
+                if driven & (1 << pin) != 0 {
+                    continue;
+                }
+                if (mode >> (pin * 2)) & 0x3 != 0 {
+                    continue; // pulls only resolve in input mode
+                }
+                match (pupd >> (pin * 2)) & 0x3 {
+                    0b01 => v |= 1 << pin,
+                    0b10 => v &= !(1 << pin),
+                    _ => {}
+                }
+            }
+        }
         for (pin, cb) in &mut self.read_callbacks[port as usize] {
             if cb(sys) {
                 v |= 1 << *pin;
@@ -199,6 +249,21 @@ pub struct Gpio {
     afrl: u32,
     afrh: u32,
     bsrr: u32,
+    /// F103 (F1) layout flip (SVD-content detection in `from_svd` — see
+    /// `set_f1_layout`): the guest sees CRL@0x00/CRH@0x04 nibbles
+    /// (MODE[1:0]+CNF[3:2] per pin), IDR@0x08, ODR@0x0C, BSRR@0x10,
+    /// BRR@0x14, LCKR@0x18 instead of the F4 MODER/OTYPER/... map.
+    /// Canonical internal state stays F4-style (`mode`/`otype`/`pupd`/
+    /// `ospeed`/`od` above); translation happens at the read/write
+    /// boundary like the WB USART/RCC seats. The raw nibbles are kept
+    /// in `f1_crl`/`f1_crh` because the canonical fields collapse
+    /// distinctions the guest can read back (output rate MODE 01/10/11,
+    /// input analog vs floating) — writes decode nibble -> canonical
+    /// AND store the nibble; reads compose from the nibble store.
+    /// Off = F4 map, byte-identical.
+    f1_layout: bool,
+    f1_crl: u32,
+    f1_crh: u32,
 }
 
 impl Gpio {
@@ -209,6 +274,169 @@ impl Gpio {
             Some(Box::new(Self { port_letter, port, ..Self::default() }))
         } else {
             None
+        }
+    }
+
+    /// F103 layout flip (SVD-content detection in `from_svd`: a GPIO
+    /// block defining CRL+CRH and no MODER). Seeds the F1 reset state
+    /// (CRL=CRH=0x44444444, all pins floating inputs) on first flip.
+    pub fn set_f1_layout(&mut self, v: bool) {
+        self.f1_layout = v;
+        if v && self.f1_crl == 0 && self.f1_crh == 0 {
+            self.f1_crl = 0x4444_4444;
+            self.f1_crh = 0x4444_4444;
+        }
+    }
+    pub fn f1_layout(&self) -> bool { self.f1_layout }
+
+    fn f1_nibble(&self, pin: u8) -> u32 {
+        if pin < 8 {
+            (self.f1_crl >> (pin * 4)) & 0xF
+        } else {
+            (self.f1_crh >> ((pin - 8) * 4)) & 0xF
+        }
+    }
+
+    /// Decode one F1 nibble (MODE=bits1:0, CNF=bits3:2) into the
+    /// canonical F4 fields for `pin`:
+    /// - MODE=00 input: canonical MODER=00; CNF=10 (pull) -> PUPDR
+    ///   from the ODR bit (01 up / 10 down, re-synced on ODR writes);
+    ///   CNF=00 analog / 01 floating / 11 reserved -> PUPDR=00.
+    /// - MODE!=00 output: canonical MODER=01 (CNF 00/01) or 10 AF
+    ///   (CNF 10/11); OTYPER = CNF&1 (open-drain); OSPEEDR witnesses
+    ///   the F1 rate (01->med, 10->low, 11->high; internal only — F1
+    ///   has no OSPEEDR register to read back).
+    fn f1_apply_nibble(&mut self, pin: u8, nib: u32) {
+        let mode = nib & 0x3;
+        let cnf = (nib >> 2) & 0x3;
+        let m2 = pin * 2;
+        if mode == 0 {
+            self.mode &= !(0b11 << m2);
+            self.pupd &= !(0b11 << m2);
+            if cnf == 2 {
+                // Input pull-up/down: ODR bit selects the direction.
+                let upd = if (self.od >> pin) & 1 != 0 { 0b01 } else { 0b10 };
+                self.pupd |= upd << m2;
+            }
+        } else {
+            let moder = if cnf >= 2 { 0b10 } else { 0b01 };
+            self.mode = (self.mode & !(0b11 << m2)) | (moder << m2);
+            if cnf & 1 != 0 {
+                self.otype |= 1 << pin;
+            } else {
+                self.otype &= !(1 << pin);
+            }
+            let ospeed = match mode { 1 => 0b01, 2 => 0b00, _ => 0b10 };
+            self.ospeed = (self.ospeed & !(0b11 << m2)) | (ospeed << m2);
+        }
+    }
+
+    /// Re-sync the canonical PUPDR field of an F1 input-pull pin from
+    /// its ODR bit (F1 hardware: ODR selects pull-up vs pull-down for
+    /// CNF=10 input pins). No-op for every other pin shape.
+    fn f1_sync_pupd(&mut self, pin: u8) {
+        let nib = self.f1_nibble(pin);
+        if nib & 0x3 == 0 && (nib >> 2) & 0x3 == 2 {
+            let m2 = pin * 2;
+            self.pupd &= !(0b11 << m2);
+            let upd = if (self.od >> pin) & 1 != 0 { 0b01 } else { 0b10 };
+            self.pupd |= upd << m2;
+        }
+    }
+
+    /// Locked-pin nibble mask for CRL (pins 0-7) / CRH (pins 8-15),
+    /// from an engaged LCKR (LCKK bit16 + LCKk bits) — same lock the
+    /// F4 arms consult via `self.lck`.
+    fn f1_lock_mask(&self, hi: bool) -> u32 {
+        if self.lck & (1 << 16) == 0 {
+            return 0;
+        }
+        let mut m = 0u32;
+        for p in 0..8u8 {
+            let pin = if hi { p + 8 } else { p };
+            if self.lck & (1 << pin) != 0 {
+                m |= 0xF << (p * 4);
+            }
+        }
+        m
+    }
+
+    /// Debug-port reservation (AFIO MAPR SWJ_CFG, F1 repo gpio.rs
+    /// `dbg_reserved`): with the debug port enabled these pins belong
+    /// to SWJ/JTAG and GPIO config writes are ignored (nibbles keep
+    /// their old value). 000 full SWJ: PA13/14/15 + PB3/4 reserved.
+    /// 001 (no NJTRST): PB4 free. 010 (JTAG off, SW on): PA15/PB3/PB4
+    /// free, PA13/14 stay SWD. 100 (all off): all five free.
+    fn f1_swj_mask(&self, sys: &System, hi: bool) -> u32 {
+        let swj = sys.p.syscfg.borrow().swj_cfg();
+        let mut m = 0u32;
+        for p in 0..8u8 {
+            let pin = if hi { p + 8 } else { p };
+            let reserved = match (self.port, pin) {
+                (0, 13) | (0, 14) => swj != 0b100,
+                (0, 15) | (1, 3) => swj != 0b010 && swj != 0b100,
+                (1, 4) => swj != 0b001 && swj != 0b010 && swj != 0b100,
+                _ => false,
+            };
+            if reserved { m |= 0xF << (p * 4); }
+        }
+        m
+    }
+
+    /// F1 CRL/CRH write: locked nibbles keep their old value; changed
+    /// nibbles decode into canonical state; pins entering output mode
+    /// re-drive their ODR level (F1 repo behavior — a preset ODR bit
+    /// appears on the pin as soon as the mode flips to output), pins
+    /// leaving output clear the shared output state (F4 MODER arm).
+    /// SWJ-reserved nibbles lock exactly like LCKR-locked ones
+    /// (`f1_swj_mask`); syscfg is a named field (not a slot), so the
+    /// borrow here cannot re-enter this GPIO slot.
+    fn f1_write_cr(&mut self, sys: &System, hi: bool, value: u32) {
+        let locked = self.f1_lock_mask(hi) | self.f1_swj_mask(sys, hi);
+        let old_word = if hi { self.f1_crh } else { self.f1_crl };
+        let new_word = (value & !locked) | (old_word & locked);
+        if hi {
+            self.f1_crh = new_word;
+        } else {
+            self.f1_crl = new_word;
+        }
+        Self::iter_port_reg_changes(old_word, new_word, 4, |pin, nib| {
+            let pin = if hi { pin + 8 } else { pin };
+            let nib = nib as u32;
+            self.f1_apply_nibble(pin, nib);
+            let odr_bit = (self.od >> pin) & 1 != 0;
+            if nib & 0x3 != 0 {
+                sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, odr_bit);
+                sys.p.gpio.borrow_mut().write_port(sys, self.port, pin, odr_bit);
+            } else {
+                sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, false);
+            }
+        });
+    }
+
+    /// LCKR lock-key sequence, shared by the F4 (0x1C) and F1 (0x18)
+    /// seats (extracted verbatim from the F4 write arm).
+    fn write_lck_seq(&mut self, value: u32) {
+        const KEY: u32 = 1 << 16;
+        if value & KEY != 0 && self.lck & KEY == 0 && self.lck_seq == 0 {
+            self.lck_seq = 1;
+            self.lck_pending = value & 0xFFFF;
+        } else if value & KEY == 0 && self.lck_seq == 1 {
+            if value & 0xFFFF == self.lck_pending {
+                self.lck_seq = 2;
+            } else {
+                self.lck_seq = 0;
+            }
+        } else if value & KEY != 0 && self.lck_seq == 2 {
+            if value & 0xFFFF == self.lck_pending {
+                self.lck = KEY | self.lck_pending;
+            }
+            self.lck_seq = 0;
+        } else {
+            self.lck_seq = 0;
+            if self.lck & KEY == 0 {
+                self.lck = value & 0x1FFFF;
+            }
         }
     }
 
@@ -230,6 +458,23 @@ impl Gpio {
 impl Peripheral for Gpio {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.f1_layout {
+            return match offset {
+                0x00 => self.f1_crl,
+                0x04 => self.f1_crh,
+                0x08 => {
+                    let port_idr = sys.p.gpio.borrow_mut().read_port_idr(sys, self.port, self.mode, self.pupd);
+                    port_idr as u32
+                }
+                0x0C => self.od,
+                // BSRR/BRR are write-only on F1 silicon (read 0, same
+                // canonical choice as the F4 BSRR seat below).
+                0x10 => 0,
+                0x14 => 0,
+                0x18 => self.lck,
+                _ => 0,
+            };
+        }
         match offset {
             0x00 => {
                 // MODER
@@ -239,8 +484,8 @@ impl Peripheral for Gpio {
             0x08 => self.ospeed,
             0x0C => self.pupd,
             0x10 => {
-                // IDR - read pin states
-                let port_idr = sys.p.gpio.borrow_mut().read_port(sys, self.port);
+                // IDR - read pin states (with internal pull resolution)
+                let port_idr = sys.p.gpio.borrow_mut().read_port_idr(sys, self.port, self.mode, self.pupd);
                 port_idr as u32
             }
             0x14 => {
@@ -259,6 +504,58 @@ impl Peripheral for Gpio {
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.f1_layout {
+            match offset {
+                0x00 => self.f1_write_cr(sys, false, value),
+                0x04 => self.f1_write_cr(sys, true, value),
+                0x08 => { /* IDR is read-only */ }
+                0x0C => {
+                    let old = self.od;
+                    self.od = value;
+                    Self::iter_port_reg_changes(old, value, 1, |pin, val| {
+                        let is_set = val != 0;
+                        sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, is_set);
+                        sys.p.gpio.borrow_mut().write_port(sys, self.port, pin, is_set);
+                        self.f1_sync_pupd(pin);
+                    });
+                }
+                0x10 => {
+                    // BSRR (F1 seat): low half set, high half reset —
+                    // identical semantics to the F4 BSRR arm below.
+                    let set = value & 0xFFFF;
+                    let reset = (value >> 16) & 0xFFFF;
+                    for pin in 0..16u8 {
+                        if set & (1 << pin) != 0 {
+                            self.od |= 1 << pin;
+                            sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, true);
+                            sys.p.gpio.borrow_mut().write_port(sys, self.port, pin, true);
+                            self.f1_sync_pupd(pin);
+                        }
+                        if reset & (1 << pin) != 0 {
+                            self.od &= !(1 << pin);
+                            sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, false);
+                            sys.p.gpio.borrow_mut().write_port(sys, self.port, pin, false);
+                            self.f1_sync_pupd(pin);
+                        }
+                    }
+                }
+                0x14 => {
+                    // BRR (F1-only): clear ODR bits 15:0.
+                    let reset = value & 0xFFFF;
+                    for pin in 0..16u8 {
+                        if reset & (1 << pin) != 0 {
+                            self.od &= !(1 << pin);
+                            sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, false);
+                            sys.p.gpio.borrow_mut().write_port(sys, self.port, pin, false);
+                            self.f1_sync_pupd(pin);
+                        }
+                    }
+                }
+                0x18 => self.write_lck_seq(value),
+                _ => {}
+            }
+            return;
+        }
         match offset {
             0x00 => {
                 // MODER: locked pins (LCKR LCKk + LCKK engaged) ignore
@@ -346,36 +643,10 @@ impl Peripheral for Gpio {
             }
             0x1C => {
                 // LCKR: the lock key sequence is W(1<<16|LCKk) → W(LCKk) →
-                // W(1<<16|LCKk) → R(LCKK set confirms). The model tracks
-                // it in three steps: any other write aborts the sequence.
-                // Once LCKK (bit 16) reads set, the selected LCKk pins are
-                // frozen (see MODER/OTYPER/OSPEEDR/PUPDR/AFRL/AFRH arms).
-                const KEY: u32 = 1 << 16;
-                if value & KEY != 0 && self.lck & KEY == 0 && self.lck_seq == 0 {
-                    // Step 1: write LCKK + LCKk bits.
-                    self.lck_seq = 1;
-                    self.lck_pending = value & 0xFFFF;
-                } else if value & KEY == 0 && self.lck_seq == 1 {
-                    // Step 2: write LCKk alone — must match step 1.
-                    if value & 0xFFFF == self.lck_pending {
-                        self.lck_seq = 2;
-                    } else {
-                        self.lck_seq = 0;
-                    }
-                } else if value & KEY != 0 && self.lck_seq == 2 {
-                    // Step 3: write LCKK + LCKk again — must match: engage.
-                    if value & 0xFFFF == self.lck_pending {
-                        self.lck = KEY | self.lck_pending;
-                    }
-                    self.lck_seq = 0;
-                } else {
-                    // Any other write aborts (but a plain LCKK read still
-                    // reports the engaged state).
-                    self.lck_seq = 0;
-                    if self.lck & KEY == 0 {
-                        self.lck = value & 0x1FFFF;
-                    }
-                }
+                // W(1<<16|LCKk) → R(LCKK set confirms). Once LCKK (bit 16)
+                // reads set, the selected LCKk pins are frozen (see
+                // MODER/OTYPER/OSPEEDR/PUPDR/AFRL/AFRH arms).
+                self.write_lck_seq(value);
             }
             0x20 => {
                 let mut value = value;
@@ -403,5 +674,142 @@ impl Peripheral for Gpio {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> &'static crate::system::WasmSystem {
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        crate::sys()
+    }
+
+    fn wr(sys: &crate::system::System, addr: u32, v: u32) { sys.p.write(sys, addr, 4, v); }
+    fn rd(sys: &crate::system::System, addr: u32) -> u32 { sys.p.read(sys, addr, 4) }
+
+    fn flip_f1(sys: &crate::system::System, base: u32, v: bool) {
+        let mut seen = false;
+        for s in sys.p.peripherals.iter() {
+            if s.start == base {
+                if let Some(g) = s.peripheral.borrow_mut().as_any_mut().downcast_mut::<Gpio>() {
+                    seen = true;
+                    g.set_f1_layout(v);
+                }
+            }
+        }
+        assert!(seen, "GPIO slot at {base:#x} found");
+    }
+
+    // F103 pilot pin: PC13 output push-pull via the CRH nibble, driven
+    // through BSRR/BRR/ODR at F1 seats; IDR reads the driven level back.
+    // Canonical state (MODER/OTYPER) must mirror the nibble decode.
+    #[test]
+    fn f1_pc13_via_crh_bsrr_brr() {
+        let sys = setup();
+        let c = 0x4002_0800u32; // GPIOC on the default (F4) test map; the
+                                // f1 seats are offset-based, base-free.
+        flip_f1(&sys, c, true);
+        // CRH reset reads back 0x44444444 (floating inputs).
+        assert_eq!(rd(&sys, c + 0x04), 0x4444_4444, "CRH reset value");
+        // PC13 -> output PP 50 MHz: nibble 0b0011 at bits [23:20].
+        let crh = (0x4444_4444u32 & !(0xFu32 << 20)) | (0x3 << 20);
+        wr(&sys, c + 0x04, crh);
+        assert_eq!((rd(&sys, c + 0x04) >> 20) & 0xF, 0x3, "CRH PC13 nibble readback");
+        assert_eq!(rd(&sys, c + 0x04) & 0xF, 0x4, "other nibbles untouched");
+        // Canonical mirror: MODER pin13 = 01 (output), OTYPER = 0 (PP).
+        {
+            let mut checked = false;
+            for s in sys.p.peripherals.iter() {
+                if s.start == c {
+                    let mut b = s.peripheral.borrow_mut();
+                    if let Some(g) = b.as_any_mut().downcast_ref::<Gpio>() {
+                        checked = true;
+                        assert_eq!((g.mode >> 26) & 0x3, 0b01, "canonical MODER PC13 = output");
+                        assert_eq!((g.otype >> 13) & 1, 0, "canonical OTYPER PC13 = PP");
+                    }
+                }
+            }
+            assert!(checked, "GPIOC slot downcast");
+        }
+        // BSRR set bit13 (F1 seat 0x10) -> ODR + IDR both show it.
+        wr(&sys, c + 0x10, 1 << 13);
+        assert_ne!(rd(&sys, c + 0x0C) & (1 << 13), 0, "ODR PC13 after BSRR set");
+        assert_ne!(rd(&sys, c + 0x08) & (1 << 13), 0, "IDR PC13 reads driven level");
+        // BRR (F1 seat 0x14) clears it.
+        wr(&sys, c + 0x14, 1 << 13);
+        assert_eq!(rd(&sys, c + 0x0C) & (1 << 13), 0, "ODR PC13 after BRR");
+        assert_eq!(rd(&sys, c + 0x08) & (1 << 13), 0, "IDR PC13 after BRR");
+        // ODR write drives too.
+        wr(&sys, c + 0x0C, 1 << 13);
+        assert_ne!(rd(&sys, c + 0x08) & (1 << 13), 0, "IDR PC13 after ODR set");
+        // Pull input on CRL pin0: CNF=10 nibble 0x8; ODR bit0 selects
+        // pull-down (0) then pull-up (1) in canonical PUPDR.
+        wr(&sys, c + 0x00, 0x4444_4448);
+        wr(&sys, c + 0x0C, (1 << 13)); // bit0=0 -> pull-down
+        {
+            let mut checked = false;
+            for s in sys.p.peripherals.iter() {
+                if s.start == c {
+                    if let Some(g) = s.peripheral.borrow_mut().as_any_mut().downcast_ref::<Gpio>() {
+                        checked = true;
+                        assert_eq!(g.pupd & 0x3, 0b10, "PUPDR pin0 pull-down");
+                        assert_eq!((g.mode) & 0x3, 0, "pin0 stays input");
+                    }
+                }
+            }
+            assert!(checked);
+        }
+        wr(&sys, c + 0x0C, (1 << 13) | 1); // bit0=1 -> pull-up
+        for s in sys.p.peripherals.iter() {
+            if s.start == c {
+                if let Some(g) = s.peripheral.borrow_mut().as_any_mut().downcast_ref::<Gpio>() {
+                    assert_eq!(g.pupd & 0x3, 0b01, "PUPDR pin0 pull-up after ODR bit0=1");
+                }
+            }
+        }
+        // Flip back: F4 seats restored (offset 0x00 reads canonical MODER).
+        flip_f1(&sys, c, false);
+        assert_eq!((rd(&sys, c + 0x00) >> 26) & 0x3, 0b01, "F4 MODER PC13 after flip back");
+    }
+
+    #[test]
+    fn idr_resolves_internal_pulls() {
+        // Undriven input pins resolve through PUPDR on IDR reads
+        // (pull-up → 1, pull-down → 0); a harness-driven pin reads
+        // the driven level regardless of pull. This is the PX4
+        // board-ID strap read (PB4: pull-down read, then pull-up
+        // read — floating strap decodes only if the pull-up reads 1).
+        let sys = setup();
+        let b = 0x4002_0400u32; // GPIOB
+        let idr4 = |sys: &crate::system::System| (rd(sys, b + 0x10) >> 4) & 1;
+        // PB4 input (MODER reset 0), pull-down: reads 0.
+        wr(sys, b + 0x0C, 0b10 << 8);
+        assert_eq!(idr4(sys), 0, "undriven pull-down reads 0");
+        // Pull-up: reads 1 (pre-fix model read 0 here).
+        wr(sys, b + 0x0C, 0b01 << 8);
+        assert_eq!(idr4(sys), 1, "undriven pull-up reads 1");
+        // Harness-driven low wins over the pull-up.
+        sys.p.gpio.borrow_mut().set_input_pin(1, 4, false);
+        assert_eq!(idr4(sys), 0, "driven low beats pull-up");
+        // Harness-driven high wins over a pull-down.
+        wr(sys, b + 0x0C, 0b10 << 8);
+        sys.p.gpio.borrow_mut().set_input_pin(1, 4, true);
+        assert_eq!(idr4(sys), 1, "driven high beats pull-down");
+        // Output mode: pull config is inert, IDR reads the driven ODR.
+        sys.p.gpio.borrow_mut().set_input_pin(1, 4, false);
+        wr(sys, b + 0x0C, 0b01 << 8);
+        wr(sys, b + 0x00, 0b01 << 8); // PB4 output
+        assert_eq!(idr4(sys), 0, "output mode ignores pull-up (ODR=0)");
+        wr(sys, b + 0x14, 1 << 4);
+        assert_eq!(idr4(sys), 1, "output mode reads ODR back");
+    }
+
+    #[test]
+    fn f1_layout_defaults_off() {
+        let g = Gpio::default();
+        assert!(!g.f1_layout(), "flag defaults off (F4 byte-identical)");
     }
 }

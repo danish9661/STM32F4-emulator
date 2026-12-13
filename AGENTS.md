@@ -25,6 +25,13 @@
   together after every `wasm-pack` rebuild, or browsers keep the stale
   model (the wasm URL does NOT inherit the JS import's query — both need
   explicit versions, wired via the `wasmUrl` opt in `createEmulator`).
+- **Small tasks don't queue** (user directive 2026-12-13): if a task is
+  short (≲2–3 min — filtered cargo tests, single spec/probe, matrix
+  single entry, light rebuilds; thin-LTO builds are NOT RAM-heavy), run
+  it DIRECTLY — do not wait in the heavy-gate queue; queue waits were
+  delaying the project. The gate still serializes long soaks, full
+  suites, and pace/RAM measurement windows (concurrency corrupts those
+  numbers).
 
 This file is the working knowledge base for this repository. It documents the
 architecture, build steps, how to run the various tests, the current state of
@@ -6024,3 +6031,65 @@ rAF ~28fps hits the backlog-drop; 60Hz displays hold the full rate).
 Versions: app.js v86, emu-worker.js v30; test_versions PASS;
 test_browser 44/44. DEFAULT = 1x realtime (user choice 2026-12-10);
 ?pace=max or pace=0 opts back into unpaced.
+
+## 53. Real-firmware hunt fixes: VLDR negative offset, RCC ready bits, OTP window, CCM seats, H7 FMC/ETH/watchdog claims (2026-12-13)
+
+Downloading and booting REAL third-party firmware (Betaflight, iNav,
+CircuitPython, ArduPilot, Zephyr, PX4, Flipper) found five model defects,
+all fixed in the main tree (uncommitted; vendor v109):
+
+- **VLDR/VSTR negative-offset single form** (`cpu/thumb.rs`): the EC/ED
+  arm gated singles on `p==1 && u==1 && w==0`, rejecting the valid
+  P=1,U=0,W=0 form — iNav F405 died at its first `vstr s13,[r3,#-12]`.
+  Gate widened to `p==1 && w==0`. The `fpu_rejects` pin had enshrined
+  the wrong gate (its "DB store without !" case is a valid VSTR);
+  corrected to a VLDMIA imm8=0 case.
+- **RCC LSE/LSI ready bits** (`peripherals/rcc.rs`): LSERDY/LSIRDY were
+  write-time-only latches checked at delta 0, so they could NEVER read
+  1 in any layout arm — CircuitPython (LSERDY), ArduPilot and Zephyr
+  (LSIRDY) all deadlocked in clock init. Now composed live on read
+  (`build_bdcr`/`csr_with_lsi`, like `build_cr`), and the settle stamp
+  only starts on the 0->1 transition (RMW rewrites don't restart it).
+  Pin `lse_lsi_rdy_settle_on_read`. Zephyr shell now boots to `uart:~$`
+  on v107+; CircuitPython passes LSE into a later HAL poll (named).
+- **OTP window** (`cpu/mem.rs`): [0x1FFF7000, 0x1FFF8000) is mapped
+  factory OTP on silicon (F4 UID @0x1FFF7A10; WB55 OTP read by Flipper
+  at 0x1FFF7000). Reads return 0 (no per-device OTP contents modeled),
+  writes ignored after the MPU gate, bulk reads zero-fill. Pin
+  `otp_window_zero_reads_and_ignored_writes`. Flipper then progresses
+  to a `strlen(0x34)` garbage-pointer fault in its FreeRTOS log path
+  (blank-OTP downstream data, not a model bug — documented stall).
+- **CCM board records** (`site/boards.js`, `site/stm32f4.js`): F407/
+  F407VE/F429 records now carry `extra_ram [{0x10000000, 64K}]` — the
+  silicon CCM beside the flat main-RAM tail the Arduino linker expects.
+  Betaflight/iNav stack in CCM (SP=0x10010000), ChibiOS (ArduPilot)
+  puts its malloc heap at 0x10000000, NuttX (PX4) task stacks too.
+- **H7 claims** (`peripherals/mod.rs`, `fsmc.rs`, `iwdg.rs`, `wwdg.rs`):
+  FMC regs live AT the SVD slot base on H7 (0x52004000) — the full-span
+  slot-sizing special case swallowed that seat, and the reg_off flip
+  wrapped negative. Now: sizing special case only for bases >=
+  0x60000000; wrapped flip -> `regs_at_zero` (access() translates
+  +0x40000000 into the F4 register table), applied only to the SVD-seat
+  slot (fallback keeps legacy behaviour, non-wrapped bases still flip
+  the fallback for F303). Ethernet_DMA fallback on H745 (MAC claimed,
+  DMA block absent in H745 SVDs; MTL stays benign-hole as on H743).
+  IWDG1/2 + WWDG1/2 name aliases. Pins `regs_at_zero_seat_bcr1_at_offset_zero`,
+  `h7_fmc_eth_dma_watchdog_claims`. FEATURES flips: FMC H743/H745,
+  ETH H745, GPIO/watchdogs H745, COMP H745 (clone-corrected) -> ✅.
+  Remaining red: USB-OTG-FS on H743/H745 (EP0 DFIFO page is LTDC
+  silicon; H7-native FS core is OTG2 @0x40080000 — lane in flight).
+- **Census-brace bug**: `h743_map_claims_and_holes` had lost its closing
+  brace in an earlier lane edit, silently nesting (unregistering) the
+  fragmented-USB-FS smoke test and everything inserted after it.
+  Restored; smoke test passes when actually run. Lesson: after editing
+  test-module regions, verify with `cargo test -- --list` that the
+  tests around the edit still register.
+
+Cargo 635/635 (--test-threads=1), USB PASS, facade API PASS, versions
+PASS (v109, __doomVer 132). FE mirror refreshed to v109 (sha-verified).
+Third-party firmware state: Zephyr shell BOOTS; Betaflight/iNav stall
+in sensor-autodetect delay loops (no IMU peer — lane in flight);
+ArduPilot past clock+heap+UID (continuation lane); PX4/NuttX schedules
+then HardFaults on an EXC_RETURN bx lr (fix lane); CircuitPython past
+LSE into a later HAL poll (identification lane); Flipper stalls at
+strlen(0x34) post-OTP + core2 bins are FUS-encrypted (asset blocker).

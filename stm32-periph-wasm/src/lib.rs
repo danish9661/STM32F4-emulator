@@ -81,9 +81,9 @@ pub fn init_svd(svd_xml: &str) {
 }
 
 /// Initialize from SVD + chip name for per-chip identity (DBGMCU IDCODE
-/// DEV_ID: pass 'stm32f401' | 'stm32f411' | 'stm32f407' | 'stm32f429';
-/// unknown names keep the F407 default). Must be called after adding all
-/// ext devices, like init_svd.
+/// DEV_ID: pass 'stm32f401' | 'stm32f411' | 'stm32f407' | 'stm32f429' |
+/// 'stm32f746'; unknown names keep the F407 default). Must be called after
+/// adding all ext devices, like init_svd.
 #[wasm_bindgen]
 pub fn init_svd_chip(svd_xml: &str, chip: &str) {
     console_error_panic_hook::set_once();
@@ -91,7 +91,18 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
     let dev: Option<u16> = match chip.to_ascii_lowercase().as_str() {
         c if c.contains("f401") => Some(0x423),
         c if c.contains("f411") => Some(0x431),
+        c if c.contains("f303") => Some(0x446), // F303xE (Nucleo-F303RE); xC = 0x422
+        c if c.contains("h743") => Some(0x450),
+        c if c.contains("h745") => Some(0x450),
         c if c.contains("f429") => Some(0x419),
+        c if c.contains("f746") => Some(0x449),
+        c if c.contains("wb55") => Some(0x495),
+        // STM32F2 family (F205/F207/F215/F217): DEV_ID 0x411 (RM0090
+        // DBGMCU IDCODE table; ASSUMPTION — the CMSIS header defines
+        // only the IDCODE masks, no value, and no local source pins
+        // REV_ID, so Dbgmcu::set_idcode reconstructs 0x1001_6411).
+        c if c.contains("f205") || c.contains("f207")
+            || c.contains("f215") || c.contains("f217") => Some(0x411),
         c if c.contains("f407") => Some(0x413),
         _ => None,
     };
@@ -101,6 +112,20 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
                 if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
                     .downcast_mut::<crate::peripherals::dbgmcu::Dbgmcu>() {
                     d.set_idcode(dev);
+                }
+                break;
+            }
+        }
+    }
+    // Per-chip MVFR constants (same hint thread as DEV_ID above):
+    // Cortex-M7 DP cores (H743, F746) serve the FPv5-DP MVFR set;
+    // everything else keeps the M4F defaults in the Fpu slot.
+    if chip.to_ascii_lowercase().contains("h743") || chip.to_ascii_lowercase().contains("f746") {
+        for slot in &sys.p.peripherals {
+            if slot.start == 0xE000_EF34 {
+                if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                    .downcast_mut::<crate::peripherals::fpu::Fpu>() {
+                    f.set_m7_mvfr(true);
                 }
                 break;
             }
@@ -134,6 +159,22 @@ pub fn tick_n(delta: u32) {
     use std::sync::atomic::Ordering;
     system::INSTRUCTION_COUNT.fetch_add(delta as u64, Ordering::Relaxed);
     sys().tick();
+}
+
+/// Oscillator tolerance in ppm, applied only to the cycle publication
+/// in the CPU run loop (INSTRUCTION_COUNT): +100000 = virtual clock
+/// runs 10% fast vs instruction pace, -100000 = 10% slow. 0 (default,
+/// and per-instance reset) is the exact nominal clock. Scales every
+/// cycle-derived model as a group; executed-instruction budgets and
+/// the JS pace gate (instruction-based) are unaffected.
+#[wasm_bindgen]
+pub fn set_clock_ppm(ppm: i32) {
+    system::set_clock_ppm(ppm);
+}
+
+#[wasm_bindgen]
+pub fn clock_ppm() -> i32 {
+    system::clock_ppm()
 }
 /// MPU enable state for drivers (translated-block submission rule: only
 /// MPU-clean stretches run translated; guarded RAM stays interpreted).
@@ -237,6 +278,59 @@ pub fn can_inject_fd(id: u32, data: &[u8], brs: bool) {
     crate::peripherals::can::can_inject_fd(sys(), id, data, false, brs);
 }
 
+/// Inject an FDCAN frame from an external transmitter into one node
+/// (`node` 1/2; 0 = all FDCAN nodes), through the real filter+FIFO
+/// path (can_inject analogue). Classic frames carry up to 8 bytes;
+/// `fd=true` frames up to 64 with `brs` marking the data rate.
+#[wasm_bindgen]
+pub fn fdcan_inject(node: u32, id: u32, data: &[u8], ext: bool, rtr: bool, fd: bool, brs: bool) {
+    sys().p.fdcan_inject(sys(), node, id, data, ext, rtr, fd, brs);
+}
+
+/// Harness error event on FDCAN node `node` (1/2): TEC+8, LEC latched
+/// (DLEC when `data_phase`); `recover=true` models bus-off recovery.
+#[wasm_bindgen]
+pub fn fdcan_note_error(node: u32, lec: u8, data_phase: bool, recover: bool) {
+    sys().p.fdcan_note_error(sys(), node, lec, data_phase, recover);
+}
+
+/// Physical HRTIM output level (timer 0=A..5=F, out 0/1) after
+/// enable/deadtime/fault/polarity — the scope probe (no MMIO exists).
+#[wasm_bindgen]
+pub fn hrtim_output(timer: u32, out: u32) -> u32 {
+    sys().p.hrtim_output(timer, out)
+}
+
+/// Harness HRTIM fault input pin (flt 0..5 = FLT1..6 level).
+#[wasm_bindgen]
+pub fn hrtim_fault_input(flt: u32, level: bool) {
+    sys().p.hrtim_fault_input(sys(), flt, level);
+}
+
+/// Harness = the HDMI-CEC peer: feed one received frame (header +
+/// data bytes) into the CEC RX queue. Bytes land in RXDR one per
+/// CEC bit period with RXP/RXEND flags (see cec.rs). Returns the
+/// number of bytes accepted (0 while CECEN=0 or no CEC present).
+#[wasm_bindgen]
+pub fn cec_feed_frame(bytes: &[u8]) -> u32 {
+    crate::peripherals::cec::cec_feed_frame(sys(), bytes) as u32
+}
+
+/// Harness = a bus collision on CEC: abort any in-flight
+/// transmission (ARBLOST + TXERR latch, TXSOM cleared).
+#[wasm_bindgen]
+pub fn cec_abort_tx() {
+    crate::peripherals::cec::cec_abort_tx(sys());
+}
+
+/// Harness = the S/PDIF source: feed up to 64 biphase-mark line
+/// samples (bit 0 first, 2 per bit cell) into the SPDIFRX decoder.
+/// Longer streams are fed in successive calls.
+#[wasm_bindgen]
+pub fn spdifrx_feed_bits(bits: u64, n: u32) {
+    crate::peripherals::spdifrx::spdifrx_feed_bits(sys(), bits, n);
+}
+
 /// Read one CAN FD payload byte for (`base`, `fifo`, `slot`, `idx`) —
 /// the harness path into the FD window (firmware uses the MMIO window).
 #[wasm_bindgen]
@@ -280,6 +374,24 @@ pub fn tim_inject_capture(name: String, ch: u32) {
     crate::peripherals::tim::tim_inject_capture(sys(), &name, ch);
 }
 
+/// Harness = the requesting peripheral: assert an MDMA hardware
+/// request on `channel` (the TSEL-selected source fired; the harness
+/// IS the request mux — no fabric exists between peripherals).
+/// Returns true iff a block was staged. No-op when the channel is
+/// disabled, in SWRM=1 software mode, busy, or awaiting a linked-list
+/// descriptor fetch. See peripherals/mdma.rs.
+#[wasm_bindgen]
+pub fn mdma_trigger(channel: u32) -> bool {
+    crate::peripherals::mdma::mdma_trigger(sys(), channel as usize)
+}
+
+/// As `mdma_trigger`, but only fires when `tsel` equals the channel's
+/// programmed TBR.TSEL (the mux decode pin).
+#[wasm_bindgen]
+pub fn mdma_trigger_source(channel: u32, tsel: u32) -> bool {
+    crate::peripherals::mdma::mdma_trigger_source(sys(), channel as usize, tsel)
+}
+
 /// Harness = the failing oscillator: mark RCC HSE (bit 0) / PLL (bit 1)
 /// dead or alive. Dead sources read RDY 0 and SWS falls back to HSI.
 #[wasm_bindgen]
@@ -294,6 +406,39 @@ pub fn rcc_inject_failure(src_mask: u32, dead: bool) {
 #[wasm_bindgen]
 pub fn tim_encoder_step(name: String, ti: u32, rising: bool) {
     crate::peripherals::tim::tim_encoder_step(sys(), &name, ti, rising);
+}
+
+/// Host/JS-driven LPTIM external pulse: one CK1 (counter mode,
+/// CKSEL=1) or encoder (ENC=1) step on LPTIM `name` ("LPTIM1"/
+/// "LPTIM2"). `dir` >= 0 counts up, < 0 down (encoder mode;
+/// counter mode counts up regardless). PRESC divides the train.
+/// Mirrors `tim_encoder_step`.
+#[wasm_bindgen]
+pub fn lptim_ext_pulse(name: String, dir: i32) {
+    crate::peripherals::lptim::lptim_ext_pulse(sys(), &name, dir);
+}
+
+/// Host/JS-driven SWPMI wire peer: deliver one received byte to
+/// SWPMI `name` ("SWPMI1") — the peer byte lands in the RX FIFO
+/// (RFL/RDR), mirroring `lptim_ext_pulse`. Transmitted bytes are
+/// drained with `swpmi_take_tx`.
+#[wasm_bindgen]
+pub fn swpmi_inject_byte(name: String, byte: u32) {
+    crate::peripherals::swpmi::swpmi_inject_byte(sys(), &name, byte as u8);
+}
+
+/// Drain transmitted bytes queued by SWPMI `name` (the wire log).
+#[wasm_bindgen]
+pub fn swpmi_take_tx(name: String) -> Vec<u8> {
+    crate::peripherals::swpmi::swpmi_take_tx(sys(), &name)
+}
+
+/// Host/JS-driven DFSDM modulator feed: push up to 64 serialized
+/// bits (LSB first) onto DFSDM channel `channel` (0..8),
+/// mirroring `spdifrx_feed_bits`. Filters decimate per FCR.
+#[wasm_bindgen]
+pub fn dfsdm_feed_bits(channel: u32, bits: u64, n: u32) {
+    crate::peripherals::dfsdm::dfsdm_feed_bits(sys(), channel, bits, n);
 }
 
 /// Harness = the break input: drive the break line of timer `name`
@@ -325,6 +470,15 @@ pub fn tim_oc_mode(name: String, ch: u32) -> u32 {
 pub fn tim_pwm_pulse_us(name: String, ch: u32, clock_hz: f64) -> f64 {
     let sys = crate::sys();
     sys.p.tim_pwm_pulse_us(&name, ch, clock_hz)
+}
+
+/// Live complementary (OCxN) PWM pulse width in microseconds for
+/// channel `ch` on timer `name` (dead-time-shaped; 0 unless the
+/// complementary output is enabled and MOE is set).
+#[wasm_bindgen]
+pub fn tim_pwm_pulse_us_n(name: String, ch: u32, clock_hz: f64) -> f64 {
+    let sys = crate::sys();
+    sys.p.tim_pwm_pulse_us_n(&name, ch, clock_hz)
 }
 
 /// Whether the USART receiver at `base` is muted (RWU set — scope probe
@@ -1006,6 +1160,16 @@ pub fn eth_pps_count() -> u32 { crate::peripherals::eth::eth_pps_count(sys()) }
 #[wasm_bindgen]
 pub fn eth_pps_level() -> bool { crate::peripherals::eth::eth_pps_level(sys()) }
 
+/// MCO output level (n=1: MCO1/PA8, n=2: MCO2/PC9): the square wave
+/// the RCC CFGR MCO select + prescaler produces from the
+/// instruction-count clock (nominal source rates — silicon tolerances
+/// approximated). Scope probe like eth_pps_level: ungated by pin mux
+/// (the GPIO IDR mirror is the gated, guest-visible path).
+#[wasm_bindgen]
+pub fn mco_level(n: u32) -> bool {
+    if n == 1 { crate::system::mco1_level() } else { crate::system::mco2_level() }
+}
+
 /// Instructions until the next SysTick fire, or -1 when SysTick is not
 /// armed. 0 = due at the current count. The driver's WFI fast-forward
 /// jumps the virtual clock straight to the tick instead of creeping
@@ -1391,6 +1555,96 @@ pub fn usb_hs_dma_progress(ep: u32) -> Vec<u64> {
     vec![i, o]
 }
 
+/// Minimal USB host mode (FS block only; see peripherals/usb.rs): the
+/// harness plays the attached device while guest firmware acts as host
+/// (GUSBCFG FHMOD=1). These exports drive the slot directly (no
+/// Peripherals wrapper) so the host slice stays inside usb.rs + here.
+
+fn with_usb_fs_host<R>(
+    f: impl FnOnce(&mut crate::peripherals::usb::UsbFs, &'static crate::system::WasmSystem) -> R,
+) -> Option<R> {
+    let sys = crate::sys();
+    // Preference: monolithic FS @0x50000000 (F4/F7, unchanged); on H7
+    // maps the 0x50000000 seat is only the fragmented phantom around
+    // LTDC, so the real FS core (OTG2 @0x40080000) wins; the fragmented
+    // seat stays reachable when no OTG2 slot is registered. Maps
+    // without an OTG2 slot see exactly the old single-candidate scan.
+    let has_otg2 = sys.p.peripherals.iter()
+        .any(|s| s.start == crate::peripherals::usb::USB_OTG2_BASE);
+    // Demote the FS seat only when it is the fragmented phantom (same
+    // rule as Peripherals::with_usb_hs); a monolithic FS core keeps
+    // exact-base priority over OTG2.
+    let fs_is_frag = sys.p.peripherals.iter()
+        .find(|s| s.start == 0x5000_0000)
+        .map(|s| s.peripheral.borrow_mut().as_any_mut()
+            .downcast_mut::<crate::peripherals::usb::UsbFsFrag>().is_some())
+        .unwrap_or(false);
+    let bases: Vec<u32> = if has_otg2 && fs_is_frag {
+        vec![crate::peripherals::usb::USB_OTG2_BASE, 0x5000_0000]
+    } else if has_otg2 {
+        vec![0x5000_0000, crate::peripherals::usb::USB_OTG2_BASE]
+    } else {
+        vec![0x5000_0000]
+    };
+    for base in bases {
+        for slot in &sys.p.peripherals {
+            if slot.start == base {
+                let mut u = slot.peripheral.borrow_mut();
+                let any = u.as_any_mut();
+                if let Some(usb) = any.downcast_mut::<crate::peripherals::usb::UsbFs>() {
+                    return Some(f(usb, sys));
+                }
+                // Fragmented seat (H743): the regs page is a UsbFsFrag
+                // over the shared FS core. (When OTG2 is registered
+                // this base is only reached after OTG2 missed, so the
+                // demotion above still falls back to the frag core.)
+                if let Some(fr) = any.downcast_mut::<crate::peripherals::usb::UsbFsFrag>() {
+                    let rc = fr.core_rc();
+                    let mut c = rc.borrow_mut();
+                    return Some(f(&mut c, sys));
+                }
+                if base == 0x5000_0000 && !has_otg2 {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Harness: attach a device to the host port at `speed` (HPRT PRTSPD
+/// encoding: 0=HS, 1=FS, 2=LS; other values clamp to FS). Sets PRTCONN;
+/// the port enables after guest firmware drives HPRT PRTRST.
+#[wasm_bindgen]
+pub fn usb_host_attach(speed: u32) {
+    let _ = with_usb_fs_host(|usb, sys| usb.host_attach(sys, speed));
+}
+
+/// Harness: the attached device answers IN on `ep_addr` (USB endpoint
+/// address: bit 7 = IN, bits 3:0 = EPNUM) with `data`. Completes the
+/// armed matching channel (XFRSIZ residue, PID toggle, XFRC/CHHLT) or
+/// queues until firmware arms it.
+#[wasm_bindgen]
+pub fn usb_host_in_data(ep_addr: u32, data: &[u8]) {
+    let _ = with_usb_fs_host(|usb, sys| usb.host_in_data(sys, ep_addr, data));
+}
+
+/// Harness: drain guest-staged OUT bytes for `ep_addr` (bit 7 = 0) from
+/// the armed OUT channel. Completes the channel (residue, PID toggle,
+/// XFRC/CHHLT). Empty when nothing is armed.
+#[wasm_bindgen]
+pub fn usb_host_take_out(ep_addr: u32) -> Vec<u8> {
+    with_usb_fs_host(|usb, sys| usb.host_take_out(sys, ep_addr)).unwrap_or_default()
+}
+
+/// Harness: arm/clear a STALL answer on `ep_addr`. The next completion
+/// attempt in that direction reports HCINT STALL and moves nothing.
+#[wasm_bindgen]
+pub fn usb_host_stall(ep_addr: u32, stall: bool) {
+    let _ = with_usb_fs_host(|usb, _sys| usb.host_stall(ep_addr, stall));
+}
+
 /// HS microframe index (DSTS FNSOF low 3 bits, 0..7) for the FS block
 /// (always 0 — FS has 1 ms frames, no microframes).
 #[wasm_bindgen]
@@ -1418,6 +1672,60 @@ pub fn usb_ulpi_rate() -> u32 {
 pub fn usb_hs_ulpi_rate() -> u32 {
     let sys = crate::sys();
     sys.p.usb_hs_ulpi_rate()
+}
+
+/// WB55 USB device (F1-style @0x40006800; see peripherals/usb_wb.rs)
+/// host-side test API: the harness plays USB host exactly like `usb_*`
+/// above, against the WB block instead of the DWC2 OTG block.
+
+/// Simulate a USB bus reset on the WB block (ISTR.RESET latched).
+#[wasm_bindgen]
+pub fn usbwb_reset() {
+    let sys = crate::sys();
+    sys.p.usbwb_reset(sys);
+}
+
+/// Mark enumeration done on the WB block (FNR frame counter starts).
+#[wasm_bindgen]
+pub fn usbwb_enumerated() {
+    let sys = crate::sys();
+    sys.p.usbwb_enumerated(sys);
+}
+
+/// Inject an 8-byte SETUP packet to WB EP0.
+#[wasm_bindgen]
+pub fn usbwb_inject_setup(data: &[u8]) {
+    let sys = crate::sys();
+    sys.p.usbwb_inject_setup(sys, data);
+}
+
+/// Inject an OUT data packet to a WB endpoint.
+#[wasm_bindgen]
+pub fn usbwb_inject_out(ep: u32, data: &[u8]) {
+    let sys = crate::sys();
+    sys.p.usbwb_inject_out(sys, ep, data);
+}
+
+/// Drain a completed WB device-to-host IN blob (empty = none pending;
+/// check usbwb_in_status first to tell a ZLP apart).
+#[wasm_bindgen]
+pub fn usbwb_take_in(ep: u32) -> Vec<u8> {
+    let sys = crate::sys();
+    sys.p.usbwb_take_in(sys, ep)
+}
+
+/// WB IN transfer status: 0 none, 1 data ready, 2 STALL handshake.
+#[wasm_bindgen]
+pub fn usbwb_in_status(ep: u32) -> u32 {
+    let sys = crate::sys();
+    sys.p.usbwb_in_status(ep)
+}
+
+/// WB OUT transfer status: 0 none, 2 STALL handshake.
+#[wasm_bindgen]
+pub fn usbwb_out_status(ep: u32) -> u32 {
+    let sys = crate::sys();
+    sys.p.usbwb_out_status(ep)
 }
 
 /// Drain one ITM stimulus port's queued trace bytes (oldest first).
@@ -1931,11 +2239,32 @@ fn build_callees(mem: &FlatMemory, ops: &[u16], base_pc: u32) -> Vec<(u32, Vec<u
     out
 }
 #[wasm_bindgen]
-pub struct WasmCpu { cpu: Cpu, mem: FlatMemory }
+pub struct WasmCpu {
+    cpu: Cpu,
+    /// CPU2 (CM0+) for dual-core phase 1 (WB55). Lazily created by
+    /// `cpu2_set_pc_sp`; `None` until then, so single-core behavior is
+    /// untouched. Both cores run against the ONE `mem` field in slices
+    /// (never concurrently), which is the shared-memory semantics the
+    /// design calls for without an Rc<RefCell<>> refactor of every
+    /// existing accessor (deviation from the brief's suggested shape,
+    /// same observable behavior: see the lane report).
+    cpu2: Option<Box<Cpu>>,
+    /// Pending M0-strict mode for CPU2 (default true — WB CPU2 is a
+    /// Cortex-M0+ by silicon). Applied at creation and by
+    /// `set_m0_strict2`; survives CPU2 resets like the Cpu field itself.
+    cpu2_m0_strict: bool,
+    /// Pending DP-FPU mode for CPU2 (default false). H745 CPU2 is a
+    /// Cortex-M4F (fpv4-sp, single precision — DP encodings must fault
+    /// exactly like CPU1's M4F profile), but the flag exists so a
+    /// future M7-class CPU2 can opt in symmetrically to `set_fp_dp`.
+    /// Applied at creation and by `set_fp_dp2`; survives CPU2 resets.
+    cpu2_fp_dp: bool,
+    mem: FlatMemory,
+}
 #[wasm_bindgen]
 impl WasmCpu {
     #[wasm_bindgen(constructor)]
-    pub fn new(sp: u32, pc: u32, flash_size: u32, ram_size: u32) -> Self { Self { cpu: Cpu::new(sp, pc), mem: FlatMemory::new(flash_size as usize, ram_size as usize) } }
+    pub fn new(sp: u32, pc: u32, flash_size: u32, ram_size: u32) -> Self { Self { cpu: Cpu::new(sp, pc), cpu2: None, cpu2_m0_strict: true, cpu2_fp_dp: false, mem: FlatMemory::new(flash_size as usize, ram_size as usize) } }
     /// Load firmware bytes (writes through flash protection).
     pub fn load_firmware(&mut self, data: &[u8], base: u32) { self.mem.load(data, base); }
     pub fn read8(&self, addr: u32) -> u8 { self.mem.read8(addr) }
@@ -2007,7 +2336,31 @@ impl WasmCpu {
     /// Enable/disable inline guest exception delivery (NVIC SysTick, ETH,
     /// USART RX, SVC, PendSV...). Off by default (polling-only: pending
     /// model IRQs never stop execution).
-    pub fn set_deliver_irqs(&mut self, v: bool) { self.cpu.deliver_irqs = v; }
+    pub fn set_deliver_irqs(&mut self, v: bool) {
+        self.cpu.deliver_irqs = v;
+        // Phase 2: mirror to CPU2 when it exists (created later picks
+        // CPU1's flag up in cpu2_set_pc_sp).
+        if let Some(c2) = self.cpu2.as_mut() { c2.deliver_irqs = v; }
+    }
+    pub fn set_m0_strict(&mut self, v: bool) { self.cpu.m0_strict = v; }
+    /// Enable the double-precision FPU profile (Cortex-M7 class: DP
+    /// arithmetic + D16-D31 file, fpv5-d16). Off by default (M4F
+    /// single-precision profile — DP instructions fault loudly);
+    /// the H7 board wiring turns it on per chip. Survives `reset`
+    /// like `m0_strict`.
+    pub fn set_fp_dp(&mut self, v: bool) { self.cpu.fp_dp = v; }
+    /// Current DP profile state (driver/board wiring readback).
+    pub fn get_fp_dp(&self) -> bool { self.cpu.fp_dp }
+    /// Opt-in functional I/D cache model (Cortex-M7 class): when on, the
+    /// memory path consults line-buffered I/D caches and SCB maintenance
+    /// (MMIO + cp15) actually cleans/invalidates; DMA paths bypass (no
+    /// snoop), so missing maintenance reproduces the silicon stale-data
+    /// failure. Off by default (byte-identical coherent path).
+    pub fn set_caches_enabled(&mut self, v: bool) { crate::cpu::mem::set_cache_enabled(v); }
+    /// TB-active fusion gate: while translated blocks are enabled, the
+    /// interpreter's stack-counter fusion stands down so chunk-end PCs
+    /// land on loop boundaries where TB submits engage (see cpu::TB_ACTIVE).
+    pub fn set_tb_active(&mut self, v: bool) { crate::cpu::set_tb_active(v); }
     /// True while halted in WFI/WFE (low-power). The driver advances virtual
     /// time and calls `wake()` once an interrupt is pending.
     pub fn sleeping(&self) -> bool { self.cpu.sleeping }
@@ -2086,7 +2439,97 @@ impl WasmCpu {
     pub fn fault_len(&self) -> u32 { self.cpu.fault.map(|f| f.len as u32).unwrap_or(0) }
     /// Last unmapped-memory access address, or 0xFFFF_FFFF when none.
     pub fn mem_fault(&self) -> u32 { self.mem.bad.get().unwrap_or(0xFFFF_FFFF) }
-    pub fn step(&mut self, budget: u32) -> u32 { self.cpu.run(sys(), &mut self.mem, budget) }
+    pub fn step(&mut self, budget: u32) -> u32 {
+        // CPU1 slice (dual-core phase 1): bracket with core 0 so the
+        // NVIC-window dispatch serves CPU1's view. Behaviorally a no-op
+        // when CPU2 was never created (current_core defaults to 0 and
+        // reset_globals clears it).
+        crate::system::set_current_core(0);
+        let n = self.cpu.run(sys(), &mut self.mem, budget);
+        crate::system::set_current_core(0);
+        n
+    }
+    /// Create/reset CPU2 at (pc, sp) — the M0+ reset vector, read by the
+    /// driver from its image's vector table. Argument order is (pc, sp)
+    /// to mirror `cpu2_step` naming; the Thumb bit on pc is OR'd in.
+    /// CPU2 starts M0-strict (see `cpu2_m0_strict`) with exception
+    /// delivery mirroring CPU1's mode, selecting nvic2/SCB2/SysTick2
+    /// via its `core_id` (phase 2). Idempotent: a second call resets
+    /// the existing CPU2.
+    pub fn cpu2_set_pc_sp(&mut self, pc: u32, sp: u32) {
+        match self.cpu2.as_mut() {
+            Some(c2) => {
+                c2.reset(sp, pc | 1);
+                // Phase 2: identity + delivery mode survive resets
+                // (reset() does not touch either field).
+                c2.core_id = 1;
+                c2.deliver_irqs = self.cpu.deliver_irqs;
+            }
+            None => {
+                let mut c2 = Box::new(Cpu::new(sp, pc | 1));
+                c2.m0_strict = self.cpu2_m0_strict;
+                c2.fp_dp = self.cpu2_fp_dp;
+                c2.core_id = 1;
+                // Phase 2: CPU2 delivery mirrors CPU1's mode at
+                // creation (the JS driver sets CPU1's deliver flag
+                // before cpu2_set_pc_sp; set_deliver_irqs mirrors live).
+                c2.deliver_irqs = self.cpu.deliver_irqs;
+                self.cpu2 = Some(c2);
+            }
+        }
+    }
+    /// Set CPU2's M0-strict mode (independent of CPU1's `set_m0_strict`).
+    /// May be called before `cpu2_set_pc_sp` (the value is applied at
+    /// creation) or after (applies live). Default true.
+    pub fn set_m0_strict2(&mut self, v: bool) {
+        self.cpu2_m0_strict = v;
+        if let Some(c2) = self.cpu2.as_mut() {
+            c2.m0_strict = v;
+        }
+    }
+    /// Set CPU2's double-precision FPU profile (mirror of
+    /// `set_m0_strict2` / CPU1's `set_fp_dp`). May be called before
+    /// `cpu2_set_pc_sp` (applied at creation) or after (applies live).
+    /// Default false (M4F single-precision profile).
+    pub fn set_fp_dp2(&mut self, v: bool) {
+        self.cpu2_fp_dp = v;
+        if let Some(c2) = self.cpu2.as_mut() {
+            c2.fp_dp = v;
+        }
+    }
+    /// Current CPU2 DP profile state (driver/board wiring readback).
+    /// Mirrors `get_fp_dp` for CPU1; reports the pending flag before
+    /// CPU2 creation, the live instance value afterwards.
+    pub fn get_fp_dp2(&self) -> bool {
+        match self.cpu2.as_ref() {
+            Some(c2) => c2.fp_dp,
+            None => self.cpu2_fp_dp,
+        }
+    }
+    /// CPU2's live program counter (Thumb bit set), or 0xFFFF_FFFF
+    /// when CPU2 was never created. Probes assert each core executes
+    /// inside its own flash bank (CM7 bank1 / CM4 bank2 on H745).
+    pub fn get_pc2(&self) -> u32 {
+        match self.cpu2.as_ref() {
+            Some(c2) => c2.regs.r[15],
+            None => 0xFFFF_FFFF,
+        }
+    }
+    /// Run CPU2 for up to `budget` instructions against the shared
+    /// memory; returns executed instructions (0 when CPU2 was never
+    /// created). Sets `current_core()==1` around the slice so NVIC
+    /// MMIO dispatches to CPU2's view, then restores 0. The run
+    /// publishes to the shared INSTRUCTION_COUNT itself (Cpu::run), so
+    /// callers must NOT tick_n the returned count (same rule as step()).
+    pub fn cpu2_step(&mut self, budget: u32) -> u32 {
+        crate::system::set_current_core(1);
+        let n = match self.cpu2.as_mut() {
+            Some(c2) => c2.run(sys(), &mut self.mem, budget),
+            None => 0,
+        };
+        crate::system::set_current_core(0);
+        n
+    }
     /// Non-consuming: the core would take an exception at the next
     /// instruction boundary (enabled + unmasked + preempting). Translated
     /// blocks never touch the NVIC, so the TB driver checks this between

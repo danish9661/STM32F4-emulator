@@ -15,6 +15,26 @@ pub struct Cryp {
     cr: u32, sr: u32, dmacr: u32, imscr: u32,
     key: [u32; MAX_KEY_WORDS],
     iv: [u32; MAX_IV_WORDS],
+    // WB55 AES layout (set_wb_layout, flipped by the mod.rs SVD
+    // hook for AES1/AES2 slots): guest offsets/bitfields translate
+    // to this canonical F4 seat state at read/write entry (the
+    // Usart::set_wb_layout pattern). Off = F4 CRYP map, unchanged.
+    wb_layout: bool,
+    wb_instance: u8, // 1 = AES1, 2 = AES2, 0 = CRYP/unknown (ID-register seats)
+    susp: [u32; 8],  // WB SUSP0R..7 @0x40..0x5C (plain storage)
+    wb_npblb: u32,   // WB CR NPBLB[23:20] readback
+    wb_mode: u32,    // WB CR MODE[4:3] readback
+    wb_keysize: bool, // WB CR KEYSIZE bit18 (0=128, 1=256)
+    wb_ccf: bool,    // WB SR CCF: latched at block completion, cleared by CR.CCFC
+    wb_ccfie: bool,  // WB CR CCFIE
+    wb_errie: bool,  // WB CR ERRIE (stored; errors latch wb_rderr/wb_wrerr)
+    wb_rderr: bool,  // WB SR RDERR: DOUTR read with no output data
+    wb_wrerr: bool,  // WB SR WRERR: DINR write while disabled
+    // WB key/IV seat storage in GUEST order. The SVD bit-slices are
+    // LSB-first (KEYR0 = key[31:0], KEYR3 = key[127:96] "MSB"), the
+    // canonical F4 seats MSB-first (see wb_materialize).
+    wb_key: [u32; 8],
+    wb_iv: [u32; 4],
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     din: u32, dout: u32,
@@ -40,6 +60,11 @@ impl Default for Cryp {
         Self {
             cr: 0, sr: 0x03, dmacr: 0, imscr: 0,
             key: [0; MAX_KEY_WORDS], iv: [0; MAX_IV_WORDS],
+            wb_layout: false, wb_instance: 0, susp: [0; 8],
+            wb_npblb: 0, wb_mode: 0, wb_keysize: false,
+            wb_ccf: false, wb_ccfie: false, wb_errie: false,
+            wb_rderr: false, wb_wrerr: false,
+            wb_key: [0; 8], wb_iv: [0; 4],
             in_buf: Vec::new(), out_buf: Vec::new(),
             din: 0, dout: 0,
             ctr: [0; 16],
@@ -56,7 +81,58 @@ impl Default for Cryp {
 
 impl Cryp {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "CRYP" { Some(Box::new(Self::default())) } else { None }
+        // F4/F7 "CRYP" (canonical seats below) plus the WB55 AES1/AES2
+        // names. The WB register map (stm32wb55xx.svd) is a SHIFTED
+        // layout served by set_wb_layout (flipped from_svd by the
+        // mod.rs hook, Usart pattern); guest-offset translation to
+        // the canonical seats:
+        //   CR/SR/DINR/DOUTR  0x00/0x04/0x08/0x0C  (same offsets,
+        //                     different CR/SR bitfields — translated
+        //                     in read_wb/write_wb)
+        //   KEYR0..3          WB 0x10..0x1C        LSB-first seats
+        //   IVR0..3           WB 0x20..0x2C        (KEYR0=key[31:0] per
+        //   KEYR4..7          WB 0x30..0x3C         SVD) -> canonical
+        //                     MSB-first words via wb_materialize
+        //   SUSP0R..7         WB 0x40..0x5C        susp storage
+        //   HWCFR/VERR/IPIDR/SIDR   AES1 @0x3F0..0x3FC, AES2 @0x60..0x6C
+        // The F4-only DMACR/IMSCR/RISR/MISR @0x10..0x1C have no WB
+        // slots (those offsets are KEYR0..3 on WB; DMA/IRQ enables
+        // live in WB CR bits 11/12/9/10 instead).
+        // "AES" (L476 @0x50060000, instance 3): the L476 SVD register
+        // audit shows CR/SR/DINR/DOUTR @0x00..0x0C with the WB CR
+        // bitfields (EN0 DATATYPE[2:1] MODE[4:3] CHMOD[6:5] CCFC7
+        // ERRC8 CCFIE9 ERRIE10 DMAINEN11 DMAOUTEN12) and KEYR0..3/
+        // IVR0..3 @0x10..0x2C — the WB55 AES map verbatim (LSB-first
+        // key seats), so the mod.rs hook flips wb_layout for AES
+        // slots exactly like AES1/AES2. The L476 SVD lists no KEYR4..7
+        // (128-bit key seats only; KEYSIZE stays 0 through this map).
+        let inst = match name {
+            "CRYP" => Some(0),
+            "AES1" => Some(1),
+            "AES2" => Some(2),
+            "AES" => Some(3),
+            _ => None,
+        }?;
+        let mut c = Self::default();
+        c.wb_instance = inst;
+        Some(Box::new(c))
+    }
+
+    /// Enable the WB55 AES register layout (called by
+    /// `Peripherals::from_svd` for AES1/AES2 slots — see mod.rs hook).
+    pub fn set_wb_layout(&mut self, v: bool) {
+        self.wb_layout = v;
+    }
+
+    /// Whether this instance speaks the WB AES map (detection pin).
+    pub fn wb_layout(&self) -> bool {
+        self.wb_layout
+    }
+
+    fn wb_irq(&self) -> i32 {
+        // 3 = L4 AES (CMSIS stm32l476xx.h AES_IRQn 46; the Keil L476
+        // SVD lists no interrupt element for AES).
+        match self.wb_instance { 1 => 51, 2 => 52, 3 => 46, _ => 79 }
     }
 
     fn algomode(&self) -> u8 {
@@ -369,6 +445,7 @@ impl Cryp {
         // Determine block size (8 for DES, 16 for AES)
         let bsize = if self.is_des_mode() { 8 } else { 16 };
 
+        let mut completed = false;
         while self.in_buf.len() >= bsize {
             let mut block = [0u8; 16];
             block[..bsize].copy_from_slice(&self.in_buf[..bsize]);
@@ -387,6 +464,8 @@ impl Cryp {
 
             self.out_buf.extend_from_slice(&result[..bsize]);
             self.in_buf.drain(..bsize);
+            completed = true;
+            self.wb_ccf = true; // WB SR.CCF latches at completion
         }
 
         // Update SR status
@@ -396,7 +475,16 @@ impl Cryp {
         if !self.out_buf.is_empty() { self.sr |= 4; } // OFNE
         if self.out_buf.len() >= 64 { self.sr |= 8; } // OFFU
 
-        // Signal interrupts
+        // Signal interrupts. WB mode: CCFIE (CR bit 9) pends the
+        // instance IRQ (AES1=51/AES2=52 per SVD) at completion; the
+        // F4 IMSCR/IRQ79 path is untouched when wb_layout is off.
+        if self.wb_layout {
+            if completed && self.wb_ccfie {
+                let irq = self.wb_irq();
+                sys.p.nvic.borrow_mut().set_intr_pending(irq);
+            }
+            return;
+        }
         let was_full = self.in_buf.len() >= 64;
         let now_not_full = self.in_buf.len() < 64;
         if !self.out_buf.is_empty() && (self.imscr & 1) != 0 {
@@ -524,9 +612,9 @@ fn shift_right(buf: &mut [u8; 16]) {
     }
 }
 
-impl Peripheral for Cryp {
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn read(&mut self, sys: &System, offset: u32) -> u32 {
+impl Cryp {
+    /// Canonical F4 CRYP read (the pre-WB map, byte-identical).
+    fn read_f4(&mut self, sys: &System, offset: u32) -> u32 {
         match offset {
             0x00 => self.cr & 0xF_8FFF,
             0x04 => {
@@ -580,7 +668,8 @@ impl Peripheral for Cryp {
         }
     }
 
-    fn write(&mut self, sys: &System, offset: u32, value: u32) {
+    /// Canonical F4 CRYP write (the pre-WB map, byte-identical).
+    fn write_f4(&mut self, sys: &System, offset: u32, value: u32) {
         match offset {
             0x00 => {
                 let was_en = (self.cr & 0x8000) != 0;
@@ -625,5 +714,400 @@ impl Peripheral for Cryp {
             0x40..=0x4C => self.iv[((offset - 0x40) / 4) as usize] = value,
             _ => {}
         }
+    }
+
+    // ── WB55 AES map (guest offsets -> canonical F4 seats) ──────────
+    // CR bit translation (WB SVD fields -> canonical F4 CR):
+    //   EN[0]->CRYPEN[15], DATATYPE[2:1]->[7:6], MODE[4:3] selects
+    //   AES(00)/TDES(01)/DES(10) family (11 reserved -> AES),
+    //   CHMOD[6:5]+CHMOD2[16]->ALGOMODE[5:3] (+family bit19),
+    //   GCMPH[14:13]->[17:16], KEYSIZE[18]->KEYSIZE[9:8] (0=128,1=256;
+    //   WB has no 192-bit key), NPBLB[23:20] WB-only storage,
+    //   DMAINEN[11]/DMAOUTEN[12]->canonical DMACR bits 0/1,
+    //   CCFIE[9]/ERRIE[10]->WB IRQ enables, CCFC[7]/ERRC[8] action
+    //   bits (clear CCF / error latches). SR: CCF[0], RDERR[1],
+    //   WRERR[2], BUSY[3] composed from canonical state.
+
+    /// Materialize canonical (MSB-first) key/iv from WB seat storage
+    /// (LSB-first per SVD bit-slices: KEYR0=key[31:0] ... KEYR3=
+    /// key[127:96], KEYR7=key[255:224]). 256-bit reverses all 8
+    /// words; 128-bit reverses the low 4 (KEYR4..7 unused). IVR
+    /// always reverses its 4. Called on WB key/IV writes and on WB
+    /// CR writes (KEYSIZE may be programmed after the key).
+    fn wb_materialize(&mut self) {
+        if self.wb_keysize {
+            for i in 0..8 { self.key[i] = self.wb_key[7 - i]; }
+        } else {
+            for i in 0..4 { self.key[i] = self.wb_key[3 - i]; }
+        }
+        for i in 0..4 { self.iv[i] = self.wb_iv[3 - i]; }
+    }
+
+    fn read_wb(&mut self, sys: &System, offset: u32) -> u32 {
+        match offset {
+            0x00 => {
+                let am = self.algomode() as u32;
+                let mut cr = 0u32;
+                if self.cr & 0x8000 != 0 { cr |= 1; } // EN
+                cr |= ((self.cr >> 6) & 0x3) << 1; // DATATYPE
+                cr |= (self.wb_mode & 0x3) << 3; // MODE
+                cr |= (am & 0x3) << 5; // CHMOD[1:0]
+                cr |= ((am >> 2) & 1) << 16; // CHMOD2
+                if self.wb_ccfie { cr |= 1 << 9; }
+                if self.wb_errie { cr |= 1 << 10; }
+                if self.dmacr & 1 != 0 { cr |= 1 << 11; } // DMAINEN
+                if self.dmacr & 2 != 0 { cr |= 1 << 12; } // DMAOUTEN
+                cr |= ((self.cr >> 16) & 0x3) << 13; // GCMPH
+                if self.wb_keysize { cr |= 1 << 18; }
+                cr |= (self.wb_npblb & 0xF) << 20;
+                cr
+            }
+            0x04 => {
+                if self.cr & 0x8000 != 0 {
+                    self.process_fifo(sys);
+                }
+                let mut sr = 0u32;
+                if self.wb_ccf { sr |= 1; }
+                if self.wb_rderr { sr |= 2; }
+                if self.wb_wrerr { sr |= 4; }
+                if self.cr & 0x8000 != 0 && !self.in_buf.is_empty() { sr |= 8; }
+                sr
+            }
+            0x08 => self.read_f4(sys, 0x08), // DINR
+            0x0C => {
+                if self.out_buf.is_empty() && self.cr & 0x8000 != 0 {
+                    self.wb_rderr = true;
+                }
+                self.read_f4(sys, 0x0C) // DOUTR
+            }
+            0x10..=0x1C => self.wb_key[((offset - 0x10) / 4) as usize],
+            0x20..=0x2C => self.wb_iv[((offset - 0x20) / 4) as usize],
+            0x30..=0x3C => self.wb_key[4 + ((offset - 0x30) / 4) as usize],
+            0x40..=0x5C => self.susp[((offset - 0x40) / 4) as usize],
+            // ID block (SVD reset values; AES1 @0x3F0, AES2 @0x60 —
+            // each instance serves only its own seat; a flipped CRYP
+            // (instance 0) defaults to the AES1 table).
+            0x3F0 if self.wb_instance == 0 || self.wb_instance == 1 => 0x2,
+            0x60 if self.wb_instance == 2 => 0x2,
+            0x3F4 if self.wb_instance == 0 || self.wb_instance == 1 => 0x10,
+            0x64 if self.wb_instance == 2 => 0x10,
+            0x3F8 if self.wb_instance == 0 || self.wb_instance == 1 => 0x0017_0023,
+            0x68 if self.wb_instance == 2 => 0x0017_0023,
+            0x3FC if self.wb_instance == 0 || self.wb_instance == 1 => 0xA3C5_DD01, // AES1 SIDR
+            0x6C if self.wb_instance == 2 => 0x0017_0023,  // AES2 SIDR (SVD reset)
+            _ => 0,
+        }
+    }
+
+    fn write_wb(&mut self, sys: &System, offset: u32, value: u32) {
+        match offset {
+            0x00 => {
+                self.wb_mode = (value >> 3) & 0x3;
+                self.wb_npblb = (value >> 20) & 0xF;
+                self.wb_keysize = value & (1 << 18) != 0;
+                self.wb_ccfie = value & (1 << 9) != 0;
+                self.wb_errie = value & (1 << 10) != 0;
+                self.dmacr = ((value >> 11) & 1) | (((value >> 12) & 1) << 1);
+                let chmod = (((value >> 16) & 1) << 2) | ((value >> 5) & 0x3);
+                let am_lo = match self.wb_mode {
+                    1 => 0x2 | (chmod & 0x3), // TDES: ECB=1010, CBC=1011
+                    2 => chmod & 0x3,         // DES:  ECB=1000, CBC=1001
+                    _ => chmod,               // AES (MODE 0; 3 reserved -> AES)
+                };
+                let mut canon = 0u32;
+                if value & 1 != 0 { canon |= 0x8000; } // EN -> CRYPEN
+                canon |= ((value >> 1) & 0x3) << 6; // DATATYPE
+                canon |= (am_lo & 0x7) << 3; // ALGOMODE[2:0]
+                if self.wb_mode == 1 || self.wb_mode == 2 {
+                    canon |= 1 << 19; // ALGOMODE3 (DES/TDES family)
+                }
+                canon |= ((value >> 13) & 0x3) << 16; // GCMPH
+                if self.wb_keysize { canon |= 2 << 8; } // 256-bit
+                self.wb_materialize();
+                self.write_f4(sys, 0x00, canon);
+                if value & (1 << 7) != 0 { self.wb_ccf = false; } // CCFC
+                if value & (1 << 8) != 0 { // ERRC
+                    self.wb_rderr = false;
+                    self.wb_wrerr = false;
+                }
+            }
+            0x08 => {
+                if self.cr & 0x8000 == 0 {
+                    self.wb_wrerr = true;
+                }
+                self.write_f4(sys, 0x08, value); // DINR
+            }
+            0x10..=0x1C => {
+                self.wb_key[((offset - 0x10) / 4) as usize] = value;
+                self.wb_materialize();
+            }
+            0x20..=0x2C => {
+                self.wb_iv[((offset - 0x20) / 4) as usize] = value;
+                self.wb_materialize();
+            }
+            0x30..=0x3C => {
+                self.wb_key[4 + ((offset - 0x30) / 4) as usize] = value;
+                self.wb_materialize();
+            }
+            0x40..=0x5C => self.susp[((offset - 0x40) / 4) as usize] = value,
+            _ => {} // SR/DOUTR/ID regs are read-only; holes ignored
+        }
+    }
+}
+
+impl Peripheral for Cryp {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.wb_layout {
+            self.read_wb(sys, offset)
+        } else {
+            self.read_f4(sys, offset)
+        }
+    }
+    fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.wb_layout {
+            self.write_wb(sys, offset, value);
+        } else {
+            self.write_f4(sys, offset, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cryp_inst(name: &str, wb: bool) -> Box<dyn Peripheral> {
+        let mut b = Cryp::new(name).unwrap();
+        if wb {
+            b.as_any_mut().downcast_mut::<Cryp>().unwrap().set_wb_layout(true);
+        }
+        b
+    }
+
+    // WB55 AES name alias: both instances claim, and the from_svd map
+    // seats a Cryp slot at the WB AES1 base.
+    #[test]
+    fn aes_names_claim_wb_slots() {
+        assert!(Cryp::new("CRYP").is_some());
+        assert!(Cryp::new("AES1").is_some());
+        assert!(Cryp::new("AES2").is_some());
+        assert!(Cryp::new("AES").is_some(), "L476 AES claims (WB map, instance 3)");
+        assert!(Cryp::new("HASH").is_none());
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32wb55xx.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        for base in [0x5006_0000u32, 0x5800_1800] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no AES slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            assert!(b.as_any_mut().downcast_mut::<Cryp>().is_some(),
+                "slot {base:#x} is a Cryp (AES alias)");
+        }
+    }
+
+    #[test]
+    fn wb_key_iv_susp_seats_land_canonical() {
+        let sys = crate::system::test_dummy_system();
+        let mut b = cryp_inst("AES1", true);
+        assert!(b.as_any_mut().downcast_mut::<Cryp>().unwrap().wb_layout(), "flag on");
+        // KEYR0..3 @0x10..0x1C -> canonical key[0..3]; KEYR4..7 @0x30..0x3C.
+        let key = [0x2b7e1516u32, 0x28aed2a6, 0xabf71588, 0x09cf4f3c,
+                   0xdead0004, 0xdead0005, 0xdead0006, 0xdead0007];
+        let offs = [0x10u32, 0x14, 0x18, 0x1C, 0x30, 0x34, 0x38, 0x3C];
+        for (i, &o) in offs.iter().enumerate() {
+            b.write(&sys, o, key[i]);
+        }
+        {
+            let c = b.as_any_mut().downcast_mut::<Cryp>().unwrap();
+            assert_eq!(c.wb_key, key, "WB seats stored in guest (LSB-first) order");
+            assert_eq!(&c.key[..4], &[key[3], key[2], key[1], key[0]],
+                "canonical key words materialize MSB-first");
+            assert_eq!(&c.key[4..], &[0, 0, 0, 0], "128-bit: KEYR4..7 words unused");
+        }
+        for (i, &o) in offs.iter().enumerate() {
+            assert_eq!(b.read(&sys, o), key[i], "WB key readback {o:#x}");
+        }
+        // IVR0..3 @0x20..0x2C -> canonical iv[0..3].
+        let iv = [0x11111111u32, 0x22222222, 0x33333333, 0x44444444];
+        for (i, v) in iv.iter().enumerate() {
+            b.write(&sys, 0x20 + 4 * i as u32, *v);
+        }
+        {
+            let c = b.as_any_mut().downcast_mut::<Cryp>().unwrap();
+            assert_eq!(c.wb_iv, iv, "WB IV seats stored LSB-first");
+            assert_eq!(c.iv, [iv[3], iv[2], iv[1], iv[0]],
+                "canonical IV materializes MSB-first");
+        }
+        for (i, v) in iv.iter().enumerate() {
+            assert_eq!(b.read(&sys, 0x20 + 4 * i as u32), *v, "WB IV readback");
+        }
+        // SUSP0R..7 @0x40..0x5C round-trip plain storage.
+        for i in 0..8u32 {
+            b.write(&sys, 0x40 + 4 * i, 0x5000_0000 + i);
+        }
+        for i in 0..8u32 {
+            assert_eq!(b.read(&sys, 0x40 + 4 * i), 0x5000_0000 + i, "SUSP{i} round-trip");
+        }
+        // ID seats per instance (AES1 @0x3F0; AES2 seat is a hole here).
+        assert_eq!(b.read(&sys, 0x3F0), 0x2, "AES1 HWCFR");
+        assert_eq!(b.read(&sys, 0x3F4), 0x10, "AES1 VERR");
+        assert_eq!(b.read(&sys, 0x3F8), 0x0017_0023, "AES1 IPIDR");
+        assert_eq!(b.read(&sys, 0x3FC), 0xA3C5_DD01, "AES1 SIDR");
+        assert_eq!(b.read(&sys, 0x60), 0, "AES2 HWCFR seat is a hole on AES1");
+        // F4-only registers have no WB slots: 0x10 is KEYR0 (above),
+        // and canonical DMACR semantics never latch from WB writes.
+        assert_eq!(b.as_any_mut().downcast_mut::<Cryp>().unwrap().dmacr & 0x7, 0,
+            "no DMACR latch in WB mode");
+        let mut b2 = cryp_inst("AES2", true);
+        assert_eq!(b2.as_any_mut().downcast_mut::<Cryp>().unwrap().wb_instance, 2);
+        assert_eq!(b2.read(&sys, 0x60), 0x2, "AES2 HWCFR");
+        assert_eq!(b2.read(&sys, 0x6C), 0x0017_0023, "AES2 SIDR (SVD reset)");
+        assert_eq!(b2.read(&sys, 0x3F0), 0, "AES1 HWCFR seat is a hole on AES2");
+    }
+
+    #[test]
+    fn wb_aes128_ecb_vector_and_ccf() {
+        // SP800-38A ECB-AES128 key/plaintext, driven entirely
+        // through WB offsets/bitfields. Expected ciphertext
+        // verified against openssl (`enc -aes-128-ecb -nopad`):
+        // 6ce7e133 be1a23da ff495b40 88ecd4d0. Differentially
+        // pinned against the same vector through canonical F4
+        // offsets/bitfields below.
+        let sys = crate::system::test_dummy_system();
+        let key = [0x2b7e1516u32, 0x28aed2a6, 0xabf71588, 0x09cf4f3c];
+        let pt = [0x6bc1bee2u32, 0x2e409f96, 0xe93d7e11, 0x739172a4];
+        let ct = [0x6ce7e133u32, 0xbe1a23da, 0xff495b40, 0x88ecd4d0];
+
+        let mut wb = cryp_inst("AES1", true);
+        // WB seats are LSB-first: KEYR0=key[31:0] (last word) ..
+        // KEYR3=key[127:96] (first word), as WB firmware writes them.
+        for (i, &k) in key.iter().rev().enumerate() {
+            wb.write(&sys, 0x10 + 4 * i as u32, k);
+        }
+        wb.write(&sys, 0x00, 1); // EN=1, MODE=0 AES, CHMOD=0 ECB, KEYSIZE=0
+        assert_eq!(wb.read(&sys, 0x00), 1, "WB CR readback: EN only");
+        for &w in &pt {
+            wb.write(&sys, 0x08, w); // DINR
+        }
+        let sr = wb.read(&sys, 0x04);
+        assert_eq!(sr & 1, 1, "WB SR.CCF set at completion");
+        assert_eq!(sr & 0xE, 0, "WB SR RDERR/WRERR/BUSY clear");
+        let mut got = [0u32; 4];
+        for g in got.iter_mut() {
+            *g = wb.read(&sys, 0x0C); // DOUTR
+        }
+        assert_eq!(got, ct, "WB ECB encrypt matches openssl-verified vector");
+        // CCFC (CR bit7) clears CCF; EN stays set.
+        wb.write(&sys, 0x00, 1 | (1 << 7));
+        assert_eq!(wb.read(&sys, 0x04) & 1, 0, "CCFC clears CCF");
+
+        // Same vector through canonical F4 seats/bitfields.
+        let mut f4 = cryp_inst("CRYP", false);
+        for (i, &k) in key.iter().enumerate() {
+            f4.write(&sys, 0x20 + 4 * i as u32, k);
+        }
+        f4.write(&sys, 0x00, 0x8000); // CRYPEN, ALGOMODE=0 ECB
+        for &w in &pt {
+            f4.write(&sys, 0x08, w);
+        }
+        let mut got4 = [0u32; 4];
+        for g in got4.iter_mut() {
+            *g = f4.read(&sys, 0x0C);
+        }
+        assert_eq!(got4, got, "WB and F4 paths agree bit-exactly");
+    }
+
+    #[test]
+    fn f4_layout_unchanged_when_flag_off() {
+        let sys = crate::system::test_dummy_system();
+        let mut b = cryp_inst("CRYP", false);
+        assert!(!b.as_any_mut().downcast_mut::<Cryp>().unwrap().wb_layout(),
+            "flag defaults off");
+        b.write(&sys, 0x20, 0x2b7e1516); // canonical KEY0 seat
+        assert_eq!(b.as_any_mut().downcast_mut::<Cryp>().unwrap().key[0], 0x2b7e1516,
+            "F4 key seat canonical");
+        b.write(&sys, 0x10, 0x5); // DMACR (DIEN|DOEN) — NOT a key word
+        assert_eq!(b.as_any_mut().downcast_mut::<Cryp>().unwrap().dmacr & 0x7, 0x5,
+            "F4 DMACR seat is DMA enables");
+        assert_eq!(b.as_any_mut().downcast_mut::<Cryp>().unwrap().key[0], 0x2b7e1516,
+            "DMACR write does not touch key");
+        b.write(&sys, 0x40, 0xA5A5A5A5); // canonical IV0 seat
+        assert_eq!(b.as_any_mut().downcast_mut::<Cryp>().unwrap().iv[0], 0xA5A5A5A5,
+            "F4 IV seat canonical");
+        assert_eq!(b.read(&sys, 0x40), 0xA5A5A5A5, "F4 IV readback");
+        assert_eq!(b.read(&sys, 0x14), 0, "F4 IMSCR reset");
+        // SR/CR bitfields stay F4-shaped when off.
+        b.write(&sys, 0x00, 0x8000);
+        assert_eq!(b.read(&sys, 0x00) & 0x8000, 0x8000, "F4 CRYPEN readback");
+    }
+
+    #[test]
+    fn wb_layout_detection_from_svd() {
+        // Requires the mod.rs AES flip hook (patch delivered to
+        // main): WB AES1/AES2 slots flip on, F407 CRYP stays off.
+        fn flag_at(svd: &str, base: u32) -> bool {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd,
+                crate::system::dummy_gpio(),
+                &crate::ext_devices::ExtDevices::default(),
+            );
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let c = b.as_any_mut().downcast_mut::<Cryp>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Cryp"));
+            c.wb_layout()
+        }
+        let wb = include_str!("../../../site/vendor/stm32wb55xx.svd");
+        assert!(flag_at(wb, 0x5006_0000), "AES1 slot flips WB layout");
+        assert!(flag_at(wb, 0x5800_1800), "AES2 slot flips WB layout");
+        let f4 = include_str!("../../../site/vendor/stm32f407.svd");
+        assert!(!flag_at(f4, 0x5006_0000), "F407 CRYP slot stays F4 layout");
+    }
+
+    // L476 AES: the SVD audit (CR/SR/DINR/DOUTR + KEYR0..3 LSB-first
+    // @0x10, WB CR bitfields) makes it the WB map. ECB vector through
+    // the "AES" name + flipped layout matches the WB/F4 vector; the
+    // L476 SVD slot flips wb_layout and claims a Cryp.
+    #[test]
+    fn l476_aes_ecb_vector_and_svd_slot() {
+        let sys = crate::system::test_dummy_system();
+        let key = [0x2b7e1516u32, 0x28aed2a6, 0xabf71588, 0x09cf4f3c];
+        let pt = [0x6bc1bee2u32, 0x2e409f96, 0xe93d7e11, 0x739172a4];
+        let ct = [0x6ce7e133u32, 0xbe1a23da, 0xff495b40, 0x88ecd4d0];
+        let mut aes = cryp_inst("AES", true);
+        assert_eq!(aes.as_any_mut().downcast_mut::<Cryp>().unwrap().wb_instance, 3);
+        for (i, &k) in key.iter().rev().enumerate() {
+            aes.write(&sys, 0x10 + 4 * i as u32, k); // KEYR0..3 LSB-first
+        }
+        aes.write(&sys, 0x00, 1); // EN, MODE=0 AES, CHMOD=0 ECB
+        assert_eq!(aes.read(&sys, 0x00), 1, "CR readback EN only");
+        for &w in &pt {
+            aes.write(&sys, 0x08, w); // DINR
+        }
+        assert_eq!(aes.read(&sys, 0x04) & 1, 1, "SR CCF at completion");
+        let mut got = [0u32; 4];
+        for g in got.iter_mut() {
+            *g = aes.read(&sys, 0x0C); // DOUTR
+        }
+        assert_eq!(got, ct, "L476 AES ECB matches the verified vector");
+        // KEYR roundtrip through the L4 seats.
+        assert_eq!(aes.read(&sys, 0x10), key[3], "KEYR0 = key[31:0] (LSB-first)");
+        assert_eq!(aes.read(&sys, 0x1C), key[0], "KEYR3 = key[127:96]");
+        // SVD slot claims + flips on the L476 map.
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32l476.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let slot = p.peripherals.iter().find(|s| s.start == 0x5006_0000)
+            .expect("AES slot at 0x50060000");
+        let mut b = slot.peripheral.borrow_mut();
+        let c = b.as_any_mut().downcast_mut::<Cryp>().expect("AES slot is a Cryp");
+        assert!(c.wb_layout(), "L476 AES slot flips WB layout");
+        assert_eq!(c.wb_instance, 3);
     }
 }

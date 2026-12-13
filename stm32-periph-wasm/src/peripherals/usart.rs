@@ -14,6 +14,9 @@ fn usart_irq(name: &str) -> Option<i32> {
         "USART6" => Some(71),
         "UART7" => Some(82),
         "UART8" => Some(83),
+        // WB55 LPUART1 (SVD IRQ 37; derivedFrom USART1, so the
+        // mod.rs wb_layout detection flips its layout like USART1).
+        "LPUART1" => Some(37),
         _ => None,
     }
 }
@@ -45,6 +48,20 @@ pub struct Usart {
     /// (harness = the card rejecting a byte; see `sc_nack_next`).
     sc_retry: u8,
     sc_nack_armed: bool,
+    /// WB-style register layout (STM32WB55 USART1, set from SVD content
+    /// by `Peripherals::from_svd` — see `set_wb_layout`). Off = the F4
+    /// SR/DR map this model always spoke; the F4 path is byte-identical
+    /// when off.
+    wb_layout: bool,
+    /// WB CR1 bits with no canonical F4 home (UESM@1, MME@13, CMIE@14,
+    /// FIFOEN/TXFEIE/RXFFIE@29-31, DEAT/DEDT@16-25, EOBIE@27, M1@28,
+    /// RTOIE@26), stored verbatim for readback. Canonical CR1 keeps
+    /// the shared-position bits + UE translated to bit 13.
+    wb_cr1_hi: u32,
+    /// WB-only storage (RTOR@0x14, PRESC@0x2C): readback-faithful
+    /// registers with no protocol behind them in this model.
+    rtor: u32,
+    presc: u32,
 }
 
 impl Usart {
@@ -61,6 +78,10 @@ impl Usart {
                 break_queued: false,
                 sc_retry: 0,
                 sc_nack_armed: false,
+                wb_layout: false,
+                wb_cr1_hi: 0,
+                rtor: 0,
+                presc: 0,
             }) as Box<dyn Peripheral>
         })
     }
@@ -366,11 +387,185 @@ impl Usart {
     pub fn break_pending(&self) -> bool {
         self.break_queued
     }
+
+    // ── WB-style layout (STM32WB55 USART1) ──────────────────────────────
+    // Guest map (WB SVD USART1, verified against
+    // site/vendor/stm32wb55xx.svd): CR1@0x00 CR2@0x04 CR3@0x08 BRR@0x0C
+    // GTPR@0x10 RTOR@0x14 RQR@0x18 ISR@0x1C ICR@0x20 RDR@0x24 TDR@0x28
+    // PRESC@0x2C. Storage stays canonical (sr/dr/brr/cr1..gtp); the WB
+    // arms below translate at the boundary:
+    // - CR1: UE is bit 0 in WB (bit 13 canonical); bits 2..12 + OVER8@15
+    //   share positions; WB-only bits (UESM/MME/CMIE/DEAT/FIFO…) live
+    //   in wb_cr1_hi. Canonical RWU(bit 1) has no WB CR1 bit — mute is
+    //   entered via RQR.MMRQ and preserved across CR1 writes.
+    // - CR2/CR3: every modeled bit (LINEN, LBDIE, CTSE, SCEN, NACK,
+    //   IREN, IRLP…) sits at the same position as F4, so the full WB
+    //   word is stored (no 0xFFFF mask — bits above 15 read back).
+    // - ISR: low bits 0..9 coincide with canonical SR (PE/FE/NF/ORE/
+    //   IDLE/RXNE/TC/TXE/CTSIF); WB CTS (live level) is bit 10 and RWU
+    //   (mute state) is bit 19. TXE/TC read set in idle, like F4.
+    // - ICR: write-1-to-clear at the ISR positions (PECF0 FECF1 NCF2
+    //   ORECF3 IDLECF4 TCCF6 LBDCF8 CTSCF9). Bit 7 is TCBGTCF in WB —
+    //   NOT a TXE clear — and is ignored. TC re-sets on the next ISR
+    //   read (the model's idle TXE/TC behavior, same as F4).
+    // - RDR: pops like the F4 DR read, but WB clears PE/FE/NE/IDLE via
+    //   ICR only — an RDR read here clears RXNE alone (WB-correct;
+    //   the F4 combined SR→DR sequence clearing does not apply).
+    // - RQR: RXFRQ flushes RX, MMRQ mutes (canonical RWU), SBKRQ queues
+    //   the break. TXFRQ/ABRRQ are no-ops (bytes sink instantly in
+    //   this model; no autobaud timing exists to request).
+    /// Enable the WB-style register layout (called by
+    /// `Peripherals::from_svd` when this slot's SVD block is WB-style:
+    /// ISR+TDR+PRESC registers — see mod.rs).
+    pub fn set_wb_layout(&mut self, v: bool) {
+        self.wb_layout = v;
+    }
+
+    /// IRQ line override (SVD-content based, LPTIM pattern): the map's
+    /// own interrupt value wins over the name default — LPUART1 is 37
+    /// on WB55 but 91 on STM32G474.
+    pub(crate) fn set_irq(&mut self, irq: i32) {
+        self.irq_num = irq;
+    }
+
+    /// Current IRQ line (scope probe for the from_svd override pin).
+    pub(crate) fn irq_num(&self) -> i32 {
+        self.irq_num
+    }
+
+    /// Whether this instance speaks the WB-style layout (scope probe +
+    /// detection pin).
+    pub fn wb_layout(&self) -> bool {
+        self.wb_layout
+    }
+
+    /// RDR read: pop one byte, clear RXNE when drained (fault flags
+    /// stay latched for ICR — see the WB section note above).
+    fn read_rdr_wb(&mut self, sys: &System) -> u32 {
+        let dr = if !self.rx_buf.is_empty() {
+            self.rx_buf.remove(0) as u32
+        } else {
+            self.dr
+        };
+        if self.rx_buf.is_empty() {
+            self.sr &= !(1 << 5); // RXNE
+        }
+        self.sr |= 0x00C0; // TXE, TC
+        self.update_interrupt(sys);
+        dr
+    }
+
+    fn read_wb(&mut self, sys: &System, offset: u32) -> u32 {
+        match offset {
+            // CR1: shared bits (2..12, 15) at canonical positions,
+            // UE bit13 -> bit0, WB-only bits from wb_cr1_hi.
+            0x00 => {
+                (self.cr1 & 0x9FFC)
+                    | ((self.cr1 >> 13) & 1)
+                    | self.wb_cr1_hi
+            }
+            0x04 => self.cr2,
+            0x08 => self.cr3,
+            0x0C => self.brr,
+            0x10 => self.gtp,
+            0x14 => self.rtor,
+            0x18 => 0, // RQR is write-only
+            0x1C => {
+                // ISR: CTS live level at bit 10 (CTSIF bit 9 stays the
+                // latched flag), RWU bit 19 mirrors the mute state.
+                let mut isr = self.sr;
+                if self.cts_asserted {
+                    isr |= 1 << 10;
+                } else {
+                    isr &= !(1 << 10);
+                }
+                if self.muted() {
+                    isr |= 1 << 19;
+                } else {
+                    isr &= !(1 << 19);
+                }
+                self.sr |= 0x00C0; // TXE and TC stay set after reading ISR
+                isr
+            }
+            0x20 => 0, // ICR is write-only
+            0x24 => self.read_rdr_wb(sys),
+            0x28 => 0, // TDR is write-only
+            0x2C => self.presc,
+            _ => 0,
+        }
+    }
+
+    fn write_wb(&mut self, sys: &System, offset: u32, value: u32) {
+        match offset {
+            0x00 => {
+                // CR1: UE bit0 -> canonical bit13; shared bits verbatim;
+                // canonical RWU (bit 1) preserved (no WB CR1 RWU bit);
+                // WB-only bits parked in wb_cr1_hi.
+                self.wb_cr1_hi = value & 0xFFFF_6002;
+                self.cr1 = (value & 0x9FFC) | ((value & 1) << 13) | (self.cr1 & (1 << 1));
+                self.update_interrupt(sys);
+            }
+            0x04 => self.cr2 = value,
+            0x08 => {
+                // CR3: full word (modeled bits share F4 positions);
+                // CTSE-release re-arms TXE/TC like the F4 arm.
+                let old = self.cr3;
+                self.cr3 = value;
+                if old & (1 << 9) != 0 && value & (1 << 9) == 0 {
+                    self.sr |= 0x00C0;
+                }
+                self.update_interrupt(sys);
+            }
+            0x0C => self.brr = value,
+            0x10 => self.gtp = value,
+            0x14 => self.rtor = value,
+            0x18 => {
+                // RQR request register (write-1 actions, self-clearing).
+                if value & (1 << 3) != 0 {
+                    self.rx_buf.clear(); // RXFRQ
+                    self.sr &= !(1 << 5); // RXNE
+                }
+                if value & (1 << 2) != 0 {
+                    self.cr1 |= 1 << 1; // MMRQ -> canonical RWU mute
+                }
+                if value & (1 << 1) != 0 {
+                    self.break_queued = true; // SBKRQ (same sink as SBK)
+                }
+                // TXFRQ (bit 4) / ABRRQ (bit 0): no-ops, see section note.
+                self.update_interrupt(sys);
+            }
+            0x1C => {} // ISR is read-only status
+            0x20 => {
+                // ICR clear flags at the shared SR positions. Bit 7
+                // (TCBGTCF) and bit 5 (TXFECF) are NOT TXE/RXNE clears
+                // in WB and are ignored here.
+                self.sr &= !(value
+                    & ((1 << 0)
+                        | (1 << 1)
+                        | (1 << 2)
+                        | (1 << 3)
+                        | (1 << 4)
+                        | (1 << 6)
+                        | (1 << 8)
+                        | (1 << 9)));
+                self.update_interrupt(sys);
+            }
+            0x24 => {} // RDR is read-only
+            0x28 => {
+                self.write_dr(value, sys);
+            }
+            0x2C => self.presc = value & 0xF,
+            _ => {}
+        }
+    }
 }
 
 impl Peripheral for Usart {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.wb_layout {
+            return self.read_wb(sys, offset);
+        }
         match offset {
             // SR: live CTS flag (bit 9) reflects the harness CTS level;
             // PE/FE/NE/ORE are latched fault bits (cleared on DR read).
@@ -395,6 +590,10 @@ impl Peripheral for Usart {
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.wb_layout {
+            self.write_wb(sys, offset, value);
+            return;
+        }
         match offset {
             0x00 => {
                 // SR is w1c for CTSF (bit 9): writing the bit clears the
@@ -489,6 +688,27 @@ mod tests {
         (sys, u)
     }
 
+    // G474 USART IRQ override (mod.rs from_svd, LPTIM pattern): the
+    // SVD's interrupt values win over the name defaults — LPUART1
+    // pends 91 on G474 (WB seat is 37); USART2 keeps 38 (the G474
+    // SVD value matches the default). Also pins base-claimed slots.
+    #[test]
+    fn g474_usart_irq_override() {
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32g474.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        for (base, want) in [(0x4000_4400u32, 38), (0x4000_8000u32, 91)] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no USART slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let u = b.as_any_mut().downcast_mut::<Usart>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Usart"));
+            assert_eq!(u.irq_num(), want, "slot {base:#x} IRQ");
+        }
+    }
+
     // Mute mode: RWU drops bytes silently (no RXNE, no faults); WAKE=0
     // exits on idle_event (RWU clears, IDLE latches); WAKE=1 ignores idle
     // and exits on a mark byte (MSB set), which IS delivered.
@@ -523,5 +743,170 @@ mod tests {
         u.rx_byte(&sys, 0xC1); // mark byte: wakes + delivers
         assert!(!u.muted(), "mark byte wakes");
         assert_eq!(u.rx_buf, vec![0xC1], "waking byte delivered");
+    }
+
+    // ── WB-style layout pins (STM32WB55 USART1 map) ─────────────────────
+    fn wb_usart() -> (std::rc::Rc<System>, Box<dyn Peripheral>) {
+        let (sys, mut boxed) = usart();
+        boxed
+            .as_any_mut()
+            .downcast_mut::<Usart>()
+            .unwrap()
+            .set_wb_layout(true);
+        (sys, boxed)
+    }
+
+    #[test]
+    fn wb_isr_shows_txe_tc_idle() {
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        let isr = u.read(&sys, 0x1C);
+        assert_eq!(isr & 0xC0, 0xC0, "ISR TXE|TC set when idle: {isr:#x}");
+    }
+
+    #[test]
+    fn wb_tdr_write_sinks_byte() {
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        u.write(&sys, 0x28, b'A' as u32); // TDR
+        assert_eq!(u.tx_data, vec![b'A'], "TDR byte reaches the UART sink");
+        assert_eq!(u.tx_len(), 1);
+    }
+
+    #[test]
+    fn wb_brr_and_cr1_ue_store() {
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        u.write(&sys, 0x0C, 0x1234); // BRR
+        assert_eq!(u.read(&sys, 0x0C), 0x1234, "BRR stored at +0x0C");
+        u.write(&sys, 0x00, (1 << 0) | (1 << 2) | (1 << 3)); // CR1 UE|RE|TE
+        let cr1 = u.read(&sys, 0x00);
+        assert_eq!(cr1 & 0b1101, 0b1101, "CR1 UE|RE|TE read back: {cr1:#x}");
+        assert_eq!((u.cr1 >> 13) & 1, 1, "canonical UE (bit13) set internally");
+        // WB-only CR1 bits round-trip through wb_cr1_hi (FIFOEN@29).
+        u.write(&sys, 0x00, (1 << 29) | (1 << 0));
+        assert_ne!(u.read(&sys, 0x00) & (1 << 29), 0, "FIFOEN stored");
+        assert_eq!(u.read(&sys, 0x00) & 1, 1, "UE survives alongside FIFOEN");
+    }
+
+    #[test]
+    fn wb_icr_clears_tc_and_fe() {
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        assert_ne!(u.read(&sys, 0x1C) & (1 << 6), 0, "TC set before clear");
+        u.write(&sys, 0x20, 1 << 6); // ICR TCCF
+        assert_eq!(
+            u.read(&sys, 0x1C) & (1 << 6),
+            0,
+            "ICR TCCF clears TC on the next ISR read"
+        );
+        // FE latches with an injected framing fault; FECF clears it.
+        u.fault_rx(true, false);
+        u.rx_byte(&sys, b'x');
+        assert_ne!(u.read(&sys, 0x1C) & (1 << 1), 0, "FE latched");
+        u.write(&sys, 0x20, 1 << 1); // ICR FECF
+        assert_eq!(u.read(&sys, 0x1C) & (1 << 1), 0, "ICR FECF clears FE");
+    }
+
+    #[test]
+    fn wb_rdr_read_pops_and_clears_rxne() {
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        u.rx_byte(&sys, b'Z');
+        assert_ne!(u.read(&sys, 0x1C) & (1 << 5), 0, "RXNE set");
+        assert_eq!(u.read(&sys, 0x24), b'Z' as u32, "RDR returns the byte");
+        assert_eq!(u.read(&sys, 0x1C) & (1 << 5), 0, "RXNE cleared by RDR read");
+        // RQR RXFRQ flushes a queued byte without delivering it.
+        u.rx_byte(&sys, b'Q');
+        u.write(&sys, 0x18, 1 << 3);
+        assert!(u.rx_buf.is_empty(), "RXFRQ flushes the RX queue");
+        assert_eq!(u.read(&sys, 0x1C) & (1 << 5), 0, "RXFRQ clears RXNE");
+    }
+
+    #[test]
+    fn wb_rqr_mmrq_mutes_and_sbkrq_queues_break() {
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        u.write(&sys, 0x18, 1 << 2); // RQR MMRQ
+        assert!(u.muted(), "MMRQ mutes via canonical RWU");
+        assert_ne!(u.read(&sys, 0x1C) & (1 << 19), 0, "ISR RWU mirrors mute");
+        u.write(&sys, 0x18, 1 << 1); // RQR SBKRQ
+        assert!(u.break_pending(), "SBKRQ queues a TX break");
+    }
+
+    // F4 layout unchanged when the flag is off (the default path).
+    #[test]
+    fn f4_layout_unchanged_when_flag_off() {
+        let (sys, mut boxed) = usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        assert!(!u.wb_layout(), "flag defaults off");
+        assert_eq!(u.read(&sys, 0x00) & 0xC0, 0xC0, "SR TXE|TC defaults");
+        u.write(&sys, 0x04, b'B' as u32); // DR
+        assert_eq!(u.tx_data, vec![b'B'], "DR write sinks on the F4 map");
+        u.write(&sys, 0x0C, 1 << 13); // CR1 UE at F4 position
+        assert_eq!(u.read(&sys, 0x0C) & (1 << 13), 1 << 13, "CR1 UE stored");
+        u.write(&sys, 0x08, 0x2345); // BRR
+        assert_eq!(u.read(&sys, 0x08), 0x2345, "BRR stored at +0x08");
+    }
+
+    // SVD-content detection (mod.rs from_svd): WB55 USART1 flips,
+    // F407 and F746 USART1 do not. Deviation pinned: the F746 SVD
+    // block is ISR/TDR-shaped (F7-style) but carries no PRESC
+    // register, and the shipped F746 firmware uses F4 offsets.
+    #[test]
+    fn wb_layout_detection_from_svd() {
+        fn flag_at(svd: &str, base: u32) -> bool {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd,
+                crate::system::dummy_gpio(),
+                &crate::ext_devices::ExtDevices::default(),
+            );
+            let slot = p
+                .peripherals
+                .iter()
+                .find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let u = b
+                .as_any_mut()
+                .downcast_mut::<Usart>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Usart"));
+            let v = u.wb_layout();
+            drop(b);
+            drop(p);
+            v
+        }
+        assert!(
+            flag_at(include_str!("../../../site/vendor/stm32wb55xx.svd"), 0x4001_3800),
+            "WB55 USART1 (ISR+TDR+PRESC) flips to WB layout"
+        );
+        assert!(
+            !flag_at(include_str!("../../../site/vendor/stm32f407.svd"), 0x4001_1000),
+            "F407 USART1 (SR+DR) stays F4 layout"
+        );
+        assert!(
+            flag_at(include_str!("../../../site/vendor/stm32f746.svd"), 0x4001_1000),
+            "F746 USART1 (ISR+TDR via USART6-derived block) flips to WB layout"
+        );
+    }
+
+    // LPUART1 claim (WB55 @0x40008000, derivedFrom USART1): the slot
+    // must exist (Usart::new previously returned None for the name)
+    // and the same SVD-content detection must flip it to WB layout.
+    #[test]
+    fn lpuart1_slot_flips_wb_layout() {
+        assert!(Usart::new("LPUART1", &crate::ext_devices::ExtDevices::default()).is_some(),
+            "LPUART1 name claimed");
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32wb55xx.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let slot = p.peripherals.iter().find(|s| s.start == 0x4000_8000)
+            .expect("WB LPUART1 slot at 0x40008000");
+        let mut b = slot.peripheral.borrow_mut();
+        let u = b.as_any_mut().downcast_mut::<Usart>()
+            .expect("LPUART1 slot is a Usart");
+        assert!(u.wb_layout(), "LPUART1 (derivedFrom USART1) flips to WB layout");
     }
 }

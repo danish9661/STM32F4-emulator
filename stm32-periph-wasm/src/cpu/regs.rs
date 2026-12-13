@@ -18,6 +18,13 @@ pub struct Regs {
     /// VFPv4-SP single-precision file S0-S31 (raw f32 bits; Dd aliases
     /// S(2d)/S(2d+1)). Reset to 0 (hardware UNKNOWN; zero is the sane pick).
     pub s: [u32; 32],
+    /// Double-precision high file D16-D31 (fp_dp profile only; see
+    /// `d_read`/`d_write`). Kept separate from `s` so the SP file shape
+    /// (and the `get_sregs` export built on it) is unchanged: no SP
+    /// encoding can address S32-S63, so D16-D31 are reachable only via
+    /// DP encodings, where this storage is indistinguishable from
+    /// S(2d)/S(2d+1) pairs.
+    pub dhi: [u64; 16],
     /// FPSCR (NZCV/QC/DN/FZ/RMode/exception flags). Reset 0.
     pub fpscr: u32,
 }
@@ -28,6 +35,26 @@ impl Regs {
         r[13] = sp;
         r[14] = 0xFFFFFFFD;
         r[15] = pc | 1;
-        Self { r, xpsr: 0x01000000, primask: 0, basepri: 0, faultmask: false, control: 0, msp: sp, psp: 0, s: [0u32; 32], fpscr: 0 }
+        Self { r, xpsr: 0x01000000, primask: 0, basepri: 0, faultmask: false, control: 0, msp: sp, psp: 0, s: [0u32; 32], dhi: [0u64; 16], fpscr: 0 }
+    }
+
+    /// Read double register D`i` (0..31, little-endian pair):
+    /// D0-D15 alias S(2i) (low) / S(2i+1) (high); D16-D31 use `dhi`.
+    pub fn d_read(&self, i: usize) -> u64 {
+        if i < 16 {
+            self.s[2 * i] as u64 | (self.s[2 * i + 1] as u64) << 32
+        } else {
+            self.dhi[i - 16]
+        }
+    }
+
+    /// Write double register D`i` (0..31); see `d_read` for placement.
+    pub fn d_write(&mut self, i: usize, v: u64) {
+        if i < 16 {
+            self.s[2 * i] = v as u32;
+            self.s[2 * i + 1] = (v >> 32) as u32;
+        } else {
+            self.dhi[i - 16] = v;
+        }
     }
 }

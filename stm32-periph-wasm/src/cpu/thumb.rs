@@ -741,6 +741,551 @@ fn f32_to_f16_bits(w: u32, rmode: u32) -> (u16, u32) {
     }
     ((s << 15 | ((h_exp as u32) << 10) | (k & 0x3FF)) as u16, if rest != 0 { FPSCR_IXC } else { 0 })
 }
+// ---- VFP double-precision (fpv5, sz=1) exact integer cores ----
+// NO f64 arithmetic anywhere below (the SP double-rounding ban,
+ // generalized): every DP result is an exact integer significand plus a
+// positive sticky (< 1 ulp at the significand's scale) rounded ONCE by
+// `pack_exact` to the target precision. Invariant for pack inputs with
+// sticky=true: the significand's bit length exceeds the target precision
+// (all callers keep a >=55-bit window below the leading bit when they
+// truncate), so guard/sticky comparisons against the half-way point are
+// exact (rest is an integer count of significand ulps; sticky adds <1).
+struct FmtP {
+    p: u32,      // significand bits incl. hidden
+    emin: i32,   // min normal exponent (unbiased)
+    emax: i32,   // max normal exponent
+    ebits: u32,  // exponent field width
+}
+const FMT_DP: FmtP = FmtP { p: 53, emin: -1022, emax: 1023, ebits: 11 };
+const FMT_SP: FmtP = FmtP { p: 24, emin: -126, emax: 127, ebits: 8 };
+
+#[inline]
+fn dp_round_up(frac_pos: bool, gt_half: bool, eq_half: bool, lsb: u32, rmode: u32, neg: bool) -> bool {
+    if !frac_pos {
+        return false;
+    }
+    match rmode {
+        0 => gt_half || (eq_half && lsb == 1),
+        1 => !neg,
+        2 => neg,
+        _ => false,
+    }
+}
+fn pack_overflow(sign: u32, rmode: u32, fmt: &FmtP) -> (u64, u32) {
+    let inf_exp = ((1u64 << fmt.ebits) - 1) << (fmt.p - 1);
+    let inf = (sign as u64) << 63 | inf_exp;
+    let maxf = (sign as u64) << 63 | (inf_exp - (1u64 << (fmt.p - 1))) | ((1u64 << (fmt.p - 1)) - 1);
+    let r = match rmode {
+        0 => inf,
+        1 => if sign == 0 { inf } else { maxf },
+        2 => if sign == 0 { maxf } else { inf },
+        _ => maxf,
+    };
+    (r, FPSCR_OFC | FPSCR_IXC)
+}
+/// Round exact value `mag x 2^scale (+ delta, 0<=delta<2^scale iff
+/// sticky)` to `fmt`. Returns (bits-in-u64 (low 32 for SP fmt), flags).
+/// Handles normals, subnormals (UFC|IXC when inexact), overflow
+/// (per-RMode clamp via pack_overflow) and carries into the next binade.
+fn pack_exact(sign: u32, mag: u128, scale: i32, sticky: bool, rmode: u32, fmt: &FmtP) -> (u64, u32) {
+    let sbit = (sign as u64) << 63;
+    if mag == 0 {
+        // Zero (sticky-only callers are excluded by construction: a true
+        // tiny nonzero is carried by a nonzero significand instead).
+        return (sbit, if sticky { FPSCR_UFC | FPSCR_IXC } else { 0 });
+    }
+    let p = fmt.p as i32;
+    let bias = (1i32 << (fmt.ebits - 1)) - 1;
+    let l = 128 - mag.leading_zeros() as i32;
+    let e = scale + l - 1; // floor(log2(value)) ignoring delta (<1ulp)
+    if e > fmt.emax {
+        return pack_overflow(sign, rmode, fmt);
+    }
+    if e >= fmt.emin {
+        // Normal: round l-bit significand to p bits.
+        let drop = l - p;
+        let (kept, frac_pos, gt, eq) = if drop > 0 {
+            let d = drop as u32;
+            let kept = mag >> d;
+            let rest = mag & ((1u128 << d) - 1);
+            let half = 1u128 << (d - 1);
+            (
+                kept,
+                rest != 0 || sticky,
+                rest > half || (rest == half && sticky),
+                rest == half && !sticky,
+            )
+        } else {
+            // Exact significand widening (sticky unreachable here by the
+            // caller invariant above; kept exact for sticky=false).
+            (mag << (-drop) as u32, sticky, false, false)
+        };
+        let up = dp_round_up(frac_pos, gt, eq, (kept & 1) as u32, rmode, sign != 0);
+        let mut k: u128 = kept + up as u128;
+        let mut ee = e;
+        if k == (1u128 << fmt.p) {
+            k >>= 1;
+            ee += 1;
+        }
+        if ee > fmt.emax {
+            return pack_overflow(sign, rmode, fmt);
+        }
+        let bits = sbit
+            | (((ee + bias) as u64) << (fmt.p - 1))
+            | ((k as u64) & ((1u64 << (fmt.p - 1)) - 1));
+        return (bits, if frac_pos { FPSCR_IXC } else { 0 });
+    }
+    // Subnormal (or zero): units of 2^(emin-(p-1)).
+    let ulp_exp = fmt.emin - (p - 1);
+    let uexp = scale - ulp_exp; // value_units = mag x 2^uexp
+    let (q0, frac_pos, gt, eq): (u128, bool, bool, bool) = if uexp >= 0 {
+        // Exact (uexp<128 bounded by e<emin => units < 2^(p-1)).
+        (mag << uexp as u32, false, false, false)
+    } else {
+        let drop = (-uexp) as u32;
+        if drop >= 128 {
+            (0, true, false, false)
+        } else {
+            let q = mag >> drop;
+            let rest = mag & ((1u128 << drop) - 1);
+            let half = 1u128 << (drop - 1);
+            (q, rest != 0 || sticky, rest > half || (rest == half && sticky), rest == half && !sticky)
+        }
+    };
+    let up = dp_round_up(frac_pos, gt, eq, (q0 & 1) as u32, rmode, sign != 0);
+    let k = q0 + up as u128;
+    let fl = if frac_pos { FPSCR_UFC | FPSCR_IXC } else { 0 };
+    if k >= (1u128 << (fmt.p - 1)) {
+        // Rounded up into the smallest normal.
+        return (sbit | (1u64 << (fmt.p - 1)), fl);
+    }
+    (sbit | k as u64, fl)
+}
+#[inline]
+fn dp_subn(w: u64) -> bool {
+    (w >> 52) & 0x7FF == 0 && w & 0x000F_FFFF_FFFF_FFFF != 0
+}
+#[inline]
+fn dp_nan(w: u64) -> bool {
+    (w >> 52) & 0x7FF == 0x7FF && w & 0x000F_FFFF_FFFF_FFFF != 0
+}
+#[inline]
+fn dp_snan(w: u64) -> bool {
+    dp_nan(w) && (w >> 51) & 1 == 0
+}
+#[inline]
+fn dp_inf(w: u64) -> bool {
+    w & 0x7FFF_FFFF_FFFF_FFFF == 0x7FF0_0000_0000_0000
+}
+#[inline]
+fn dp_flush(w: u64, fpscr: u32) -> u64 {
+    if fpscr & (1 << 24) != 0 && dp_subn(w) {
+        w & 0x8000_0000_0000_0000
+    } else {
+        w
+    }
+}
+#[inline]
+fn dp_dn(w: u64, fpscr: u32) -> u64 {
+    if fpscr & (1 << 25) != 0 && dp_nan(w) {
+        0x7FF8_0000_0000_0000
+    } else {
+        w
+    }
+}
+fn dp_nan_scan(fpscr: u32, ops: &[u64]) -> Option<(u64, u32)> {
+    let mut qnan: Option<u64> = None;
+    for &o in ops {
+        if dp_snan(o) {
+            let r = if fpscr & (1 << 25) != 0 { 0x7FF8_0000_0000_0000 } else { o | (1u64 << 51) };
+            return Some((r, FPSCR_IOC));
+        }
+        if qnan.is_none() && dp_nan(o) {
+            qnan = Some(o);
+        }
+    }
+    qnan.map(|q| (dp_dn(q, fpscr), 0))
+}
+/// Normalize finite nonzero DP to (sign, unbiased exp, 53-bit mantissa
+/// with hidden bit at 52): value = m x 2^(e-52).
+fn dp_norm(w: u64) -> (u32, i32, u64) {
+    let s = (w >> 63) as u32;
+    let ef = ((w >> 52) & 0x7FF) as i32;
+    let f = w & 0x000F_FFFF_FFFF_FFFF;
+    if ef == 0 {
+        let sh = (52 - (63 - f.leading_zeros())) as i32;
+        (s, -1022 - sh, f << sh)
+    } else {
+        (s, ef - 1023, f | (1u64 << 52))
+    }
+}
+#[inline]
+fn shr_sticky128(v: u128, sh: i32) -> (u128, bool) {
+    if sh <= 0 {
+        (v, false)
+    } else if sh >= 128 {
+        (0, v != 0)
+    } else {
+        (v >> sh, (v & ((1u128 << sh) - 1)) != 0)
+    }
+}
+#[inline]
+fn dp_zero_result(sa: u32, sb_eff: u32, rmode: u32) -> u32 {
+    match rmode {
+        2 => 1,
+        0 => sa & sb_eff,
+        _ => 0,
+    }
+}
+/// DP add/sub (sub flips b's effective sign). Exact: 64-bit window below
+/// the larger operand (117-bit significand in u128) + positive sticky.
+fn dp_addsub(fpscr: u32, a0: u64, b0: u64, sub: bool) -> (u64, u32) {
+    let a = dp_flush(a0, fpscr);
+    let b = dp_flush(b0, fpscr);
+    if let Some(n) = dp_nan_scan(fpscr, &[a, b]) {
+        return n;
+    }
+    let rmode = fpu_rmode(fpscr);
+    let sa = (a >> 63) as u32;
+    let sb_eff = ((b >> 63) as u32) ^ (sub as u32);
+    let beff = if sub { b ^ (1u64 << 63) } else { b };
+    if dp_inf(a) || dp_inf(beff) {
+        if dp_inf(a) && dp_inf(beff) && sa != sb_eff {
+            return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+        }
+        let s = if dp_inf(a) { sa } else { sb_eff };
+        return ((s as u64) << 63 | 0x7FF0_0000_0000_0000, 0);
+    }
+    let az = a & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    let bz = beff & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    if az && bz {
+        return ((dp_zero_result(sa, sb_eff, rmode) as u64) << 63, 0);
+    }
+    if az {
+        return (beff, 0);
+    }
+    if bz {
+        return (a, 0);
+    }
+    let (gsa, ea, ma) = dp_norm(a);
+    let (gsb, eb, mb) = dp_norm(beff);
+    let _ = (gsa, gsb);
+    // Dominant operand first (same-sign sums are order-free).
+    let (big_e, big_m, big_s, small_e, small_m, small_s) = if ea > eb || (ea == eb && ma >= mb) {
+        (ea, ma, sa, eb, mb, sb_eff)
+    } else {
+        (eb, mb, sb_eff, ea, ma, sa)
+    };
+    let scale = big_e - 52 - 64;
+    let big_wide = (big_m as u128) << 64;
+    let (small_trunc, small_sticky) = shr_sticky128((small_m as u128) << 64, big_e - small_e);
+    if sa == sb_eff {
+        pack_exact(sa, big_wide + small_trunc, scale, small_sticky, rmode, &FMT_DP)
+    } else {
+        let mag_trunc = big_wide - small_trunc;
+        if mag_trunc == 0 {
+            // Exact cancellation (sticky cannot occur here: equal
+            // magnitudes imply a small exponent gap, hence no truncation).
+            return ((dp_zero_result(sa, sb_eff, rmode) as u64) << 63, 0);
+        }
+        // True magnitude = mag_trunc - delta; floor form: (mag_trunc-1)
+        // plus a positive sticky of (1 ulp - delta).
+        let (mag, sticky) = if small_sticky { (mag_trunc - 1, true) } else { (mag_trunc, false) };
+        pack_exact(big_s, mag, scale, sticky, rmode, &FMT_DP)
+    }
+}
+/// DP multiply (neg flips a's sign up front — exact).
+fn dp_mul(fpscr: u32, a0: u64, b0: u64, neg: bool) -> (u64, u32) {
+    let a = dp_flush(a0, fpscr);
+    let b = dp_flush(b0, fpscr);
+    let a = if neg { a ^ (1u64 << 63) } else { a };
+    if let Some(n) = dp_nan_scan(fpscr, &[a, b]) {
+        return n;
+    }
+    let sa = (a >> 63) as u32;
+    let sb = (b >> 63) as u32;
+    let rs = sa ^ sb;
+    let az = a & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    let bz = b & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    if dp_inf(a) || dp_inf(b) {
+        if az || bz {
+            return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+        }
+        return ((rs as u64) << 63 | 0x7FF0_0000_0000_0000, 0);
+    }
+    if az || bz {
+        return ((rs as u64) << 63, 0);
+    }
+    let (_, ea, ma) = dp_norm(a);
+    let (_, eb, mb) = dp_norm(b);
+    let mag = ma as u128 * mb as u128;
+    pack_exact(rs, mag, ea + eb - 104, false, fpu_rmode(fpscr), &FMT_DP)
+}
+/// DP divide: scaled long division to 60-61 quotient bits + remainder
+/// sticky (exact for every rounding mode).
+fn dp_div(fpscr: u32, a0: u64, b0: u64) -> (u64, u32) {
+    let a = dp_flush(a0, fpscr);
+    let b = dp_flush(b0, fpscr);
+    if let Some(n) = dp_nan_scan(fpscr, &[a, b]) {
+        return n;
+    }
+    let sa = (a >> 63) as u32;
+    let sb = (b >> 63) as u32;
+    let rs = sa ^ sb;
+    let az = a & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    let bz = b & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    if bz {
+        if az {
+            return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+        }
+        return ((rs as u64) << 63 | 0x7FF0_0000_0000_0000, FPSCR_DZC);
+    }
+    if dp_inf(a) && dp_inf(b) {
+        return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+    }
+    if dp_inf(a) {
+        return ((rs as u64) << 63 | 0x7FF0_0000_0000_0000, 0);
+    }
+    if dp_inf(b) {
+        let fl = if az { 0 } else { FPSCR_UFC | FPSCR_IXC };
+        return ((rs as u64) << 63, fl);
+    }
+    if az {
+        return ((rs as u64) << 63, 0);
+    }
+    let (_, ea, ma) = dp_norm(a);
+    let (_, eb, mb) = dp_norm(b);
+    let num = (ma as u128) << 60;
+    let q = num / mb as u128;
+    let sticky = num % mb as u128 != 0;
+    pack_exact(rs, q, ea - eb - 60, sticky, fpu_rmode(fpscr), &FMT_DP)
+}
+/// DP square root: scaled integer sqrt (55 quotient bits) + exactness
+/// sticky (S*S != scaled), single rounding for every RMode.
+fn dp_sqrt(fpscr: u32, a0: u64) -> (u64, u32) {
+    let a = dp_flush(a0, fpscr);
+    if let Some(n) = dp_nan_scan(fpscr, &[a]) {
+        return n;
+    }
+    let s = (a >> 63) as u32;
+    let az = a & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    if s == 1 && !az {
+        return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+    }
+    if az {
+        return (a, 0);
+    }
+    if dp_inf(a) {
+        return (a, 0);
+    }
+    let (_, e, m) = dp_norm(a); // value = m x 2^(e-52)
+    let (mm, f) = if (e - 52) & 1 != 0 {
+        ((m as u128) << 1, (e - 53) / 2)
+    } else {
+        (m as u128, (e - 52) / 2)
+    };
+    let scaled = mm << 56; // < 2^110
+    let sq = isqrt_u128(scaled); // floor(sqrt(mm) x 2^28), 55 bits
+    let sticky = sq * sq != scaled;
+    pack_exact(s, sq, f - 28, sticky, fpu_rmode(fpscr), &FMT_DP)
+}
+/// DP unfused accumulate: acc +/- (a*b) with separate roundings (never
+/// fused); negation folded into operand signs up front (exact).
+fn dp_mla(fpscr: u32, acc0: u64, a0: u64, b0: u64, sub: bool, neg: bool) -> (u64, u32) {
+    let (acc, a) = if neg { (acc0 ^ (1u64 << 63), a0 ^ (1u64 << 63)) } else { (acc0, a0) };
+    let (p, f1) = dp_mul(fpscr, a, b0, false);
+    let (r, f2) = dp_addsub(fpscr, acc, p, sub);
+    (dp_dn(r, fpscr), f1 | f2)
+}
+/// DP fused acc +/- (a*b): SINGLE rounding, exact u128 accumulation
+/// (106-bit product + aligned addend, sticky-shifted smaller term in
+/// floor form). Negation folded into signs up front.
+fn dp_fma(fpscr: u32, acc0: u64, a0: u64, b0: u64, sub: bool, neg: bool) -> (u64, u32) {
+    let (acc0, a0) = if neg { (acc0 ^ (1u64 << 63), a0 ^ (1u64 << 63)) } else { (acc0, a0) };
+    let acc = dp_flush(acc0, fpscr);
+    let a = dp_flush(a0, fpscr);
+    let b = dp_flush(b0, fpscr);
+    if let Some(n) = dp_nan_scan(fpscr, &[acc, a, b]) {
+        return n;
+    }
+    let rmode = fpu_rmode(fpscr);
+    let az = a & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    let bz = b & 0x7FFF_FFFF_FFFF_FFFF == 0;
+    if (az && dp_inf(b)) || (dp_inf(a) && bz) {
+        return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+    }
+    let sa = (acc >> 63) as u32;
+    let ps = ((a >> 63) as u32) ^ ((b >> 63) as u32) ^ (sub as u32);
+    if az || bz {
+        if acc & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+            return ((dp_zero_result(sa, ps, rmode) as u64) << 63, 0);
+        }
+        return (acc, 0);
+    }
+    if dp_inf(a) || dp_inf(b) {
+        if dp_inf(acc) {
+            if sa != ps {
+                return (dp_dn(0x7FF8_0000_0000_0000, fpscr), FPSCR_IOC);
+            }
+            return (acc, 0);
+        }
+        return ((ps as u64) << 63 | 0x7FF0_0000_0000_0000, 0);
+    }
+    if dp_inf(acc) {
+        return (acc, 0);
+    }
+    if acc & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+        return dp_mul(fpscr, a, b, sub);
+    }
+    let (_, ea, ma) = dp_norm(acc);
+    let (_, e1, m1) = dp_norm(a);
+    let (_, e2, m2) = dp_norm(b);
+    let sb = ps;
+    let p_exp = e1 + e2;
+    let pmant = m1 as u128 * m2 as u128; // value pmant x 2^(p_exp-104)
+    // Common scale base_e-106: product lifted <<2, addend lifted <<54,
+    // smaller term sticky-shifted to the common exponent.
+    let (pm, cm, base_e, sticky0) = if p_exp >= ea {
+        let (c, st) = shr_sticky128((ma as u128) << 54, p_exp - ea);
+        (pmant << 2, c, p_exp, st)
+    } else {
+        let (p, st) = shr_sticky128(pmant << 2, ea - p_exp);
+        (p, (ma as u128) << 54, ea, st)
+    };
+    let scale = base_e - 106;
+    if sa == sb {
+        pack_exact(sa, pm + cm, scale, sticky0, rmode, &FMT_DP)
+    } else {
+        let (mag_trunc, rs) = if cm >= pm { (cm - pm, sa) } else { (pm - cm, sb) };
+        if mag_trunc == 0 {
+            return ((dp_zero_result(sa, sb, rmode) as u64) << 63, 0);
+        }
+        let (mag, sticky) = if sticky0 { (mag_trunc - 1, true) } else { (mag_trunc, false) };
+        pack_exact(rs, mag, scale, sticky, rmode, &FMT_DP)
+    }
+}
+/// int32 -> DP (exact: |x| < 2^53; RMode cannot bite).
+fn dp_from_int(iv: u32, signed: bool) -> u64 {
+    let (sign, mag) = if signed && (iv as i32) < 0 {
+        (1u32, (iv as i32).unsigned_abs() as u128)
+    } else {
+        (0u32, iv as u128)
+    };
+    pack_exact(sign, mag, 0, false, 0, &FMT_DP).0
+}
+/// DP -> int with `extra` extra fractional scale bits (fixed-point
+/// to-fixed uses extra=N; plain vcvt uses 0). Exact integer rounding
+/// per RMode; saturate + IOC on NaN/invalid/overflow (SP vcvt shape).
+fn dp_to_int(w0: u64, fpscr: u32, signed: bool, extra: i32) -> (u32, u32) {
+    let w = dp_flush(w0, fpscr);
+    if dp_nan(w) {
+        return (0, FPSCR_IOC);
+    }
+    let s = (w >> 63) as u32;
+    let sat_pos = if signed { 0x7FFF_FFFF } else { 0xFFFF_FFFF };
+    let sat_neg = if signed { 0x8000_0000 } else { 0 };
+    if dp_inf(w) {
+        return (if s == 0 { sat_pos } else { sat_neg }, FPSCR_IOC);
+    }
+    if w & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+        return (0, 0);
+    }
+    let (_, e, m) = dp_norm(w); // value = m x 2^(e-52+extra)
+    let shift = e - 52 + extra;
+    let (q0, frac_pos, gt, eq, huge): (u128, bool, bool, bool, bool) = if shift >= 0 {
+        if shift >= 128 {
+            (0, false, false, false, true)
+        } else {
+            ((m as u128) << shift, false, false, false, false)
+        }
+    } else {
+        let drop = (-shift) as u32;
+        if drop >= 64 {
+            (0, m != 0, false, false, false)
+        } else {
+            let q = (m >> drop) as u128;
+            let rest = m & ((1u64 << drop) - 1);
+            let half = 1u64 << (drop - 1);
+            (q, rest != 0, rest > half, rest == half, false)
+        }
+    };
+    let up = !huge && dp_round_up(frac_pos, gt, eq, (q0 & 1) as u32, fpu_rmode(fpscr), s != 0);
+    let mag = q0 + up as u128;
+    if huge || (signed && s == 0 && mag > 0x7FFF_FFFF) || (signed && s == 1 && mag > 0x8000_0000) {
+        return (if s == 0 { sat_pos } else { sat_neg }, FPSCR_IOC);
+    }
+    if !signed && s == 1 && mag > 0 {
+        return (0, FPSCR_IOC);
+    }
+    if !signed && s == 0 && mag > 0xFFFF_FFFF {
+        return (sat_pos, FPSCR_IOC);
+    }
+    let bits = if s == 1 {
+        ((-(mag as i128)) as u32)
+    } else {
+        mag as u32
+    };
+    (bits, if frac_pos { FPSCR_IXC } else { 0 })
+}
+/// f32 -> DP widening (exact). Source flushed first (FZ); SNaN quieted
+/// + IOC; DN canonicalizes NaNs.
+fn f32_to_dp(w0: u32, fpscr: u32) -> (u64, u32) {
+    let w = fpu_flush(w0, fpscr);
+    if f32_nan(w) {
+        let frac = (w & 0x007F_FFFF) as u64;
+        let mut r = ((w >> 31) as u64) << 63 | 0x7FF0_0000_0000_0000 | (frac << 29);
+        let mut fl = 0;
+        if f32_snan(w) {
+            r |= 1u64 << 51;
+            fl = FPSCR_IOC;
+        }
+        return (dp_dn(r, fpscr), fl);
+    }
+    if f32_inf(w) {
+        return (((w >> 31) as u64) << 63 | 0x7FF0_0000_0000_0000, 0);
+    }
+    if w & 0x7FFF_FFFF == 0 {
+        return (((w >> 31) as u64) << 63, 0);
+    }
+    let (s, e, m) = fpu_norm(w);
+    (pack_exact(s, m as u128, e - 23, false, 0, &FMT_DP).0, 0)
+}
+/// DP -> f32 narrowing (single exact rounding via the shared pack).
+fn dp_to_f32(w0: u64, fpscr: u32) -> (u32, u32) {
+    let w = dp_flush(w0, fpscr);
+    if dp_nan(w) {
+        let frac52 = w & 0x000F_FFFF_FFFF_FFFF;
+        let mut frac24 = (frac52 >> 29) as u32;
+        if frac24 == 0 {
+            frac24 = 1; // payload must stay nonzero (still NaN)
+        }
+        let mut r = ((w >> 63) as u32) << 31 | 0x7F80_0000 | frac24;
+        let mut fl = 0;
+        if dp_snan(w) {
+            r |= 0x0040_0000;
+            fl = FPSCR_IOC;
+        }
+        return (fpu_dn(r, fpscr), fl);
+    }
+    if dp_inf(w) {
+        return (((w >> 63) as u32) << 31 | 0x7F80_0000, 0);
+    }
+    if w & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+        return (((w >> 63) as u32) << 31, 0);
+    }
+    let (s, e, m) = dp_norm(w);
+    let (bits, fl) = pack_exact(s, m as u128, e - 52, false, fpu_rmode(fpscr), &FMT_SP);
+    (bits as u32, fl)
+}
+/// VFPExpandImm for 64-bit (GAS-pinned, docs/encodings/fpdp.s:
+/// 0x70->1.0, 0x00->2.0, 0xE0->-0.5, 0x1B->6.75): exponent field is
+/// ~b : b(by 8) : c : d with b=imm8[6], c=imm8[5], d=imm8[4].
+#[inline]
+fn vfp_expand_imm64(imm8: u32) -> u64 {
+    let b = (imm8 >> 6) & 1;
+    let exp: u64 = (((b ^ 1) << 10) | (b * 0x3FC) | (((imm8 >> 5) & 1) << 1) | ((imm8 >> 4) & 1)) as u64;
+    (((imm8 >> 7) & 1) as u64) << 63 | exp << 52 | ((imm8 & 0xF) as u64) << 48
+}
 /// Register read with Thumb PC semantics: reads of R15 see `(pc+4)&!3`.
 #[inline]
 fn rr(c: &Cpu, n: usize, pc: u32) -> u32 {
@@ -754,7 +1299,17 @@ fn rr(c: &Cpu, n: usize, pc: u32) -> u32 {
 fn adv(c: &mut Cpu, pc: u32, l: u32) {
     c.regs.r[15] = pc.wrapping_add(l) | 1;
 }
-fn fault(c: &mut Cpu, pc: u32, op1: u16, op2: u16, l: u8) -> bool {
+fn fault(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16, op2: u16, l: u8) -> bool {
+    // ARMv6-M strict: every synchronous decoder fault (undefined insn,
+    // BKPT, SETEND, reserved hint, bad system register, ARM-state
+    // branch) is a precise HardFault take at the faulting instruction —
+    // r15 still holds pc|1 here (no `adv` yet on any fault path), so
+    // take_exception stacks exactly pc. With delivery off raise_sync
+    // keeps the loud-halt behavior, same as the SVC arm.
+    if c.m0_strict {
+        c.raise_sync(sys, mem, -13);
+        return c.fault.is_none();
+    }
     c.fault = Some(super::CpuFault { pc, op1, op2, len: l });
     false
 }
@@ -809,7 +1364,7 @@ fn branch(
         return c.exception_return(sys, mem, t, pc);
     }
     if t & 1 == 0 {
-        return fault(c, pc, op1, op2, l);
+        return fault(c, sys, mem, pc, op1, op2, l);
     }
     c.regs.r[15] = t;
     true
@@ -1729,7 +2284,10 @@ pub(crate) fn fused_memcpy(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, 
                 .min(cap)
                 .min(budget_left / 4)
                 .min(FUSED_MEMCPY_BULK_MAX) as usize;
-            if !overlaps_fwd && n > 0 {
+            // Bulk copies through read_range/write_range (memory truth,
+            // the DMA bypass) — incoherent under the functional caches;
+            // the one-iteration arm below stays exact via read8/write8.
+            if !overlaps_fwd && n > 0 && !crate::cpu::mem::caches_active() {
                 let mut buf = [0u8; FUSED_MEMCPY_BULK_MAX as usize];
                 if mem.read_range(src, &mut buf[..n]) && mem.write_range(dst, &buf[..n]) {
                     let nn = n as u32;
@@ -2232,6 +2790,10 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         if o & 0x20 != 0 {
             let v = (o >> 4) & 1;
             if o & 1 != 0 {
+                // ARMv6-M has no FAULTMASK: cpsid/cpsie f is undefined.
+                if cpu.m0_strict {
+                    return fault(cpu, sys, mem, pc, op, 0, 2);
+                }
                 cpu.regs.faultmask = v != 0;
             } else {
                 cpu.regs.primask = v;
@@ -2239,7 +2801,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
             adv(cpu, pc, 2);
             return true;
         }
-        return fault(cpu, pc, op, 0, 2);
+        return fault(cpu, sys, mem, pc, op, 0, 2);
     }
     // PUSH / POP
     if o & 0xFE00 == 0xB400 {
@@ -2290,7 +2852,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
                     | ((v & 0xFF000000) >> 8)
             }
             3 => sx(((v & 0xFF) << 8) | ((v >> 8) & 0xFF), 16),
-            _ => return fault(cpu, pc, op, 0, 2),
+            _ => return fault(cpu, sys, mem, pc, op, 0, 2),
         };
         adv(cpu, pc, 2);
         return true;
@@ -2298,7 +2860,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
     // BKPT: stays a loud fault (debug breakpoints; no firmware here uses them
     // for control flow — FreeRTOS configASSERT loops, it doesn't trap).
     if o & 0xFF00 == 0xBE00 {
-        return fault(cpu, pc, op, 0, 2);
+        return fault(cpu, sys, mem, pc, op, 0, 2);
     }
     // SVC: synchronous exception. With delivery on, raise it through the
     // priority gate (an SVC that cannot preempt escalates to HardFault,
@@ -2306,17 +2868,22 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
     // so hitting one is a bug worth surfacing).
     if o & 0xFF00 == 0xDF00 {
         if !cpu.deliver_irqs {
-            return fault(cpu, pc, op, 0, 2);
+            return fault(cpu, sys, mem, pc, op, 0, 2);
         }
         adv(cpu, pc, 2);
         cpu.raise_sync(sys, mem, -5);
         return cpu.fault.is_none();
     }
     if o & 0xFF00 == 0xDE00 {
-        return fault(cpu, pc, op, 0, 2);
+        return fault(cpu, sys, mem, pc, op, 0, 2);
     }
     // CBZ / CBNZ (base pc+4; offset is imm5*2 + op[9]*64, GAS-verified)
     if o & 0xF500 == 0xB100 {
+        // CBZ/CBNZ are ARMv7-M (Thumb-2) only — GAS rejects them for
+        // cortex-m0plus. In strict mode the encoding is undefined.
+        if cpu.m0_strict {
+            return fault(cpu, sys, mem, pc, op, 0, 2);
+        }
         let nz = ((o >> 3) & 0x1F) * 2 + ((o >> 9) & 1) * 64;
         let rn = (o & 7) as usize;
         let take = if o & 0x800 == 0 {
@@ -2363,7 +2930,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
                 } else {
                     let sevonpend = sys.p.read(sys, 0xE000ED10, 4) & (1 << 4) != 0;
                     let pending_wake =
-                        sevonpend && sys.p.nvic.borrow().has_pending();
+                        sevonpend && cpu.nvic_cell(sys).borrow().has_pending();
                     if !pending_wake && cpu.select_pending_for_sleep(sys) {
                         cpu.sleeping = true;
                     }
@@ -2385,7 +2952,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
             return true;
         }
         if o & 0x0F == 0 {
-            return fault(cpu, pc, op, 0, 2);
+            return fault(cpu, sys, mem, pc, op, 0, 2);
         }
         cpu.it_cond = ((o >> 4) & 0xF) as u8;
         cpu.it_mask = (o & 0xF) as u8;
@@ -2440,7 +3007,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         let imm = sx(((o & 0x7FF) << 1) as u32, 12);
         return branch(cpu, sys, mem, (pc.wrapping_add(4).wrapping_add(imm)) | 1, pc, op, 0, 2);
     }
-    fault(cpu, pc, op, 0, 2)
+    fault(cpu, sys, mem, pc, op, 0, 2)
 }
 
 // Apply a data-processing ALU op. Returns Some(writeback value) or None for
@@ -2574,6 +3141,25 @@ pub fn exec32(
             adv(cpu, pc, 4);
             return true;
         }
+        // ARMv6-M strict: the whole 32-bit space is undefined except
+        // MRS/MSR (which v6-M defines with a restricted register set).
+        // The carve-out mirrors the MRS/MSR arm shapes below exactly and
+        // excludes the v7-M-only system registers our decoder maps to
+        // BASEPRI/BASEPRI_MAX/FAULTMASK (sysm 17/18/19); everything else
+        // — MOVW, wide ALU, FPU, DSP, barriers, coprocessor — faults to
+        // HardFault via `fault`. One predicted branch on the hot path.
+        if cpu.m0_strict {
+            let sysm = o2 & 0xFF;
+            let mrs_v6 = o1 & 0xFFF0 == 0xF3E0
+                && o2 & 0xF000 == 0x8000
+                && matches!(sysm, 0 | 1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 16 | 20);
+            let msr_v6 = o1 & 0xFFF0 == 0xF380
+                && o2 & 0xFF00 == 0x8800
+                && matches!(sysm, 0 | 1 | 2 | 3 | 8 | 9 | 16 | 20);
+            if !mrs_v6 && !msr_v6 {
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
+        }
         // USAT / SSAT (saturate). Shares hw1 with MSR (0xF380|Rn) but o2[15]
         // is always 0 here (imm5 lives in o2[14:10]); MSR needs o2>=0x8800,
         // so the two are disjoint. GAS-verified: usat=F380, ssat=F300/F322.
@@ -2657,10 +3243,13 @@ pub fn exec32(
                 8 => cpu.read_msp(),
                 9 => cpu.read_psp(),
                 16 => cpu.regs.primask,                 // PRIMASK
-                17 => cpu.regs.faultmask as u32,        // FAULTMASK (real state now)
-                18 | 19 => cpu.regs.basepri as u32,     // BASEPRI(+_MAX reads BASEPRI)
+                // SYSm numbers per GAS (arm-none-eabi-as, cortex-m4):
+                // mrs r0, basepri = F3EF 8011; basepri_max = F3EF 8012;
+                // faultmask = F3EF 8013. (Was swapped 17<->19 here.)
+                17 | 18 => cpu.regs.basepri as u32,     // BASEPRI(+_MAX reads BASEPRI)
+                19 => cpu.regs.faultmask as u32,        // FAULTMASK (real state now)
                 20 => cpu.regs.control,                 // CONTROL
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             };
             adv(cpu, pc, 4);
             return true;
@@ -2676,15 +3265,17 @@ pub fn exec32(
                 8 => cpu.write_msp(v),
                 9 => cpu.write_psp(v),
                 16 => cpu.regs.primask = v & 1,
-                17 => cpu.regs.faultmask = v & 1 != 0, // FAULTMASK
-                18 => cpu.regs.basepri = (v & 0xFF) as u8, // BASEPRI
+                // SYSm per GAS: msr basepri = F38x 8811; basepri_max =
+                // F38x 8812; faultmask = F38x 8813. (Was swapped here.)
+                17 => cpu.regs.basepri = (v & 0xFF) as u8, // BASEPRI
                 // BASEPRI_MAX raises the mask only (never lowers it).
-                19 => {
+                18 => {
                     let b = (v & 0xFF) as u8;
                     if b > cpu.regs.basepri {
                         cpu.regs.basepri = b;
                     }
                 }
+                19 => cpu.regs.faultmask = v & 1 != 0, // FAULTMASK
                 20 => {
                     // MSR CONTROL: an SPSEL change switches the current stack
                     // (hardware swaps r13 with the other bank). From
@@ -2712,7 +3303,7 @@ pub fn exec32(
                         cpu.ipsr == 2 || cpu.ipsr == 3,
                     );
                 }
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             }
             adv(cpu, pc, 4);
             return true;
@@ -2738,7 +3329,7 @@ pub fn exec32(
                 let lsb = (((o2 >> 12) & 7) << 2) | ((o2 >> 6) & 3);
                 let msb = o2 & 0x1F;
                 if msb < lsb || msb >= 32 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let w = msb - lsb + 1;
                 let mask = if w >= 32 {
@@ -2755,7 +3346,7 @@ pub fn exec32(
                 adv(cpu, pc, 4);
                 return true;
             }
-            return fault(cpu, pc, op1, op2, 4);
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
         }
         // else: op2 >= 0x8000 with F3xx op1 and no exact match above.
         // Falls through to the F-bucket branch decoder (Bcc.W with F3xx
@@ -2782,7 +3373,7 @@ pub fn exec32(
             // GAS-verified incl. an S=1 backward bne.w: I1=I2=J1=J2=1).
             let cc = (o1 >> 6) & 0xF;
             if cc == 0xF {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let imm6 = o1 & 0x3F;
             let off = sx(
@@ -2810,7 +3401,7 @@ pub fn exec32(
                 return branch(cpu, sys, mem, pc.wrapping_add(4).wrapping_add(off) | 1, pc, op1, op2, 4);
             }
             // BLX-imm (Exxx) targets ARM state, Cxxx/Dxxx unallocated here.
-            return fault(cpu, pc, op1, op2, 4);
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
         }
         // MOVW / MOVT (F2 group, exact masks so F6/F7 never match)
         if o1 & 0xFBF0 == 0xF240 {
@@ -2849,7 +3440,7 @@ pub fn exec32(
         }
         // F6/F7 + data op2: SSAT/USAT/coprocessor zone (no samples) -> fault
         if o1 >= 0xF600 {
-            return fault(cpu, pc, op1, op2, 4);
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
         }
         // modified-immediate data processing (F000-F5FF, op2 < 0x8000)
         if o2 & 0x8000 == 0 {
@@ -2870,7 +3461,7 @@ pub fn exec32(
                 0b1011 => 11, // SBC
                 0b1101 => 13, // SUB
                 0b1110 => 14, // RSB
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             };
             let rn = (o1 & 0xF) as usize;
             let rd = ((o2 >> 8) & 0xF) as usize;
@@ -2883,7 +3474,7 @@ pub fn exec32(
                 if rd == 15 {
                     if s {
                         // MOVS pc: exception return (not supported yet)
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     return branch(cpu, sys, mem, imm, pc, op1, op2, 4);
                 }
@@ -2896,7 +3487,7 @@ pub fn exec32(
             }
             if op == 3 && rn == 15 {
                 if rd == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 cpu.regs.r[rd] = !imm;
                 if s {
@@ -2920,12 +3511,12 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         true
                     } else {
-                        fault(cpu, pc, op1, op2, 4)
+                        fault(cpu, sys, mem, pc, op1, op2, 4)
                     }
                 }
             }
         } else {
-            fault(cpu, pc, op1, op2, 4)
+            fault(cpu, sys, mem, pc, op1, op2, 4)
         }
         // ---- F8/F9: single data transfer (word/byte/half/signed) ----
     } else if o1 & 0xF800 == 0xF800 && o1 < 0xFA00 {
@@ -2958,7 +3549,7 @@ pub fn exec32(
                 11 => (true, 2, false),
                 12 => (false, 4, false),
                 13 => (true, 4, false),
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             }
         } else {
             match c {
@@ -2966,7 +3557,7 @@ pub fn exec32(
                 3 => (true, 2, true),
                 9 => (true, 1, true),
                 11 => (true, 2, true),
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             }
         };
         // addressing: T2-imm12 (c>=8) vs T3-PUW/register (c<8)
@@ -2975,7 +3566,7 @@ pub fn exec32(
             if rn == 15 {
                 // literal pool
                 if !is_load {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 if rt == 15 {
                     adv(cpu, pc, 4); // PLD/PLI
@@ -2998,7 +3589,7 @@ pub fn exec32(
                     adv(cpu, pc, 4); // PLD/PLI
                     return true;
                 }
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let addr = rr(cpu, rn, pc).wrapping_add(imm12);
             if is_load {
@@ -3040,7 +3631,7 @@ pub fn exec32(
             // loads; same o2[11:10]==00 discriminator, GAS-verified).
             // Signed word is unallocated (F8 word loads are unsigned).
             if signed && size == 4 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let rm = (o2 & 0xF) as usize;
             let sh = (o2 >> 4) & 3;
@@ -3049,7 +3640,7 @@ pub fn exec32(
             if is_load {
                 if rt == 15 {
                     if size != 4 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     cpu.regs.r[15] = mem.read32(addr);
                     let t = cpu.regs.r[15];
@@ -3064,7 +3655,7 @@ pub fn exec32(
                 };
             } else {
                 if rt == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let v = rr(cpu, rt, pc);
                 match size {
@@ -3098,7 +3689,7 @@ pub fn exec32(
             let v = if signed { sx(v, size * 8) } else { v };
             if rt == 15 {
                 if size != 4 || signed {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 cpu.regs.r[15] = v;
                 if w == 1 || p == 0 {
@@ -3121,7 +3712,7 @@ pub fn exec32(
             cpu.regs.r[rt] = v;
         } else {
             if rt == 15 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let v = rr(cpu, rt, pc);
             match size {
@@ -3145,7 +3736,7 @@ pub fn exec32(
             0 => {
                 // LSL-reg (op2[7:4]==0) or SXT AH/SXTH (op2[7:4]==8)
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 match (o2 >> 4) & 0xF {
                     0 => {
@@ -3158,7 +3749,7 @@ pub fn exec32(
                     }
                     8 => {
                         if o2 & 0xC0 != 0x80 {
-                            return fault(cpu, pc, op1, op2, 4);
+                            return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
                         let rot = ((o2 >> 4) & 3) * 8;
                         let v = sx(ror32(rr(cpu, rm, pc), rot) & 0xFFFF, 16);
@@ -3170,14 +3761,14 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 }
             }
             1 => {
                 // LSLS-reg (sub 0) / UXT AH/UXTH (sub 8, o2 = F:Rd:10:rot:Rm).
                 // GAS: `lsls.w r0,r1,r2`=fa11 f002.
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 match (o2 >> 4) & 0xF {
                     0 => {
@@ -3193,7 +3784,7 @@ pub fn exec32(
                     8 => {
                         // UXT AH / UXTH (op2 = F:Rd:10:rot:Rm)
                         if o2 & 0xF0C0 != 0xF080 {
-                            return fault(cpu, pc, op1, op2, 4);
+                            return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
                         let rot = ((o2 >> 4) & 3) * 8;
                         let v = ror32(rr(cpu, rm, pc), rot) & 0xFFFF;
@@ -3205,7 +3796,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 }
             }
             2 | 6 => {
@@ -3213,12 +3804,12 @@ pub fn exec32(
                 // SXTAB16 shares op 2 (o2 = F:Rd:10:rot:Rm, sub 8/9;
                 // GAS: `sxtab16 r0,r1,r2`=fa21 f082, `,ror #8`=fa21 f092).
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let sub = (o2 >> 4) & 0xF;
                 if op == 2 && (sub == 8 || sub == 9) {
                     if o2 & 0xF0C0 != 0xF080 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     let rot = ((o2 >> 4) & 3) * 8;
                     let m = ror32(rr(cpu, rm, pc), rot);
@@ -3233,7 +3824,7 @@ pub fn exec32(
                     return true;
                 }
                 if sub != 0 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let typ = op >> 1; // 1, 3
                 let amt = rr(cpu, rm, pc) & 0xFF;
@@ -3247,7 +3838,7 @@ pub fn exec32(
                 // GAS: `lsrs.w r0,r1,r2`=fa31 f002,
                 // `uxtab16 r0,r1,r2`=fa31 f082.
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 match (o2 >> 4) & 0xF {
                     0 => {
@@ -3262,7 +3853,7 @@ pub fn exec32(
                     }
                     8 | 9 => {
                         if o2 & 0xF0C0 != 0xF080 {
-                            return fault(cpu, pc, op1, op2, 4);
+                            return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
                         let rot = ((o2 >> 4) & 3) * 8;
                         let m = ror32(rr(cpu, rm, pc), rot);
@@ -3275,13 +3866,13 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 }
             }
             7 => {
                 // RORS-reg (sub 0). GAS: `rors.w r0,r1,r2`=fa71 f002.
                 if (o2 & 0xF0F0) != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let amt = rr(cpu, rm, pc) & 0xFF;
                 let (r, co) = shift_op(rr(cpu, rn, pc), 3, amt, carry(cpu), true);
@@ -3294,7 +3885,7 @@ pub fn exec32(
             4 => {
                 // ASR-reg (op2[7:4]==0) or SXTAB/SXTB (op2[7:4]==8)
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 match (o2 >> 4) & 0xF {
                     0 => {
@@ -3306,7 +3897,7 @@ pub fn exec32(
                     }
                     8 => {
                         if o2 & 0xC0 != 0x80 {
-                            return fault(cpu, pc, op1, op2, 4);
+                            return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
                         let rot = ((o2 >> 4) & 3) * 8;
                         let v = sx(ror32(rr(cpu, rm, pc), rot) & 0xFF, 8);
@@ -3318,14 +3909,14 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 }
             }
             5 => {
                 // ASRS-reg (sub 0) / UXTAB/UXTB (sub 8, o2 = F:Rd:10:rot:Rm).
                 // GAS: `asrs.w r0,r1,r2`=fa51 f002.
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 match (o2 >> 4) & 0xF {
                     0 => {
@@ -3341,7 +3932,7 @@ pub fn exec32(
                     8 => {
                         // UXTAB / UXTB (op2 = F:Rd:10:rot:Rm)
                         if o2 & 0xF0C0 != 0xF080 {
-                            return fault(cpu, pc, op1, op2, 4);
+                            return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
                         let rot = ((o2 >> 4) & 3) * 8;
                         let v = ror32(rr(cpu, rm, pc), rot) & 0xFF;
@@ -3353,13 +3944,13 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 }
             }
             9 => {
                 // REV.W / REV16.W / REVSH.W / RBIT (op2[7:4] selects)
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 // Parallel ADD16 (sub 1/2/5/6 = Q/SH/UQ/UH lane flavor).
                 // GAS: `qadd16 r0,r1,r2`=fa91 f012, `uqadd16`=fa91 f052,
@@ -3390,7 +3981,7 @@ pub fn exec32(
                     }
                     10 => v.reverse_bits(),
                     11 => sx(((v & 0xFF) << 8) | ((v >> 8) & 0xFF), 16),
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 };
                 adv(cpu, pc, 4);
                 return true;
@@ -3398,13 +3989,13 @@ pub fn exec32(
             11 => {
                 // CLZ / RBIT
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let v = rr(cpu, rm, pc);
                 cpu.regs.r[rd] = match (o2 >> 4) & 0xF {
                     8 => v.leading_zeros(),
                     10 => v.reverse_bits(),
-                    _ => return fault(cpu, pc, op1, op2, 4),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
                 };
                 adv(cpu, pc, 4);
                 return true;
@@ -3419,7 +4010,7 @@ pub fn exec32(
                 // gave Rn-Rm: fuzz-found, 0x80000002 vs 0x7FFFFFFE).
                 // Saturate + set Q on any saturation. (Fuzz-found hole.)
                 if o2 & 0xF000 != 0xF000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let sub = (o2 >> 4) & 0xF;
                 if sub == 4 {
@@ -3446,7 +4037,7 @@ pub fn exec32(
                 // `shadd8`=fa81 f022, `uhadd8`=fa81 f062. Four 8-bit lanes.
                 if sub == 1 || sub == 2 || sub == 5 || sub == 6 {
                     if o2 & 0xF000 != 0xF000 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     let an = rr(cpu, rn, pc);
                     let am = rr(cpu, rm, pc);
@@ -3488,7 +4079,7 @@ pub fn exec32(
                     return true;
                 }
                 if sub != 8 && sub != 0xA && sub != 9 && sub != 0xB {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let m = rr(cpu, rm, pc) as i32 as i64;
                 let n = rr(cpu, rn, pc) as i32 as i64;
@@ -3543,7 +4134,7 @@ pub fn exec32(
                 // Rd[i] = GE[i] ? Rn[i] : Rm[i]. No flags affected.
                 // (Census-found hole: doom's memchr SIMD needs it.)
                 if (o2 & 0xF0F0) != 0xF080 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let an = rr(cpu, rn, pc);
                 let am = rr(cpu, rm, pc);
@@ -3610,7 +4201,7 @@ pub fn exec32(
                 // USUB8 (op2[7:4]==4): per-byte subtract, GE[i] = NOT
                 // borrow (Rn[i] >= Rm[i]). Sibling of UADD8 above.
                 if (o2 & 0xF0F0) != 0xF040 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let an = rr(cpu, rn, pc);
                 let am = rr(cpu, rm, pc);
@@ -3648,7 +4239,7 @@ pub fn exec32(
                     adv(cpu, pc, 4);
                     return true;
                 }
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             14 => {
                 // Parallel SAX (sub 1/2/5/6): exchange Rm's halves, then
@@ -3670,9 +4261,9 @@ pub fn exec32(
                     adv(cpu, pc, 4);
                     return true;
                 }
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
-            _ => return fault(cpu, pc, op1, op2, 4),
+            _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
         }
         // ---- FB: multiply / divide ----
     } else if o1 & 0xFF00 == 0xFB00 {
@@ -3697,7 +4288,7 @@ pub fn exec32(
                     return true;
                 } else if sub == 1 {
                     if ra == 15 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     cpu.regs.r[rd] = rr(cpu, ra, pc).wrapping_sub(
                         rr(cpu, rn, pc).wrapping_mul(rr(cpu, rm, pc)),
@@ -3705,7 +4296,7 @@ pub fn exec32(
                     adv(cpu, pc, 4);
                     return true;
                 }
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             1 => {
                 // SMLAXY (Ra!=15) / SMULXY (Ra==15). X/Y = bottom/top half
@@ -3737,7 +4328,7 @@ pub fn exec32(
                 // Q set on dual-sum OR accumulate signed overflow (this is
                 // observable: fuzz showed Unicorn setting Q where we didn't).
                 if o2 & 0xF0 != 0 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let an = rr(cpu, rn, pc);
                 let am = rr(cpu, rm, pc);
@@ -3788,7 +4379,7 @@ pub fn exec32(
                 // faulted on it (fuzz-found stall right after SMLAD).
                 // X-swapped-half variants (op2[7:4]!=0) fault loudly.
                 if o2 & 0xF0 != 0 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let an = rr(cpu, rn, pc);
                 let am = rr(cpu, rm, pc);
@@ -3897,7 +4488,7 @@ pub fn exec32(
                 // (GAS: `smlald r0,r1,r2,r3` = fbc2 01c3.)
                 let sub = (o2 >> 4) & 0xF;
                 if sub != 0 && sub != 0xC {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let lo = ((o2 >> 12) & 0xF) as usize;
                 let hi = ((o2 >> 8) & 0xF) as usize;
@@ -3938,7 +4529,7 @@ pub fn exec32(
                 // GAS: `smlsld r0,r1,r2,r3` = fbd2 01c3): acc += lo*lo-hi*hi.
                 // Other non-F:F shapes fault loudly — unimplemented.
                 if (o2 & 0xF0) != 0xC0 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let lo = ((o2 >> 12) & 0xF) as usize;
                 let hi = ((o2 >> 8) & 0xF) as usize;
@@ -3962,7 +4553,7 @@ pub fn exec32(
                 // all exercised paths so far.)
                 let sub = (o2 >> 4) & 0xF;
                 if sub != 0 && sub != 6 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let lo = ((o2 >> 12) & 0xF) as usize;
                 let hi = ((o2 >> 8) & 0xF) as usize;
@@ -3994,7 +4585,7 @@ pub fn exec32(
                 // GAS: `smmul r0,r1,r2`=fb51 f002, `smmulr`=fb51 f012,
                 // `smmla r0,r1,r2,r3`=fb51 3002, `smmlar`=fb51 3012.
                 if o2 & 0x00E0 != 0x0000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let round = (o2 & 0x10) != 0;
                 let mut p = (rr(cpu, rn, pc) as i32 as i64)
@@ -4015,7 +4606,7 @@ pub fn exec32(
                 // Rd/Ra are data — gate excludes them (see op 5 note).
                 // GAS: `smmls r0,r1,r2,r3`=fb61 3002, `smmlsr`=fb61 3012.
                 if o2 & 0x00E0 != 0x0000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let round = (o2 & 0x10) != 0;
                 let mut p = (rr(cpu, rn, pc) as i32 as i64)
@@ -4035,7 +4626,7 @@ pub fn exec32(
                 // nonzero-Rd form; firmware-found via usada8 r4,r1,lr,r3).
                 // GAS: `usad8 r0,r1,r2`=fb71 f002, `usada8 r0,r1,r2,r3`=fb71 3002.
                 if o2 & 0x00F0 != 0x0000 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let an = rr(cpu, rn, pc);
                 let am = rr(cpu, rm, pc);
@@ -4052,7 +4643,7 @@ pub fn exec32(
                 adv(cpu, pc, 4);
                 return true;
             }
-            _ => return fault(cpu, pc, op1, op2, 4),
+            _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
         }
         // ---- EA/EB: shifted-register data processing ----
     } else if o1 & 0xFF00 == 0xEA00 || o1 & 0xFF00 == 0xEB00 {
@@ -4073,7 +4664,7 @@ pub fn exec32(
             0b0011 => 3,  // MVN/ORN
             0b0100 => 4,  // EOR
             0b0110 => 6,  // PKHBT/PKHTB
-            _ => return fault(cpu, pc, op1, op2, 4),
+            _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
         };
         let rn = (o1 & 0xF) as usize;
         let rd = ((o2 >> 8) & 0xF) as usize;
@@ -4086,7 +4677,7 @@ pub fn exec32(
             // (First version had top/bottom sources swapped — fuzz-found
             // against Unicorn: PKHBT(11223344,AABBCCDD) must be AABB3344.)
             if s {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let tb = (o2 >> 5) & 1;
             let sh = (((o2 >> 12) & 0x7) << 2) | ((o2 >> 6) & 0x3);
@@ -4112,7 +4703,7 @@ pub fn exec32(
             // MOV (register)
             if rd == 15 {
                 if s {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 return branch(cpu, sys, mem, sv, pc, op1, op2, 4);
             }
@@ -4126,7 +4717,7 @@ pub fn exec32(
         }
         if op == 3 && rn == 15 {
             if rd == 15 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             cpu.regs.r[rd] = !sv;
             if s {
@@ -4150,7 +4741,7 @@ pub fn exec32(
                     adv(cpu, pc, 4);
                     true
                 } else {
-                    fault(cpu, pc, op1, op2, 4)
+                    fault(cpu, sys, mem, pc, op1, op2, 4)
                 }
             }
         }
@@ -4189,11 +4780,11 @@ pub fn exec32(
             if (o1 & 0x0FF0) == 0x08C0 {
                 // Byte/halfword: o2 = Rt:F:size:Rd, no offset form exists.
                 if o2 & 0x0F00 != 0x0F00 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let size = (o2 >> 4) & 0xF;
                 if size != 4 && size != 5 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let rd = (o2 & 0xF) as usize;
                 let v = rr(cpu, rt, pc);
@@ -4219,14 +4810,14 @@ pub fn exec32(
         }
         if (o1 & 0x0FF0) == 0x0850 || (o1 & 0x0FF0) == 0x08D0 {
             if o2 & 0x0F00 != 0x0F00 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let rt = ((o2 >> 12) & 0xF) as usize;
             if (o1 & 0x0FF0) == 0x08D0 {
                 // Byte/halfword: [3:0] fixed F (no offset form exists).
                 let size = (o2 >> 4) & 0xF;
                 if (size != 4 && size != 5) || o2 & 0xF != 0xF {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let addr = rr(cpu, rn, pc);
                 cpu.regs.r[rt] = if size == 4 {
@@ -4254,7 +4845,7 @@ pub fn exec32(
             let list = o2;
             let n = list.count_ones() as u32;
             if n == 0 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let mut a = cpu.regs.r[rn];
             if !ia {
@@ -4299,7 +4890,7 @@ pub fn exec32(
             let w = o1 & 0x0020 != 0;
             let l = o1 & 0x0010 != 0;
             if !p && !w {
-                return fault(cpu, pc, op1, op2, 4); // P=0,W=0: UNDEFINED
+                return fault(cpu, sys, mem, pc, op1, op2, 4); // P=0,W=0: UNDEFINED
             }
             // GAS-verified: first reg Rt = op2[15:12], second Rt2 = op2[11:8].
             let rt = ((o2 >> 12) & 0xF) as usize;
@@ -4338,7 +4929,7 @@ pub fn exec32(
             adv(cpu, pc, 4);
             return true;
         }
-        return fault(cpu, pc, op1, op2, 4);
+        return fault(cpu, sys, mem, pc, op1, op2, 4);
     } else if (o1 & 0xF000) == 0xE000 {
         // ---- EC/ED/EE/EF: FPU (VFPv4-SP, coproc 10/11) ----
         // Bitfield ground truth: docs/encodings/fpu*.s (see README there).
@@ -4346,8 +4937,58 @@ pub fn exec32(
         // D HIGH; VLDM counts imm8 S-regs / imm8/2 D-regs; VCVT frac =
         // 32-2*imm4-opbit; VFPExpandImm pinned by vmov #1.0/#2.0/#-0.5/#6.75).
         // No other coprocessor exists on the M4F: non-0xA/0xB is a fault.
+        // ---- cp15 cache maintenance + ID (Cortex-M7) ----
+        // MCR: hw1 1110 1110 op1 CRn / hw2 Rt 1111 op2 CRm; MRC: hw1 EFxx
+        // (GAS-probed -mcpu=cortex-m7). Claimed forms only: MCR p15,0,Rt,c7
+        // (maintenance -> mem.cache_cp15_maint) and cache ID reads CLIDR
+        // (mrc p15,1,Rt,c0,c0,1) / CCSIDR (mrc p15,1,Rt,c0,c0,0) / CTR
+        // (mrc p15,0,Rt,c0,c0,1) / CSSELR (mrc/mcr p15,2,Rt,c0,c0,0),
+        // routed through the SCB MMIO arms (single storage in scb.rs).
+        // Privileged only; unprivileged -> UsageFault NOCP class.
+        if (o2 >> 8) & 0xF == 0xF {
+            let is_mcr = (o1 & 0xFF00) == 0xEE00;
+            let is_mrc = (o1 & 0xFF00) == 0xEF00;
+            if is_mcr || is_mrc {
+                let op1c = (o1 >> 5) & 7;
+                let crn = o1 & 0xF;
+                let rt = ((o2 >> 12) & 0xF) as usize;
+                let op2c = (o2 >> 5) & 7;
+                let crm = o2 & 0xF;
+                if !crate::system::current_privileged() {
+                    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+                    sys.p.write(sys, 0xE000ED28, 4, cfsr | 0x0008_0000);
+                    if !cpu.deliver_irqs {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    adv(cpu, pc, 4);
+                    let target = if sys.p.read(sys, 0xE000ED24, 4) & (1 << 18) != 0 { -10 } else { -13 };
+                    cpu.raise_sync(sys, mem, target);
+                    return cpu.fault.is_none();
+                }
+                if crn == 7 && op1c == 0 {
+                    if !is_mcr || !mem.cache_cp15_maint(crm, op2c, rr(cpu, rt, pc)) {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    adv(cpu, pc, 4);
+                    return true;
+                }
+                let handled = match (crn, crm, op1c, op2c, is_mcr) {
+                    (0, 0, 1, 1, false) => { cpu.regs.r[rt] = sys.p.read(sys, 0xE000ED78, 4); true } // CLIDR
+                    (0, 0, 1, 0, false) => { cpu.regs.r[rt] = sys.p.read(sys, 0xE000ED80, 4); true } // CCSIDR
+                    (0, 0, 0, 1, false) => { cpu.regs.r[rt] = sys.p.read(sys, 0xE000ED7C, 4); true } // CTR
+                    (0, 0, 2, 0, false) => { cpu.regs.r[rt] = sys.p.read(sys, 0xE000ED84, 4); true } // CSSELR read
+                    (0, 0, 2, 0, true) => { sys.p.write(sys, 0xE000ED84, 4, rr(cpu, rt, pc)); true } // CSSELR write
+                    _ => false,
+                };
+                if !handled {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+                }
+                adv(cpu, pc, 4);
+                return true;
+            }
+        }
         if (o2 >> 8) & 0xF != 0xA && (o2 >> 8) & 0xF != 0xB {
-            return fault(cpu, pc, op1, op2, 4);
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
         }
         // CPACR gate: CP10+CP11 need full access AND FPEXC.EN set, plus
         // FPCCR.USER for unprivileged use — else UsageFault NOCP (UFSR
@@ -4364,7 +5005,7 @@ pub fn exec32(
             let cfsr = sys.p.read(sys, 0xE000ED28, 4);
             sys.p.write(sys, 0xE000ED28, 4, cfsr | 0x0008_0000);
             if !cpu.deliver_irqs {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             adv(cpu, pc, 4);
             let target = if sys.p.read(sys, 0xE000ED24, 4) & (1 << 18) != 0 { -10 } else { -13 };
@@ -4386,7 +5027,7 @@ pub fn exec32(
                     && sys.p.mpu_check(fpcar, 64, true, false).is_some()
                 {
                     crate::system::latch_memmanage_fault(sys, 1 << 5, None);
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 for i in 0..16 {
                     mem.write32(fpcar.wrapping_add(4 * i as u32), cpu.regs.s[i]);
@@ -4413,7 +5054,7 @@ pub fn exec32(
         // VMRS / VMSR (op1 selects the register — GAS fpu16.s — AND op2lo
         // == 0x10 AND sz == 0; Rt = Vd field, 0xF = APSR_nzcv for FPSCR).
         // op1: EEE1 = VMSR FPSCR; EEF1 = VMRS FPSCR; EEF7 = MVFR0;
-        // EEF6 = MVFR1; EEF5 = MVFR2 (M4F IDs, same consts as MMIO);
+        // EEF6 = MVFR1; EEF5 = MVFR2 (per-chip IDs, read via MMIO below);
         // EEF8/EEE8 = VMRS/VMSR FPEXC.
         // FPEXC: bit 31 (EX) is live LSPACT (outstanding lazy state);
         // bit 30 (EN) is CPACR-full && the VMSR-writable EN shadow (reset
@@ -4433,20 +5074,20 @@ pub fn exec32(
                     cpu.regs.xpsr = (cpu.regs.xpsr & !0xF000_0000) | (cpu.regs.fpscr & 0xF000_0000);
                 } else {
                     if vd4 == 13 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     cpu.regs.r[vd4] = cpu.regs.fpscr;
                 }
             } else if o1 == 0xEEE1 {
                 if vd4 == 13 || vd4 == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 cpu.regs.fpscr = (cpu.regs.fpscr & !0xFFC0_01FF)
                     | (rr(cpu, vd4, pc) & 0xFFC0_01FF);
             } else if o1 == 0xEEF8 {
                 // VMRS FPEXC: EX = live LSPACT, EN = effective enable.
                 if vd4 == 13 || vd4 == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let ex = (sys.p.read(sys, 0xE000EF34, 4) & 1) << 31;
                 let en = u32::from(
@@ -4457,22 +5098,25 @@ pub fn exec32(
             } else if o1 == 0xEEE8 {
                 // VMSR FPEXC: only EN (bit 30) is writable.
                 if vd4 == 13 || vd4 == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 sys.p.set_fpu_fpexc_en(rr(cpu, vd4, pc) & (1 << 30) != 0);
             } else {
                 // MVFR0/1/2: read-only ID values (no APSR form: Rt=15
                 // UNPREDICTABLE here, unlike the FPSCR form above).
                 if vd4 == 13 || vd4 == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
-                cpu.regs.r[vd4] = if o1 == 0xEEF7 {
-                    crate::peripherals::fpu::MVFR0
+                // MVFR values come from the FPU slot's per-chip
+                // constants (M4F default, M7 via the chip hint) so
+                // VMRS and the MMIO MVFR0-2 reads always agree.
+                cpu.regs.r[vd4] = sys.p.read(sys, if o1 == 0xEEF7 {
+                    0xE000_EF40
                 } else if o1 == 0xEEF6 {
-                    crate::peripherals::fpu::MVFR1
+                    0xE000_EF44
                 } else {
-                    crate::peripherals::fpu::MVFR2
-                };
+                    0xE000_EF48
+                }, 4);
             }
             cpu.regs.control |= 4;
             adv(cpu, pc, 4);
@@ -4487,13 +5131,27 @@ pub fn exec32(
             && (o2 >> 8) & 1 == 0
         {
             if vd4 == 13 || vd4 == 15 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             if (o1 & 0xFFF0) == 0xEE10 {
                 cpu.regs.r[vd4] = cpu.regs.s[sn];
             } else {
                 cpu.regs.s[sn] = rr(cpu, vd4, pc);
             }
+            cpu.regs.control |= 4;
+            adv(cpu, pc, 4);
+            return true;
+        }
+        // VMOV-imm DP (sz=1, fp_dp only; docs/encodings/fpdp.s:
+        // vmov.f64 d16,#1.0=EEF7 0B00, d31,#-0.5=EEFE FB00). Dest is a
+        // D register: Dd = (D<<4)|Vd with D=o1[6] (HIGH bit, unlike the
+        // SP Sd field). imm8 and the opc1 B|F shape are shared with SP.
+        if (((o1 >> 4) & 0xF) == 0xB || ((o1 >> 4) & 0xF) == 0xF) && (o2 & 0xF0) == 0x00 && (o2 >> 8) & 1 != 0 {
+            if !cpu.fp_dp {
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
+            let dd = (dbit << 4) | vd4;
+            cpu.regs.d_write(dd, vfp_expand_imm64(((o1 & 0xF) << 4) | (o2 & 0xF)));
             cpu.regs.control |= 4;
             adv(cpu, pc, 4);
             return true;
@@ -4521,8 +5179,44 @@ pub fn exec32(
         let opc = (((o1 >> 7) & 1) << 3) | (((o1 >> 4) & 0x3) << 1) | ((o2 >> 6) & 1);
         let fpscr0 = cpu.regs.fpscr;
         if opc <= 8 || opc == 10 || opc == 11 || opc == 12 || opc == 13 {
-            if (o2 >> 8) & 1 != 0 || (o2 & 0x10) != 0 {
-                return fault(cpu, pc, op1, op2, 4);
+            if (o2 >> 8) & 1 != 0 {
+                // DP 3-reg (sz=1, fp_dp only; docs/encodings/fpdp.s).
+                // Register fields are D registers: Dd=(D<<4)|Vd,
+                // Dn=(N<<4)|Vn, Dm=(M<<4)|Vm — the extension bit is
+                // the HIGH bit here (unlike SP Sd=(Vd<<1)|D).
+                if !cpu.fp_dp || (o2 & 0x10) != 0 {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+                }
+                let dd = (dbit << 4) | vd4;
+                // Dn/Dm = (ext<<4)|field — the 1-bit extension is the
+                // HIGH bit (the <<4 belongs on nbit/mbit, not the fields;
+                // swapped here once produced D indices 32..241).
+                let nn = (nbit << 4) | (o1 & 0xF) as usize;
+                let mm = (mbit << 4) | (o2 & 0xF) as usize;
+                let (r, fl) = match opc {
+                    6 => dp_addsub(fpscr0, cpu.regs.d_read(nn), cpu.regs.d_read(mm), false),
+                    7 => dp_addsub(fpscr0, cpu.regs.d_read(nn), cpu.regs.d_read(mm), true),
+                    4 => dp_mul(fpscr0, cpu.regs.d_read(nn), cpu.regs.d_read(mm), false),
+                    5 => dp_mul(fpscr0, cpu.regs.d_read(nn), cpu.regs.d_read(mm), true),
+                    8 => dp_div(fpscr0, cpu.regs.d_read(nn), cpu.regs.d_read(mm)),
+                    0 => dp_mla(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), false, false),
+                    1 => dp_mla(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), true, false),
+                    3 => dp_mla(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), false, true),
+                    2 => dp_mla(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), true, true),
+                    12 => dp_fma(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), false, false),
+                    13 => dp_fma(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), true, false),
+                    11 => dp_fma(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), false, true),
+                    10 => dp_fma(fpscr0, cpu.regs.d_read(dd), cpu.regs.d_read(nn), cpu.regs.d_read(mm), true, true),
+                    _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
+                };
+                cpu.regs.d_write(dd, r);
+                cpu.regs.fpscr |= fl;
+                cpu.regs.control |= 4;
+                adv(cpu, pc, 4);
+                return true;
+            }
+            if (o2 & 0x10) != 0 {
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let (r, fl) = match opc {
                 6 => fpu_add(fpscr0, cpu.regs.s[sn], cpu.regs.s[sm], false),
@@ -4538,7 +5232,7 @@ pub fn exec32(
                 13 => fpu_fma(fpscr0, cpu.regs.s[sd], cpu.regs.s[sn], cpu.regs.s[sm], true, false),
                 11 => fpu_fma(fpscr0, cpu.regs.s[sd], cpu.regs.s[sn], cpu.regs.s[sm], false, true),
                 10 => fpu_fma(fpscr0, cpu.regs.s[sd], cpu.regs.s[sn], cpu.regs.s[sm], true, true),
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             };
             cpu.regs.s[sd] = r;
             cpu.regs.fpscr |= fl;
@@ -4554,10 +5248,141 @@ pub fn exec32(
         // sz (o2[8]) must be 0. GAS: fpu*.s + fpu12.s (vcmpe) + fpu13.s.
         {
             if opc < 14 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
+            // ---- DP B-group (sz=1, fp_dp only) + vcvt.f64.f32 ----
+            // Same (opc2, opb3) selectors as SP (docs/encodings/fpdp.s,
+            // fpdp2.s for the f16 rejections). Register fields are D
+            // registers (extension bit HIGH) except the single-precision
+            // side of VCVT, which keeps SP numbering. Two exceptions to
+            // "sz=1 means DP": (7,6) with sz=0 is vcvt.f64.f32 and
+            // (7,6) with sz=1 is vcvt.f32.f64 (direction is sz there);
+            // (2,*)/(3,*) with sz=1 (f16<->f64) do not exist -> fault.
+            {
+                let dp_opc2 = o1 & 0xF;
+                let dp_opb3 = (((o2 >> 6) & 0x3) << 1) | ((o2 >> 4) & 0x1);
+                let dp_sz = (o2 >> 8) & 1;
+                if dp_sz == 1 || (dp_opc2 == 7 && dp_opb3 == 6) {
+                    if !cpu.fp_dp {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    let dd = (dbit << 4) | vd4;
+                    let mm = (mbit << 4) | (o2 & 0xF) as usize; // ext is HIGH bit
+                    match (dp_opc2, dp_opb3) {
+                        (0, 2) => {
+                            cpu.regs.d_write(dd, cpu.regs.d_read(mm)); // vmov.f64 reg
+                        }
+                        (0, 6) => {
+                            cpu.regs.d_write(dd, cpu.regs.d_read(mm) & !(1u64 << 63)); // vabs.f64
+                        }
+                        (1, 2) => {
+                            cpu.regs.d_write(dd, cpu.regs.d_read(mm) ^ (1u64 << 63)); // vneg.f64
+                        }
+                        (1, 6) => {
+                            let (r, fl) = dp_sqrt(fpscr0, cpu.regs.d_read(mm));
+                            cpu.regs.d_write(dd, r);
+                            cpu.regs.fpscr |= fl;
+                        }
+                        (4, 2) | (5, 2) | (4, 6) | (5, 6) => {
+                            // vcmp/vcmpe.f64 (reg / #0): first source is
+                            // the Dd field, NZCV -> FPSCR, unordered=C|V,
+                            // IOC on SNaN always / any NaN for E forms.
+                            if dp_opc2 == 5 && mbit != 0 {
+                                return fault(cpu, sys, mem, pc, op1, op2, 4);
+                            }
+                            let exc = dp_opb3 == 6;
+                            let a = dp_flush(cpu.regs.d_read(dd), fpscr0);
+                            let b = if dp_opc2 == 5 { 0 } else { dp_flush(cpu.regs.d_read(mm), fpscr0) };
+                            let mut fl = 0;
+                            let nzcv = if dp_nan(a) || dp_nan(b) {
+                                if dp_snan(a) || dp_snan(b) || exc {
+                                    fl |= FPSCR_IOC;
+                                }
+                                0x3
+                            } else {
+                                // Total-order key (sign-magnitude flip);
+                                // -0 == +0 by the both-zero case.
+                                let ord = |w: u64| -> u64 {
+                                    if w >> 63 == 1 { !w } else { w | (1u64 << 63) }
+                                };
+                                let both_zero = a & 0x7FFF_FFFF_FFFF_FFFF == 0
+                                    && b & 0x7FFF_FFFF_FFFF_FFFF == 0;
+                                let lt = !both_zero && ord(a) < ord(b);
+                                let eq = both_zero || a == b;
+                                ((lt as u32) << 3) | ((eq as u32) << 2) | ((!lt as u32) << 1)
+                            };
+                            cpu.regs.fpscr = (fpscr0 & !0xF000_0000) | (nzcv << 28);
+                            cpu.regs.fpscr |= fl;
+                        }
+                        (8, 6) | (8, 2) => {
+                            // vcvt.f64.s32/u32: int source is the S reg
+                            // named by the Sm field (SP numbering).
+                            let signed = dp_opb3 == 6;
+                            cpu.regs.d_write(dd, dp_from_int(cpu.regs.s[sm], signed));
+                        }
+                        (0xC, 6) | (0xD, 6) => {
+                            // vcvt.s32/u32.f64: int dest is the S reg
+                            // named by the Sd field (SP numbering).
+                            let signed = dp_opc2 == 0xD;
+                            let (r, fl) = dp_to_int(cpu.regs.d_read(mm), fpscr0, signed, 0);
+                            cpu.regs.s[sd] = r;
+                            cpu.regs.fpscr |= fl;
+                        }
+                        (0xA, _) | (0xB, _) | (0xE, _) | (0xF, _) => {
+                            // vcvt fixed<->f64: single D field (dest ==
+                            // source, GAS-rejected otherwise); the fixed
+                            // operand is the low 32 bits of Dd (SP fixed
+                            // semantics at DP width), to-fixed stores the
+                            // result zero-extended over the whole Dd.
+                            let hi = (o2 >> 4) & 0xF;
+                            if hi != 0xC && hi != 0xE {
+                                return fault(cpu, sys, mem, pc, op1, op2, 4);
+                            }
+                            let imm4 = o2 & 0xF;
+                            let n = 32 - 2 * imm4 as i32 - ((o2 >> 5) & 1) as i32;
+                            if n < 1 || n > 32 {
+                                return fault(cpu, sys, mem, pc, op1, op2, 4);
+                            }
+                            let signed = (dp_opc2 & 1) == 0;
+                            let to_fixed = (dp_opc2 & 4) != 0;
+                            if !to_fixed {
+                                let iv = cpu.regs.d_read(dd) as u32;
+                                let (sign, mag) = if signed && (iv as i32) < 0 {
+                                    (1u32, (iv as i32).unsigned_abs() as u128)
+                                } else {
+                                    (0u32, iv as u128)
+                                };
+                                let r = pack_exact(sign, mag, -n, false, fpu_rmode(fpscr0), &FMT_DP);
+                                cpu.regs.d_write(dd, r.0);
+                                cpu.regs.fpscr |= r.1;
+                            } else {
+                                let (r, fl) = dp_to_int(cpu.regs.d_read(dd), fpscr0, signed, n);
+                                cpu.regs.d_write(dd, r as u64);
+                                cpu.regs.fpscr |= fl;
+                            }
+                        }
+                        (7, 6) => {
+                            if dp_sz == 0 {
+                                // vcvt.f64.f32 (dest Dd, source Sm-as-S)
+                                let (r, fl) = f32_to_dp(cpu.regs.s[sm], fpscr0);
+                                cpu.regs.d_write(dd, r);
+                                cpu.regs.fpscr |= fl;
+                            } else {
+                                // vcvt.f32.f64 (dest Sd-as-S, source Dm)
+                                let (r, fl) = dp_to_f32(cpu.regs.d_read(mm), fpscr0);
+                                cpu.regs.s[sd] = r;
+                                cpu.regs.fpscr |= fl;
+                            }
+                        }
+                        _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
+                    }
+                    cpu.regs.control |= 4;
+                    adv(cpu, pc, 4);
+                    return true;
+                }
             }
             if (o2 >> 8) & 1 != 0 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let opc2 = o1 & 0xF;
             let opb3 = (((o2 >> 6) & 0x3) << 1) | ((o2 >> 4) & 0x1);
@@ -4585,7 +5410,7 @@ pub fn exec32(
                     // NOTE: the first source lives in the Sd field
                     // (Vd<<1|D), NOT Sn — op1[19:16] is opc2=4/5 here.
                     if opc2 == 5 && mbit != 0 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     let exc = opb3 == 6;
                     let a = fpu_flush(cpu.regs.s[sd], fpscr0);
@@ -4653,12 +5478,12 @@ pub fn exec32(
                     // opc2[0]: 0 = signed (A/E), 1 = unsigned (B/F).
                     let hi = (o2 >> 4) & 0xF;
                     if hi != 0xC && hi != 0xE {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     let imm4 = o2 & 0xF;
                     let n = 32 - 2 * imm4 as i32 - ((o2 >> 5) & 1) as i32;
                     if n < 1 || n > 32 {
-                        return fault(cpu, pc, op1, op2, 4);
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     let signed = (opc2 & 1) == 0;
                     let to_fixed = (opc2 & 4) != 0;
@@ -4732,7 +5557,7 @@ pub fn exec32(
                         cpu.regs.fpscr |= fl;
                     }
                 }
-                _ => return fault(cpu, pc, op1, op2, 4),
+                _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             }
             cpu.regs.control |= 4;
             adv(cpu, pc, 4);
@@ -4749,19 +5574,20 @@ pub fn exec32(
             // Dm = M:Vm <= 15). Must precede the P/U/W logic (P=0,U=0 here).
             if (o1 & 0xFFF0) == 0xEC50 || (o1 & 0xFFF0) == 0xEC40 {
                 if (o2 & 0xD0) != 0x10 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let dm = (mbit << 4) | (o2 & 0xF) as usize;
                 let rt2 = (o1 & 0xF) as usize;
-                if dm > 15 || vd4 == 13 || vd4 == 15 || rt2 == 13 || rt2 == 15 {
-                    return fault(cpu, pc, op1, op2, 4);
+                if (dm > 15 && !cpu.fp_dp) || vd4 == 13 || vd4 == 15 || rt2 == 13 || rt2 == 15 {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 if (o1 & 0xFFF0) == 0xEC50 {
-                    cpu.regs.r[vd4] = cpu.regs.s[2 * dm];
-                    cpu.regs.r[rt2] = cpu.regs.s[2 * dm + 1];
+                    let v = cpu.regs.d_read(dm);
+                    cpu.regs.r[vd4] = v as u32;
+                    cpu.regs.r[rt2] = (v >> 32) as u32;
                 } else {
-                    cpu.regs.s[2 * dm] = rr(cpu, vd4, pc);
-                    cpu.regs.s[2 * dm + 1] = rr(cpu, rt2, pc);
+                    let v = rr(cpu, vd4, pc) as u64 | (rr(cpu, rt2, pc) as u64) << 32;
+                    cpu.regs.d_write(dm, v);
                 }
                 cpu.regs.control |= 4;
                 adv(cpu, pc, 4);
@@ -4774,8 +5600,11 @@ pub fn exec32(
             let rn = (o1 & 0xF) as usize;
             let single = (o2 >> 8) & 1 == 0;
             let imm8 = (o2 & 0xFF) as usize;
-            if p == 1 && u == 1 && w == 0 {
-                // VLDR / VSTR (offset-only). Rn=15: literal (pc+4)&!3.
+            if p == 1 && w == 0 {
+                // VLDR / VSTR (offset-only, either sign). Rn=15: literal
+                // (pc+4)&!3. (Negative-offset single form P=1,U=0,W=0 is
+                // valid — iNav F405 firmware faults at its first
+                // `vstr s13,[r3,#-12]` without this.)
                 let off = ((o2 & 0xFF) * 4) as u32;
                 let base = rr(cpu, rn, pc);
                 let addr = if u == 1 { base.wrapping_add(off) } else { base.wrapping_sub(off) };
@@ -4787,15 +5616,17 @@ pub fn exec32(
                     }
                 } else {
                     let d = (dbit << 4) | vd4;
-                    if d > 15 {
-                        return fault(cpu, pc, op1, op2, 4);
+                    if d > 15 && !cpu.fp_dp {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
                     if l == 1 {
-                        cpu.regs.s[2 * d] = mem.read32(addr);
-                        cpu.regs.s[2 * d + 1] = mem.read32(addr.wrapping_add(4));
+                        let lo = mem.read32(addr) as u64;
+                        let hi = mem.read32(addr.wrapping_add(4)) as u64;
+                        cpu.regs.d_write(d, lo | hi << 32);
                     } else {
-                        mem.write32(addr, cpu.regs.s[2 * d]);
-                        mem.write32(addr.wrapping_add(4), cpu.regs.s[2 * d + 1]);
+                        let v = cpu.regs.d_read(d);
+                        mem.write32(addr, v as u32);
+                        mem.write32(addr.wrapping_add(4), (v >> 32) as u32);
                     }
                 }
                 cpu.regs.control |= 4;
@@ -4803,35 +5634,54 @@ pub fn exec32(
                 return true;
             }
             if !((p == 0 && u == 1) || (p == 1 && u == 0 && w == 1)) {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             if rn == 15 {
-                return fault(cpu, pc, op1, op2, 4);
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
-            // Work in S slots: D-reg d == S(2d)/S(2d+1).
+            // Work in S slots: D-reg d == S(2d)/S(2d+1) for d<=15; with
+            // fp_dp the D-file extends to d32 and listed D16-D31 ride
+            // `d_read`/`d_write` (identical values for d<=15).
             let (s0slot, nslots) = if single {
                 if imm8 == 0 || sd + imm8 > 32 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 (sd, imm8)
             } else {
                 if imm8 == 0 || imm8 & 1 != 0 {
-                    return fault(cpu, pc, op1, op2, 4);
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let d = (dbit << 4) | vd4;
-                if d + imm8 / 2 > 16 {
-                    return fault(cpu, pc, op1, op2, 4);
+                let dlim = if cpu.fp_dp { 32 } else { 16 };
+                if d + imm8 / 2 > dlim {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 (2 * d, imm8)
             };
             let base = rr(cpu, rn, pc);
             let addr = if p == 0 { base } else { base.wrapping_sub(4 * nslots as u32) };
-            for i in 0..nslots {
-                let a = addr.wrapping_add(4 * i as u32);
-                if l == 1 {
-                    cpu.regs.s[s0slot + i] = mem.read32(a);
-                } else {
-                    mem.write32(a, cpu.regs.s[s0slot + i]);
+            if single {
+                for i in 0..nslots {
+                    let a = addr.wrapping_add(4 * i as u32);
+                    if l == 1 {
+                        cpu.regs.s[s0slot + i] = mem.read32(a);
+                    } else {
+                        mem.write32(a, cpu.regs.s[s0slot + i]);
+                    }
+                }
+            } else {
+                let d0 = (dbit << 4) | vd4;
+                for i in 0..(nslots / 2) {
+                    let a = addr.wrapping_add(8 * i as u32);
+                    if l == 1 {
+                        let lo = mem.read32(a) as u64;
+                        let hi = mem.read32(a.wrapping_add(4)) as u64;
+                        cpu.regs.d_write(d0 + i, lo | hi << 32);
+                    } else {
+                        let v = cpu.regs.d_read(d0 + i);
+                        mem.write32(a, v as u32);
+                        mem.write32(a.wrapping_add(4), (v >> 32) as u32);
+                    }
                 }
             }
             if w == 1 {
@@ -4846,9 +5696,9 @@ pub fn exec32(
             return true;
         }
         // (c) EE data-processing (B-group misc + 3-reg arith) lands here.
-        return fault(cpu, pc, op1, op2, 4);
+        return fault(cpu, sys, mem, pc, op1, op2, 4);
     } else {
-        fault(cpu, pc, op1, op2, 4)
+        fault(cpu, sys, mem, pc, op1, op2, 4)
     }
 }
 

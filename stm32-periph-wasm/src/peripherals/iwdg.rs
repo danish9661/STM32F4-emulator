@@ -9,7 +9,8 @@ pub struct Iwdg {
 
 impl Iwdg {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "IWDG" {
+        // IWDG1/IWDG2 = H745 dual/watchdog names for the same block.
+        if name == "IWDG" || name == "IWDG1" || name == "IWDG2" {
             Some(Box::new(Iwdg { kr: 0, pr: 0, rlr: 0xFFF, sr: 0, counter: 0xFFF, last_tick: 0, enabled: false, sr_tick: 0 }))
         } else { None }
     }

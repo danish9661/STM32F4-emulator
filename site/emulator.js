@@ -7,6 +7,80 @@
 //   irq_flag 0x20000620, rx_frame_idx 0x20000628, rx_frame_len 0x2000062c,
 //   tx_desc 0x20000610, rx_desc 0x20000630, tx_pkt 0x20000008, rx_buf 0x20000660
 
+// ── IMU register-peer images (ext_devices.imu) ─────────────────────────
+// Static register files for flight-controller gyro/accel autodetect
+// (Betaflight/iNav). Served by the synchronous model-side regfiles
+// (SpiRegFile MFRC framing / I2cRegFile) — NOT the JS tap, which drains
+// between steps and answers one transfer late for readbacks inside one
+// coarse step (the §40 SD-card lesson). SPI framing matches the parts:
+// byte 0 = addr|0x80 for reads, data follows with auto-increment, CS
+// deassert re-arms the address phase — so `cs` MUST be the guest's real
+// CS pin for multi-transfer protocols (cs:null desyncs after transfer 1).
+// BMI270 over SPI needs a dummy turnaround byte the MFRC framing does
+// not model (reads land one byte early); BMI270 over I2C is exact.
+function imuImage(kind) {
+    const r = new Uint8Array(128);
+    switch (kind) {
+        case 'icm42688': case 'icm42688p': case 'icm': {
+            r[0x00] = 0x01; // DEVICE_CONFIG (reset value; also keeps BMI270's 0x24 chip-id probe from matching)
+            r[0x23] = 0x40; // ACCEL_DATA_Z1: Z = 0x4000 = 1g at rest (X/Y = 0)
+            r[0x2D] = 0x07; // INT_STATUS1 data-ready bits
+            r[0x75] = 0x47; // WHO_AM_I
+            break;
+        }
+        case 'mpu6000': case 'mpu6050': case 'mpu6500': case 'mpu': {
+            // iNav's MPU detect compares WHO_AM_I (0x75) == 0x68, then
+            // reads reg 0x0C and requires 20..24 — proven on
+            // iNav 9.1.0 MATEKF405 (SPI1, CS=PC2): WHO alone loops
+            // forever, 0x0C=0x15 lets detect+init writes land.
+            r[0x0C] = 0x15;
+            r[0x3F] = 0x40; // ACCEL_ZOUT_H: Z = 0x4000 = 1g at rest
+            r[0x75] = kind === 'mpu6500' ? 0x70 : 0x68; // WHO_AM_I
+            break;
+        }
+        case 'bmi270': case 'bmi': {
+            r[0x00] = 0x24; // CHIP_ID
+            r[0x03] = 0x01; // STATUS: init_ok (config-file load poll)
+            r[0x11] = 0x40; // ACC_Z_MSB: Z = 0x4000 (LE pair at 0x10/0x11)
+            r[0x1D] = 0xC0; // INT_STATUS data-ready
+            break;
+        }
+        default:
+            return null;
+    }
+    return r;
+}
+
+// `ext_devices.imu: {kind, peripheral?, cs?, address?} | [{...}, ...]`
+// Sugar over spiRegfiles/regfile: transport 'spi' (default) registers a
+// SpiRegFile on `peripheral` (default SPI1) gated by `cs`; transport
+// 'i2c' registers an I2cRegFile at `address` (default 0x68) on
+// `peripheral` (default I2C1). Runs before both registration loops.
+function expandImuDevices(ext_devices) {
+    const list = !ext_devices.imu ? [] : (Array.isArray(ext_devices.imu) ? ext_devices.imu : [ext_devices.imu]);
+    for (const cfg of list) {
+        const init = imuImage(cfg.kind || 'icm42688');
+        if (!init) continue;
+        if (cfg.transport === 'i2c') {
+            ext_devices.regfile = [...(ext_devices.regfile || []), {
+                peripheral: cfg.peripheral || 'I2C1',
+                address: cfg.address ?? 0x68,
+                size: 128,
+                init,
+            }];
+        } else {
+            ext_devices.spiRegfiles = [...(ext_devices.spiRegfiles || []), {
+                peripheral: cfg.peripheral || 'SPI1',
+                cs: cfg.cs ?? null,
+                size: 128,
+                init,
+                status: cfg.status ?? 0,
+                framing: 0,
+            }];
+        }
+    }
+}
+
 export async function createEmulator(opts) {
     const {
         firmware,
@@ -47,6 +121,8 @@ export async function createEmulator(opts) {
         // as compiled WASM instead of interpreted. Opt-in; everything
         // else takes the identical native path. See tbRun below.
         tb = false,
+        caches = false,
+        fpDp = false,        // enable VFP double-precision (H7-class cores)
         // TB run-length gate: a cached shape must average at least this many
         // executed instructions per hit to keep translating (see TB_MIN_RUN).
         // Exposed so the gate can be A/B'd on the page without editing code.
@@ -62,6 +138,28 @@ export async function createEmulator(opts) {
         // (e.g. RTC alarm) fires. Opt-in so default runs keep their speed.
         lowpower = false,
         flat = false,
+        // Dual-core phase 1 (WB55): run a second Cpu (Cortex-M0+, strict)
+        // alongside CPU1 over the SAME FlatMemory. Opt-in; default off
+        // (zero behavior change). `m0Firmware: {bytes, base}` loads at
+        // `base` (default 0x08080000, the WB coprocessor flash region);
+        // CPU2 SP/PC come from its vector table. Requires flash_size to
+        // cover the M0+ image. CPU2 runs interpreted only (TB stays
+        // CPU1-only) with exception delivery off (phase 2); the SCB
+        // (VTOR/control) is shared. See lib.rs cpu2_step.
+        dualCore = false,
+        m0Firmware = null,
+        // Dual-core phase 2 (H745: CM7 + CM4): `core2Firmware: {bytes,
+        // base}` is the M4F-shaped alias of m0Firmware (same load/cReset
+        // mechanics; explicit base expected — H745 bank2 0x08100000),
+        // and `core2Kind: 'm4f'` selects the M4F profile for CPU2:
+        // set_m0_strict2(false) + set_fp_dp2(true) when the bundle
+        // exports them. Default 'm0plus' reproduces the WB55 path
+        // byte-identically (set_m0_strict2(true), no fp_dp2 call).
+        // Delivery for CPU2 mirrors CPU1's enable_irqs at creation
+        // (lib.rs cpu2_set_pc_sp), so an IRQ-capable CM4 firmware
+        // passes enable_irqs:true as usual. TB remains CPU1-only.
+        core2Firmware = null,
+        core2Kind = 'm0plus',
     } = opts;
 
     // Browser-safe env (Node `process` does not exist in the page; the
@@ -420,6 +518,7 @@ export async function createEmulator(opts) {
     // size, init, status, framing, rxPayloads}]` where rxPayloads is
     // `[[pipe, bytes], ...]` seeding the NRF24 RX FIFO.
     // Guarded for older wasm bundles without the exports.
+    expandImuDevices(ext_devices);
     for (const cfg of (ext_devices.spiRegfiles || [])) {
         try {
             if (typeof add_spi_regfile === 'function') {
@@ -947,12 +1046,55 @@ export async function createEmulator(opts) {
         const wantIrqs = deliverIrqs;
         const sp0 = (firmware[0] | (firmware[1] << 8) | (firmware[2] << 16) | (firmware[3] << 24)) >>> 0;
         const pc0 = (firmware[4] | (firmware[5] << 8) | (firmware[6] << 16) | (firmware[7] << 24)) >>> 0;
-        if (sp0 === 0 || pc0 === 0) throw new Error(`WasmCpu: invalid vector table sp=${sp0.toString(16)} pc=${pc0.toString(16)}`);
+        // A zeroed vector (erased/zero-filled flash) is ACCEPTED, not
+        // rejected: silicon fetches the reset handler at PC=0 and takes
+        // a precise BusFault into lockup, so the core does the same
+        // (loud faultInfo halt on the first step) instead of the host
+        // refusing to load the image.
+        let dualOn = false;
+        let m0sp0 = 0, m0pc0 = 0;
+        // Phase 2: the M0+ image as loaded at create, kept so
+        // loadImage/bootPreset/fullReset can reapply it (phase 1 only
+        // reset CPU2's pc/sp — a loadImage whose flash span covered
+        // the image window would silently run stale bytes).
+        let m0Image = null;
         const cpu = new bindings.WasmCpu(sp0, pc0 | 1, flash_size, ram_size);
         if (wantIrqs && typeof cpu.set_deliver_irqs === 'function') cpu.set_deliver_irqs(true);
+        if (fpDp && typeof cpu.set_fp_dp === 'function') cpu.set_fp_dp(true);
         cpu.load_firmware(firmware, vector_table);
         for (const r of extra_ram) cpu.load_firmware(new Uint8Array(r.size), r.addr);
         for (const seg of extra_mem) cpu.load_firmware(seg.data, seg.addr);
+        // Dual-core phase 1: M0+ image + CPU2 reset vector (see opts doc).
+        // Older wasm bundles without cpu2_step stay silently single-core
+        // (the `dualCore` handle field reports the effective state).
+        const core2Image = core2Firmware || m0Firmware;
+        const core2IsM4f = core2Kind === 'm4f';
+        dualOn = !!dualCore && !!(core2Image && core2Image.bytes && core2Image.bytes.length >= 8)
+            && typeof cpu.cpu2_set_pc_sp === 'function' && typeof cpu.cpu2_step === 'function';
+        if (dualOn) {
+            const m0Bytes = core2Image.bytes instanceof Uint8Array ? core2Image.bytes : new Uint8Array(core2Image.bytes);
+            // Default base stays the WB coprocessor region; H745
+            // callers pass the bank2 base (0x08100000) explicitly.
+            const m0Base = (core2Image.base ?? (core2IsM4f ? 0x08100000 : 0x08080000)) >>> 0;
+            if (m0Base < vector_table || m0Base + m0Bytes.length > vector_table + flash_size) {
+                throw new Error(`createEmulator dualCore: ${core2IsM4f ? 'CM4' : 'M0+'} image at 0x${m0Base.toString(16)} (${m0Bytes.length} B) outside flash window [0x${vector_table.toString(16)}, +${flash_size}) — raise flash_size`);
+            }
+            m0sp0 = (m0Bytes[0] | (m0Bytes[1] << 8) | (m0Bytes[2] << 16) | (m0Bytes[3] << 24)) >>> 0;
+            m0pc0 = (m0Bytes[4] | (m0Bytes[5] << 8) | (m0Bytes[6] << 16) | (m0Bytes[7] << 24)) >>> 0;
+            // Zero M0+ vector accepted like CPU1's (core faults precisely).
+            cpu.load_firmware(m0Bytes, m0Base);
+            m0Image = { bytes: m0Bytes, base: m0Base };
+            if (core2IsM4f) {
+                // M4F profile: wide Thumb-2 + DP-capable FPU flag.
+                // Older bundles without the exports keep M0-strict
+                // defaults (the dualOn gate above still boots CPU2).
+                try { if (typeof cpu.set_m0_strict2 === 'function') cpu.set_m0_strict2(false); } catch {}
+                try { if (typeof cpu.set_fp_dp2 === 'function') cpu.set_fp_dp2(true); } catch {}
+            } else {
+                try { if (typeof cpu.set_m0_strict2 === 'function') cpu.set_m0_strict2(true); } catch {}
+            }
+            cpu.cpu2_set_pc_sp(m0pc0, m0sp0);
+        }
     // Byte-correct uc shim over the wasm memory, used by the
     // processEth/processDma mirrors below. Assigned in the wasm branch
     // below before any delivery runs (hence `let`, not `const`).
@@ -1470,6 +1612,16 @@ export async function createEmulator(opts) {
             lastTxLen = 0;
             try { cpu.wake(); } catch {}
             try { cpu.reset_cpu(sp, pc | 1); } catch {}
+            // Phase 2: CPU2 back to its reset vector AND its image
+            // bytes reapplied (loadImage/bootPreset reload CPU1 flash;
+            // without this a wide CPU1 image could clobber the M0+
+            // window and CPU2 would run the clobbered bytes).
+            try {
+                if (dualOn && m0pc0) {
+                    if (m0Image) cpu.load_firmware(m0Image.bytes, m0Image.base);
+                    cpu.cpu2_set_pc_sp(m0pc0, m0sp0);
+                }
+            } catch {}
             instCount = 0;
             resetBusState();
         };
@@ -1484,7 +1636,14 @@ export async function createEmulator(opts) {
         // delivery predicate; an older wasm bundle without it keeps the
         // interpreter-only path those presets were validated on.
         const tbIrqGate = !deliverIrqs || typeof cpu.pending_exception_ready === 'function';
-        const tbEnabled = !!tb && tbIrqGate && typeof bindings.tb_translate === 'function';
+        const tbEnabled = !!tb && !caches && tbIrqGate && typeof bindings.tb_translate === 'function';
+        // TB-active fusion gate: with translation on, the interpreter's
+        // stack-counter fusion stands down (see cpu TB_ACTIVE) so
+        // submits land on loop boundaries. Old bundles lack the export.
+        if (typeof cpu.set_tb_active === 'function') cpu.set_tb_active(!!tbEnabled);
+        // Functional caches (opt-in): translated blocks bypass them
+        // (host-memory direct), so TB stays off while caches are on.
+        if (caches && typeof cpu.set_caches_enabled === 'function') cpu.set_caches_enabled(true);
         const tbCache = new Map(); // pc -> { bytes, meta, module, instance }
         let tbHits = 0, tbFallbacks = 0;
         let tbTranslated = 0, tbKind3 = 0, tbMissRetry = 0;
@@ -2264,8 +2423,14 @@ export async function createEmulator(opts) {
                     const rem = insts - tbClockTicked;
                     if (rem > 0) { try { tick_n(rem); } catch {} }
                     tbTranslated += insts;
-                    e.run = ((e.run | 0) + 1) | 0;
-                    e.runInst = ((e.runInst | 0) + insts) | 0;
+                    // Run-length accounting (tbShort gate) counts only
+                    // non-miss runs: a kind-1/5 miss records a tiny prefix
+                    // that would poison the entry's average and permanently
+                    // decline a shape that actually translates (Round 5).
+                    if (kind !== 1 && kind !== 5) {
+                        e.run = ((e.run | 0) + 1) | 0;
+                        e.runInst = ((e.runInst | 0) + insts) | 0;
+                    }
                 }
                 if (kind === 1 || kind === 5) {
                     // Miss (or a device-service error): continue in the
@@ -2849,13 +3014,21 @@ export async function createEmulator(opts) {
                 // chunk+backoff path untouched.
                 if (hitThisRun && tbFast.size) {
                     const declinedHere = tbFast.get(pc >>> 0);
-                    if (declinedHere && declinedHere.e && declinedHere.e.declined) {
+                    // wt-pace: also resync past SHORT-gated entries (not only
+                    // permanently declined ones). Outer-latch mid-entries
+                    // (delay_ms exits) exit after ~12 insts, get short-gated,
+                    // and each decline otherwise forces a 4096-inst native
+                    // chunk before the healthy inner entry resubmits. Pure
+                    // predicate mirror of tbShort (no probe side effects).
+                    const shortGated = (e) => !!(e && e.module && ((e.run | 0) > 1)
+                        && (e.runInst / e.run) < TB_MIN_RUN);
+                    if (declinedHere && declinedHere.e && (declinedHere.e.declined || shortGated(declinedHere.e))) {
                         // Known translatable loop tops (bases of hit
                         // entries; mid-body entries key by entry pc, so
                         // the top itself may have no tbFast entry yet).
                         const hitBases = new Set();
                         for (const f of tbFast.values()) {
-                            if (f && f.e && !f.e.declined && f.base != null) hitBases.add(f.base >>> 0);
+                            if (f && f.e && !f.e.declined && !shortGated(f.e) && f.base != null) hitBases.add(f.base >>> 0);
                         }
                         let searched = 0;
                         let found = false;
@@ -2868,12 +3041,14 @@ export async function createEmulator(opts) {
                             if (cpu.fault_pc() !== 0xFFFFFFFF) break;
                             const npc = (cpu.get_pc() & 0xFFFFFFFE) >>> 0;
                             const f = tbFast.get(npc);
-                            if (f && f.e && !f.e.declined) { found = true; break; }
+                            if (f && f.e && !f.e.declined && !shortGated(f.e)) { found = true; break; }
                             if (hitBases.has(npc)) { found = true; break; }
                             // Landed on a loop top via a taken backward
                             // branch: resubmit there even if no cache entry
-                            // exists yet (the submit creates it).
-                            if (npc < prevPc) { found = true; break; }
+                            // exists yet (the submit creates it). Skip known
+                            // short-gated tops (outer-latch entries): the
+                            // search continues to the healthy inner top.
+                            if (npc < prevPc && !(f && f.e && shortGated(f.e))) { found = true; break; }
                         }
                         if (found) continue;
                         if (searched > 0 && done >= n) break;
@@ -2987,11 +3162,30 @@ export async function createEmulator(opts) {
                         try { cpu.wake(); } catch {}
                     } else {
                         instCount += sleepAdv;
+                        // Phase 2 sleep interleave: a sleeping CPU1 must
+                        // not starve CPU2 slices (phase-1 limit). Run
+                        // CPU2's half-rate slice, then the per-step
+                        // model tick the early return would skip.
+                        if (dualOn) {
+                            try { instCount += cpu.cpu2_step(Math.max(1, n >> 1)); } catch {}
+                            try { tick_peripherals(); } catch {}
+                        }
                         return { instCount, stopped: false, pc: cpu.get_pc() };
                     }
                 }
                 const c = tbEnabled ? tbRun(n) : cpu.step(n);
                 instCount += c;
+                if (dualOn) {
+                    // CPU2 slice at half rate (WB CM0+ 32 MHz vs CM4
+                    // 64 MHz): n/2 interpreted instructions. cpu2_step
+                    // publishes to the shared virtual clock itself (like
+                    // step), so NO tick_n for its count — tick_peripherals
+                    // below stays the single per-step model tick. TB above
+                    // remains CPU1-only. (A sleeping CPU1 runs its CPU2
+                    // slice in the sleep branch above — phase-2
+                    // interleave — instead of returning early.)
+                    try { instCount += cpu.cpu2_step(Math.max(1, n >> 1)); } catch {}
+                }
                 // The core published its executed count itself mid-step, so
                 // tick WITHOUT adding here (tick_n(c) would double-count).
                 try { tick_peripherals(); } catch {}
@@ -3006,6 +3200,14 @@ export async function createEmulator(opts) {
                 return { instCount, stopped: faulted, pc: cpu.get_pc() };
             },
             drainUart: () => { try { return get_uart_output(); } catch { return ''; } },
+            dualCore: dualOn,
+            // CPU2's live PC (0xFFFFFFFF until created / on old bundles).
+            // Probes assert each core executes in its own flash bank.
+            cpu2Pc: () => { try { return typeof cpu.get_pc2 === 'function' ? cpu.get_pc2() >>> 0 : 0xFFFFFFFF; } catch { return 0xFFFFFFFF; } },
+            // Phase 2: the M0+ image CPU2 boots from (null single-core),
+            // kept on the handle so hosts/tests can verify what
+            // loadImage/bootPreset reapplies.
+            m0Firmware: m0Image,
             tbStats: () => (tbEnabled ? tbStats() : { hits: 0, fallbacks: 0, entries: 0 }),
             tbDiag: () => (tbD ? {
                 probeNs: tbD.probeNs, probeCalls: tbD.probeCalls,

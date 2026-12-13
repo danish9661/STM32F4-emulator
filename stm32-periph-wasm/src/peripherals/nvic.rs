@@ -2,7 +2,7 @@ use crate::system::{System, INSTRUCTION_COUNT};
 use std::sync::atomic::Ordering;
 use super::Peripheral;
 
-const IRQ_COUNT: usize = 97;
+const IRQ_COUNT: usize = 160; // covers H7 vectors (BDMA 129-136, COMP1 137, ...)
 pub(crate) const NVIC_IRQ_COUNT: usize = IRQ_COUNT;
 const IRQ_OFFSET: i32 = 16;
 const REG_WORDS: usize = (IRQ_COUNT + 31) / 32;
@@ -27,7 +27,9 @@ pub struct Nvic {
     /// the exact clear count keeps read-to-clear exact while letting a
     /// later fire re-set it (the fire advances the count).
     pub systick_cf_cleared_at: u64,
-    pending: u128,
+    /// Pending bitmap, halves: bit (16+irq) in pending[bit/128].
+    /// Two halves cover IRQ -16..239 (H7 vectors exceed the old u128).
+    pending: [u128; 2],
     in_interrupt: bool,
     enable: [u32; REG_WORDS],
     pending_reg: [u32; REG_WORDS],
@@ -42,7 +44,7 @@ impl Default for Nvic {
             last_systick_trigger: 0,
             systick_countflag: false,
             systick_cf_cleared_at: u64::MAX,
-            pending: 0,
+            pending: [0, 0],
             in_interrupt: false,
             enable: [0; REG_WORDS],
             pending_reg: [0; REG_WORDS],
@@ -61,12 +63,31 @@ impl Nvic {
         if idx >= REG_WORDS { None } else { Some((idx, mask)) }
     }
 
+    fn pend_idx(irq: i32) -> (usize, u128) {
+        let bit = (IRQ_OFFSET + irq) as u32;
+        ((bit / 128) as usize, 1u128 << (bit % 128))
+    }
+    fn pend_set(&mut self, irq: i32) {
+        let (i, mask) = Self::pend_idx(irq);
+        self.pending[i] |= mask;
+    }
+    fn pend_clear(&mut self, irq: i32) {
+        let (i, mask) = Self::pend_idx(irq);
+        self.pending[i] &= !mask;
+    }
+    fn pend_clear_bit(&mut self, bit: u32) {
+        self.pending[(bit / 128) as usize] &= !(1u128 << (bit % 128));
+    }
+    fn pend_any(&self) -> bool {
+        self.pending[0] | self.pending[1] != 0
+    }
+
     pub fn set_intr_pending(&mut self, irq: i32) {
         if irq < 0 {
             // System exception
-            self.pending |= 1u128 << (IRQ_OFFSET + irq);
+            self.pend_set(irq);
         } else if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
-            self.pending |= 1u128 << (IRQ_OFFSET + irq);
+            self.pend_set(irq);
             self.pending_reg[idx] |= mask;
             // Do NOT auto-enable: pending stays set but is only delivered
             // when the firmware sets the ISER bit (real NVIC behavior).
@@ -75,7 +96,7 @@ impl Nvic {
     }
 
     pub fn clear_pending(&mut self, irq: i32) {
-        self.pending &= !(1u128 << (IRQ_OFFSET + irq));
+        self.pend_clear(irq);
         if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
             self.pending_reg[idx] &= !mask;
         }
@@ -84,7 +105,8 @@ impl Nvic {
 
     /// Whether the given IRQ is pending (regardless of ISER enablement).
     pub fn irq_pending(&self, irq: i32) -> bool {
-        self.pending & (1u128 << (IRQ_OFFSET + irq)) != 0
+        let (i, mask) = Self::pend_idx(irq);
+        self.pending[i] & mask != 0
     }
 
     /// Raw pending bitmap for the CPU's priority-ordered selection
@@ -92,7 +114,7 @@ impl Nvic {
     /// Hot path (called once per executed instruction): plain field read,
     /// no atomics — the NVIC lives behind one RefCell borrow already held
     /// by the caller sequence.
-    pub fn pending_bits(&self) -> u128 {
+    pub fn pending_bits(&self) -> [u128; 2] {
         self.pending
     }
 
@@ -106,13 +128,13 @@ impl Nvic {
     /// between two instructions except the just-executed one, which would
     /// have set a bit.
     pub fn any_pending(&self) -> bool {
-        self.pending != 0
+        self.pend_any()
     }
 
     /// Mirror the pending bitmap to the process-global read by the CPU
     /// run loop (see system.rs). Called after every pending mutation.
     fn publish_any_pending(&self) {
-        crate::system::set_any_pending(self.pending != 0);
+        crate::system::set_any_pending(self.pend_any());
     }
 
     /// Deliverability gate for one exception: system exceptions are always
@@ -140,7 +162,7 @@ impl Nvic {
     /// Take one pending exception by IRQ number: clears its pending bit
     /// and sets ACTIVE (external IRQs, readable via IABR).
     pub fn take_pending_irq(&mut self, irq: i32) {
-        self.pending &= !(1u128 << (IRQ_OFFSET + irq));
+        self.pend_clear(irq);
         if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
             self.pending_reg[idx] &= !mask;
             self.active[idx] |= mask;
@@ -164,19 +186,21 @@ impl Nvic {
     /// Highest-priority bit in `pending` that is deliverable (system
     /// exception, or external IRQ with ISER set). Returns None if none.
     fn next_deliverable_pending(&self) -> Option<u32> {
-        let mut pend = self.pending;
-        while pend != 0 {
-            let bit = pend.trailing_zeros();
-            if bit < IRQ_OFFSET as u32 {
-                return Some(bit);
+        for half in 0..2 {
+            let mut pend = self.pending[half];
+            while pend != 0 {
+                let bit = half as u32 * 128 + pend.trailing_zeros();
+                if bit < IRQ_OFFSET as u32 {
+                    return Some(bit);
+                }
+                let irq_num = (bit - IRQ_OFFSET as u32) as usize;
+                let idx = irq_num / 32;
+                let mask = 1u32 << (irq_num % 32);
+                if self.enable[idx] & mask != 0 {
+                    return Some(bit);
+                }
+                pend &= !(1u128 << pend.trailing_zeros());
             }
-            let irq_num = (bit - IRQ_OFFSET as u32) as usize;
-            let idx = irq_num / 32;
-            let mask = 1u32 << (irq_num % 32);
-            if self.enable[idx] & mask != 0 {
-                return Some(bit);
-            }
-            pend &= !(1u128 << bit);
         }
         None
     }
@@ -187,9 +211,10 @@ impl Nvic {
     }
 
     pub fn get_and_clear_next_intr_pending(&mut self) -> Option<i32> {
-        let mut pend = self.pending;
-        while pend != 0 {
-            let bit = pend.trailing_zeros();
+        for half in 0..2 {
+            let mut pend = self.pending[half];
+            while pend != 0 {
+            let bit = half as u32 * 128 + pend.trailing_zeros();
             let irq = (bit as i32) - IRQ_OFFSET;
             let deliverable = if bit < IRQ_OFFSET as u32 {
                 true
@@ -200,7 +225,7 @@ impl Nvic {
                 self.enable[idx] & mask != 0
             };
             if deliverable {
-                self.pending &= !(1u128 << bit);
+                self.pend_clear_bit(bit);
                 if irq >= 0 {
                     let idx = (irq as usize) / 32;
                     let mask = 1u32 << (irq as usize % 32);
@@ -212,7 +237,8 @@ impl Nvic {
             }
             // Disabled: leave pending (clears only when the ISR runs or via
             // ICPR), skip to the next bit.
-            pend &= !(1u128 << bit);
+            pend &= !(1u128 << pend.trailing_zeros());
+            }
         }
         None
     }
@@ -326,10 +352,10 @@ impl Peripheral for Nvic {
                 let newly_pending = self.pending_reg[i] & newly_enabled;
                 for b in 0..32 {
                     if newly_pending & (1 << b) != 0 {
-                        self.pending |= 1u128 << (IRQ_OFFSET as u32 + i as u32 * 32 + b) as u128;
+                        self.pend_set((i as i32) * 32 + b as i32);
                     }
                 }
-                if self.pending != 0 {
+                if self.pend_any() {
                     self.publish_any_pending();
                 }
             }
@@ -344,7 +370,7 @@ impl Peripheral for Nvic {
                 self.pending_reg[i] |= value;
                 for b in 0..32 {
                     if new_pending & (1 << b) != 0 {
-                        self.pending |= 1u128 << (IRQ_OFFSET as u32 + i as u32 * 32 + b) as u128;
+                        self.pend_set((i as i32) * 32 + b as i32);
                     }
                 }
                 self.publish_any_pending();
@@ -356,7 +382,7 @@ impl Peripheral for Nvic {
                 self.pending_reg[i] &= !value;
                 for b in 0..32 {
                     if cleared & (1 << b) != 0 {
-                        self.pending &= !(1u128 << (IRQ_OFFSET as u32 + i as u32 * 32 + b) as u128);
+                        self.pend_clear((i as i32) * 32 + b as i32);
                     }
                 }
                 self.publish_any_pending();

@@ -11,13 +11,13 @@
 // phase advance until the firmware answers; status-stage ZLPs are
 // fire-and-forget (the firmware consumes them without replying).
 //
-// Descriptor-path remainder (Phase A, not implemented): this script is
-// CDC-ACM only. HID enumeration needs its report-descriptor string
-// types + an interrupt-IN EP1 report phase (GET_REPORT/SET_IDLE class
-// requests, HID-class SETUPs on EP0); MSC needs bulk-only transport
-// (CBW on EP1 OUT, CSW on EP1 IN, SCSI INQUIRY/READ(10) stages). The
-// model EP machinery (inject/take/status/stall) is class-agnostic, so
-// both are script additions here, not model work.
+// Class scripts by opts.kind ('cdc' default | 'hid' | 'msc'): HID adds
+// the report-descriptor fetch + SET_PROTOCOL/SET_IDLE + interrupt-IN
+// reports; MSC adds bulk-only transport (CBW EP1 OUT, data+CSW EP1 IN:
+// TEST UNIT READY / INQUIRY / REQUEST SENSE / READ CAPACITY(10) /
+// READ(10)). Sequences mirror .pw-scratch/probe_usb_hid.mjs and
+// probe_usb_msc.mjs (the node proofs); the model EP machinery
+// (inject/take/status/stall) is class-agnostic.
 
 const SETUPS = {
     dev: [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00],
@@ -26,12 +26,35 @@ const SETUPS = {
     str9: [0x80, 0x06, 0x09, 0x03, 0x00, 0x00, 0xFF, 0x00], // missing string -> STALL round-trip
     addr: [0x00, 0x05, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00],
     conf: [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+    str2: [0x80, 0x06, 0x02, 0x03, 0x00, 0x00, 0xFF, 0x00],
     lineState: [0x21, 0x22, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00],
     lineCoding: [0x21, 0x20, 0, 0, 7, 0, 0, 0],
 };
 const LINE_CODING_BYTES = [0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08];
 const ECHO1 = [72, 101, 108, 108, 111, 85, 83, 66]; // HelloUSB
 const ECHO2 = [87, 111, 114, 108, 100, 33, 33, 33]; // World!!!
+
+// HID class SETUPs (probe_usb_hid.mjs): report descriptor via class
+// GET_DESCRIPTOR (type 0x22), SET/GET_PROTOCOL, SET/GET_IDLE, SET_REPORT.
+const HID_SETUPS = {
+    reportDesc: [0x81, 0x06, 0x00, 0x22, 0x00, 0x00, 0xFF, 0x00],
+    setProto: [0x21, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    getProto: [0xA1, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00],
+    setIdle: [0x21, 0x0A, 0x00, 0x7D, 0x00, 0x00, 0x00, 0x00],
+    getIdle: [0xA1, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00],
+    setReport: [0x21, 0x09, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00],
+    getMaxLun: [0xA1, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00],
+};
+// MSC CBW (31B): 'USBC' sig, LE tag/len, flags, LUN0, CB length, CDB.
+function cbwBytes(tag, flags, xferLen, cdb) {
+    const b = new Array(31).fill(0);
+    b[0] = 0x55; b[1] = 0x53; b[2] = 0x42; b[3] = 0x43;
+    b[4] = tag & 0xff; b[5] = (tag >> 8) & 0xff; b[6] = (tag >> 16) & 0xff; b[7] = (tag >> 24) & 0xff;
+    b[8] = xferLen & 0xff; b[9] = (xferLen >> 8) & 0xff; b[10] = (xferLen >> 16) & 0xff; b[11] = (xferLen >> 24) & 0xff;
+    b[12] = flags; b[14] = 16;
+    for (let i = 0; i < cdb.length; i++) b[15 + i] = cdb[i] & 0xff;
+    return b;
+}
 
 export function createUsbHost(bindings, opts = {}) {
     const U8 = (a) => Uint8Array.from(a);
@@ -61,7 +84,8 @@ export function createUsbHost(bindings, opts = {}) {
     // waits for status 2 (STALL handshake asserted), `waitClear` waits
     // for the matching UART marker then for status to leave 2 (handshake
     // cleared) — the STALL set/clear round-trip mirror of test_usb.mjs.
-    const script = [
+    const kind = opts.kind === 'hid' ? 'hid' : opts.kind === 'msc' ? 'msc' : 'cdc';
+    const enumHead = [
         { waitUart: 'USB init done' },
         { fire: () => api.reset() },
         { waitUart: 'USBRST' },
@@ -70,6 +94,41 @@ export function createUsbHost(bindings, opts = {}) {
         { setup: SETUPS.dev }, { take: 0 }, { out: { ep: 0, data: [] } },
         { setup: SETUPS.cfg }, { take: 0 }, { out: { ep: 0, data: [] } },
         { setup: SETUPS.str }, { take: 0 }, { out: { ep: 0, data: [] } },
+    ];
+    const script = kind === 'hid' ? [
+        ...enumHead,
+        { setup: SETUPS.str2 }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: SETUPS.addr }, { take: 0 },
+        { setup: SETUPS.conf }, { take: 0 },
+        { waitUart: 'USB enum done' },
+        { take: 1 }, // periodic report 1 (interrupt-IN)
+        { setup: HID_SETUPS.reportDesc }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: HID_SETUPS.setProto }, { take: 0 },
+        { setup: HID_SETUPS.getProto }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: HID_SETUPS.setIdle }, { take: 0 },
+        { setup: HID_SETUPS.getIdle }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: HID_SETUPS.setReport },
+        { out: { ep: 0, data: [0x02] } }, { take: 0 },
+        { take: 1 }, // report 2
+        { setup: SETUPS.str9 }, { takeStall: 0 },
+        { waitClear: { marker: 'USB stall clear', ep: 0 } },
+        { take: 1 }, // report 3
+        { waitUart: 'USB hid done' },
+    ] : kind === 'msc' ? [
+        ...enumHead,
+        { setup: SETUPS.str2 }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: SETUPS.addr }, { take: 0 },
+        { setup: SETUPS.conf }, { take: 0 },
+        { waitUart: 'USB enum done' },
+        { setup: HID_SETUPS.getMaxLun }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { out: { ep: 1, data: cbwBytes(0x11111111, 0x00, 0, [0x00]) } }, { take: 1 }, // TUR CSW
+        { out: { ep: 1, data: cbwBytes(0x22222222, 0x80, 36, [0x12, 0, 0, 0, 36]) } }, { take: 1 }, { take: 1 }, // INQUIRY data+CSW
+        { out: { ep: 1, data: cbwBytes(0x33333333, 0x80, 18, [0x03, 0, 0, 0, 18]) } }, { take: 1 }, { take: 1 }, // REQUEST SENSE
+        { out: { ep: 1, data: cbwBytes(0x44444444, 0x80, 8, [0x25]) } }, { take: 1 }, { take: 1 }, // READ CAPACITY
+        { out: { ep: 1, data: cbwBytes(0x01020304, 0x80, 1024, [0x28, 0, 0, 0, 0, 2, 0, 0, 2, 0]) } }, { take: 1 }, { take: 1 }, // READ(10) data+CSW
+        { waitUart: 'USB msc done' },
+    ] : [
+        ...enumHead,
         { setup: SETUPS.str9 }, { takeStall: 0 },
         { waitClear: { marker: 'USB stall clear', ep: 0 } },
         { setup: SETUPS.addr }, { take: 0 },
@@ -97,7 +156,7 @@ export function createUsbHost(bindings, opts = {}) {
         // Live tap first: typed bytes go to EP1 OUT as soon as the
         // firmware is past enumeration (else injectOut has no endpoint
         // to land on). Runs even when the script is done.
-        if (liveBulk.length && uartText.includes('USB enum done')) {
+        if (kind === 'cdc' && liveBulk.length && uartText.includes('USB enum done')) {
             try { api.injectOut(1, U8(liveBulk.splice(0))); } catch (e) {}
         }
         // Drain-through: advance every immediately-satisfiable op in

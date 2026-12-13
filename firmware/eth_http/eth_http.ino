@@ -25,10 +25,21 @@ static void *memcpy(void *d, const void *s, unsigned int n) { unsigned char *dp=
 #define RCC_APB2ENR (*(volatile uint32_t *)0x40023844)
 #define NVIC_ISER1  (*(volatile uint32_t *)0xE000E104)
 
+#ifdef USART_NEW_LAYOUT
+// F746 USARTs (USART6-derived blocks): CR1@0x00 (UE=bit0), BRR@0x0C,
+// ISR@0x1C (TXE=bit7), TDR@0x28. Defined only for f746 family builds.
+#define USART_SR  (*(volatile uint32_t *)0x4001101C)
+#define USART_DR  (*(volatile uint32_t *)0x40011028)
+#define USART_BRR (*(volatile uint32_t *)0x4001100C)
+#define USART_CR1 (*(volatile uint32_t *)0x40011000)
+#define USART_UE_BIT (1 << 0)
+#else
 #define USART_SR  (*(volatile uint32_t *)0x40011000)
 #define USART_DR  (*(volatile uint32_t *)0x40011004)
 #define USART_BRR (*(volatile uint32_t *)0x40011008)
 #define USART_CR1 (*(volatile uint32_t *)0x4001100C)
+#define USART_UE_BIT (1 << 13)
+#endif
 
 // Our MAC address
 static const uint8_t our_mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
@@ -57,7 +68,7 @@ static void uart_init(void) {
     RCC_AHB1ENR |= (1 << 0); RCC_APB2ENR |= (1 << 4);
     *(volatile uint32_t *)0x40020000 = (*(volatile uint32_t *)0x40020000 & ~0xF) | 0xA;
     *(volatile uint32_t *)0x40020024 = (*(volatile uint32_t *)0x40020024 & ~0xF0) | 0x70;
-    USART_BRR = 16000000 / 115200; USART_CR1 = (1 << 13) | (1 << 3) | (1 << 2);
+    USART_BRR = 16000000 / 115200; USART_CR1 = USART_UE_BIT | (1 << 3) | (1 << 2);
 }
 static void uart_putchar(char c) { while (!(USART_SR & (1 << 7))); USART_DR = (uint8_t)c; }
 static void uart_puts(const char *s) { while (*s) uart_putchar(*s++); }

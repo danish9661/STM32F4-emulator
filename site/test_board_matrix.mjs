@@ -18,6 +18,14 @@ const BOARDS = {
     f401: { svd: 'stm32f401', flash: 0x80000, ram: 0x18000 },
     f411: { svd: 'stm32f411', flash: 0x80000, ram: 0x20000 },
     f429: { svd: 'stm32f429', flash: 0x200000, ram: 0x40000 },
+    f746: { svd: 'stm32f746', flash: 0x100000, ram: 0x50000 },
+    f103: { svd: 'stm32f103cb', flash: 0x20000, ram: 0x5000 },
+    wb55: { svd: 'stm32wb55xx', flash: 0x80000, ram: 0x40000 },
+    g474: { svd: 'stm32g474', flash: 0x80000, ram: 0x20000 },
+    f207: { svd: 'stm32f207', flash: 0x80000, ram: 0x20000 },
+    l476: { svd: 'stm32l476', flash: 0x100000, ram: 0x20000 },
+    f303: { svd: 'stm32f303', flash: 0x80000, ram: 0x10000 },
+    h743: { svd: 'stm32h743', flash: 0x200000, ram: 0x20000 },
 };
 // Arduino per-board builds (8 FQBN keys -> map + sizes).
 const ABOARDS = {
@@ -140,7 +148,23 @@ bare('gap10_dac', ['f429'], ['DAC GAP10 OK'], ['FAIL']);
 bare('gap10_dac', ['f401', 'f411'], ['DAC GAP10 OK'], ['FAIL'], { expectFail: 'no-DAC-silicon' });
 bare('ltdc_test', ['f429'], ['LTDC pixels OK']);
 E.push(['dma2d_test', 'f429', 'firmware/dma2d_test/dma2d_test_f429.bin', ['=== DMA2D Test: done ==='], ['TIMEOUT', 'FAIL '], IRQ, null, 600, 100000]);
+E.push(['dac_demo', 'disco_f407vg', 'firmware/dac_demo/dac_demo.bin', ['=== DAC Demo: done ==='], ['FAIL'], {}, null, 600, 100000]);
+E.push(['dac_demo', 'black_f407ve', 'firmware/dac_demo/dac_demo.bin', ['=== DAC Demo: done ==='], ['FAIL'], {}, null, 600, 100000]);
+E.push(['gap10_dac', 'disco_f407vg', 'firmware/gap10_dac/gap10_dac.bin', ['DAC GAP10 OK'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['gpio_k_test', 'f429', 'firmware/gpio_k_test/gpio_k_test_f429.bin', ['PK3=ON odr=1', 'PK3=OFF odr=0', 'GPIOK OK'], ['FAIL'], {}, null, 600, 100000]);
+// STM32F746 (Cortex-M7 on the M4F decoder subset): bare-metal blinky on
+// the Keil/ST F746 SVD map. ODR-toggle proof is in the standalone probe
+// (.pw-scratch/f7_probe.mjs in the F7 worktree) — runOne cannot sample
+// intermediate ODR states, only end markers via post.
+E.push(['blinky_f746', 'f746', 'firmware/blinky_f746/blinky_f746.bin', ['=== Blinky F746 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF', 'tick 3 LED=OFF', 'Blinky F746 done'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_f103', 'f103', 'firmware/blinky_f103/blinky_f103.bin', ['=== Blinky F103 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_wb55', 'wb55', 'firmware/blinky_wb55/blinky_wb55.bin', ['=== Blinky WB55 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_g474', 'g474', 'firmware/blinky_g474/blinky_g474.bin', ['=== Blinky G474 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_f207', 'f207', 'firmware/blinky_f207/blinky_f207.bin', ['=== Blinky F207 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_l476', 'l476', 'firmware/blinky_l476/blinky_l476.bin', ['=== Blinky L476 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_f303', 'f303', 'firmware/blinky_f303/blinky_f303.bin', ['=== Blinky F303 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_h743', 'h743', 'firmware/blinky_h743/blinky_h743.bin', ['=== Blinky H743 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF'], ['FAIL'], { extra_ram: [{ addr: 0x24000000, size: 0x80000 }] }, null, 600, 100000]);
+E.push(['fpdp_h743', 'h743', 'firmware/fpdp_h743/fpdp_h743.bin', ['DPOK'], null, { extra_ram: [{ addr: 0x24000000, size: 0x80000 }], fpDp: true }, null, 600, 100000]);
 bare('usb_cdc_test', ['f401', 'f429'], ['USB enum done', 'USB echo OK', 'USB done'], ['USB FAIL', 'USBHOST FAIL'], {}, 'usb', 1500, 50000);
 // F429 Ethernet (netsim backend; same ARP/DHCP/TCP/HTTP coverage as the
 // gateway runs). eth_http runs polling (no IRQs); the rest use irq_eth.
@@ -149,6 +173,11 @@ const IRQETH = { enable_irqs: true, irq_eth: true };
 const IRQETHLP = { enable_irqs: true, irq_eth: true, lowpower: true };
 E.push(['eth_dhcp_f429', 'f429', 'firmware/eth_dhcp/eth_dhcp_f429.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
 E.push(['eth_test_f429', 'f429', 'firmware/eth_test/eth_test_f429.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
+// F746 Ethernet (same MAC/DMA bases + offsets as F407/F429 in the SVD;
+// eth_http runs polling via the emulator's name heuristic, the rest IRQ).
+E.push(['eth_http_f746', 'f746', 'firmware/eth_http/eth_http_f746.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
+E.push(['eth_dhcp_f746', 'f746', 'firmware/eth_dhcp/eth_dhcp_f746.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
+E.push(['eth_test_f746', 'f746', 'firmware/eth_test/eth_test_f746.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
 const FEAT_MARKERS = ['PHY link OK', 'PHY AN restart OK', 'PHY force OK', 'PHY media RMII OK', 'PHY media MII OK', 'CSUM TX insert OK', 'CSUM RX IPHCE OK', 'CSUM RX PCE OK', 'MCAST PM OK', 'MCAST BFD OK', 'MCAST OK', 'VLAN OK', 'VLAN INV OK', 'PTP target OK', 'PTP drift OK', 'PTP snap gate OK', 'PTP TX snap OK', 'PTP RX snap OK', 'WOL OK', 'WOL filter OK', 'WIRE RATE OK', 'COLLIDE OK', 'COLLIDE DROP OK', 'RX RATE OK', 'DEFER OK', 'DEFER DROP OK', 'LINK DOWN OK', 'LINK UP OK', 'PPS window done', 'WOKE BY WOL', 'SARC OK', 'SARC OFF OK', 'FEF DROP OK', 'IPCO OFF OK', 'PAUSE TERM OK', 'PAUSE PWTS OK', 'PAUSE STALL OK', 'PAUSE UPFD OK', 'PAUSE PCF00 OK', 'PAUSE PCF11 OK', 'PAUSE PCF11 PAM OK', 'PAUSE PCF10 OK', 'PAUSE FCB OK', 'PAUSE TX OK', 'PAUSE ZQPD OK', 'MMC COUNT OK', 'MMC CR OK', 'MMC ROR OK', 'MACSR TSTS OK', 'DMASR TSTS OK', 'RBUS OK', 'RBUS CLEAR OK', 'MFC OK', 'ROS OK', 'ROS CLEAR OK', 'MFC DRAIN OK', 'JABBER OK', 'JABBER WD OK', 'HPF STRICT OK', 'HPF OR OK', 'SAF SELF OK', 'SAF DROP OK', 'SAIF INV OK', 'RA OFF OK', 'RA OK', 'FEAT Test: done'];
 // PPS scope probe: 200k inst at 32768 Hz (edge per ~5041 inst) ~= 39.
 const FEAT_PPS_POST = (b) => { const n = b.eth_pps_count(); return (n >= 20 && n <= 60) ? null : ('pps_count=' + n); };

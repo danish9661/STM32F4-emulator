@@ -184,6 +184,23 @@ impl Bank {
 
 pub struct Fsmc {
     banks: [Bank; 4],
+    /// Register-window offset inside the slot (slot-relative):
+    /// F4/F429/G474/L476 controller regs sit at 0xA0000000 (slot
+    /// 0x60000000 + 0x4000_0000); the F303 FMC block's SVD base is
+    /// 0xA0000400 (slot + 0x4000_0400). Set from the SVD base in
+    /// mod.rs (SVD-content detection); the data windows are
+    /// unaffected. (0xA0001000 is QUADSPI_R_BASE on G4/L4/F7 — the
+    /// QSPI slot owns it; FMC regs never sit there.)
+    reg_off: u32,
+    /// H7 seat: the SVD slot STARTS at the register window (FMC base
+    /// 0x52004000 < 0x60000000), so slot offset 0 IS BCR1. mod.rs's
+    /// base-0x60000000 flip wraps negative there; set_reg_off maps the
+    /// wrapped value to reg_off=0x40000000 + this flag, and access()
+    /// translates slot offsets by +0x40000000 so the F4 register table
+    /// applies unchanged. Only the SVD-seat instance gets the flip
+    /// (mod.rs matches slot.start); the 0x60000000 fallback keeps the
+    /// legacy data-window behaviour.
+    regs_at_zero: bool,
 }
 
 impl Fsmc {
@@ -211,25 +228,46 @@ impl Fsmc {
 
 impl Fsmc {
     pub fn new(name: &str, ext_devices: &ExtDevices) -> Option<Box<dyn Peripheral>> {
-        if name == "FSMC" {
+        // "FMC" = the Keil-SVD name for the same controller (F429,
+        // F303) — its register base differs (see reg_off).
+        if name == "FSMC" || name == "FMC" {
             let banks = [
                 Bank::new(0, ext_devices),
                 Bank::new(1, ext_devices),
                 Bank::new(2, ext_devices),
                 Bank::new(3, ext_devices),
             ];
-            Some(Box::new(Self { banks }))
+            Some(Box::new(Self { banks, reg_off: 0x4000_0000, regs_at_zero: false }))
         } else { None }
     }
 
-    fn access(offset: u32) -> Access {
+    /// Register-window base flip (mod.rs: FMC SVD base - 0x60000000;
+    /// F4/F429 yield the default 0x4000_0000, F303 0x4000_0400).
+    pub fn set_reg_off(&mut self, off: u32) {
+        if off >= 0x8000_0000 {
+            // Wrapped (SVD base below 0x60000000, e.g. H7 FMC @0x52004000):
+            // this slot starts AT the register window.
+            self.reg_off = 0x4000_0000;
+            self.regs_at_zero = true;
+        } else {
+            self.reg_off = off;
+            self.regs_at_zero = false;
+        }
+    }
+    pub fn reg_off(&self) -> u32 { self.reg_off }
+    pub fn regs_at_zero(&self) -> bool { self.regs_at_zero }
+
+    fn access(offset: u32, reg_off: u32, regs_at_zero: bool) -> Access {
+        // H7 regs-seat slots: slot offset 0 is BCR1 — translate into
+        // the F4 table's register window (reg_off == 0x40000000 there).
+        let offset = if regs_at_zero { offset.wrapping_add(0x4000_0000) } else { offset };
         match offset {
             0x0000_0000..=0x0FFF_FFFF => Access::Data(0, offset),
             0x1000_0000..=0x1FFF_FFFF => Access::Data(1, offset - 0x1000_0000),
             0x2000_0000..=0x2FFF_FFFF => Access::Data(2, offset - 0x2000_0000),
             0x3000_0000..=0x3FFF_FFFF => Access::Data(3, offset - 0x3000_0000),
-            0x4000_0000..=0x4FFF_FFFF => {
-                match offset - 0x4000_0000 {
+            _ if offset >= reg_off && offset < reg_off.wrapping_add(0x1_0000) => {
+                match offset - reg_off {
                     0x0000 => Access::Register(0, 0),
                     0x0004 => Access::Register(0, 1),
                     0x0008 => Access::Register(1, 0),
@@ -284,7 +322,7 @@ const fn bank_base(b: u32) -> u32 { b * 0x1000_0000 }
 impl Peripheral for Fsmc {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
-        match Self::access(offset) {
+        match Self::access(offset, self.reg_off, self.regs_at_zero) {
             Access::Data(bank, off) => self.banks[bank].read_data(sys, off),
             Access::Register(bank, reg) => {
                 match reg {
@@ -303,7 +341,7 @@ impl Peripheral for Fsmc {
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
-        match Self::access(offset) {
+        match Self::access(offset, self.reg_off, self.regs_at_zero) {
             Access::Data(bank, off) => self.banks[bank].write_data(sys, off, value),
             Access::Register(bank, reg) => {
                 match reg {
@@ -534,5 +572,99 @@ mod tests {
         drop(p);
         crate::system::fsmc_tap_take_events(1);
         crate::system::fsmc_tap_take_events(0);
+    }
+
+    #[test]
+    fn bcr1_readback_at_both_reg_bases() {
+        // F4/F429 seat: controller regs at slot+0x4000_0000 (BCR1 readback);
+        // F303 FMC seat: slot+0x4000_0400 (BCR1 there, inert at the F4 seat).
+        let _lock = FSMC_TEST_LOCK.lock().unwrap();
+        let sys = system_with_tap(0);
+        let ext = ExtDevices::default();
+        for (off, name) in [(0x4000_0000u32, "FSMC"), (0x4000_0400u32, "FMC")] {
+            let mut boxed = Fsmc::new(name, &ext).unwrap();
+            let f = boxed.as_any_mut().downcast_mut::<Fsmc>().unwrap();
+            f.set_reg_off(off);
+            assert_eq!(f.reg_off(), off, "reg_off set for {name}");
+            f.write(&sys, off, 0x1234_5678); // BCR1
+            assert_eq!(f.read(&sys, off), 0x1234_5678, "BCR1 readback at {off:#x} ({name})");
+            f.write(&sys, off + 0x1C, 0x0BAD_F00D); // BCR4
+            assert_eq!(f.read(&sys, off + 0x1C), 0x0BAD_F00D, "BCR4 readback at {off:#x}");
+        }
+        // from_svd: the F303 FMC slot must carry reg_off 0x40000400 and
+        // the F429 (and G474/L476) FMC slots 0x40000000 (audit: F4 seat
+        // unaffected; G4/L4 share the F4 seat — 0xA0001000 on those
+        // chips is QUADSPI_R_BASE, not FMC).
+        for (svd, want) in [
+            (include_str!("../../../site/vendor/stm32f303.svd"), 0x4000_0400u32),
+            (include_str!("../../../site/vendor/stm32f429.svd"), 0x4000_0000u32),
+            (include_str!("../../../site/vendor/stm32g474.svd"), 0x4000_0000u32),
+            (include_str!("../../../site/vendor/stm32l476.svd"), 0x4000_0000u32),
+        ] {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd, crate::system::dummy_gpio(), &ext);
+            let slot = p.peripherals.iter().find(|s| s.start == 0x6000_0000)
+                .expect("FMC/FSMC full-span slot claimed");
+            let mut b = slot.peripheral.borrow_mut();
+            let f = b.as_any_mut().downcast_mut::<Fsmc>().expect("slot is Fsmc");
+            assert_eq!(f.reg_off(), want, "reg_off from SVD base");
+        }
+    }
+
+    // H7 regs-at-zero seat: the SVD slot starts AT the register window
+    // (FMC @0x52004000); mod.rs's base-0x60000000 flip wraps negative and
+    // set_reg_off normalizes it (reg_off=0x40000000 + regs_at_zero), so
+    // slot offset 0 is BCR1 through the F4 register table.
+    #[test]
+    fn regs_at_zero_seat_bcr1_at_offset_zero() {
+        let _lock = FSMC_TEST_LOCK.lock().unwrap();
+        let sys = system_with_tap(0);
+        let ext = ExtDevices::default();
+        let mut boxed = Fsmc::new("FMC", &ext).unwrap();
+        let f = boxed.as_any_mut().downcast_mut::<Fsmc>().unwrap();
+        f.set_reg_off(0x5200_4000u32.wrapping_sub(0x6000_0000));
+        assert_eq!(f.reg_off(), 0x4000_0000, "wrapped flip normalizes to the F4 window");
+        assert!(f.regs_at_zero, "regs_at_zero set for the H7 seat");
+        f.write(&sys, 0, 0x1234_5678); // BCR1 at slot offset 0
+        assert_eq!(f.read(&sys, 0), 0x1234_5678, "BCR1 readback at offset 0");
+        f.write(&sys, 4, 0xFFFF_FFFF); // BTR1 (30-bit mask)
+        assert_eq!(f.read(&sys, 4), 0x3FFF_FFFF, "BTR1 masked readback at offset 4");
+    }
+
+    #[test]
+    fn fmc_seat_bcr1_bcr4_at_silicon_bases_no_qspi_alias() {
+        // Absolute-address pins through from_svd dispatch (guest view):
+        // BCR1/BCR4 write-readback at each family's silicon register
+        // base, BTR1 (BTCR sibling) must not alias BCR1, and the
+        // QUADSPI window at 0xA0001000 must not alias BCR1 either.
+        // Silicon seats (RM0440 Table 3 / RM0351 + CMSIS
+        // FMC_R_BASE/QSPI_R_BASE, vendor SVD bases agree):
+        //   G474/L476/F429/F407 regs 0xA0000000, QUADSPI 0xA0001000
+        //   F303 regs 0xA0000400
+        // A probe that writes "BCR1" at 0xA0001000 on G474/L476 is
+        // writing QUADSPI CR — hence the masked-garbage readback.
+        let _lock = FSMC_TEST_LOCK.lock().unwrap();
+        let sys = crate::system::test_dummy_system();
+        let ext = ExtDevices::default();
+        for (svd, seat, name) in [
+            (include_str!("../../../site/vendor/stm32g474.svd"), 0xA000_0000u32, "G474"),
+            (include_str!("../../../site/vendor/stm32l476.svd"), 0xA000_0000u32, "L476"),
+            (include_str!("../../../site/vendor/stm32f429.svd"), 0xA000_0000u32, "F429"),
+            (include_str!("../../../site/vendor/stm32f303.svd"), 0xA000_0400u32, "F303"),
+        ] {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd, crate::system::dummy_gpio(), &ext);
+            p.write(&sys, seat, 4, 0x1234_5678); // BCR1
+            assert_eq!(p.read(&sys, seat, 4), 0x1234_5678, "{name} BCR1 at {seat:#x}");
+            p.write(&sys, seat + 0x18, 4, 0x0BAD_F00D); // BCR4
+            assert_eq!(p.read(&sys, seat + 0x18, 4), 0x0BAD_F00D, "{name} BCR4 at {seat:#x}");
+            // BTR1 (BTCR[1] sibling at +0x04): distinct storage.
+            p.write(&sys, seat + 0x04, 4, 0x0FFF_FFFF);
+            assert_eq!(p.read(&sys, seat + 0x04, 4), 0x0FFF_FFFF, "{name} BTR1");
+            assert_eq!(p.read(&sys, seat, 4), 0x1234_5678, "{name} BCR1 not aliased by BTR1");
+            // QUADSPI window must never alias BCR1.
+            assert_ne!(p.read(&sys, 0xA000_1000, 4), 0x1234_5678,
+                "{name} 0xA0001000 is QUADSPI, not BCR1");
+        }
     }
 }

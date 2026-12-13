@@ -11,6 +11,9 @@ fn i2c_irqs(name: &str) -> Option<(i32, i32)> {
         "I2C1" => Some((31, 32)),
         "I2C2" => Some((33, 34)),
         "I2C3" => Some((72, 73)),
+        // F746 I2C4 (stm32f746.svd: I2C4_EV=95, I2C4_ER=96). F4 maps have
+        // no I2C4 peripheral, so this only claims the slot on F746 maps.
+        "I2C4" => Some((95, 96)),
         _ => None,
     }
 }
@@ -99,6 +102,40 @@ pub struct I2c {
     /// in exactly this spot) and tick() completes the byte once data
     /// arrives. Cleared on STOP/START/reset.
     rx_pending: bool,
+    /// New-style (WB55/L4/F7) register layer (stm32wb55xx.svd I2C1;
+    /// set_wb_layout from `from_svd` on TIMINGR+ISR presence). The
+    /// transfer engine underneath (state machine, ExtDevices routing,
+    /// taps/regfiles, SMBus special-match, slave harness) is shared;
+    /// this layer translates guest CR2 START/STOP/NBYTES/AUTOEND/RELOAD
+    /// and ISR/ICR bit seats onto it. Off = F4 CR1/SR1/SR2 map,
+    /// byte-identical.
+    wb_layout: bool,
+    /// WB CR1 stored verbatim (IE/DNF/DMA/SMB bits with no F4 seat);
+    /// shared-position config (PE/GCEN/ALERTEN/PECEN/SMBEN) is mirrored
+    /// into canonical cr1 on write.
+    wb_cr1: u32,
+    /// WB CR2 stored (SADD/RD_WRN/ADD10/NBYTES/RELOAD/AUTOEND/NACK;
+    /// START/STOP self-clear after the action runs).
+    wb_cr2: u32,
+    timingr: u32,
+    timeoutr: u32,
+    /// WB ISR STOPF/TC/TCR latches (no F4-internal seat): STOPF sets on
+    /// a generated STOP completing a transaction, clears via ICR STOPCF;
+    /// TC sets when the NBYTES count drains (AUTOEND then stops), TCR
+    /// instead when RELOAD is set.
+    wb_stopf: bool,
+    wb_tc: bool,
+    wb_tcr: bool,
+    /// Remaining master bytes (u32::MAX = unlimited, NBYTES=0); armed at
+    /// START from CR2.NBYTES, decremented per TXDR write / RXDR read.
+    wb_tx_left: u32,
+    wb_rx_left: u32,
+    /// ISR ADDCODE[23:17] for a slave address match (own addr << 1).
+    wb_addcode: u32,
+    /// WB OAR1/OAR2 stored verbatim (canonical oar1/oar2 carry the
+    /// translated engine seats alongside).
+    wb_oar1: u32,
+    wb_oar2: u32,
 }
 
 impl Default for I2c {
@@ -118,6 +155,13 @@ impl Default for I2c {
             slave_tx: std::collections::VecDeque::new(),
             slave_active: None,
             rx_pending: false,
+            wb_layout: false,
+            wb_cr1: 0, wb_cr2: 0,
+            timingr: 0, timeoutr: 0,
+            wb_stopf: false, wb_tc: false, wb_tcr: false,
+            wb_tx_left: u32::MAX, wb_rx_left: u32::MAX,
+            wb_addcode: 0,
+            wb_oar1: 0, wb_oar2: 0,
         }
     }
 }
@@ -130,6 +174,16 @@ impl I2c {
         Some(Box::new(Self { name: name.to_string(), devices, irq_ev, irq_er, ..Default::default() }))
     }
 
+    /// New-style layout flip (SVD-content detection in `from_svd`:
+    /// TIMINGR+ISR present — WB55 and F746 share this map).
+    pub fn set_wb_layout(&mut self, v: bool) { self.wb_layout = v; }
+    pub fn wb_layout(&self) -> bool { self.wb_layout }
+
+    /// IRQ pair override (the `from_svd` hook passes the SVD values:
+    /// WB55 I2C1 is EV30/ER31 where F4 is 31/32; F746 matches F4).
+    pub fn set_irqs(&mut self, ev: i32, er: i32) { self.irq_ev = ev; self.irq_er = er; }
+    pub fn irqs(&self) -> (i32, i32) { (self.irq_ev, self.irq_er) }
+
     fn reset(&mut self) {
         self.sr1 = 0; self.sr2 = 0; self.dr = 0;
         self.active_device = None; self.state = I2cState::Idle;
@@ -137,6 +191,9 @@ impl I2c {
         self.smbus_gencall = false;
         self.slave_active = None;
         self.rx_pending = false;
+        self.wb_stopf = false; self.wb_tc = false; self.wb_tcr = false;
+        self.wb_tx_left = u32::MAX; self.wb_rx_left = u32::MAX;
+        self.wb_addcode = 0;
     }
 
     /// True when the active device is a JS tap slave whose RX queue has
@@ -223,6 +280,7 @@ impl I2c {
             return false;
         }
         self.slave_active = Some(is_read);
+        self.wb_addcode = (addr as u32) << 1; // ISR ADDCODE (WB layer)
         self.active_device = None;
         // ADDR + BTF-cleared view: SR1 ADDR, SR2 MSL+BUSY+TRA-on-read.
         // OR the flag (never assign): a repeated-START re-address must
@@ -338,6 +396,7 @@ impl I2c {
     }
 
     fn fire_interrupts(&mut self, sys: &System) {
+        if self.wb_layout { self.fire_wb(sys); return; }
         // CR2 IT seats (RM0090 §27.6.2, CMSIS-verified — a prior revision
         // had these rotated and interrupt-gated firmware stalled).
         let itevten = (self.cr2 >> 9) & 1;
@@ -358,6 +417,517 @@ impl I2c {
         }
         if err_flags != 0 && iterren != 0 {
             sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
+        }
+    }
+
+    /// START generation (shared F4 CR1 arm + WB CR2 arm): enter
+    /// StartSent with SB latched, stale AF dropped, PEC restarted.
+    /// The START tap event stays deferred to address match (dr_write).
+    fn gen_start(&mut self, sys: &System) {
+        self.state = I2cState::StartSent;
+        self.sr1 = SR1_SB;
+        // AF (acknowledge failure, SR1 bit 10) is sticky until firmware
+        // clears it — but a fresh START begins a new transaction, so it
+        // must not inherit the previous transaction's AF (see the F4
+        // CR1 arm history). Assigned (=1), not ORed.
+        self.sr1 &= !SR1_AF;
+        self.sr2 = SR2_MSL | SR2_BUSY;
+        self.active_device = None;
+        // PEC counter resets at START (silicon behavior); a repeated
+        // START mid-transaction restarts it too.
+        self.pec_acc = 0;
+        self.cr1 &= !(1 << 8);
+        self.fire_interrupts(sys);
+    }
+
+    /// STOP generation (shared F4 CR1 arm + WB CR2 arm): unwinds an
+    /// open transaction, idles BUSY on a closed one, pushes the STOP
+    /// tap event. Returns true when a transaction was open.
+    fn gen_stop(&mut self) -> bool {
+        let was_open = matches!(self.state, I2cState::StartSent | I2cState::AddrSent { .. } | I2cState::Active { .. });
+        if was_open {
+            self.stop_unwind();
+        } else {
+            // STOP idles the bus even when no transaction was open
+            // (e.g. after a NACK abort, whose state is already Idle):
+            // silicon clears BUSY on STOP, and both HAL and bare-metal
+            // drivers wait BUSY==0 before the next START.
+            self.sr2 &= !SR2_BUSY;
+        }
+        self.cr1 &= !(1 << 9);
+        crate::system::i2c_tap_push_event(&self.name, 1 << 31);
+        was_open
+    }
+
+    /// ADDR clear activation (F4 SR2-read sequence; WB ICR ADDRCF):
+    /// AddrSent -> Active, first-byte RXNE/TXE posture.
+    fn activate_addr(&mut self) {
+        self.sr1 &= !SR1_ADDR;
+        self.sr1_read_with_addr = false;
+        let is_read = match std::mem::replace(&mut self.state, I2cState::Idle) {
+            I2cState::AddrSent { is_read } => {
+                self.state = I2cState::Active { is_read };
+                is_read
+            }
+            s => { self.state = s; false }
+        };
+        if is_read {
+            // First byte was prefetched into DR at the address phase.
+            // BTF (two bytes buffered) is claimed only for POS-positioned
+            // reads (CR1 bit 11: the HAL sets POS for its 2-byte
+            // BTF-wait flow); single-byte reads complete on RXNE alone
+            // and a spurious BTF would over-read them. A clock-stretched
+            // first byte (rx_pending) keeps RXNE clear until tick()
+            // completes it — silicon holds RXNE low while SCL is
+            // stretched waiting for the slave.
+            if !self.rx_pending {
+                self.sr1 |= SR1_RXNE;
+                if self.cr1 & (1 << 11) != 0 {
+                    self.sr1 |= SR1_BTF;
+                }
+            }
+        } else {
+            self.sr1 |= SR1_TXE;
+        }
+    }
+
+    fn dr_read(&mut self, sys: &System) -> u32 {
+        // Slave-receiver DR read: drain the harness-queued byte
+        // (RXNE clears when the queue empties; BTF clears once the
+        // guest catches up — silicon double-buffer release).
+        if self.slave_active == Some(false) {
+            let v = self.slave_rx.pop_front().map(|b| b as u32).unwrap_or(self.dr);
+            if self.slave_rx.is_empty() {
+                self.sr1 &= !(SR1_RXNE | SR1_BTF);
+            }
+            self.dr = v;
+            self.fire_interrupts(sys);
+            return v;
+        }
+        let v = self.dr;
+        // Consume the served byte, then immediately pull the next
+        // one: devices answer instantly (no clock stretch), so the
+        // double-buffer is always full while bytes remain — the
+        // refill below re-asserts RXNE (+BTF per the BUF rule).
+        self.sr1 &= !(SR1_RXNE | SR1_BTF);
+        if let Some(idx) = self.active_device {
+            if matches!(self.state, I2cState::Active { is_read: true }) && self.tap_rx_empty(idx) {
+                // Tap queue not filled yet (facade drains between
+                // steps): clock-stretch — RXNE stays clear and
+                // tick() completes the refill when data lands.
+                self.rx_pending = true;
+            } else if matches!(self.state, I2cState::Active { is_read: true }) {
+                // Drop the device borrow before feeding PEC (both
+                // touch &mut self — the borrow checker sees the RefMut
+                // destructor as a use of the immutable borrow).
+                let nb = {
+                    let mut d = self.devices[idx].device.borrow_mut();
+                    d.read(sys, ()) as u8
+                };
+                // PEC receive path: when ENPEC + PEC positioned
+                // (CR1 PEC bit 12 set = "next byte is the PEC"),
+                // compare the wire byte against the accumulator and
+                // latch PECERR on mismatch (silicon checks, NACKs).
+                if self.cr1 & (1 << 5) != 0 && self.cr1 & (1 << 12) != 0 {
+                    self.cr1 &= !(1 << 12);
+                    if nb != self.pec_acc {
+                        self.sr1 |= SR1_PECERR;
+                    }
+                } else {
+                    if self.cr1 & (1 << 5) != 0 {
+                        self.pec_feed(nb);
+                    }
+                    self.dr = nb as u32;
+                }
+                // RXNE: a fresh byte is in DR. BTF (double-buffered)
+                // asserts only once the guest stops draining per byte:
+                // with the BUF interrupt enabled the guest streams on
+                // RXNE and BTF would misroute multi-byte tails into
+                // the BTF handler early; with BUF off (HAL tail at
+                // XferCount<=3, or plain polling) BTF is what the
+                // guest waits on. One extra device pull per transfer
+                // tail may occur (prefetch); pointer devices advance
+                // past the last read byte like silicon does.
+                self.sr1 |= SR1_RXNE;
+                if self.cr2 & (1 << 10) == 0 {
+                    self.sr1 |= SR1_BTF;
+                }
+            }
+        }
+        self.fire_interrupts(sys);
+        v
+    }
+
+    fn dr_write(&mut self, sys: &System, value: u32) {
+        match self.state {
+            I2cState::StartSent => {
+                let addr = ((value >> 1) & 0x7F) as u8;
+                let is_read = (value & 1) != 0;
+
+                // Multi-master arbitration: an armed loss aborts
+                // here — ARLO latches, no device selected, bus
+                // released (state Idle). One-shot: disarm.
+                if self.arb_lose_next {
+                    self.arb_lose_next = false;
+                    self.sr1 = SR1_ARLO;
+                    self.sr2 = SR2_MSL | SR2_BUSY;
+                    self.state = I2cState::Idle;
+                    self.active_device = None;
+                    self.fire_interrupts(sys);
+                    return;
+                }
+
+                let found = self.devices.iter().position(|d| d.address == addr);
+
+                // SMBus special addresses first (GCALL/ALERT/ARP):
+                // answered in hardware when enabled, no device needed.
+                if found.is_none() && self.smbus_special_match(sys, addr, is_read) {
+                    return;
+                }
+
+                // Own-address (slave mode): the EXTERNAL master
+                // addresses OUR OAR1/OAR2. Checked before the
+                // attached-device list (our own address wins over
+                // a same-addressed tap device — silicon answers
+                // its own address in hardware). Harness-driven
+                // via i2c_slave_address (no guest START involved:
+                // the guest IS the slave here).
+                if found.is_none() && self.slave_address_match(sys, addr, is_read) {
+                    return;
+                }
+
+                if let Some(idx) = found {
+                    self.active_device = Some(idx);
+                    // START event with the matched 7-bit address at
+                    // bits 14:8 (consumers demux multi-slave buses
+                    // by it; legacy consumers test bits 31:30 only).
+                    crate::system::i2c_tap_push_event(
+                        &self.name,
+                        (1 << 31) | (1 << 30) | (((addr & 0x7F) as u32) << 8),
+                    );
+                    self.devices[idx].device.borrow_mut().reset();
+                    // PEC covers the address byte too (silicon
+                    // includes ADDR+R/W in the CRC when ENPEC set).
+                    if self.cr1 & (1 << 5) != 0 {
+                        self.pec_feed(value as u8);
+                    }
+                    self.sr1 = SR1_ADDR;
+                    // TRA (SR2 bit 2) selects the HAL EV dispatch
+                    // branch: transmitter for writes, receiver for
+                    // reads. Without it the HAL takes the receiver
+                    // branch for a write transfer and stalls.
+                    self.sr2 = SR2_MSL | SR2_BUSY | (if is_read { 0 } else { SR2_TRA });
+                    if is_read {
+                        // Tapped slave (JS-visible device): the
+                        // master is about to clock bytes OUT of us.
+                        // The tap answers DR reads from its
+                        // pre-pushed RX queue (0xFF when empty), but
+                        // JS only learns about the read after the
+                        // fact — so announce the address phase NOW
+                        // with a read-request marker, (1<<30)|addr7,
+                        // on the event stream. Bit30-without-bit31
+                        // is unambiguous (data bytes are low-8,
+                        // START/STOP carry bit31); parseI2c
+                        // dispatches onRead on it and the handler's
+                        // pushRx fill serves the DR reads that follow
+                        // (small step budgets required — fills land
+                        // between steps; a cold bus still answers
+                        // 0xFF on the very first byte). Non-tap
+                        // devices (eeprom/regfile) serve real data
+                        // and get no marker.
+                        // Clock-stretch: drop stale leftovers from a
+                        // previous transaction's chunk fill, announce
+                        // the read, and if the queue is still empty
+                        // defer the byte (rx_pending) instead of
+                        // serving phantom 0xFF — tick() completes it
+                        // once the facade fill lands between steps.
+                        self.rx_pending = false;
+                        if self.devices[idx].name.contains("i2c-tap") {
+                            crate::system::i2c_tap_rx_clear_stale(&self.name, addr);
+                            crate::system::i2c_tap_push_event(
+                                &self.name,
+                                (1 << 30) | ((addr & 0x7F) as u32),
+                            );
+                            if crate::system::i2c_tap_rx_is_empty(&self.name, addr) {
+                                self.rx_pending = true;
+                            } else {
+                                let mut d = self.devices[idx].device.borrow_mut();
+                                self.dr = d.read(sys, ()) as u32;
+                            }
+                        } else {
+                            let mut d = self.devices[idx].device.borrow_mut();
+                            self.dr = d.read(sys, ()) as u32;
+                        }
+                    }
+                    self.state = I2cState::AddrSent { is_read };
+                } else {
+                    // No ACK: AF (acknowledge failure, SR1 bit 10)
+                    // latches — ARLO (bit 9) is arbitration loss
+                    // only (see the armed-loss path above).
+                    self.sr1 = SR1_AF;
+                    self.sr2 = SR2_MSL | SR2_BUSY | (if is_read { 0 } else { SR2_TRA });
+                    self.state = I2cState::Idle;
+                }
+                self.fire_interrupts(sys);
+            }
+            I2cState::Active { .. } | I2cState::AddrSent { .. } | I2cState::Idle => {
+                // Slave-transmitter DR write: the guest stages the
+                // next byte FOR the external master (drained by
+                // slave_read). TXE clears while staged bytes wait
+                // (silicon: DR full); BTF clears once the harness
+                // takes one. No-op when not addressed as slave
+                // (a master-mode DR write below owns that path —
+                // the two never overlap: slave_active is only set
+                // by slave_address_match, never by master flow).
+                // NOTE: match AddrSent too — the guest stages the
+                // first byte right after ADDR, before the SR1→SR2
+                // clear sequence moves AddrSent→Active (silicon
+                // double-buffers exactly this early byte). Match
+                // Idle too — the guest may stage BEFORE the master
+                // addresses (pre-loaded DR, silicon holds it for
+                // the first read); the address phase preserves it
+                // (slave_tx is never cleared on address). But an
+                // Idle DR write with NO slave addressing at all is
+                // meaningless (master never STARTed) — silicon
+                // ignores it, so return before the master path
+                // below (which would latch TXE and break the
+                // periph_test SR1==0-after-reset check).
+                if self.slave_active == Some(true) {
+                    self.slave_tx.push_back(value as u8);
+                    self.sr1 &= !SR1_TXE; // TXE: staged, DR full
+                    self.sr1 &= !SR1_BTF; // BTF: bytes waiting
+                    self.fire_interrupts(sys);
+                    return;
+                }
+                if matches!(self.state, I2cState::Idle) {
+                    return; // unaddressed Idle DR write: ignored
+                }
+                // General-call broadcast: no device, bytes sink
+                // (firmware observes GENCALL in SR2, not data).
+                if self.smbus_gencall {
+                    if self.cr1 & (1 << 5) != 0 {
+                        self.pec_feed(value as u8);
+                    }
+                    self.sr1 |= SR1_TXE | SR1_BTF;
+                    self.fire_interrupts(sys);
+                    return;
+                }
+                if let Some(idx) = self.active_device {
+                    let mut d = self.devices[idx].device.borrow_mut();
+                    d.write(sys, (), value as u8);
+                }
+                // PEC transmit path: ENPEC feeds every data byte;
+                // firmware sends the PEC itself via CR1 PEC bit 12
+                // (PEC transfer request) — the byte written IS the
+                // accumulated CRC, so feed-then-compare trivially
+                // holds; the observable is pec_acc + no PECERR.
+                if self.cr1 & (1 << 5) != 0 {
+                    self.pec_feed(value as u8);
+                }
+                // TXE: DR accepted the byte. BTF alongside it: the
+                // model has no shift-register delay, so the byte is
+                // transfer-complete the instant it lands in the tap
+                // queue — this is what unblocks both HAL flows (the
+                // IT BTF handler generates STOP + READY on the last
+                // byte; the blocking flow waits BTF before STOP)
+                // and manual `while(!BTF)` spins. TXE-first guests
+                // are unaffected (TXE is still set with it).
+                self.sr1 |= SR1_TXE | SR1_BTF;
+                self.fire_interrupts(sys);
+            }
+            _ => {}
+        }
+    }
+
+    // ── WB55/new-style register layer ──────────────────────────────────
+    // Guest seats (stm32wb55xx.svd I2C): CR1@0x00 (PE@0, TXIE@1, RXIE@2,
+    // ADDRIE@3, NACKIE@4, STOPIE@5, TCIE@6, ERRIE@7, DNF@8-11, ANFOFF@12,
+    // TXDMAEN@14, RXDMAEN@15, SBC@16, NOSTRETCH@17, WUPEN@18, GCEN@19,
+    // SMBHEN@20, SMBDEN@21, ALERTEN@22, PECEN@23), CR2@0x04 (SADD@0-9,
+    // RD_WRN@10, ADD10@11, HEAD10R@12, START@13, STOP@14, NACK@15,
+    // NBYTES@16-23, RELOAD@24, AUTOEND@25, PECBYTE@26), OAR1@0x08
+    // (OA1@0-9, OA1MODE@10, OA1EN@15), OAR2@0x0C (OA2@1-7, OA2MSK@8-10,
+    // OA2EN@15), TIMINGR@0x10, TIMEOUTR@0x14, ISR@0x18 (TXE@0, TXIS@1,
+    // RXNE@2, ADDR@3, NACKF@4, STOPF@5, TC@6, TCR@7, BERR@8, ARLO@9,
+    // OVR@10, PECERR@11, TIMEOUT@12, ALERT@13, BUSY@15, DIR@16,
+    // ADDCODE@17-23), ICR@0x1C (w1c incl. ADDRCF@3), PECR@0x20,
+    // RXDR@0x24, TXDR@0x28. F746 I2C shares this map byte-for-byte.
+
+    fn wb_isr(&self) -> u32 {
+        let mut v = 0u32;
+        if self.sr1 & SR1_TXE != 0 { v |= (1 << 0) | (1 << 1); } // TXE|TXIS
+        if self.sr1 & SR1_RXNE != 0 { v |= 1 << 2; }
+        if self.sr1 & SR1_ADDR != 0 { v |= 1 << 3; }
+        if self.sr1 & SR1_AF != 0 { v |= 1 << 4; } // NACKF
+        if self.wb_stopf { v |= 1 << 5; }
+        if self.wb_tc { v |= 1 << 6; }
+        if self.wb_tcr { v |= 1 << 7; }
+        if self.sr1 & SR1_BERR != 0 { v |= 1 << 8; }
+        if self.sr1 & SR1_ARLO != 0 { v |= 1 << 9; }
+        if self.sr1 & SR1_OVR != 0 { v |= 1 << 10; }
+        if self.sr1 & SR1_PECERR != 0 { v |= 1 << 11; }
+        if self.sr1 & SR1_TIMEOUT != 0 { v |= 1 << 12; }
+        if self.sr1 & SR1_SMBALERT != 0 { v |= 1 << 13; }
+        if self.sr2 & SR2_BUSY != 0 { v |= 1 << 15; }
+        if self.sr2 & SR2_TRA != 0 { v |= 1 << 16; } // DIR (master write / slave-read)
+        v | (self.wb_addcode << 17)
+    }
+
+    fn fire_wb(&mut self, sys: &System) {
+        let isr = self.wb_isr();
+        let ie = self.wb_cr1;
+        let ev = isr & ((1 << 3) | (1 << 5) | (1 << 6) | (1 << 7)); // ADDR/STOPF/TC/TCR
+        let buf = isr & ((1 << 0) | (1 << 1) | (1 << 2)); // TXE/TXIS/RXNE
+        let err = isr & ((1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13));
+        if ev != 0 && ie & (1 << 6) != 0 {
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
+        }
+        if ev != 0 && (ie & ((1 << 3) | (1 << 5)) != 0) {
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
+        }
+        if buf != 0 && ie & ((1 << 1) | (1 << 2)) != 0 {
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
+        }
+        if err != 0 && ie & (1 << 7) != 0 {
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
+        }
+        if isr & (1 << 4) != 0 && ie & (1 << 4) != 0 { // NACKF -> ERR line
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
+        }
+    }
+
+    /// One master byte moved (TXDR write / RXDR read accounting):
+    /// drain the NBYTES counter; at zero latch TC (or TCR under RELOAD)
+    /// and AUTOEND-stop. No-op for unlimited (NBYTES=0) transfers.
+    fn wb_byte_done(&mut self, sys: &System, is_read: bool) {
+        let left = if is_read { &mut self.wb_rx_left } else { &mut self.wb_tx_left };
+        if *left == u32::MAX || *left == 0 { return; }
+        *left -= 1;
+        if *left == 0 {
+            if self.wb_cr2 & (1 << 24) != 0 { // RELOAD
+                self.wb_tcr = true;
+            } else {
+                self.wb_tc = true;
+                if self.wb_cr2 & (1 << 25) != 0 { // AUTOEND
+                    self.gen_stop();
+                    self.wb_stopf = true;
+                }
+            }
+        }
+        self.fire_interrupts(sys);
+    }
+
+    fn wb_read(&mut self, sys: &System, offset: u32) -> u32 {
+        match offset {
+            0x00 => self.wb_cr1,
+            0x04 => self.wb_cr2 & !((1 << 13) | (1 << 14)),
+            0x08 => self.wb_oar1,
+            0x0C => self.wb_oar2,
+            0x10 => self.timingr,
+            0x14 => self.timeoutr,
+            0x18 => self.wb_isr(),
+            0x20 => self.pec_acc as u32, // PECR
+            0x24 => { // RXDR
+                let was_active = matches!(self.state, I2cState::Active { is_read: true } | I2cState::AddrSent { is_read: true });
+                let v = self.dr_read(sys);
+                if was_active { self.wb_byte_done(sys, true); }
+                v
+            }
+            _ => 0,
+        }
+    }
+
+    fn wb_write(&mut self, sys: &System, offset: u32, value: u32) {
+        match offset {
+            0x00 => { // CR1
+                let prev_pe = self.wb_cr1 & 1;
+                self.wb_cr1 = value & 0x00FF_DFFF;
+                // Mirror shared config into the canonical CR1 seats the
+                // engine reads (PE@0, SMBUS@1, ENPEC@5, ENGC@6, ALERT@13).
+                let mut c = value & 1;
+                if value & (1 << 20) != 0 || value & (1 << 21) != 0 { c |= 1 << 1; }
+                if value & (1 << 23) != 0 { c |= 1 << 5; }
+                if value & (1 << 19) != 0 { c |= 1 << 6; }
+                if value & (1 << 22) != 0 { c |= 1 << 13; }
+                self.cr1 = c;
+                if prev_pe != 0 && value & 1 == 0 {
+                    self.reset();
+                    self.wb_cr1 = value & 0x00FF_DFFF;
+                    self.cr1 = 0;
+                }
+                self.fire_interrupts(sys);
+            }
+            0x04 => { // CR2
+                self.wb_cr2 = value & !(1 << 13) & !(1 << 14) | (value & ((1 << 13) | (1 << 14)));
+                let sadd = value & 0x3FF;
+                let is_read = value & (1 << 10) != 0;
+                let nbytes = (value >> 16) & 0xFF;
+                let reload = value & (1 << 24) != 0;
+                // RELOAD re-arms the counter mid-transfer (guest writes
+                // a fresh NBYTES once TCR latched).
+                if reload && value & (1 << 13) == 0 {
+                    if is_read { self.wb_rx_left = if nbytes == 0 { u32::MAX } else { nbytes }; }
+                    else { self.wb_tx_left = if nbytes == 0 { u32::MAX } else { nbytes }; }
+                    self.wb_tcr = false;
+                }
+                if value & (1 << 14) != 0 { // STOP
+                    if self.gen_stop() { self.wb_stopf = true; }
+                    self.fire_interrupts(sys);
+                }
+                if value & (1 << 13) != 0 && self.wb_cr1 & 1 != 0 { // START (PE on)
+                    self.gen_start(sys);
+                    // 7-bit address = SADD>>1. 10-bit (ADD10@11): the
+                    // engine matches 7-bit device addresses; the low
+                    // bits are used (documented gap — no 10-bit peer
+                    // exists in the device list).
+                    let addr7 = if value & (1 << 11) != 0 { (sadd >> 2) & 0x7F } else { (sadd >> 1) & 0x7F };
+                    let byte = (addr7 << 1) | if is_read { 1 } else { 0 };
+                    self.dr_write(sys, byte);
+                    if is_read {
+                        self.wb_rx_left = if nbytes == 0 { u32::MAX } else { nbytes };
+                    } else {
+                        self.wb_tx_left = if nbytes == 0 { u32::MAX } else { nbytes };
+                    }
+                    self.wb_tc = false;
+                    self.wb_tcr = false;
+                    self.fire_interrupts(sys);
+                }
+                // START/STOP are self-clearing on readback.
+                self.wb_cr2 &= !((1 << 13) | (1 << 14));
+            }
+            0x08 => { // OAR1: OA1@0-9, OA1MODE@10, OA1EN@15 -> canonical oar1 (addr@7:1)
+                self.wb_oar1 = value;
+                self.oar1 = if value & (1 << 15) != 0 { ((value & 0x7F) << 1) } else { 0 };
+            }
+            0x0C => { // OAR2: OA2@1-7, OA2MSK@8-10 (mask unmodeled), OA2EN@15
+                self.wb_oar2 = value;
+                self.oar2 = (((value >> 1) & 0x7F) << 1) | if value & (1 << 15) != 0 { 1 } else { 0 };
+            }
+            0x10 => self.timingr = value,
+            0x14 => self.timeoutr = value,
+            0x18 => { /* ISR read-only */ }
+            0x1C => { // ICR w1c
+                if value & (1 << 3) != 0 && self.sr1 & SR1_ADDR != 0 { // ADDRCF
+                    self.activate_addr();
+                    self.wb_addcode = 0;
+                }
+                if value & (1 << 4) != 0 { self.sr1 &= !SR1_AF; } // NACKCF
+                if value & (1 << 5) != 0 { self.wb_stopf = false; } // STOPCF
+                if value & (1 << 8) != 0 { self.sr1 &= !SR1_BERR; }
+                if value & (1 << 9) != 0 { self.sr1 &= !SR1_ARLO; }
+                if value & (1 << 10) != 0 { self.sr1 &= !SR1_OVR; }
+                if value & (1 << 11) != 0 { self.sr1 &= !SR1_PECERR; }
+                if value & (1 << 12) != 0 { self.sr1 &= !SR1_TIMEOUT; }
+                if value & (1 << 13) != 0 { self.sr1 &= !SR1_SMBALERT; }
+                self.fire_interrupts(sys);
+            }
+            0x28 => { // TXDR
+                let was = !matches!(self.state, I2cState::Idle);
+                let is_slave_tx = self.slave_active == Some(true);
+                self.dr_write(sys, value);
+                if was && !is_slave_tx { self.wb_byte_done(sys, false); }
+            }
+            _ => {}
         }
     }
 
@@ -415,111 +985,20 @@ impl I2c {
 impl Peripheral for I2c {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.wb_layout { return self.wb_read(sys, offset); }
         match offset {
             0x00 => self.cr1,
             0x04 => self.cr2,
             0x08 => self.oar1,
             0x0C => self.oar2,
-            0x10 => {
-                // Slave-receiver DR read: drain the harness-queued byte
-                // (RXNE clears when the queue empties; BTF clears once the
-                // guest catches up — silicon double-buffer release).
-                if self.slave_active == Some(false) {
-                    let v = self.slave_rx.pop_front().map(|b| b as u32).unwrap_or(self.dr);
-                    if self.slave_rx.is_empty() {
-                        self.sr1 &= !(SR1_RXNE | SR1_BTF);
-                    }
-                    self.dr = v;
-                    self.fire_interrupts(sys);
-                    return v;
-                }
-                let v = self.dr;
-                // Consume the served byte, then immediately pull the next
-                // one: devices answer instantly (no clock stretch), so the
-                // double-buffer is always full while bytes remain — the
-                // refill below re-asserts RXNE (+BTF per the BUF rule).
-                self.sr1 &= !(SR1_RXNE | SR1_BTF);
-                if let Some(idx) = self.active_device {
-                    if matches!(self.state, I2cState::Active { is_read: true }) && self.tap_rx_empty(idx) {
-                        // Tap queue not filled yet (facade drains between
-                        // steps): clock-stretch — RXNE stays clear and
-                        // tick() completes the refill when data lands.
-                        self.rx_pending = true;
-                    } else if matches!(self.state, I2cState::Active { is_read: true }) {
-                        // Drop the device borrow before feeding PEC (both
-                        // touch &mut self — the borrow checker sees the RefMut
-                        // destructor as a use of the immutable borrow).
-                        let nb = {
-                            let mut d = self.devices[idx].device.borrow_mut();
-                            d.read(sys, ()) as u8
-                        };
-                        // PEC receive path: when ENPEC + PEC positioned
-                        // (CR1 PEC bit 12 set = "next byte is the PEC"),
-                        // compare the wire byte against the accumulator and
-                        // latch PECERR on mismatch (silicon checks, NACKs).
-                        if self.cr1 & (1 << 5) != 0 && self.cr1 & (1 << 12) != 0 {
-                            self.cr1 &= !(1 << 12);
-                            if nb != self.pec_acc {
-                                self.sr1 |= SR1_PECERR;
-                            }
-                        } else {
-                            if self.cr1 & (1 << 5) != 0 {
-                                self.pec_feed(nb);
-                            }
-                            self.dr = nb as u32;
-                        }
-                        // RXNE: a fresh byte is in DR. BTF (double-buffered)
-                        // asserts only once the guest stops draining per byte:
-                        // with the BUF interrupt enabled the guest streams on
-                        // RXNE and BTF would misroute multi-byte tails into
-                        // the BTF handler early; with BUF off (HAL tail at
-                        // XferCount<=3, or plain polling) BTF is what the
-                        // guest waits on. One extra device pull per transfer
-                        // tail may occur (prefetch); pointer devices advance
-                        // past the last read byte like silicon does.
-                        self.sr1 |= SR1_RXNE;
-                        if self.cr2 & (1 << 10) == 0 {
-                            self.sr1 |= SR1_BTF;
-                        }
-                    }
-                }
-                self.fire_interrupts(sys);
-                v
-            }
+            0x10 => self.dr_read(sys),
             0x14 => {
                 self.sr1_read_with_addr = (self.sr1 & SR1_ADDR) != 0;
                 self.sr1
             }
             0x18 => {
                 if self.sr1_read_with_addr {
-                    self.sr1 &= !SR1_ADDR;
-                    self.sr1_read_with_addr = false;
-                    let is_read = match std::mem::replace(&mut self.state, I2cState::Idle) {
-                        I2cState::AddrSent { is_read } => {
-                            self.state = I2cState::Active { is_read };
-                            is_read
-                        }
-                        s => { self.state = s; false }
-                    };
-                    if is_read {
-                        // First byte was prefetched into DR at the address
-                        // phase. BTF (two bytes buffered) is claimed only
-                        // for POS-positioned reads (CR1 bit 11: the HAL sets
-                        // POS for its 2-byte BTF-wait flow); single-byte
-                        // reads complete on RXNE alone and a spurious BTF
-                        // would over-read them. A clock-stretched first
-                        // byte (rx_pending) keeps RXNE clear until tick()
-                        // completes it — silicon holds RXNE low while SCL
-                        // is stretched waiting for the slave.
-                        if !self.rx_pending {
-                            self.sr1 |= SR1_RXNE;
-                            if self.cr1 & (1 << 11) != 0 {
-                                self.sr1 |= SR1_BTF;
-                            }
-                        }
-                    } else {
-                        self.sr1 |= SR1_TXE;
-                    }
+                    self.activate_addr();
                 }
                 self.fire_interrupts(sys);
                 self.sr2
@@ -529,6 +1008,7 @@ impl Peripheral for I2c {
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.wb_layout { self.wb_write(sys, offset, value); return; }
         match offset {
             0x00 => {
                 let prev_start = self.cr1 & (1 << 8);
@@ -570,44 +1050,11 @@ impl Peripheral for I2c {
                 let stop = value & (1 << 9);
 
                 if start != 0 && prev_start == 0 {
-                    self.state = I2cState::StartSent;
-                    self.sr1 = SR1_SB;
-                    // AF (acknowledge failure, SR1 bit 10) is sticky until
-                    // firmware clears it — but a fresh START begins a new
-                    // transaction, so it must not inherit the previous
-                    // transaction's AF. Without this, a stale AF corrupts
-                    // the very next DR write's ACK/NACK decision (observed:
-                    // the NACK probe left AF set, the following EEPROM
-                    // write then NACKed too and edge_test stalled at
-                    // "--- I2C ---"). Assigned (=1), not ORed, so no
-                    // earlier error bit can survive into the new attempt.
-                    self.sr1 &= !SR1_AF;
-                    self.sr2 = SR2_MSL | SR2_BUSY;
-                    self.active_device = None;
-                    // PEC counter resets at START (silicon behavior); a
-                    // repeated START mid-transaction restarts it too.
-                    self.pec_acc = 0;
-                    self.cr1 &= !(1 << 8);
-                    // START event deferred to address match (below), where
-                    // the 7-bit address is known and encoded at bits 14:8
-                    // so facade consumers can demux multi-slave buses.
-                    self.fire_interrupts(sys);
+                    self.gen_start(sys);
                 }
 
                 if stop != 0 {
-                    if matches!(self.state, I2cState::StartSent | I2cState::AddrSent { .. } | I2cState::Active { .. }) {
-                        self.stop_unwind();
-                    } else {
-                        // STOP idles the bus even when no transaction was
-                        // open (e.g. after a NACK abort, whose state is
-                        // already Idle): silicon clears BUSY on STOP, and
-                        // both HAL and bare-metal drivers wait BUSY==0
-                        // before the next START. Without this the bus reads
-                        // busy forever after one failed address phase.
-                        self.sr2 &= !SR2_BUSY;
-                    }
-                    self.cr1 &= !(1 << 9);
-                    crate::system::i2c_tap_push_event(&self.name, 1 << 31);
+                    self.gen_stop();
                 }
             }
             0x04 => {
@@ -652,186 +1099,7 @@ impl Peripheral for I2c {
                 self.sr1 &= value | !(SR1_BERR | SR1_ARLO | SR1_AF | SR1_OVR | SR1_PECERR | SR1_TIMEOUT);
                 self.fire_interrupts(sys);
             }
-            0x10 => {
-                match self.state {
-                    I2cState::StartSent => {
-                        let addr = ((value >> 1) & 0x7F) as u8;
-                        let is_read = (value & 1) != 0;
-
-                        // Multi-master arbitration: an armed loss aborts
-                        // here — ARLO latches, no device selected, bus
-                        // released (state Idle). One-shot: disarm.
-                        if self.arb_lose_next {
-                            self.arb_lose_next = false;
-                            self.sr1 = SR1_ARLO;
-                            self.sr2 = SR2_MSL | SR2_BUSY;
-                            self.state = I2cState::Idle;
-                            self.active_device = None;
-                            self.fire_interrupts(sys);
-                            return;
-                        }
-
-                        let found = self.devices.iter().position(|d| d.address == addr);
-
-                        // SMBus special addresses first (GCALL/ALERT/ARP):
-                        // answered in hardware when enabled, no device needed.
-                        if found.is_none() && self.smbus_special_match(sys, addr, is_read) {
-                            return;
-                        }
-
-                        // Own-address (slave mode): the EXTERNAL master
-                        // addresses OUR OAR1/OAR2. Checked before the
-                        // attached-device list (our own address wins over
-                        // a same-addressed tap device — silicon answers
-                        // its own address in hardware). Harness-driven
-                        // via i2c_slave_address (no guest START involved:
-                        // the guest IS the slave here).
-                        if found.is_none() && self.slave_address_match(sys, addr, is_read) {
-                            return;
-                        }
-
-                        if let Some(idx) = found {
-                            self.active_device = Some(idx);
-                            // START event with the matched 7-bit address at
-                            // bits 14:8 (consumers demux multi-slave buses
-                            // by it; legacy consumers test bits 31:30 only).
-                            crate::system::i2c_tap_push_event(
-                                &self.name,
-                                (1 << 31) | (1 << 30) | (((addr & 0x7F) as u32) << 8),
-                            );
-                            self.devices[idx].device.borrow_mut().reset();
-                            // PEC covers the address byte too (silicon
-                            // includes ADDR+R/W in the CRC when ENPEC set).
-                            if self.cr1 & (1 << 5) != 0 {
-                                self.pec_feed(value as u8);
-                            }
-                            self.sr1 = SR1_ADDR;
-                            // TRA (SR2 bit 2) selects the HAL EV dispatch
-                            // branch: transmitter for writes, receiver for
-                            // reads. Without it the HAL takes the receiver
-                            // branch for a write transfer and stalls.
-                            self.sr2 = SR2_MSL | SR2_BUSY | (if is_read { 0 } else { SR2_TRA });
-                            if is_read {
-                                // Tapped slave (JS-visible device): the
-                                // master is about to clock bytes OUT of us.
-                                // The tap answers DR reads from its
-                                // pre-pushed RX queue (0xFF when empty), but
-                                // JS only learns about the read after the
-                                // fact — so announce the address phase NOW
-                                // with a read-request marker, (1<<30)|addr7,
-                                // on the event stream. Bit30-without-bit31
-                                // is unambiguous (data bytes are low-8,
-                                // START/STOP carry bit31); parseI2c
-                                // dispatches onRead on it and the handler's
-                                // pushRx fill serves the DR reads that follow
-                                // (small step budgets required — fills land
-                                // between steps; a cold bus still answers
-                                // 0xFF on the very first byte). Non-tap
-                                // devices (eeprom/regfile) serve real data
-                                // and get no marker.
-                                // Clock-stretch: drop stale leftovers from a
-                                // previous transaction's chunk fill, announce
-                                // the read, and if the queue is still empty
-                                // defer the byte (rx_pending) instead of
-                                // serving phantom 0xFF — tick() completes it
-                                // once the facade fill lands between steps.
-                                self.rx_pending = false;
-                                if self.devices[idx].name.contains("i2c-tap") {
-                                    crate::system::i2c_tap_rx_clear_stale(&self.name, addr);
-                                    crate::system::i2c_tap_push_event(
-                                        &self.name,
-                                        (1 << 30) | ((addr & 0x7F) as u32),
-                                    );
-                                    if crate::system::i2c_tap_rx_is_empty(&self.name, addr) {
-                                        self.rx_pending = true;
-                                    } else {
-                                        let mut d = self.devices[idx].device.borrow_mut();
-                                        self.dr = d.read(sys, ()) as u32;
-                                    }
-                                } else {
-                                    let mut d = self.devices[idx].device.borrow_mut();
-                                    self.dr = d.read(sys, ()) as u32;
-                                }
-                            }
-                            self.state = I2cState::AddrSent { is_read };
-                        } else {
-                            // No ACK: AF (acknowledge failure, SR1 bit 10)
-                            // latches — ARLO (bit 9) is arbitration loss
-                            // only (see the armed-loss path above).
-                            self.sr1 = SR1_AF;
-                            self.sr2 = SR2_MSL | SR2_BUSY | (if is_read { 0 } else { SR2_TRA });
-                            self.state = I2cState::Idle;
-                        }
-                        self.fire_interrupts(sys);
-                    }
-                    I2cState::Active { .. } | I2cState::AddrSent { .. } | I2cState::Idle => {
-                        // Slave-transmitter DR write: the guest stages the
-                        // next byte FOR the external master (drained by
-                        // slave_read). TXE clears while staged bytes wait
-                        // (silicon: DR full); BTF clears once the harness
-                        // takes one. No-op when not addressed as slave
-                        // (a master-mode DR write below owns that path —
-                        // the two never overlap: slave_active is only set
-                        // by slave_address_match, never by master flow).
-                        // NOTE: match AddrSent too — the guest stages the
-                        // first byte right after ADDR, before the SR1→SR2
-                        // clear sequence moves AddrSent→Active (silicon
-                        // double-buffers exactly this early byte). Match
-                        // Idle too — the guest may stage BEFORE the master
-                        // addresses (pre-loaded DR, silicon holds it for
-                        // the first read); the address phase preserves it
-                        // (slave_tx is never cleared on address). But an
-                        // Idle DR write with NO slave addressing at all is
-                        // meaningless (master never STARTed) — silicon
-                        // ignores it, so return before the master path
-                        // below (which would latch TXE and break the
-                        // periph_test SR1==0-after-reset check).
-                        if self.slave_active == Some(true) {
-                            self.slave_tx.push_back(value as u8);
-                            self.sr1 &= !SR1_TXE; // TXE: staged, DR full
-                            self.sr1 &= !SR1_BTF; // BTF: bytes waiting
-                            self.fire_interrupts(sys);
-                            return;
-                        }
-                        if matches!(self.state, I2cState::Idle) {
-                            return; // unaddressed Idle DR write: ignored
-                        }
-                        // General-call broadcast: no device, bytes sink
-                        // (firmware observes GENCALL in SR2, not data).
-                        if self.smbus_gencall {
-                            if self.cr1 & (1 << 5) != 0 {
-                                self.pec_feed(value as u8);
-                            }
-                            self.sr1 |= SR1_TXE | SR1_BTF;
-                            self.fire_interrupts(sys);
-                            return;
-                        }
-                        if let Some(idx) = self.active_device {
-                            let mut d = self.devices[idx].device.borrow_mut();
-                            d.write(sys, (), value as u8);
-                        }
-                        // PEC transmit path: ENPEC feeds every data byte;
-                        // firmware sends the PEC itself via CR1 PEC bit 12
-                        // (PEC transfer request) — the byte written IS the
-                        // accumulated CRC, so feed-then-compare trivially
-                        // holds; the observable is pec_acc + no PECERR.
-                        if self.cr1 & (1 << 5) != 0 {
-                            self.pec_feed(value as u8);
-                        }
-                        // TXE: DR accepted the byte. BTF alongside it: the
-                        // model has no shift-register delay, so the byte is
-                        // transfer-complete the instant it lands in the tap
-                        // queue — this is what unblocks both HAL flows (the
-                        // IT BTF handler generates STOP + READY on the last
-                        // byte; the blocking flow waits BTF before STOP)
-                        // and manual `while(!BTF)` spins. TXE-first guests
-                        // are unaffected (TXE is still set with it).
-                        self.sr1 |= SR1_TXE | SR1_BTF;
-                        self.fire_interrupts(sys);
-                    }
-                    _ => {}
-                }
-            }
+            0x10 => self.dr_write(sys, value),
             0x1C => self.ccr = value & 0xFFF,
             0x20 => self.trise = value & 0x3F,
             _ => {}
@@ -1203,6 +1471,182 @@ mod tests {
         w(&sys, I2C1, 1 | (1 << 1) | (1 << 9)); // STOP clears via reset
         assert_eq!(r(&sys, I2C1 + 0x14) & (1 << 14), 0, "STOP clears TIMEOUT");
     }
+    // ── WB55/new-style layer pins ──────────────────────────────────────
+
+    fn wb_flip(sys: &std::rc::Rc<crate::system::System>) {
+        for s in sys.p.peripherals.iter() {
+            if let Some(i) = s.peripheral.borrow_mut().as_any_mut().downcast_mut::<I2c>() {
+                i.set_wb_layout(true);
+                i.set_irqs(30, 31); // WB55 I2C1 EV/ER (SVD)
+            }
+        }
+    }
+
+    fn system_with_regfile_init(init: Vec<u8>) -> std::rc::Rc<crate::system::System> {
+        let mut ext = crate::ext_devices::ExtDevices::default();
+        ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+            I2cRegFile::new(I2cRegFileConfig {
+                peripheral: "I2C1".into(),
+                address: 0x50,
+                size: 16,
+                init,
+            }),
+        )));
+        crate::system::test_system_with(&ext)
+    }
+
+    const WB_CR1: u32 = I2C1;
+    const WB_CR2: u32 = I2C1 + 0x04;
+    const WB_ISR: u32 = I2C1 + 0x18;
+    const WB_ICR: u32 = I2C1 + 0x1C;
+    const WB_RXDR: u32 = I2C1 + 0x24;
+    const WB_TXDR: u32 = I2C1 + 0x28;
+
+    /// WB master TX: CR2 START+SADD+NBYTES=2+AUTOEND -> ADDR@3, ICR
+    /// ADDRCF activates (TXE@0), two TXDR bytes drain the counter ->
+    /// TC@6 + STOPF@5, bytes land in the regfile at ptr 0x11 setup.
+    #[test]
+    fn wb_master_tx_nbytes_autoend() {
+        let sys = system_with_regfile_init(vec![0; 16]);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1); // PE
+        // pointer=0x10 write txn first (1 byte, manual STOP via CR2)
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 3), 0, "ADDR@3 after START");
+        w(&sys, WB_ICR, 1 << 3); // ADDRCF -> Active
+        assert_ne!(r(&sys, WB_ISR) & 1, 0, "TXE@0 after ADDRCF");
+        w(&sys, WB_TXDR, 0x10); // regfile pointer
+        assert_ne!(r(&sys, WB_ISR) & (1 << 6), 0, "TC@6 after 1/1 bytes");
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        assert_ne!(r(&sys, WB_ISR) & (1 << 5), 0, "STOPF@5 after STOP");
+        w(&sys, WB_ICR, 1 << 5); // STOPCF
+        assert_eq!(r(&sys, WB_ISR) & (1 << 5), 0, "STOPF cleared by ICR");
+        // data txn: pointer byte + AB + CD, NBYTES=3 + AUTOEND
+        // (the regfile re-arms its pointer phase at each address match)
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (3 << 16) | (1 << 25));
+        w(&sys, WB_ICR, 1 << 3);
+        w(&sys, WB_TXDR, 0x10); // pointer byte
+        w(&sys, WB_TXDR, 0xAB);
+        assert_eq!(r(&sys, WB_ISR) & (1 << 6), 0, "no TC after 2/3 bytes");
+        w(&sys, WB_TXDR, 0xCD);
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 6), 0, "TC@6 after 3/3 bytes");
+        assert_ne!(isr & (1 << 5), 0, "AUTOEND raised STOPF");
+        assert_eq!(isr & (1 << 15), 0, "BUSY clear after AUTOEND stop");
+        // bytes landed in the regfile at 0x10/0x11: read them back (RX pin below shares this system via a fresh read txn)
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16));
+        w(&sys, WB_ICR, 1 << 3);
+        w(&sys, WB_TXDR, 0x10); // pointer back to 0x10
+        w(&sys, WB_CR2, 0xA1 | (1 << 10) | (1 << 13) | (2 << 16)); // read 2
+        w(&sys, WB_ICR, 1 << 3);
+        assert_ne!(r(&sys, WB_ISR) & (1 << 2), 0, "RXNE@2 on WB read");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xAB, "regfile[0x10] landed");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xCD, "regfile[0x11] landed");
+        assert_ne!(r(&sys, WB_ISR) & (1 << 6), 0, "RX TC after NBYTES reads");
+    }
+
+    /// WB RX from a seeded regfile + NACKF on an unmapped address.
+    #[test]
+    fn wb_master_rx_and_nackf() {
+        let mut init = vec![0u8; 16];
+        init[0] = 0xBE;
+        init[1] = 0xEF;
+        let sys = system_with_regfile_init(init);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1);
+        w(&sys, WB_CR2, 0xA1 | (1 << 10) | (1 << 13) | (2 << 16));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 3), 0, "ADDR@3 read txn");
+        w(&sys, WB_ICR, 1 << 3);
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xBE, "first seeded byte");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xEF, "second seeded byte");
+        // invalid address 0x51: NACKF@4, ICR NACKCF clears
+        w(&sys, WB_CR2, 1 << 14); // STOP prior txn leftovers
+        w(&sys, WB_CR2, 0xA2 | (1 << 13) | (1 << 16)); // 0x51 write
+        assert_ne!(r(&sys, WB_ISR) & (1 << 4), 0, "NACKF@4 on invalid address");
+        w(&sys, WB_ICR, 1 << 4);
+        assert_eq!(r(&sys, WB_ISR) & (1 << 4), 0, "NACKF cleared by ICR");
+    }
+
+    /// WB slave mode falls out of the shared engine: OAR1 (OA1EN@15,
+    /// OA1@0-6) match -> ISR ADDR@3 + ADDCODE, ADDRCF activates, RXDR
+    /// drains harness bytes.
+    #[test]
+    fn wb_slave_rx_via_oar1() {
+        let sys = system_with_regfile();
+        wb_flip(&sys);
+        w(&sys, I2C1 + 0x08, (1 << 15) | 0x30); // OAR1: EN + 0x30
+        w(&sys, WB_CR1, 1); // PE
+        assert!(sys.p.i2c_slave_address(&sys, I2C1, 0x30, false), "WB OAR1 match");
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 3), 0, "ADDR@3 slave");
+        assert_eq!((isr >> 17) & 0x7F, 0x30 << 1, "ADDCODE[7:1] carries own addr");
+        w(&sys, WB_ICR, 1 << 3); // ADDRCF
+        sys.p.i2c_slave_write(&sys, I2C1, 0x77);
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0x77, "slave byte via RXDR");
+    }
+
+    /// SVD-content detection for the whole WB-layout hook (mod.rs
+    /// from_svd): WB55 flips RCC/I2C/RNG/EXTI; F407 flips none; F746
+    /// flips I2C (new-style TIMINGR+ISR map, incl. I2C4 95/96) but not
+    /// RCC/RNG/EXTI (no APB1ENR1, no IPCC, F4 EXTI seats).
+    #[test]
+    fn wb_layout_detection_from_svd_all() {
+        fn flags(svd: &str, base: u32) -> (bool, Option<(i32, i32)>) {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd,
+                crate::system::dummy_gpio(),
+                &crate::ext_devices::ExtDevices::default(),
+            );
+            let slot = p.peripherals.iter().find(|s| s.start == base);
+            let slot = match slot { Some(s) => s, None => return (false, None) };
+            let mut b = slot.peripheral.borrow_mut();
+            let any = b.as_any_mut();
+            if let Some(r) = any.downcast_mut::<crate::peripherals::rcc::Rcc>() {
+                return (r.wb_layout(), None);
+            }
+            if let Some(i) = any.downcast_mut::<I2c>() {
+                return (i.wb_layout(), Some(i.irqs()));
+            }
+            if let Some(g) = any.downcast_mut::<crate::peripherals::rng::Rng>() {
+                return (g.wb_layout(), None);
+            }
+            if let Some(e) = any.downcast_mut::<crate::peripherals::exti::Exti>() {
+                return (e.wb_layout(), None);
+            }
+            (false, None)
+        }
+        let wb = include_str!("../../../site/vendor/stm32wb55xx.svd");
+        let f407 = include_str!("../../../site/vendor/stm32f407.svd");
+        let f746 = include_str!("../../../site/vendor/stm32f746.svd");
+        // WB55: all four flip.
+        assert!(flags(wb, 0x5800_0000).0, "WB RCC flips");
+        assert_eq!(flags(wb, 0x4000_5400), (true, Some((30, 31))), "WB I2C1 flips, SVD IRQ pair");
+        assert!(flags(wb, 0x5800_1000).0, "WB RNG flips (IPCC present)");
+        assert!(flags(wb, 0x5800_0800).0, "WB EXTI flips");
+        // F407: none flip (APB1ENR not APB1ENR1, SR1/SR2 I2C, no IPCC).
+        assert!(!flags(f407, 0x4002_3800).0, "F407 RCC stays");
+        assert_eq!(flags(f407, 0x4000_5400), (false, Some((31, 32))), "F407 I2C stays F4 pair");
+        assert!(!flags(f407, 0x5006_0800).0, "F407 RNG stays");
+        assert!(!flags(f407, 0x4001_3C00).0, "F407 EXTI stays");
+        // F746: I2C (incl. I2C4) flips to new-style; RCC/RNG/EXTI stay.
+        assert!(!flags(f746, 0x4002_3800).0, "F746 RCC stays (APB1ENR)");
+        assert_eq!(flags(f746, 0x4000_5400), (true, Some((31, 32))), "F746 I2C1 new-style, F7 pair");
+        assert_eq!(flags(f746, 0x4000_6000), (true, Some((95, 96))), "F746 I2C4 claims + flips");
+        assert!(!flags(f746, 0x5006_0800).0, "F746 RNG stays (no IPCC)");
+        assert!(!flags(f746, 0x4001_3C00).0, "F746 EXTI stays");
+    }
+
+    /// F746 I2C4 claims a slot (95/96) without disturbing F4 names.
+    #[test]
+    fn i2c4_claims_f746_pair() {
+        let ext = crate::ext_devices::ExtDevices::default();
+        let mut boxed = I2c::new("I2C4", &ext).expect("I2C4 claims");
+        let i = boxed.as_any_mut().downcast_mut::<I2c>().unwrap();
+        assert_eq!(i.irqs(), (95, 96), "F746 I2C4_EV/ER");
+        assert!(!i.wb_layout(), "flag off by default");
+        assert!(I2c::new("I2C1", &ext).is_some());
+    }
+
 }
 
 

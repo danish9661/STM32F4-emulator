@@ -84,6 +84,34 @@ export class WasmCpu {
         wasm.__wbg_wasmcpu_free(ptr, 0);
     }
     /**
+     * Create/reset CPU2 at (pc, sp) — the M0+ reset vector, read by the
+     * driver from its image's vector table. Argument order is (pc, sp)
+     * to mirror `cpu2_step` naming; the Thumb bit on pc is OR'd in.
+     * CPU2 starts M0-strict (see `cpu2_m0_strict`) with exception
+     * delivery mirroring CPU1's mode, selecting nvic2/SCB2/SysTick2
+     * via its `core_id` (phase 2). Idempotent: a second call resets
+     * the existing CPU2.
+     * @param {number} pc
+     * @param {number} sp
+     */
+    cpu2_set_pc_sp(pc, sp) {
+        wasm.wasmcpu_cpu2_set_pc_sp(this.__wbg_ptr, pc, sp);
+    }
+    /**
+     * Run CPU2 for up to `budget` instructions against the shared
+     * memory; returns executed instructions (0 when CPU2 was never
+     * created). Sets `current_core()==1` around the slice so NVIC
+     * MMIO dispatches to CPU2's view, then restores 0. The run
+     * publishes to the shared INSTRUCTION_COUNT itself (Cpu::run), so
+     * callers must NOT tick_n the returned count (same rule as step()).
+     * @param {number} budget
+     * @returns {number}
+     */
+    cpu2_step(budget) {
+        const ret = wasm.wasmcpu_cpu2_step(this.__wbg_ptr, budget);
+        return ret >>> 0;
+    }
+    /**
      * @returns {number}
      */
     fault_len() {
@@ -124,6 +152,24 @@ export class WasmCpu {
         wasm.wasmcpu_flash_fill_erase(this.__wbg_ptr, start, len);
     }
     /**
+     * Current DP profile state (driver/board wiring readback).
+     * @returns {boolean}
+     */
+    get_fp_dp() {
+        const ret = wasm.wasmcpu_get_fp_dp(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Current CPU2 DP profile state (driver/board wiring readback).
+     * Mirrors `get_fp_dp` for CPU1; reports the pending flag before
+     * CPU2 creation, the live instance value afterwards.
+     * @returns {boolean}
+     */
+    get_fp_dp2() {
+        const ret = wasm.wasmcpu_get_fp_dp2(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * FPSCR (cumulative flags, RMode, FZ/DN).
      * @returns {number}
      */
@@ -153,6 +199,16 @@ export class WasmCpu {
      */
     get_pc() {
         const ret = wasm.wasmcpu_get_pc(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * CPU2's live program counter (Thumb bit set), or 0xFFFF_FFFF
+     * when CPU2 was never created. Probes assert each core executes
+     * inside its own flash bank (CM7 bank1 / CM4 bank2 on H745).
+     * @returns {number}
+     */
+    get_pc2() {
+        const ret = wasm.wasmcpu_get_pc2(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**
@@ -377,6 +433,17 @@ export class WasmCpu {
         wasm.wasmcpu_reset_cpu(this.__wbg_ptr, sp, pc);
     }
     /**
+     * Opt-in functional I/D cache model (Cortex-M7 class): when on, the
+     * memory path consults line-buffered I/D caches and SCB maintenance
+     * (MMIO + cp15) actually cleans/invalidates; DMA paths bypass (no
+     * snoop), so missing maintenance reproduces the silicon stale-data
+     * failure. Off by default (byte-identical coherent path).
+     * @param {boolean} v
+     */
+    set_caches_enabled(v) {
+        wasm.wasmcpu_set_caches_enabled(this.__wbg_ptr, v);
+    }
+    /**
      * Enable/disable inline guest exception delivery (NVIC SysTick, ETH,
      * USART RX, SVC, PendSV...). Off by default (polling-only: pending
      * model IRQs never stop execution).
@@ -386,6 +453,27 @@ export class WasmCpu {
         wasm.wasmcpu_set_deliver_irqs(this.__wbg_ptr, v);
     }
     /**
+     * Enable the double-precision FPU profile (Cortex-M7 class: DP
+     * arithmetic + D16-D31 file, fpv5-d16). Off by default (M4F
+     * single-precision profile — DP instructions fault loudly);
+     * the H7 board wiring turns it on per chip. Survives `reset`
+     * like `m0_strict`.
+     * @param {boolean} v
+     */
+    set_fp_dp(v) {
+        wasm.wasmcpu_set_fp_dp(this.__wbg_ptr, v);
+    }
+    /**
+     * Set CPU2's double-precision FPU profile (mirror of
+     * `set_m0_strict2` / CPU1's `set_fp_dp`). May be called before
+     * `cpu2_set_pc_sp` (applied at creation) or after (applies live).
+     * Default false (M4F single-precision profile).
+     * @param {boolean} v
+     */
+    set_fp_dp2(v) {
+        wasm.wasmcpu_set_fp_dp2(this.__wbg_ptr, v);
+    }
+    /**
      * Debugger poke for FPSCR, under the same write mask the guest VMSR
      * uses (NZCVQC + AHP/DN/FZ/RMode + enables/flags; STRIDE/LEN/reserved
      * stay zero).
@@ -393,6 +481,21 @@ export class WasmCpu {
      */
     set_fpscr(v) {
         wasm.wasmcpu_set_fpscr(this.__wbg_ptr, v);
+    }
+    /**
+     * @param {boolean} v
+     */
+    set_m0_strict(v) {
+        wasm.wasmcpu_set_m0_strict(this.__wbg_ptr, v);
+    }
+    /**
+     * Set CPU2's M0-strict mode (independent of CPU1's `set_m0_strict`).
+     * May be called before `cpu2_set_pc_sp` (the value is applied at
+     * creation) or after (applies live). Default true.
+     * @param {boolean} v
+     */
+    set_m0_strict2(v) {
+        wasm.wasmcpu_set_m0_strict2(this.__wbg_ptr, v);
     }
     /**
      * Write PC (TB-driver fallthrough advance; Thumb bit preserved).
@@ -440,6 +543,15 @@ export class WasmCpu {
      */
     set_sreg(i, v) {
         wasm.wasmcpu_set_sreg(this.__wbg_ptr, i, v);
+    }
+    /**
+     * TB-active fusion gate: while translated blocks are enabled, the
+     * interpreter's stack-counter fusion stands down so chunk-end PCs
+     * land on loop boundaries where TB submits engage (see cpu::TB_ACTIVE).
+     * @param {boolean} v
+     */
+    set_tb_active(v) {
+        wasm.wasmcpu_set_tb_active(this.__wbg_ptr, v);
     }
     /**
      * Write xPSR (TB-driver sync-back; translated flag writes are exact).
@@ -854,8 +966,39 @@ export function can_note_error(base, lec, recover) {
     wasm.can_note_error(base, lec, recover);
 }
 
+/**
+ * Harness = a bus collision on CEC: abort any in-flight
+ * transmission (ARBLOST + TXERR latch, TXSOM cleared).
+ */
+export function cec_abort_tx() {
+    wasm.cec_abort_tx();
+}
+
+/**
+ * Harness = the HDMI-CEC peer: feed one received frame (header +
+ * data bytes) into the CEC RX queue. Bytes land in RXDR one per
+ * CEC bit period with RXP/RXEND flags (see cec.rs). Returns the
+ * number of bytes accepted (0 while CECEN=0 or no CEC present).
+ * @param {Uint8Array} bytes
+ * @returns {number}
+ */
+export function cec_feed_frame(bytes) {
+    const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.cec_feed_frame(ptr0, len0);
+    return ret >>> 0;
+}
+
 export function clear_watchdog_reset_flags() {
     wasm.clear_watchdog_reset_flags();
+}
+
+/**
+ * @returns {number}
+ */
+export function clock_ppm() {
+    const ret = wasm.clock_ppm();
+    return ret;
 }
 
 /**
@@ -911,6 +1054,18 @@ export function dcmi_feed_frame(w, h, pixels) {
  */
 export function dcmi_set_sync(vsync, hsync, pclk_div) {
     wasm.dcmi_set_sync(vsync, hsync, pclk_div);
+}
+
+/**
+ * Host/JS-driven DFSDM modulator feed: push up to 64 serialized
+ * bits (LSB first) onto DFSDM channel `channel` (0..8),
+ * mirroring `spdifrx_feed_bits`. Filters decimate per FCR.
+ * @param {number} channel
+ * @param {bigint} bits
+ * @param {number} n
+ */
+export function dfsdm_feed_bits(channel, bits, n) {
+    wasm.dfsdm_feed_bits(channel, bits, n);
 }
 
 /**
@@ -1543,6 +1698,37 @@ export function eth_tx_wire_busy(len) {
 }
 
 /**
+ * Inject an FDCAN frame from an external transmitter into one node
+ * (`node` 1/2; 0 = all FDCAN nodes), through the real filter+FIFO
+ * path (can_inject analogue). Classic frames carry up to 8 bytes;
+ * `fd=true` frames up to 64 with `brs` marking the data rate.
+ * @param {number} node
+ * @param {number} id
+ * @param {Uint8Array} data
+ * @param {boolean} ext
+ * @param {boolean} rtr
+ * @param {boolean} fd
+ * @param {boolean} brs
+ */
+export function fdcan_inject(node, id, data, ext, rtr, fd, brs) {
+    const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.fdcan_inject(node, id, ptr0, len0, ext, rtr, fd, brs);
+}
+
+/**
+ * Harness error event on FDCAN node `node` (1/2): TEC+8, LEC latched
+ * (DLEC when `data_phase`); `recover=true` models bus-off recovery.
+ * @param {number} node
+ * @param {number} lec
+ * @param {boolean} data_phase
+ * @param {boolean} recover
+ */
+export function fdcan_note_error(node, lec, data_phase, recover) {
+    wasm.fdcan_note_error(node, lec, data_phase, recover);
+}
+
+/**
  * Called by the JS driver after it applied the queued erase to guest memory;
  * clears BSY/EOP so the firmware's busy-wait can proceed.
  */
@@ -1732,6 +1918,27 @@ export function gpio_set_input(port, pin, value) {
 export function has_pending_interrupt() {
     const ret = wasm.has_pending_interrupt();
     return ret !== 0;
+}
+
+/**
+ * Harness HRTIM fault input pin (flt 0..5 = FLT1..6 level).
+ * @param {number} flt
+ * @param {boolean} level
+ */
+export function hrtim_fault_input(flt, level) {
+    wasm.hrtim_fault_input(flt, level);
+}
+
+/**
+ * Physical HRTIM output level (timer 0=A..5=F, out 0/1) after
+ * enable/deadtime/fault/polarity — the scope probe (no MMIO exists).
+ * @param {number} timer
+ * @param {number} out
+ * @returns {number}
+ */
+export function hrtim_output(timer, out) {
+    const ret = wasm.hrtim_output(timer, out);
+    return ret >>> 0;
 }
 
 /**
@@ -1949,9 +2156,9 @@ export function init_svd(svd_xml) {
 
 /**
  * Initialize from SVD + chip name for per-chip identity (DBGMCU IDCODE
- * DEV_ID: pass 'stm32f401' | 'stm32f411' | 'stm32f407' | 'stm32f429';
- * unknown names keep the F407 default). Must be called after adding all
- * ext devices, like init_svd.
+ * DEV_ID: pass 'stm32f401' | 'stm32f411' | 'stm32f407' | 'stm32f429' |
+ * 'stm32f746'; unknown names keep the F407 default). Must be called after
+ * adding all ext devices, like init_svd.
  * @param {string} svd_xml
  * @param {string} chip
  */
@@ -2021,6 +2228,21 @@ export function iwdg_reset_flag() {
 }
 
 /**
+ * Host/JS-driven LPTIM external pulse: one CK1 (counter mode,
+ * CKSEL=1) or encoder (ENC=1) step on LPTIM `name` ("LPTIM1"/
+ * "LPTIM2"). `dir` >= 0 counts up, < 0 down (encoder mode;
+ * counter mode counts up regardless). PRESC divides the train.
+ * Mirrors `tim_encoder_step`.
+ * @param {string} name
+ * @param {number} dir
+ */
+export function lptim_ext_pulse(name, dir) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.lptim_ext_pulse(ptr0, len0, dir);
+}
+
+/**
  * CLUT entry (scope probe for the LTDC LUT-indexed render path).
  * @param {number} layer
  * @param {number} idx
@@ -2059,6 +2281,47 @@ export function ltdc_get_scanline() {
 export function ltdc_lut_pixel(layer, pf, byte) {
     const ret = wasm.ltdc_lut_pixel(layer, pf, byte);
     return ret >>> 0;
+}
+
+/**
+ * MCO output level (n=1: MCO1/PA8, n=2: MCO2/PC9): the square wave
+ * the RCC CFGR MCO select + prescaler produces from the
+ * instruction-count clock (nominal source rates — silicon tolerances
+ * approximated). Scope probe like eth_pps_level: ungated by pin mux
+ * (the GPIO IDR mirror is the gated, guest-visible path).
+ * @param {number} n
+ * @returns {boolean}
+ */
+export function mco_level(n) {
+    const ret = wasm.mco_level(n);
+    return ret !== 0;
+}
+
+/**
+ * Harness = the requesting peripheral: assert an MDMA hardware
+ * request on `channel` (the TSEL-selected source fired; the harness
+ * IS the request mux — no fabric exists between peripherals).
+ * Returns true iff a block was staged. No-op when the channel is
+ * disabled, in SWRM=1 software mode, busy, or awaiting a linked-list
+ * descriptor fetch. See peripherals/mdma.rs.
+ * @param {number} channel
+ * @returns {boolean}
+ */
+export function mdma_trigger(channel) {
+    const ret = wasm.mdma_trigger(channel);
+    return ret !== 0;
+}
+
+/**
+ * As `mdma_trigger`, but only fires when `tsel` equals the channel's
+ * programmed TBR.TSEL (the mux decode pin).
+ * @param {number} channel
+ * @param {number} tsel
+ * @returns {boolean}
+ */
+export function mdma_trigger_source(channel, tsel) {
+    const ret = wasm.mdma_trigger_source(channel, tsel);
+    return ret !== 0;
 }
 
 /**
@@ -2271,6 +2534,19 @@ export function sdio_read_block(block) {
 }
 
 /**
+ * Oscillator tolerance in ppm, applied only to the cycle publication
+ * in the CPU run loop (INSTRUCTION_COUNT): +100000 = virtual clock
+ * runs 10% fast vs instruction pace, -100000 = 10% slow. 0 (default,
+ * and per-instance reset) is the exact nominal clock. Scales every
+ * cycle-derived model as a group; executed-instruction budgets and
+ * the JS pace gate (instruction-based) are unaffected.
+ * @param {number} ppm
+ */
+export function set_clock_ppm(ppm) {
+    wasm.set_clock_ppm(ppm);
+}
+
+/**
  * Set a pending interrupt in the NVIC. Negative `irq` values select system
  * exceptions (SVC = -5, PENDSV = -2, SYSTICK = -1) and are always deliverable.
  * Used by the FreeRTOS path: the Rust core synthesizes these exceptions
@@ -2279,6 +2555,17 @@ export function sdio_read_block(block) {
  */
 export function set_intr_pending(irq) {
     wasm.set_intr_pending(irq);
+}
+
+/**
+ * Harness = the S/PDIF source: feed up to 64 biphase-mark line
+ * samples (bit 0 first, 2 per bit cell) into the SPDIFRX decoder.
+ * Longer streams are fed in successive calls.
+ * @param {bigint} bits
+ * @param {number} n
+ */
+export function spdifrx_feed_bits(bits, n) {
+    wasm.spdifrx_feed_bits(bits, n);
 }
 
 /**
@@ -2460,6 +2747,41 @@ export function spi_tap(peripheral, cs, dc) {
     var ptr2 = isLikeNone(dc) ? 0 : passStringToWasm0(dc, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
     var len2 = WASM_VECTOR_LEN;
     wasm.spi_tap(ptr0, len0, ptr1, len1, ptr2, len2);
+}
+
+/**
+ * Host/JS-driven SWPMI wire peer: deliver one received byte to
+ * SWPMI `name` ("SWPMI1") — the peer byte lands in the RX FIFO
+ * (RFL/RDR), mirroring `lptim_ext_pulse`. Transmitted bytes are
+ * drained with `swpmi_take_tx`.
+ * @param {string} name
+ * @param {number} byte
+ */
+export function swpmi_inject_byte(name, byte) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.swpmi_inject_byte(ptr0, len0, byte);
+}
+
+/**
+ * Drain transmitted bytes queued by SWPMI `name` (the wire log).
+ * @param {string} name
+ * @returns {Uint8Array}
+ */
+export function swpmi_take_tx(name) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.swpmi_take_tx(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v2 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 1, 1);
+        return v2;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
 }
 
 /**
@@ -2922,6 +3244,22 @@ export function tim_pwm_pulse_us(name, ch, clock_hz) {
 }
 
 /**
+ * Live complementary (OCxN) PWM pulse width in microseconds for
+ * channel `ch` on timer `name` (dead-time-shaped; 0 unless the
+ * complementary output is enabled and MOE is set).
+ * @param {string} name
+ * @param {number} ch
+ * @param {number} clock_hz
+ * @returns {number}
+ */
+export function tim_pwm_pulse_us_n(name, ch, clock_hz) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.tim_pwm_pulse_us_n(ptr0, len0, ch, clock_hz);
+    return ret;
+}
+
+/**
  * Whether a TX break is queued on the USART at `base` (scope probe).
  * @param {number} base
  * @returns {boolean}
@@ -3074,6 +3412,61 @@ export function usb_dma_progress(ep) {
  */
 export function usb_enumerated() {
     wasm.usb_enumerated();
+}
+
+/**
+ * Harness: attach a device to the host port at `speed` (HPRT PRTSPD
+ * encoding: 0=HS, 1=FS, 2=LS; other values clamp to FS). Sets PRTCONN;
+ * the port enables after guest firmware drives HPRT PRTRST.
+ * @param {number} speed
+ */
+export function usb_host_attach(speed) {
+    wasm.usb_host_attach(speed);
+}
+
+/**
+ * Harness: the attached device answers IN on `ep_addr` (USB endpoint
+ * address: bit 7 = IN, bits 3:0 = EPNUM) with `data`. Completes the
+ * armed matching channel (XFRSIZ residue, PID toggle, XFRC/CHHLT) or
+ * queues until firmware arms it.
+ * @param {number} ep_addr
+ * @param {Uint8Array} data
+ */
+export function usb_host_in_data(ep_addr, data) {
+    const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.usb_host_in_data(ep_addr, ptr0, len0);
+}
+
+/**
+ * Harness: arm/clear a STALL answer on `ep_addr`. The next completion
+ * attempt in that direction reports HCINT STALL and moves nothing.
+ * @param {number} ep_addr
+ * @param {boolean} stall
+ */
+export function usb_host_stall(ep_addr, stall) {
+    wasm.usb_host_stall(ep_addr, stall);
+}
+
+/**
+ * Harness: drain guest-staged OUT bytes for `ep_addr` (bit 7 = 0) from
+ * the armed OUT channel. Completes the channel (residue, PID toggle,
+ * XFRC/CHHLT). Empty when nothing is armed.
+ * @param {number} ep_addr
+ * @returns {Uint8Array}
+ */
+export function usb_host_take_out(ep_addr) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.usb_host_take_out(retptr, ep_addr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 1, 1);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
 }
 
 /**
@@ -3296,6 +3689,84 @@ export function usb_uframe() {
 export function usb_ulpi_rate() {
     const ret = wasm.usb_ulpi_rate();
     return ret >>> 0;
+}
+
+/**
+ * Mark enumeration done on the WB block (FNR frame counter starts).
+ */
+export function usbwb_enumerated() {
+    wasm.usbwb_enumerated();
+}
+
+/**
+ * WB IN transfer status: 0 none, 1 data ready, 2 STALL handshake.
+ * @param {number} ep
+ * @returns {number}
+ */
+export function usbwb_in_status(ep) {
+    const ret = wasm.usbwb_in_status(ep);
+    return ret >>> 0;
+}
+
+/**
+ * Inject an OUT data packet to a WB endpoint.
+ * @param {number} ep
+ * @param {Uint8Array} data
+ */
+export function usbwb_inject_out(ep, data) {
+    const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.usbwb_inject_out(ep, ptr0, len0);
+}
+
+/**
+ * Inject an 8-byte SETUP packet to WB EP0.
+ * @param {Uint8Array} data
+ */
+export function usbwb_inject_setup(data) {
+    const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.usbwb_inject_setup(ptr0, len0);
+}
+
+/**
+ * WB OUT transfer status: 0 none, 2 STALL handshake.
+ * @param {number} ep
+ * @returns {number}
+ */
+export function usbwb_out_status(ep) {
+    const ret = wasm.usbwb_out_status(ep);
+    return ret >>> 0;
+}
+
+/**
+ * WB55 USB device (F1-style @0x40006800; see peripherals/usb_wb.rs)
+ * host-side test API: the harness plays USB host exactly like `usb_*`
+ * above, against the WB block instead of the DWC2 OTG block.
+ * Simulate a USB bus reset on the WB block (ISTR.RESET latched).
+ */
+export function usbwb_reset() {
+    wasm.usbwb_reset();
+}
+
+/**
+ * Drain a completed WB device-to-host IN blob (empty = none pending;
+ * check usbwb_in_status first to tell a ZLP apart).
+ * @param {number} ep
+ * @returns {Uint8Array}
+ */
+export function usbwb_take_in(ep) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.usbwb_take_in(retptr, ep);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 1, 1);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
 }
 
 /**

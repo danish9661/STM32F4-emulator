@@ -8,6 +8,16 @@ fn tim_irq(name: &str) -> Option<i32> {
         "TIM7" => Some(55), "TIM8" => Some(70), "TIM9" => Some(20),
         "TIM10" => Some(25), "TIM11" => Some(26), "TIM12" => Some(43),
         "TIM13" => Some(54), "TIM14" => Some(51),
+        // WB55 (SVD interrupt list): TIM17 shares TIM1_TRG_COM_TIM17
+        // (26, named in the SVD); TIM16 shares the TIM1_UP vector (25)
+        // — the WB SVD names that line TIM1_UP without the TIM16
+        // suffix, but the WB55 family vector assignment (TIM1_UP_TIM16)
+        // is 25. No F4/F746 SVD defines TIM16/TIM17, so no map collides.
+        "TIM16" => Some(25), "TIM17" => Some(26),
+        // G474 (stm32g474.svd): TIM15 shares the TIM1_BRK_TIM15 vector
+        // (24 — the same seat the TIM1 model already pends on); TIM20
+        // is a third advanced timer (TIM20_UP = 78).
+        "TIM15" => Some(24), "TIM20" => Some(78),
         _ => None,
     }
 }
@@ -309,7 +319,14 @@ impl Timer {
         // range period yields ~0% duty, which is the honest answer.
         for ch in 0..4 {
             if self.ccer & (1 << (ch * 4)) != 0 && self.arr > 0 {
-                self.pwm_duty[ch] = ((self.ccr[ch] as u64 * 100) / ((self.arr as u64) + 1)) as u32;
+                // Dead-time narrows the main active pulse (CCxNE only;
+                // identical to raw CCR duty otherwise).
+                let eff_ccr = if self.dead_time_applies(ch) {
+                    (self.ccr[ch] as u64).saturating_sub(self.dead_counter_ticks())
+                } else {
+                    self.ccr[ch] as u64
+                };
+                self.pwm_duty[ch] = ((eff_ccr * 100) / ((self.arr as u64) + 1)) as u32;
             }
         }
     }
@@ -328,13 +345,63 @@ impl Timer {
         (ccmr >> shift) & 7
     }
 
+    /// Dead-time decode (BDTR DTG[7:0], RM0090 §17.5): the insertion
+    /// delay in tDTS units (timer input-clock periods). Ranges:
+    /// 0xxxxxxx → DTG·tDTS; 10xxxxxx → (64+DTG[5:0])·tDTS;
+    /// 110xxxxx → (32+DTG[4:0])·2·tDTS; 111xxxxx → (32+DTG[4:0])·8·tDTS.
+    /// Advanced timers only (TIM1/TIM8 have the DTG register).
+    pub fn dead_time_ticks(&self) -> u64 {
+        if !self.is_advanced() {
+            return 0;
+        }
+        let dtg = (self.bdtr & 0xFF) as u64;
+        match dtg {
+            0x00..=0x7F => dtg,
+            0x80..=0xBF => 64 + (dtg & 0x3F),
+            0xC0..=0xDF => (32 + (dtg & 0x1F)) * 2,
+            _ => (32 + (dtg & 0x1F)) * 8,
+        }
+    }
+
+    /// CCxNE (CCER bit 4·ch+2): complementary output enabled.
+    fn ccxne(&self, ch: usize) -> bool {
+        self.ccer & (1 << (ch * 4 + 2)) != 0
+    }
+
+    /// Whether dead-time insertion shapes this channel's outputs:
+    /// advanced timer + complementary output enabled. (With CCxNE=0
+    /// the complementary stage is off and pulses are unshaped — the
+    /// pre-dead-time behavior, kept byte-identical.)
+    fn dead_time_applies(&self, ch: usize) -> bool {
+        self.is_advanced() && self.ccxne(ch)
+    }
+
+    /// Dead time in counter ticks (the CCR/ARR unit): tDTS decoded
+    /// above, divided by the prescaler (1 counter tick = PSC+1 input
+    /// clocks in this model's instruction-clock timebase, matching
+    /// elapsed_ticks()). Integer division — sub-tick remainders are
+    /// below the tapped-waveform resolution anyway.
+    fn dead_counter_ticks(&self) -> u64 {
+        self.dead_time_ticks() / self.prescaler()
+    }
+
     /// Live PWM pulse width in microseconds for channel `ch` at a
     /// `clock_hz` timer clock (servo convention: 1–2 ms pulse in a
     /// 20 ms frame = 0–180°). Returns 0 unless the channel is enabled
     /// (CCxE), the counter runs (CEN), and the mode is PWM 1/2 — a
     /// toggle/force-mode channel has no pulse width to report (silicon
-    /// drives levels, not pulses, there). f64 math: 168 MHz × 20000 ARR
-    /// overflows u64 numerators, so divide first.
+    /// drives levels, not pulses, there). On advanced timers MOE=0
+    /// also gates the probe to 0 (outputs idle, silicon).
+    ///
+    /// Dead-time (advanced + CCxNE): silicon delays the rising edge of
+    /// OCx by DT after OCxREF rises (falling edge immediate), so the
+    /// main active pulse narrows by DT, clamped at 0. Model
+    /// simplification, documented: the delay applies to the
+    /// CCR-proportional pulse this probe reports (PWM1/PWM2 share the
+    /// pre-existing frac=CCR/(ARR+1) simplification), in exact seconds
+    /// (decoded tDTS / clock_hz) rather than counter-tick quantized.
+    /// f64 math: 168 MHz × 20000 ARR overflows u64 numerators, so
+    /// divide first.
     pub fn pwm_pulse_us(&self, ch: usize, clock_hz: f64) -> f64 {
         if ch > 3 || clock_hz <= 0.0 {
             return 0.0;
@@ -346,20 +413,76 @@ impl Timer {
         if self.cr1 & 1 == 0 || self.ccer & (1 << (ch * 4)) == 0 || self.arr == 0 {
             return 0.0;
         }
+        if self.is_advanced() && !self.moe() {
+            return 0.0;
+        }
         let period_s = ((self.psc as f64) + 1.0) * ((self.arr as f64) + 1.0) / clock_hz;
         let frac = (self.ccr[ch] as f64) / ((self.arr as f64) + 1.0);
-        period_s * frac * 1e6
+        let mut us = period_s * frac * 1e6;
+        if self.dead_time_applies(ch) {
+            let dead_us = self.dead_time_ticks() as f64 / clock_hz * 1e6;
+            us = (us - dead_us).max(0.0);
+        }
+        us
+    }
+
+    /// Live complementary-output (OCxN) PWM pulse width in µs: the
+    /// active pulse of the inverted channel — (ARR+1−CCR) counter
+    /// ticks, narrowed by the same dead-time (OCxN rising delayed DT
+    /// after OCxREF falls, falling immediate). 0 unless advanced,
+    /// MOE set, CCxNE set, CEN set, and mode is PWM 1/2. Same
+    /// PWM1/PWM2 simplification as pwm_pulse_us (the N channel's
+    /// active segment is the complement of the main CCR segment).
+    pub fn pwm_pulse_us_n(&self, ch: usize, clock_hz: f64) -> f64 {
+        if ch > 3 || clock_hz <= 0.0 {
+            return 0.0;
+        }
+        let mode = self.oc_mode(ch);
+        if mode != 6 && mode != 7 {
+            return 0.0;
+        }
+        if self.cr1 & 1 == 0 || !self.ccxne(ch) || self.arr == 0 {
+            return 0.0;
+        }
+        if self.is_advanced() && !self.moe() {
+            return 0.0;
+        }
+        let period_ticks = (self.arr as f64) + 1.0;
+        let active_ticks = (period_ticks - self.ccr[ch] as f64).max(0.0);
+        let mut us = active_ticks * ((self.psc as f64) + 1.0) / clock_hz * 1e6;
+        if self.dead_time_applies(ch) {
+            let dead_us = self.dead_time_ticks() as f64 / clock_hz * 1e6;
+            us = (us - dead_us).max(0.0);
+        }
+        us
     }
 
     /// Whether this timer has the advanced feature set (BDTR/MOE,
     /// repetition counter, complementary outputs): TIM1/TIM8 only.
     fn is_advanced(&self) -> bool {
-        self.name == "TIM1" || self.name == "TIM8"
+        // TIM1/TIM8 (F4/F7) + TIM15/TIM16/TIM17/TIM20 (G474/F303 advanced
+        // timers — BDTR @0x44 and REP @0x30 at the same offsets,
+        // verified in the G474/F303 SVD register lists; TIM16/17 also
+        // advanced on WB55).
+        matches!(self.name.as_str(), "TIM1" | "TIM8" | "TIM15" | "TIM16" | "TIM17" | "TIM20")
     }
 
     /// Timer instance name (for the `with_tim` driver lookup).
     pub fn timer_name(&self) -> &str {
         &self.name
+    }
+
+    /// SVD-content IRQ override (mod.rs from_svd, LPTIM pattern):
+    /// the map's own vector seat wins over the name default. Used
+    /// for TIM1 on F1 maps: the name default is the F4 BRK seat
+    /// (24), while F1 TIM1_UP is 25.
+    pub(crate) fn set_irq(&mut self, irq: i32) {
+        self.irq_num = irq;
+    }
+
+    /// Current IRQ line (scope probe for the from_svd override pin).
+    pub(crate) fn irq_num(&self) -> i32 {
+        self.irq_num
     }
 
     /// One counter overflow/underflow: the repetition gate, then the
@@ -1044,4 +1167,219 @@ mod servo_tests {
         assert_eq!(t.oc_mode(0), 3, "CH1 toggle");
         assert_eq!(t.pwm_pulse_us(0, 84e6), 0.0, "toggle reports no pulse");
     }
+}
+
+#[cfg(test)]
+mod deadtime_tests {
+    use super::*;
+
+    // DTG decode (RM0090): one case per range + boundaries.
+    #[test]
+    fn dtg_decode_ranges() {
+        let mut boxed = Timer::new("TIM1").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        let cases: [(u32, u64); 8] = [
+            (0x00, 0),
+            (0x7F, 127),        // 0xxxxxxx: DTG * tDTS
+            (0x80, 64),         // 10xxxxxx: (64+0) * tDTS
+            (0xBF, 127),        // (64+63)
+            (0xC0, 64),         // 110xxxxx: (32+0)*2
+            (0xDF, 126),        // (32+31)*2
+            (0xE0, 256),        // 111xxxxx: (32+0)*8
+            (0xFF, 504),        // (32+31)*8
+        ];
+        for (dtg, want) in cases {
+            t.bdtr = dtg;
+            assert_eq!(t.dead_time_ticks(), want, "DTG={dtg:#04x}");
+        }
+        // Non-advanced timers have no DTG (reads 0 regardless of stored bits).
+        let mut boxed2 = Timer::new("TIM2").unwrap();
+        let t2 = boxed2.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t2.bdtr = 0xFF;
+        assert_eq!(t2.dead_time_ticks(), 0, "no DTG off TIM1/TIM8");
+    }
+
+    fn tim1_pwm(ccer: u32, bdtr: u32) -> (std::rc::Rc<crate::system::System>, Box<dyn Peripheral>) {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Timer::new("TIM1").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x18, 6 << 4); // OC1M = PWM1
+        t.write(&sys, 0x28, 0);      // PSC = 0 (1 counter tick = 1 tDTS)
+        t.write(&sys, 0x2C, 999);    // ARR: 1000-tick frame
+        t.write(&sys, 0x34, 250);    // CCR1 = 250
+        t.write(&sys, 0x20, ccer);   // CCER
+        t.write(&sys, 0x44, bdtr);   // BDTR
+        t.write(&sys, 0x00, 1);      // CEN
+        (sys, boxed)
+    }
+
+    // The dead-time law on tapped pulses: with CC1NE set, CH1 narrows
+    // by DT and CH1N is (period−CCR)−DT; DTG=0 is byte-identical to
+    // the pre-dead-time probe; CCxNE=0 leaves the main channel raw.
+    #[test]
+    fn deadtime_narrows_both_pulses() {
+        // 84 MHz timer clock, PSC=0 → 1 tick = 1/84 µs.
+        let clk = 84e6;
+        let tick_us = 1e6 / clk;
+        // DTG=100 tDTS, MOE set (bit15), CC1E|CC1NE.
+        let (_s, mut b) = tim1_pwm(0x01 | 0x04, (1 << 15) | 100);
+        let t = b.as_any_mut().downcast_mut::<Timer>().unwrap();
+        let main = t.pwm_pulse_us(0, clk);
+        let neg = t.pwm_pulse_us_n(0, clk);
+        assert!((main - (250.0 - 100.0) * tick_us).abs() < 0.01, "CH1 = CCR−DT, got {main}");
+        assert!((neg - (750.0 - 100.0) * tick_us).abs() < 0.01, "CH1N = (period−CCR)−DT, got {neg}");
+        // DTG=0: raw pulses (anti-vacuous vs pre-fix).
+        let (_s2, mut b2) = tim1_pwm(0x01 | 0x04, 1 << 15);
+        let t2 = b2.as_any_mut().downcast_mut::<Timer>().unwrap();
+        assert!((t2.pwm_pulse_us(0, clk) - 250.0 * tick_us).abs() < 0.01, "DTG=0 main raw");
+        assert!((t2.pwm_pulse_us_n(0, clk) - 750.0 * tick_us).abs() < 0.01, "DTG=0 N raw");
+        // CC1NE clear: main stays raw even with DTG>0; N reports 0.
+        let (_s3, mut b3) = tim1_pwm(0x01, (1 << 15) | 100);
+        let t3 = b3.as_any_mut().downcast_mut::<Timer>().unwrap();
+        assert!((t3.pwm_pulse_us(0, clk) - 250.0 * tick_us).abs() < 0.01, "CC1NE=0 main unshaped");
+        assert_eq!(t3.pwm_pulse_us_n(0, clk), 0.0, "CC1NE=0 → no N pulse");
+        // Clamp: DT > CCR → main pulse 0, never negative.
+        let (_s4, mut b4) = tim1_pwm(0x01 | 0x04, (1 << 15) | 0xFF);
+        let t4 = b4.as_any_mut().downcast_mut::<Timer>().unwrap();
+        assert_eq!(t4.pwm_pulse_us(0, clk), 0.0, "DT>CCR clamps to 0 (504>250)");
+    }
+
+    // MOE=0 gates every advanced output probe, dead-time or not.
+    #[test]
+    fn moe_zero_gates_pulses() {
+        let clk = 84e6;
+        let (_s, mut b) = tim1_pwm(0x01 | 0x04, 100); // DTG=100, MOE clear
+        let t = b.as_any_mut().downcast_mut::<Timer>().unwrap();
+        assert_eq!(t.pwm_pulse_us(0, clk), 0.0, "MOE=0 main gated");
+        assert_eq!(t.pwm_pulse_us_n(0, clk), 0.0, "MOE=0 N gated");
+        t.bdtr |= 1 << 15; // MOE set
+        assert!(t.pwm_pulse_us(0, clk) > 0.0, "MOE set releases main");
+        assert!(t.pwm_pulse_us_n(0, clk) > 0.0, "MOE set releases N");
+    }
+
+    // WB55 TIM16/TIM17 claim: Timer::new must produce slots (the
+    // tim_irq gate is the claim) and update events must pend at the
+    // WB numbers (TIM16 shares TIM1_UP=25, TIM17 shares
+    // TIM1_TRG_COM_TIM17=26 — see tim_irq). Also pins the from_svd
+    // slot at the WB TIM16 base 0x40014400.
+    #[test]
+    fn tim16_tim17_claim_wb_irqs() {
+        use std::sync::atomic::Ordering;
+        for (name, irq) in [("TIM16", 25), ("TIM17", 26)] {
+            let sys = crate::system::test_dummy_system();
+            let mut boxed = Timer::new(name)
+                .unwrap_or_else(|| panic!("{name} must claim a slot"));
+            let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+            assert_eq!(t.irq_num, irq, "{name} IRQ number");
+            t.write(&sys, 0x2C, 3); // ARR=3
+            t.write(&sys, 0x0C, 1); // DIER: UIE
+            t.write(&sys, 0x00, 1); // CR1: CEN
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            t.tick(&sys);
+            assert_ne!(t.read(&sys, 0x10) & 1, 0, "{name} UIF set");
+            assert!(sys.p.nvic.borrow().irq_pending(irq), "{name} update pends IRQ{irq}");
+        }
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32wb55xx.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        for (base, name) in [(0x4001_4400u32, "TIM16"), (0x4001_4800u32, "TIM17")] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let t = b.as_any_mut().downcast_mut::<Timer>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Timer"));
+            assert_eq!(t.timer_name(), name, "slot {base:#x} is {name}");
+        }
+    }
+
+    // G474 TIM15/TIM20 claim: both are advanced timers present only on
+    // G4 maps (SVD bases 0x40014000/0x40015000). TIM15 pends on the
+    // shared TIM1_BRK_TIM15 vector (24); TIM20 on TIM20_UP (78). BDTR
+    // storage proves the advanced seat (offsets verified vs SVD).
+    #[test]
+    fn g474_tim15_tim20_claim() {
+        use std::sync::atomic::Ordering;
+        for (name, irq) in [("TIM15", 24), ("TIM20", 78)] {
+            let sys = crate::system::test_dummy_system();
+            let mut boxed = Timer::new(name)
+                .unwrap_or_else(|| panic!("{name} must claim a slot"));
+            let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+            assert_eq!(t.irq_num, irq, "{name} IRQ number");
+            t.write(&sys, 0x44, 0x8000); // BDTR MOE
+            assert_eq!(t.read(&sys, 0x44), 0x8000, "{name} BDTR stored (advanced)");
+            t.write(&sys, 0x2C, 3); // ARR=3
+            t.write(&sys, 0x0C, 1); // DIER: UIE
+            t.write(&sys, 0x00, 1); // CR1: CEN
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            t.tick(&sys);
+            assert_ne!(t.read(&sys, 0x10) & 1, 0, "{name} UIF set");
+            assert!(sys.p.nvic.borrow().irq_pending(irq), "{name} update pends IRQ{irq}");
+        }
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32g474.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        for (base, name) in [(0x4001_4000u32, "TIM15"), (0x4001_5000u32, "TIM20")] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let t = b.as_any_mut().downcast_mut::<Timer>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Timer"));
+            assert_eq!(t.timer_name(), name, "slot {base:#x} is {name}");
+        }
+    }
+
+    // F1 TIM1 IRQ override (mod.rs from_svd, LPTIM pattern): on F1
+    // maps (GPIO CRL/CRH flip present) TIM1 pends update on IRQ25
+    // (TIM1_UP), not the F4 BRK seat 24 the name default carries;
+    // F407 keeps 24. Functional half: a UG update event on the
+    // F103 TIM1 slot pends 25 only.
+    #[test]
+    fn tim1_f1_irq_override() {
+        fn tim1_irq_at(svd: &str, base: u32) -> i32 {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd,
+                crate::system::dummy_gpio(),
+                &crate::ext_devices::ExtDevices::default(),
+            );
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no TIM1 slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let t = b.as_any_mut().downcast_mut::<Timer>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Timer"));
+            assert_eq!(t.timer_name(), "TIM1");
+            let v = t.irq_num();
+            drop(b);
+            drop(p);
+            v
+        }
+        assert_eq!(
+            tim1_irq_at(include_str!("../../../site/vendor/stm32f103cb.svd"), 0x4001_2C00), 25,
+            "F103 TIM1 slot pends TIM1_UP(25)");
+        assert_eq!(
+            tim1_irq_at(include_str!("../../../site/vendor/stm32f407.svd"), 0x4001_0000), 24,
+            "F407 TIM1 slot keeps the BRK seat(24)");
+
+        let sys = crate::system::test_dummy_system();
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f103cb.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let slot = p.peripherals.iter().find(|s| s.start == 0x4001_2C00).unwrap();
+        let mut b = slot.peripheral.borrow_mut();
+        let t = b.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x0C, 1); // DIER: UIE
+        t.write(&sys, 0x14, 1); // EGR: UG -> update event
+        assert!(sys.p.nvic.borrow().irq_pending(25), "F103 TIM1 update pends IRQ25");
+        assert!(!sys.p.nvic.borrow().irq_pending(24), "F103 TIM1 update must not pend BRK seat 24");
+    }
+    // TIM8 IRQ seat: the name default in tim_irq is 70 (no chip's
+    // quad), so from_svd overrides it from the SVD's first TIM8
+    // interrupt (TIM8_BRK=43 on both F3 and F4 maps — pre-existing
+    // all-maps fix, LPTIM pattern). TIM15's H7 divergence (its own
+    // 123 seat vs the shared 24) is NOT touched by this override.
 }

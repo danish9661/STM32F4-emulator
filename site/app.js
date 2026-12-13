@@ -2,12 +2,12 @@
 // Preset + custom (.bin/.hex/.elf/.map) firmware loading, Run/Stop/Reset,
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=78';
-import { createEmulator } from './emulator.js?v=23';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=114';
+import { createEmulator } from './emulator.js?v=31';
 import { createNetSim } from './netsim.js';
-import { createUsbHost } from './usbhost.js?v=1';
-import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=7';
-import { FIRMWARES } from './firmware.js?v=27';
+import { createUsbHost } from './usbhost.js?v=2';
+import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=10';
+import { FIRMWARES } from './firmware.js?v=35';
 import { parseIntelHex, parseElf, parseMap } from './loaders.js';
 import { createRemoteEmulator } from './remote-emu.js';
 
@@ -726,7 +726,7 @@ const bootWorker = async (id) => {
     setStatus('booting (worker)…', 'stop');
     let svdXml = '';
     try {
-        svdXml = await fetch('vendor/' + board.svd + '?v=78').then((r) => r.text());
+        svdXml = await fetch('vendor/' + board.svd + '?v=114').then((r) => r.text());
     } catch (e) { setStatus('boot: SVD fetch failed', 'err'); return false; }
     if (id !== session) return false;
     try { if (emuWorker) emuWorker.terminate(); } catch {}
@@ -756,7 +756,8 @@ const bootWorker = async (id) => {
     const cfg = {
         fw: fwBuf, svdXml, svdFile: board.svd,
         flash_size: board.flash_size, ram_size: board.ram_size,
-        extraMem, uartAddr: image.uartAddr, name: image.name,
+        extraMem, extraRam: board.extra_ram || [], fpDp: !!board.fp_dp,
+        uartAddr: image.uartAddr, name: image.name,
         enable_irqs: IRQ_FIRMWARES.has(image.name),
         irq_eth: IRQ_ETH_FIRMWARES.has(image.name),
         freertos: FREERTOS_FIRMWARES.has(image.name),
@@ -765,6 +766,7 @@ const bootWorker = async (id) => {
         // the web build; ~+30% live on eth_http). ?notb=1 pins the plain
         // interpreter, ?tbmirror=1 the mirror path (A/B/diagnostics).
         tb: !params.has('notb'),
+        caches: params.has('caches'),
         tb_direct: !params.has('notb') ? !params.has('tbmirror') : null,
         // ?flat=1 runs the whole-program flat translator (A/B gate).
         flat: params.has('flat'),
@@ -783,7 +785,10 @@ const bootWorker = async (id) => {
         dcmiBig: DCMI_BIG,
         camPrefeed: (image.name === 'new_periph_test' || image.name === 'deep_periph_test')
             ? DEVICE_FIRMWARES[image.name].camera : null,
-        usbhost: image.name.startsWith('usb_cdc_test') || image.name.startsWith('usb_cdc_live'),
+        usbhost: image.name.startsWith('usb_cdc_test') || image.name.startsWith('usb_cdc_live')
+            || image.name.startsWith('usb_hid_test') || image.name.startsWith('usb_msc_test'),
+        usbKind: image.name.startsWith('usb_hid_test') ? 'hid'
+            : image.name.startsWith('usb_msc_test') ? 'msc' : 'cdc',
         featHooks: !!(!bridgeUrl && bindings && typeof bindings.eth_arm_collision === 'function'
             && (image.name.startsWith('eth_feat_test') || image.name.startsWith('eth_pins_test'))),
         fineSteps: image.name.startsWith('eth_feat_test') || image.name.startsWith('eth_adv') || image.name.startsWith('eth_pins_test'),
@@ -792,7 +797,7 @@ const bootWorker = async (id) => {
     try { for (const w of WATCH) cfg.probes.push(w.addr >>> 0); } catch {}
     try { for (const t of TRACES) cfg.probes.push(t.addr >>> 0); } catch {}
     try { for (const [, a] of PERIPH_REGS) cfg.probes.push(a >>> 0); } catch {}
-    emuWorker = new Worker('emu-worker.js?v=32', { type: 'module' });
+    emuWorker = new Worker('emu-worker.js?v=44', { type: 'module' });
     emuWorker.onmessage = onWorkerMessage;
     emu = workerAdapter;
     netsim = null; usbhost = null; featHooks = null;
@@ -887,15 +892,16 @@ const boot = async () => {
         if (useWorker) { await bootWorker(id); return; }
         // Board variant per firmware preset (SVD + flash/RAM sizes), honoring
         // the board selector when the preset supports the selected board.
-        // NOTE (VENDOR_V): vendor asset versions (?v=78) must be bumped together
+        // NOTE (VENDOR_V): vendor asset versions (?v=114) must be bumped together
         // after every wasm-pack rebuild, or browsers keep the stale model.
         const { key: boardKey, board } = boardForSelection(image.name, boardSelectEl ? boardSelectEl.value : 'all');
-        const svdXml = await fetch('vendor/' + board.svd + '?v=78').then((r) => r.text());
+        const svdXml = await fetch('vendor/' + board.svd + '?v=114').then((r) => r.text());
         if (id !== session) return;
 
         netsim = gw.connected ? null : createNetSim();
         // Scripted USB host when the demo preset boots locally.
-        usbhost = (!bridgeUrl && (image.name.startsWith('usb_cdc_test') || image.name.startsWith('usb_cdc_live'))) ? createUsbHost(bindings) : null;
+        usbhost = (!bridgeUrl && (image.name.startsWith('usb_cdc_test') || image.name.startsWith('usb_cdc_live') || image.name.startsWith('usb_hid_test') || image.name.startsWith('usb_msc_test')))
+            ? createUsbHost(bindings, { kind: image.name.startsWith('usb_hid_test') ? 'hid' : image.name.startsWith('usb_msc_test') ? 'msc' : 'cdc' }) : null;
         // Harness arms for collision tests (local mode only): the guest
         // prints COLLIDE ARM and spins, the page arms the one-shot
         // collision + link hooks (same mechanism as the node matrix).
@@ -915,8 +921,10 @@ const boot = async () => {
             svdFile: board.svd,
             flash_size: board.flash_size,
             ram_size: board.ram_size,
-            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=78',
+            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=114',
             extra_mem: image.extraMem,
+            extra_ram: board.extra_ram || [],
+            fpDp: !!board.fp_dp,
             uart_addr: image.uartAddr,
             enable_irqs: IRQ_FIRMWARES.has(image.name),
             irq_eth: IRQ_ETH_FIRMWARES.has(image.name),
@@ -926,6 +934,7 @@ const boot = async () => {
             // the web build; ~+30% live on eth_http). ?notb=1 pins the plain
             // interpreter, ?tbmirror=1 the mirror path (A/B/diagnostics).
             tb: !params.has('notb'),
+        caches: params.has('caches'),
             tb_direct: !params.has('notb') ? !params.has('tbmirror') : null,
             flat: params.has('flat'),
             tbMinRun: params.has('gate') ? Number(params.get('gate')) : undefined,

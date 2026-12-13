@@ -348,7 +348,15 @@ impl Rtc {
     }
 
     fn advance_time(&mut self, sys: &System) {
-        if (self.isr & 1) == 0 {
+        // The calendar runs unless INIT (ISR bit 7) holds it in
+        // initialization mode (RM0090: in init mode the TR/DR/SR
+        // registers are writable and the counter does not advance).
+        // (This was gated on ISR bit 0, ALRAWF, which is a
+        // hardware-managed write flag and says nothing about the
+        // calendar — with the ISR write semantics below it could
+        // never clear, freezing time forever after any ISR write
+        // that left ALRAWF set, e.g. HAL's enter-init 0xFFFFFFFF.)
+        if self.isr & (1 << 7) == 0 {
             let now = INSTRUCTION_COUNT.load(Ordering::Relaxed);
             let elapsed = now.wrapping_sub(self.last_inst);
             if elapsed > 100 {
@@ -425,7 +433,17 @@ impl Peripheral for Rtc {
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
         self.advance_time(sys);
         match offset {
-            0x00 => self.tr, 0x04 => self.dr, 0x08 => self.cr, 0x0C => self.isr,
+            0x00 => self.tr, 0x04 => self.dr, 0x08 => self.cr,
+            0x0C => {
+                // RSF (bit 5): hardware sets it once the shadow
+                // registers synchronize. Outside init mode that sync
+                // is complete (silicon: within ~1 RTCCLK of the
+                // software clear), so a HAL_RTC_WaitForSynchro clear
+                // re-latches on the next read. In init mode the
+                // shadow registers are not updated and RSF stays 0.
+                if self.isr & (1 << 7) == 0 { self.isr |= 1 << 5; }
+                self.isr
+            }
             0x10 => self.prer, 0x14 => self.wutr, 0x18 => self.calibr,
             0x1C => self.alrmar, 0x20 => self.alrmbr, 0x24 => self.wpr,
             0x28 => self.ssr, 0x2C => self.shiftr, 0x30 => self.tstr,
@@ -448,7 +466,28 @@ impl Peripheral for Rtc {
                 self.check_alarm(sys);
             }
             0x0C => {
-                self.isr = value;
+                // RM0090 RTC_ISR write semantics:
+                // - INIT (bit 7) is the only plain RW bit: writing 1
+                //   enters init mode, 0 exits it.
+                // - INITF (bit 6) and INITS (bit 4) are hardware
+                //   status mirroring INIT; writes to them are
+                //   ignored. (SPL enters init mode by writing
+                //   0xFFFFFFFF, HAL by writing 0x80 to ISR — both
+                //   must read INITF set afterwards; storing the
+                //   write verbatim made the HAL form time out and
+                //   the SPL form work only by accident.)
+                // - Flag bits (RSF 5, ALRAF 8, ALRBF 9, WUTF 10,
+                //   TSF 11, TSOVF 12, TAMP1F 13, TAMP2F 14,
+                //   RECALPF 16) clear on writing 0, preserve on 1.
+                // - ALRAWF/ALRBWF/WUTWF (2:0) and SHPF (3) are
+                //   hardware managed; writes are ignored.
+                let mut v = self.isr;
+                if value & (1 << 7) != 0 { v |= 1 << 7; } else { v &= !(1 << 7); }
+                const FLAG_BITS: u32 = (1 << 5) | (0x7F << 8) | (1 << 16);
+                v &= !(FLAG_BITS & !value);
+                v = (v & !((1 << 6) | (1 << 4)))
+                    | if v & (1 << 7) != 0 { (1 << 6) | (1 << 4) } else { 0 };
+                self.isr = v;
                 self.check_alarm(sys);
             }
             0x10 => self.prer = value,
@@ -521,6 +560,26 @@ mod tests {
         assert_eq!(r.tr & 0x7F, 0x50, "ADD1S: seconds back to 50");
     }
 
+    // BKPR0..19 storage round-trips; a filtered tamper event erases all
+    // 20 backup registers and latches TAMP1F (silicon secret erase).
+    #[test]
+    fn bkpr_storage_and_tamper_erase() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Rtc::new("RTC").unwrap();
+        let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
+        r.write(&sys, 0x50, 0xDEAD_BEEF); // BKPR0
+        r.write(&sys, 0x9C, 0x1234_5678); // BKPR19
+        assert_eq!(r.read(&sys, 0x50), 0xDEAD_BEEF, "BKPR0 storage");
+        assert_eq!(r.read(&sys, 0x9C), 0x1234_5678, "BKPR19 storage");
+        // Tamper: TAMP1E on, falling-edge trigger, TAMPFLT=0 (1 sample).
+        r.write(&sys, 0x40, 1);
+        r.tamp_level = true; // idle high (pull-up)
+        r.tamper_pin(&sys, false);
+        assert_eq!(r.read(&sys, 0x50), 0, "BKPR0 erased on tamper");
+        assert_eq!(r.read(&sys, 0x9C), 0, "BKPR19 erased on tamper");
+        assert_ne!(r.isr & (1 << 13), 0, "TAMP1F latched");
+    }
+
     // ALRMASSR MASKSS gates the alarm on SSR: exact match fires, masked
     // mismatch blocks, MASKSS=15 passes regardless of SSR.
     #[test]
@@ -536,7 +595,7 @@ mod tests {
         r.write(&sys, 0x08, 1 << 8); // ALRAE
         assert_ne!(r.isr & (1 << 8), 0, "ALRAF with matching SSR");
         // Mismatch blocks.
-        r.write(&sys, 0x0C, 0); // (clear ALRAF: ISR write path stores value)
+        r.write(&sys, 0x0C, 0); // (clear ALRAF: flag bits clear on write-0)
         r.isr &= !(1 << 8);
         r.write(&sys, 0x28, 0x101); // SSR drifts by one
         r.write(&sys, 0x08, 1 << 8); // re-arm check
@@ -545,5 +604,53 @@ mod tests {
         r.write(&sys, 0x44, (15 << 24) | 0);
         r.write(&sys, 0x08, 1 << 8);
         assert_ne!(r.isr & (1 << 8), 0, "MASKSS=15 passes any SSR");
+    }
+
+    // HAL/SPL RTC init-mode handshake (the CircuitPython pyboard boot
+    // path): INITF mirrors INIT on hardware, and RSF re-latches after
+    // a software clear once init mode is exited. Storing ISR writes
+    // verbatim made HAL's `ISR = RTC_ISR_INIT (0x80)` form never read
+    // INITF set, and HAL_RTC_WaitForSynchro's RSF clear never set
+    // again — both polls burned their full 1000-tick timeout.
+    #[test]
+    fn isr_initf_mirrors_init_and_rsf_resyncs() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Rtc::new("RTC").unwrap();
+        let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
+        // HAL form: enter init mode by writing only the INIT bit.
+        r.write(&sys, 0x0C, 1 << 7);
+        let v = r.read(&sys, 0x0C);
+        assert_ne!(v & (1 << 7), 0, "INIT set");
+        assert_ne!(v & (1 << 6), 0, "INITF mirrors INIT (HAL 0x80 form)");
+        assert_eq!(v & (1 << 5), 0, "RSF stays clear in init mode");
+        // SPL form: writing all-ones also enters init mode.
+        r.write(&sys, 0x0C, 0xFFFF_FFFF);
+        let v = r.read(&sys, 0x0C);
+        assert_ne!(v & (1 << 6), 0, "INITF set after 0xFFFFFFFF write");
+        // Exit init + clear RSF exactly as HAL_RTC_WaitForSynchro does
+        // (read-modify-write bic 0xA0): RSF must re-latch on hardware
+        // synchronization, observable at the next read.
+        r.write(&sys, 0x0C, v & !0xA0);
+        let v = r.read(&sys, 0x0C);
+        assert_eq!(v & (1 << 7), 0, "INIT cleared");
+        assert_eq!(v & (1 << 6), 0, "INITF cleared with INIT");
+        assert_ne!(v & (1 << 5), 0, "RSF re-latched after sync");
+        // Flag bits: write-0 clears, write-1 preserves (never sets).
+        r.isr |= 1 << 8; // ALRAF set by hardware
+        r.write(&sys, 0x0C, r.isr & !(1 << 8));
+        assert_eq!(r.isr & (1 << 8), 0, "ALRAF cleared by writing 0");
+        r.write(&sys, 0x0C, r.isr | (1 << 8));
+        assert_eq!(r.isr & (1 << 8), 0, "ALRAF not set by writing 1");
+        // Calendar gate: TR frozen in init mode, advances outside it.
+        r.write(&sys, 0x10, 999); // PRER: 1000 ticks/sec
+        r.write(&sys, 0x00, 0x0012_3050);
+        let isr_now = r.read(&sys, 0x0C);
+        r.write(&sys, 0x0C, isr_now | (1 << 7)); // enter init
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(10_000_000);
+        assert_eq!(r.read(&sys, 0x00), 0x0012_3050u32, "TR frozen in init mode");
+        let isr_now = r.read(&sys, 0x0C);
+        r.write(&sys, 0x0C, isr_now & !(1 << 7)); // exit init
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(10_000_000);
+        assert_ne!(r.read(&sys, 0x00), 0x0012_3050u32, "TR advances outside init mode");
     }
 }

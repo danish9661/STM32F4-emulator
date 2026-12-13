@@ -34,6 +34,14 @@ static ANY_PENDING: AtomicBool = AtomicBool::new(false);
 pub fn any_pending() -> bool { ANY_PENDING.load(Ordering::Relaxed) }
 pub(crate) fn set_any_pending(v: bool) { ANY_PENDING.store(v, Ordering::Relaxed); }
 
+/// MDMA linked-list fetch queued (peripherals/mdma.rs latch): the CPU
+/// run loop peeks this once per instruction (same class as TRACE_ON)
+/// and drains via cpu/mem.rs `service_sync_dma`, which owns guest RAM.
+/// The queue itself is per-system (WasmSystem.mdma_link_fetches).
+static MDMA_LINK_PENDING: AtomicBool = AtomicBool::new(false);
+pub fn mdma_link_pending() -> bool { MDMA_LINK_PENDING.load(Ordering::Relaxed) }
+pub(crate) fn set_mdma_link_pending(v: bool) { MDMA_LINK_PENDING.store(v, Ordering::Relaxed); }
+
 static WATCHDOG_RESET_EVENT: AtomicBool = AtomicBool::new(false);
 // MPU master-enable latch (MPU_CTRL.ENABLE write). Level semantics follow
 // the register: clearing ENABLE clears this. The driver halts while set —
@@ -60,6 +68,15 @@ pub fn set_cpu_context(priv_: bool, hfnmi: bool) {
 static CURRENT_IPSR: AtomicU32 = AtomicU32::new(0);
 pub fn current_ipsr() -> u32 { CURRENT_IPSR.load(Ordering::Relaxed) }
 pub fn set_current_ipsr(v: u32) { CURRENT_IPSR.store(v, Ordering::Relaxed); }
+// Which core is executing right now (dual-core phase 1, WB55 CM4+CM0+):
+// 0 = CPU1 (CM4), 1 = CPU2 (CM0+). Set by the lib.rs dual wrapper around
+// each core's run() slice and read by the Peripherals NVIC-window dispatch
+// (mod.rs) so each core sees its own NVIC register view. A plain relaxed
+// load in dispatch is the AGENTS §29 reentrancy-safe shape (atomics only
+// in callbacks); the only writers are the wrapper's slice brackets.
+static CURRENT_CORE: AtomicU8 = AtomicU8::new(0);
+pub fn current_core() -> u8 { CURRENT_CORE.load(Ordering::Relaxed) }
+pub fn set_current_core(v: u8) { CURRENT_CORE.store(v, Ordering::Relaxed); }
 // Force the next MPU check(s) to unprivileged, for LDRT/STRT (which probe
 // memory as-unprivileged even in handler mode). Set/cleared around the
 // single access by a Drop guard in the decoder, so no path leaks it.
@@ -251,6 +268,84 @@ pub fn eth_dmasr_mirror() -> u32 { ETH_DMASR_MIRROR.load(Ordering::Acquire) }
 pub(crate) fn eth_mirror_or(bits: u32) { ETH_DMASR_MIRROR.fetch_or(bits, Ordering::Release); }
 pub(crate) fn eth_mirror_clear(bits: u32) { ETH_DMASR_MIRROR.fetch_and(!bits, Ordering::Release); }
 
+// MCO1/MCO2 observable-output mirrors (RCC CSS/MCO round). rcc.rs
+// publishes {source Hz, SYSCLK Hz, decoded divider} on CFGR/PLLCFGR
+// writes; the GPIO IDR callbacks (registered in mod.rs) are the only
+// readers and run under the GPIO borrow — atomics only, same rule as
+// the ETH mirrors above. Phase is derived from INSTRUCTION_COUNT at
+// read time, so the wave is phase-continuous with the virtual clock
+// (no tick updates needed). Frequencies are NOMINAL (programmed
+// dividers × nominal HSI/HSE/LSE/PLL rates; silicon tolerances and
+// exact RC/crystal rates are approximations by construction).
+static MCO1_SRC_HZ: AtomicU64 = AtomicU64::new(0);
+static MCO1_SYSCLK_HZ: AtomicU64 = AtomicU64::new(0);
+static MCO1_DIV: AtomicU32 = AtomicU32::new(1);
+static MCO2_SRC_HZ: AtomicU64 = AtomicU64::new(0);
+static MCO2_SYSCLK_HZ: AtomicU64 = AtomicU64::new(0);
+static MCO2_DIV: AtomicU32 = AtomicU32::new(1);
+// GPIO pin-mux mirrors for the MCO AF0 gate (PA8 = MCO1, PC9 = MCO2):
+// published by the Peripherals write dispatcher on GPIOA/GPIOC
+// MODER/AFRH writes (config lives in the GPIO slot structs, which are
+// borrowed during IDR reads — callbacks cannot read them back).
+static MCO_GPIOA_MODER: AtomicU32 = AtomicU32::new(0);
+static MCO_GPIOA_AFRH: AtomicU32 = AtomicU32::new(0);
+static MCO_GPIOC_MODER: AtomicU32 = AtomicU32::new(0);
+static MCO_GPIOC_AFRH: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn mco_publish(mco1_src_hz: u64, mco1_div: u32, mco2_src_hz: u64, mco2_div: u32, sysclk_hz: u64) {
+    MCO1_SRC_HZ.store(mco1_src_hz, Ordering::Release);
+    MCO1_SYSCLK_HZ.store(sysclk_hz, Ordering::Release);
+    MCO1_DIV.store(mco1_div.max(1), Ordering::Release);
+    MCO2_SRC_HZ.store(mco2_src_hz, Ordering::Release);
+    MCO2_SYSCLK_HZ.store(sysclk_hz, Ordering::Release);
+    MCO2_DIV.store(mco2_div.max(1), Ordering::Release);
+}
+
+pub(crate) fn mco_mux_store(port_c: bool, afrh: bool, v: u32) {
+    match (port_c, afrh) {
+        (false, false) => MCO_GPIOA_MODER.store(v, Ordering::Release),
+        (false, true) => MCO_GPIOA_AFRH.store(v, Ordering::Release),
+        (true, false) => MCO_GPIOC_MODER.store(v, Ordering::Release),
+        (true, true) => MCO_GPIOC_AFRH.store(v, Ordering::Release),
+    }
+}
+
+/// MCO square-wave level at instruction-count phase: source cycles
+/// elapsed = count × src_hz/sysclk_hz; the output toggles every `div`
+/// source cycles (50% duty). Integer math (u128) — phase-continuous
+/// with the virtual clock by construction.
+pub fn mco_phase_level(count: u64, src_hz: u64, sysclk_hz: u64, div: u32) -> bool {
+    if src_hz == 0 { return false; }
+    let phase = (count as u128 * src_hz as u128) / sysclk_hz.max(1) as u128;
+    ((phase / div.max(1) as u128) & 1) == 1
+}
+
+pub fn mco1_level() -> bool {
+    mco_phase_level(instruction_count(), MCO1_SRC_HZ.load(Ordering::Acquire), MCO1_SYSCLK_HZ.load(Ordering::Acquire), MCO1_DIV.load(Ordering::Acquire))
+}
+pub fn mco2_level() -> bool {
+    mco_phase_level(instruction_count(), MCO2_SRC_HZ.load(Ordering::Acquire), MCO2_SYSCLK_HZ.load(Ordering::Acquire), MCO2_DIV.load(Ordering::Acquire))
+}
+
+/// PA8 muxed to MCO1 (AF0): MODER[17:16] == 0b10 (AF) and AFRH pin8
+/// nibble (bits 3:0) == 0.
+fn mco1_af0() -> bool {
+    (MCO_GPIOA_MODER.load(Ordering::Acquire) >> 16) & 3 == 2
+        && (MCO_GPIOA_AFRH.load(Ordering::Acquire) & 0xF) == 0
+}
+/// PC9 muxed to MCO2 (AF0): MODER[19:18] == 0b10 (AF) and AFRH pin9
+/// nibble (bits 7:4) == 0.
+fn mco2_af0() -> bool {
+    (MCO_GPIOC_MODER.load(Ordering::Acquire) >> 18) & 3 == 2
+        && ((MCO_GPIOC_AFRH.load(Ordering::Acquire) >> 4) & 0xF) == 0
+}
+
+/// Guest-visible MCO1 pin level (PA8 IDR mirror source): the wave only
+/// when the pin is muxed AF0 to MCO1, like silicon.
+pub fn mco1_pin_level() -> bool { mco1_af0() && mco1_level() }
+/// Guest-visible MCO2 pin level (PC9 IDR mirror source).
+pub fn mco2_pin_level() -> bool { mco2_af0() && mco2_level() }
+
 // Cross-block ETH state (the MAC/MMC/PTP/DMA blocks are separate
 // peripheral instances sharing one struct type — fields set in one
 // block are invisible to the others, so genuinely shared state lives
@@ -271,6 +366,27 @@ static FLASH_ERASE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 pub fn set_flash_programming(v: bool) { FLASH_PROGRAMMING.store(v, Ordering::Release); }
 pub fn flash_is_programming() -> bool { FLASH_PROGRAMMING.load(Ordering::Acquire) }
+
+// Oscillator tolerance (ppm) applied ONLY to the cycle publication in
+// Cpu::run (the INSTRUCTION_COUNT feed): published += raw*(1+ppm/1e6)
+// with fractional carry in the publisher. 0 (default and per-instance
+// reset) is bit-identical to the unscaled clock. It scales every
+// cycle-derived model (timers, SysTick, RTC advance, DWT CYCCNT) as a
+// group — virtual wall-clock drifts vs instruction pace; executed
+// instruction counts (step budgets, TB accounting) are unaffected.
+static CLOCK_PPM: AtomicI32 = AtomicI32::new(0);
+pub fn clock_ppm() -> i32 { CLOCK_PPM.load(Ordering::Relaxed) }
+pub fn set_clock_ppm(v: i32) { CLOCK_PPM.store(v, Ordering::Relaxed); }
+
+// FLASH ACR mirror for the run loop's ART-lite fetch accounting. The
+// Flash peripheral's `acr` field is reachable only under its slot borrow,
+// and the interpreter fetch path must never borrow slots (reentrancy
+// rule), so flash.rs publishes the stored ACR here on every ACR write.
+// Value is the stored register: LATENCY[3:0] | PRFTEN<<8 | ICEN<<9 |
+// DCEN<<10. Reset state 0 = LATENCY 0 = no stalls (bit-identical).
+static FLASH_ACR: AtomicU32 = AtomicU32::new(0);
+pub fn flash_acr() -> u32 { FLASH_ACR.load(Ordering::Relaxed) }
+pub fn publish_flash_acr(v: u32) { FLASH_ACR.store(v, Ordering::Relaxed); }
 pub fn queue_flash_erase(start: u32, len: u32) {
     *FLASH_ERASE.lock().unwrap() = Some((start, len));
 }
@@ -317,23 +433,25 @@ impl DmaTransfer {
     }
 }
 
-static DMA_COMPLETED: [AtomicBool; 8] = [
-    AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-    AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false),
-];
+/// DMA completion slots (GLOBAL numbering, one slot per physical
+/// stream/channel — never shared): 0..8 = DMA1 streams 0..7,
+/// 8..16 = DMA2 streams 0..7 (both F4-stream and F1-channel layouts;
+/// dma.rs `dma_global_slot`), 16..32 = MDMA channels 0..15
+/// (peripherals/mdma.rs SLOT=16), 32..40 = BDMA channels 0..7
+/// (peripherals/bdma.rs SLOT=32). One shared contract (JS/core drain
+/// -> mark_dma_completed -> ISR-read latch) for all three engines.
+/// The pre-global numbering aliased DMA1/DMA2 stream N onto slot N,
+/// so either controller's LISR/ISR read could consume the other's
+/// completion and the TC fan-out flipped BOTH controllers.
+pub const DMA_SLOTS: usize = 40;
+static DMA_COMPLETED: [AtomicBool; DMA_SLOTS] = [const { AtomicBool::new(false) }; DMA_SLOTS];
 
 // Per-stream DMA interrupt info: IRQ number (-1 = none) and flags (bit 0=TCIE, 1=HTIE, 2=TEIE)
-static DMA_STREAM_IRQ: [AtomicI32; 8] = [
-    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
-    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
-];
-static DMA_STREAM_FLAGS: [AtomicU8; 8] = [
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-];
+static DMA_STREAM_IRQ: [AtomicI32; DMA_SLOTS] = [const { AtomicI32::new(-1) }; DMA_SLOTS];
+static DMA_STREAM_FLAGS: [AtomicU8; DMA_SLOTS] = [const { AtomicU8::new(0) }; DMA_SLOTS];
 
 pub fn set_dma_intr_info(stream_idx: usize, irq: i32, flags: u8) {
-    if stream_idx < 8 {
+    if stream_idx < DMA_SLOTS {
         DMA_STREAM_IRQ[stream_idx].store(irq, Ordering::Release);
         DMA_STREAM_FLAGS[stream_idx].store(flags, Ordering::Release);
     }
@@ -565,8 +683,19 @@ pub fn spi_tap_push_cs(peri: &str, asserted: bool, tap_idx: u32) {
 pub fn spi_tap_take_events(peri: &str) -> Vec<u32> {
     spi_tap_events().lock().unwrap().get_mut(peri).map(std::mem::take).unwrap_or_default()
 }
+/// Retention bound for every host-pushed tap RX queue below (SPI MISO,
+/// per-address I2C RX, FSMC tap data): 64KiB per queue, drop-newest past
+/// the cap (the fad6581 audio-FIFO precedent). Host pushes are driven by
+/// JS hardware layers that drain as the guest reads; a queue that grows
+/// past this is a host/guest wiring bug, and bounding it keeps a runaway
+/// host loop from ballooning the wasm heap for the life of the page.
+pub(crate) const TAP_RX_QUEUE_CAP: usize = 1 << 16;
+
 pub fn spi_tap_miso_push(peri: &str, bytes: &[u8]) {
-    spi_tap_miso().lock().unwrap().entry(peri.to_string()).or_default().extend(bytes.iter().copied());
+    let mut m = spi_tap_miso().lock().unwrap();
+    let q = m.entry(peri.to_string()).or_default();
+    let room = TAP_RX_QUEUE_CAP.saturating_sub(q.len());
+    q.extend(bytes.iter().copied().take(room));
 }
 /// Drop stale queued MISO bytes for one peripheral without touching
 /// registrations (F1 `clearRx` parity). Pair with `spi_push_miso`: clear
@@ -647,7 +776,10 @@ pub fn i2c_tap_rx_push(peri: &str, bytes: &[u8]) {
     i2c_tap_rx_push_addr(peri, I2C_TAP_LEGACY_ADDR, bytes);
 }
 pub fn i2c_tap_rx_push_addr(peri: &str, addr: u8, bytes: &[u8]) {
-    i2c_tap_rx().lock().unwrap().entry(i2c_rx_key(peri, addr)).or_default().extend(bytes.iter().copied());
+    let mut m = i2c_tap_rx().lock().unwrap();
+    let q = m.entry(i2c_rx_key(peri, addr)).or_default();
+    let room = TAP_RX_QUEUE_CAP.saturating_sub(q.len());
+    q.extend(bytes.iter().copied().take(room));
 }
 /// Pop one byte for the slave at `addr`: its own queue first, then the
 /// legacy per-bus queue (single-device callers that push without an
@@ -753,7 +885,10 @@ pub fn fsmc_tap_take_events(bank: usize) -> Vec<u32> {
     fsmc_tap_events().lock().unwrap().get_mut(&bank).map(std::mem::take).unwrap_or_default()
 }
 pub fn fsmc_tap_data_push(bank: usize, values: &[u32]) {
-    fsmc_tap_data().lock().unwrap().entry(bank).or_default().extend(values.iter().copied());
+    let mut m = fsmc_tap_data().lock().unwrap();
+    let q = m.entry(bank).or_default();
+    let room = TAP_RX_QUEUE_CAP.saturating_sub(q.len());
+    q.extend(values.iter().copied().take(room));
 }
 pub(crate) fn fsmc_tap_data_pop(bank: usize) -> u32 {
     fsmc_tap_data().lock().unwrap().get_mut(&bank)
@@ -830,6 +965,12 @@ pub fn dcmi_set_sync(vsync: bool, hsync: bool, pclk_div: u32) {
 pub struct WasmSystem {
     pub p: Rc<Peripherals>,
     pending_dma: RefCell<Vec<DmaTransfer>>,
+    /// MDMA linked-list descriptor fetches queued by the MDMA ISR-read
+    /// latch (peripherals/mdma.rs): a peripheral cannot read guest RAM,
+    /// so the fetch is staged here and drained by whoever owns memory —
+    /// the CPU core's `service_sync_dma` (read_range) in cpu runs, or a
+    /// test closure in model-only tests. Entries: (channel, LAR).
+    mdma_link_fetches: RefCell<Vec<(usize, u32)>>,
     /// Deferred master->slave timer trigger pulses (master names). TIM
     /// advance() runs with its slot borrow held, so TRGO routing cannot
     /// touch other slots inline — pulses queue here and drain at the end
@@ -847,7 +988,7 @@ pub fn test_dummy_system() -> ::std::rc::Rc<crate::system::System> {
     // tests run in parallel (see bug fix 2026-08-10).
     let empty = ExtDevices::default();
     let p = Rc::new(Peripherals::new_wasm(gpio, &empty));
-    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) })
+    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) })
 }
 
 /// Like `test_dummy_system` but with a caller-supplied device list, for
@@ -857,7 +998,16 @@ pub fn test_dummy_system() -> ::std::rc::Rc<crate::system::System> {
 pub fn test_system_with(ext: &crate::ext_devices::ExtDevices) -> ::std::rc::Rc<crate::system::System> {
     use crate::peripherals::Peripherals;
     let p = Rc::new(Peripherals::new_wasm(GpioPorts::default(), ext));
-    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) })
+    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) })
+}
+
+pub fn test_system_with_peripherals(p: crate::peripherals::Peripherals) -> ::std::rc::Rc<crate::system::System> {
+    ::std::rc::Rc::new(WasmSystem {
+        p: Rc::new(p),
+        pending_dma: RefCell::new(Vec::new()),
+        mdma_link_fetches: RefCell::new(Vec::new()),
+        pending_triggers: RefCell::new(Vec::new()),
+    })
 }
 
 #[cfg(test)]
@@ -872,7 +1022,7 @@ impl WasmSystem {
         let p = Rc::new(Peripherals::new_wasm(gpio, &*ext));
         drop(ext);
         Self::register_software_spis(&p);
-        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) }
+        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) }
     }
 
     pub fn new_svd(svd_xml: &str) -> Self {
@@ -881,7 +1031,7 @@ impl WasmSystem {
         let p = Rc::new(Peripherals::from_svd(svd_xml, gpio, &*ext));
         drop(ext);
         Self::register_software_spis(&p);
-        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) }
+        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()) }
     }
 
     fn register_software_spis(p: &Peripherals) {
@@ -954,31 +1104,88 @@ impl WasmSystem {
         }
     }
 
-    pub fn mark_dma_completed(&self, stream_idx: usize, _success: bool) {
-        DMA_COMPLETED[stream_idx].store(true, Ordering::Release);
-        // Double-buffer target flip (DBM): silicon swaps M0/M1 at terminal
-        // count, so the CT bit the guest reads after TC points at the NEXT
-        // buffer. Non-DBM streams ignore the flip (CT reads M0).
-        for slot in &self.p.peripherals {
-            let mut b = slot.peripheral.borrow_mut();
-            if let Some(d) = b.as_any_mut().downcast_mut::<crate::peripherals::dma::Dma>() {
-                d.flip_stream_target(stream_idx);
+    /// `slot` is the GLOBAL completion slot (DMA1 0..8, DMA2 8..16,
+    /// MDMA 16..32, BDMA 32..40 — see DMA_SLOTS), as carried by
+    /// `DmaTransfer.stream_idx` and echoed back by the JS/core driver
+    /// via `dma_set_completed`.
+    /// Queue one MDMA linked-list descriptor fetch (channel, LAR).
+    /// Called by the MDMA latch at block end (BRC exhausted, LAR != 0);
+    /// drained by the memory owner (core service_sync_dma / tests).
+    pub fn queue_mdma_link_fetch(&self, channel: usize, lar: u32) {
+        self.mdma_link_fetches.borrow_mut().push((channel, lar));
+        set_mdma_link_pending(true);
+    }
+
+    pub fn mdma_link_fetch_count(&self) -> usize {
+        self.mdma_link_fetches.borrow().len()
+    }
+
+    /// Drain queued MDMA descriptor fetches, reading each 36-byte
+    /// descriptor (RM0435: TCR, BNDTR, SAR, DAR, BRUR, LAR, TBR, MAR,
+    /// MDR at LAR+0x00..0x20) through `read_mem` — the caller owns
+    /// guest RAM (the core passes FlatMemory::read_range; model-only
+    /// tests pass a closure over a host buffer). A failed read latches
+    /// the MDMA link-data error (TEIF/TELD) instead of staging
+    /// garbage. Returns the number of fetches handled.
+    pub fn drain_mdma_link_fetches_with<F: FnMut(u32, &mut [u8]) -> bool>(&self, mut read_mem: F) -> usize {
+        let fetches: Vec<(usize, u32)> = self.mdma_link_fetches.borrow_mut().drain(..).collect();
+        let n = fetches.len();
+        for (c, lar) in fetches {
+            let mut buf = [0u8; 36];
+            if read_mem(lar, &mut buf) {
+                let mut w = [0u32; 9];
+                for i in 0..9 {
+                    w[i] = u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
+                }
+                crate::peripherals::mdma::mdma_apply_link_desc(self, c, &w);
+            } else {
+                crate::peripherals::mdma::mdma_link_fetch_failed(self, c);
             }
         }
-        // Fire NVIC interrupt after transfer completes
-        if stream_idx < 8 {
-            let irq = DMA_STREAM_IRQ[stream_idx].swap(-1, Ordering::Acquire);
+        if self.mdma_link_fetches.borrow().is_empty() {
+            set_mdma_link_pending(false);
+        }
+        n
+    }
+
+    pub fn mark_dma_completed(&self, slot: usize, _success: bool) {
+        if slot < DMA_SLOTS {
+            DMA_COMPLETED[slot].store(true, Ordering::Release);
+        }
+        // Fire NVIC interrupt FIRST (consumes the finished transfer's
+        // stage-time info). The TC fan-out below may CIRC-requeue,
+        // which re-arms fresh intr info for the NEXT completion —
+        // consuming after the flip would eat that re-arm and the
+        // second TC would never pend.
+        if slot < DMA_SLOTS {
+            let irq = DMA_STREAM_IRQ[slot].swap(-1, Ordering::Acquire);
             if irq >= 0 {
-                let flags = DMA_STREAM_FLAGS[stream_idx].swap(0, Ordering::Acquire);
+                let flags = DMA_STREAM_FLAGS[slot].swap(0, Ordering::Acquire);
                 if flags & 0x7 != 0 {
                     self.p.nvic.borrow_mut().set_intr_pending(irq);
                 }
             }
         }
+        // Double-buffer target flip (DBM): silicon swaps M0/M1 at terminal
+        // count, so the CT bit the guest reads after TC points at the NEXT
+        // buffer. Non-DBM streams ignore the flip (CT reads M0). The
+        // same fan-out settles F1/F4 CIRC (reload + re-stage); each
+        // Dma self-guards on slot ownership (dma.rs), MDMA/BDMA
+        // slots (>=16) match no F1/F4 controller and return.
+        for pslot in &self.p.peripherals {
+            let mut b = pslot.peripheral.borrow_mut();
+            if let Some(d) = b.as_any_mut().downcast_mut::<crate::peripherals::dma::Dma>() {
+                d.flip_stream_target(self, slot);
+            }
+        }
     }
 
     pub fn dma_check_completion(&self, stream_idx: usize) -> bool {
-        DMA_COMPLETED[stream_idx].swap(false, Ordering::Acquire)
+        if stream_idx < DMA_SLOTS {
+            DMA_COMPLETED[stream_idx].swap(false, Ordering::Acquire)
+        } else {
+            false
+        }
     }
 
     pub fn tick(&self) {
@@ -989,6 +1196,9 @@ impl WasmSystem {
         self.drain_triggers();
         crate::peripherals::can::arbitrate_bus(self);
         p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        // Phase 2: CPU2's SysTick fire state lives in nvic2 — tick it
+        // too (a no-op while unarmed: one Option check).
+        p.nvic2.borrow_mut().maybe_set_systick_intr_pending();
     }
 
     pub fn addr_desc(&self, addr: u32) -> String {
@@ -1159,28 +1369,42 @@ pub fn reset_globals() {
     *FLASH_ERASE.lock().unwrap() = None;
     DMA_READ_ACTIVE.store(false, Relaxed);
     FLASH_PROGRAMMING.store(false, Relaxed);
+    CLOCK_PPM.store(0, Relaxed);
+    FLASH_ACR.store(0, Relaxed);
     WATCHDOG_RESET_EVENT.store(false, Relaxed);
     MPU_ENABLED.store(false, Relaxed);
     MPU_FAULT_VALID.store(false, Relaxed);
     ALIGN_FAULT_VALID.store(false, Relaxed);
     BUS_FAULT_VALID.store(false, Relaxed);
+    MDMA_LINK_PENDING.store(false, Relaxed);
     UNALIGN_TRP.store(false, Relaxed);
     set_mpu_force_unpriv(false);
     CURRENT_PRIV.store(true, Relaxed);
     CURRENT_HFNMI.store(false, Relaxed);
     CURRENT_IPSR.store(0, Relaxed);
+    CURRENT_CORE.store(0, Relaxed);
     ETH_TX_POLL.store(false, Relaxed);
     ETH_RX_POLL.store(false, Relaxed);
     ETH_TX_BUSY_UNTIL.store(0, Relaxed);
     ETH_RX_BUSY_UNTIL.store(0, Relaxed);
     ETH_COL_UNTIL.store(0, Relaxed);
     ETH_DMASR_MIRROR.store(0, Relaxed);
+    MCO1_SRC_HZ.store(0, Relaxed);
+    MCO1_SYSCLK_HZ.store(0, Relaxed);
+    MCO1_DIV.store(1, Relaxed);
+    MCO2_SRC_HZ.store(0, Relaxed);
+    MCO2_SYSCLK_HZ.store(0, Relaxed);
+    MCO2_DIV.store(1, Relaxed);
+    MCO_GPIOA_MODER.store(0, Relaxed);
+    MCO_GPIOA_AFRH.store(0, Relaxed);
+    MCO_GPIOC_MODER.store(0, Relaxed);
+    MCO_GPIOC_AFRH.store(0, Relaxed);
     ETH_TSTS.store(false, Relaxed);
     ETH_TX_PAUSE_UNTIL.store(0, Relaxed);
     ETH_DONE.store(0, Relaxed);
     ETH_TX_DESC_ADDR.store(0, Relaxed);
     ETH_RX_DESC_ADDR.store(0, Relaxed);
-    for i in 0..8 {
+    for i in 0..DMA_SLOTS {
         DMA_COMPLETED[i].store(false, Relaxed);
         DMA_STREAM_IRQ[i].store(0, Relaxed);
         DMA_STREAM_FLAGS[i].store(0, Relaxed);
@@ -1192,4 +1416,32 @@ pub fn reset_globals() {
     // Debug-halt is emulator session state, not peripheral state: a fresh
     // instance must not inherit a frozen clock from a previous test.
     crate::peripherals::dbgmcu::dbgmcu_set_halt(false);
+}
+
+#[cfg(test)]
+mod tap_cap_tests {
+    use super::*;
+
+    // Retention caps (round-6 audit): every host-pushed tap RX queue
+    // stops at TAP_RX_QUEUE_CAP (drop-newest). Unique peripheral/bank
+    // keys isolate this test from parallel tests sharing the globals.
+    #[test]
+    fn tap_rx_queues_capped() {
+        let over = TAP_RX_QUEUE_CAP + 100;
+        // SPI MISO.
+        spi_tap_miso_push("CAPTEST_SPI", &vec![0xABu8; over]);
+        let mut n = 0;
+        while spi_tap_miso_pop("CAPTEST_SPI") == 0xAB { n += 1; }
+        assert_eq!(n, TAP_RX_QUEUE_CAP, "spi miso capped");
+        // I2C per-address RX.
+        i2c_tap_rx_push_addr("CAPTEST_I2C", 0x42, &vec![0xCDu8; over]);
+        let mut n = 0;
+        while i2c_tap_rx_pop("CAPTEST_I2C", 0x42) == 0xCD { n += 1; }
+        assert_eq!(n, TAP_RX_QUEUE_CAP, "i2c rx capped");
+        // FSMC tap data.
+        fsmc_tap_data_push(77, &vec![0x1234_5678u32; over]);
+        let mut n = 0;
+        while fsmc_tap_data_pop(77) == 0x1234_5678 { n += 1; }
+        assert_eq!(n, TAP_RX_QUEUE_CAP, "fsmc tap data capped");
+    }
 }

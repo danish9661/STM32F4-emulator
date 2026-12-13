@@ -13,10 +13,13 @@
 
 #define GPIOA_MODER (*(volatile uint32_t*)0x40020000)
 
-#define DAC_CR      (*(volatile uint32_t*)0x40007404)
+// DAC register offsets (RM0090/SVD): CR +0x00, DHR12R1 +0x08,
+// DHR12L1 +0x0C, DOR1 +0x2C. (Was CR +4/SWTRIGR and DOR1 +0x48 —
+// wrong on silicon too: EN never set, DOR reads reserved space.)
+#define DAC_CR      (*(volatile uint32_t*)0x40007400)
 #define DAC_DHR12R1 (*(volatile uint32_t*)0x40007408)
 #define DAC_DHR12L1 (*(volatile uint32_t*)0x4000740C)
-#define DAC_DOR1    (*(volatile uint32_t*)0x40007448)
+#define DAC_DOR1    (*(volatile uint32_t*)0x4000742C)
 
 // 64-point sine table (0-4095)
 static const uint16_t sine_table[64] = {

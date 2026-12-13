@@ -1,7 +1,43 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::system::System;
 use super::Peripheral;
 
+/// DAC channel pin levels published for sibling analog peripherals
+/// (COMP inputs on STM32WB55: PA4 = DAC1_OUT1 feeds COMPx_INM IO4,
+/// PA5 = DAC1_OUT2 feeds COMPx_INM IO5). Encoding: bit31 = channel
+/// enabled (pin driven), bits 11..0 = the 12-bit DOR level. Updated on
+/// every DOR load path (`update_dor1/2`: TEN=0 DHR writes, SWTRIG,
+/// hw_trigger loads incl. DMA-staged samples) and on CR writes (EN
+/// changes), so a COMP read through a DIFFERENT slot borrow can compare
+/// against the DAC pin without borrowing this slot (the §29 reentrancy
+/// rule: slot scanners must never run inside a slot-held read).
+pub static DAC_OUT1_LEVEL: AtomicU32 = AtomicU32::new(0);
+pub static DAC_OUT2_LEVEL: AtomicU32 = AtomicU32::new(0);
+
+/// Published DAC1_OUT1 level (None = channel disabled / pin undriven).
+pub fn dac_out1_level() -> Option<u32> {
+    let v = DAC_OUT1_LEVEL.load(Ordering::Relaxed);
+    if v & (1 << 31) != 0 { Some(v & 0xFFF) } else { None }
+}
+/// Published DAC1_OUT2 level (None = channel disabled / pin undriven).
+pub fn dac_out2_level() -> Option<u32> {
+    let v = DAC_OUT2_LEVEL.load(Ordering::Relaxed);
+    if v & (1 << 31) != 0 { Some(v & 0xFFF) } else { None }
+}
+
 pub struct Dac {
+    /// Claiming SVD name ("DAC" on F4 maps; "DAC1".."DAC4" on G4 maps).
+    /// Only the first instance publishes the COMP-visible pin atomics —
+    /// four G4 DACs would otherwise clobber each other's levels.
+    name: String,
+    /// G4-only register stores past SR@0x34 (CCR@0x38, MCR@0x3C,
+    /// SHSR1@0x40, SHSR2@0x44, SHHR@0x48, SHRR@0x4C, STR1@0x58,
+    /// STR2@0x5C, STMODR@0x60, plus one pad): word-indexed by
+    /// (offset-0x38)/4. The G4 seat audit (G474 SVD) shows CR/SWTRGR/
+    /// DHR*/DOR*/SR at F4-identical offsets, so the F4 channel model
+    /// claims DAC1-4 by name with no layout flip.
+    extra: [u32; 10],
     cr: u32,
     swtrigr: u32,
     dhr12r1: u32,
@@ -15,6 +51,11 @@ pub struct Dac {
     dhr8rd: u32,
     dor1: u32,
     dor2: u32,
+    /// Canonical 12-bit right-aligned input per channel: every DHR
+    /// write form (12R/12L/8R, single or dual) updates this, and DOR
+    /// loads from it (12L shifts >>4, 8R shifts <<4 — silicon scaling).
+    in1: u32,
+    in2: u32,
     sr: u32,
     // Noise/triangle state
     lfsr1: u16,
@@ -27,26 +68,57 @@ pub struct Dac {
 
 impl Default for Dac {
     fn default() -> Self {
+        // Fresh instance: both channel pins undriven (atomics are
+        // process-global; publish the reset state so a stale level from
+        // a previous instance never leaks into a COMP compare).
+        DAC_OUT1_LEVEL.store(0, Ordering::Relaxed);
+        DAC_OUT2_LEVEL.store(0, Ordering::Relaxed);
         Self {
+            name: String::new(),
+            extra: [0; 10],
+            cr: 0, swtrigr: 0,
+            dhr12r1: 0, dhr12l1: 0, dhr8r1: 0,
+            dhr12r2: 0, dhr12l2: 0, dhr8r2: 0,
+            dhr12rd: 0, dhr12ld: 0, dhr8rd: 0,
+            dor1: 0, dor2: 0, in1: 0, in2: 0,
             sr: 0x0000_0000,
             lfsr1: 0xAAAA,
             lfsr2: 0xAAAA,
+            tri_cnt1: 0, tri_cnt2: 0,
             tri_dir1: true,
             tri_dir2: true,
-            ..unsafe { std::mem::zeroed() }
         }
     }
 }
 
 impl Dac {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "DAC" { Some(Box::new(Self::default())) } else { None }
+        // F4 maps name the single block "DAC"; G474 lists DAC1..DAC4
+        // (DAC2-4 derived from DAC1 in the SVD) at F4-identical seats
+        // through SR@0x34 — claim by name, no flip (see `extra`).
+        match name {
+            "DAC" | "DAC1" | "DAC2" | "DAC3" | "DAC4" => {
+                Some(Box::new(Self { name: name.to_string(), ..Self::default() }))
+            }
+            _ => None,
+        }
     }
 
-    fn mamp1(&self) -> u32 { (self.cr >> 12) & 0xF }
-    fn mamp2(&self) -> u32 { (self.cr >> 28) & 0xF }
-    fn wave1(&self) -> u32 { (self.cr >> 8) & 0x3 }
-    fn wave2(&self) -> u32 { (self.cr >> 24) & 0x3 }
+    /// Only the first DAC instance feeds the COMP pin atomics. The
+    /// empty name is the legacy `Dac::default()` construction (unit
+    /// tests + the new_wasm "DAC" slot before naming) — it publishes
+    /// like "DAC" so existing COMP/DAC contracts are unchanged.
+    fn publishes_pins(&self) -> bool {
+        self.name.is_empty() || self.name == "DAC" || self.name == "DAC1"
+    }
+
+    // CR field seats (RM0090 DAC_CR): WAVE1 bits7:6, MAMP1 bits11:8,
+    // DMAEN1 bit12; WAVE2 bits23:22, MAMP2 bits27:24, DMAEN2 bit28.
+    // (Was wave/mamp shifted by 2 and 4 — mamp1 read the DMAEN bit.)
+    fn mamp1(&self) -> u32 { (self.cr >> 8) & 0xF }
+    fn mamp2(&self) -> u32 { (self.cr >> 24) & 0xF }
+    fn wave1(&self) -> u32 { (self.cr >> 6) & 0x3 }
+    fn wave2(&self) -> u32 { (self.cr >> 22) & 0x3 }
 
     /// Trigger-source select (TSEL1 bits 5:3 / TSEL2 bits 21:19):
     /// 0 = TIM6 TRGO, 1 = TIM8 TRGO, 2 = TIM7 TRGO, 3 = TIM5 TRGO,
@@ -76,19 +148,62 @@ impl Dac {
         if ch == 1 { self.sr |= 1 << 13; } else { self.sr |= 1 << 29; }
     }
 
+    /// DOR load from the canonical input with waveform modulation
+    /// (RM0090 §13.5.6): WAVE=00 → plain; WAVE=01 (noise) → the low
+    /// MAMP+1 bits are replaced by the LFSR value; WAVE=10/11
+    /// (triangle) → the triangle counter (DHR ignored, test-waveform
+    /// generator). State advances in advance_waveform() per trigger.
+    fn shaped(&self, ch: u8, inp: u32) -> u32 {
+        let (wave, mamp) = if ch == 1 { (self.wave1(), self.mamp1()) } else { (self.wave2(), self.mamp2()) };
+        match wave {
+            0b01 => {
+                let mask = if mamp >= 11 { 0xFFF } else { (1u32 << (mamp + 1)) - 1 };
+                let lfsr = if ch == 1 { self.lfsr1 } else { self.lfsr2 } as u32;
+                ((inp & !mask) | (lfsr & mask)) & 0xFFF
+            }
+            0b10 | 0b11 => {
+                let cnt = if ch == 1 { self.tri_cnt1 } else { self.tri_cnt2 } as u32;
+                cnt & 0xFFF
+            }
+            _ => inp & 0xFFF,
+        }
+    }
+
     fn update_dor1(&mut self) {
         if self.cr & 1 != 0 { // EN1
-            let raw = self.dhr12r1 & 0xFFF;
-            self.dor1 = raw;
+            let v = self.shaped(1, self.in1);
+            self.dor1 = v;
         }
+        self.publish1();
     }
 
     fn update_dor2(&mut self) {
         if self.cr & (1 << 16) != 0 { // EN2
-            let raw = self.dhr12r2 & 0xFFF;
-            self.dor2 = raw;
+            let v = self.shaped(2, self.in2);
+            self.dor2 = v;
         }
+        self.publish2();
     }
+
+    /// Mirror the pin level to the COMP-visible atomics (see
+    /// DAC_OUT1_LEVEL). Pure atomic stores: safe under the DAC slot
+    /// borrow, and the ONLY cross-slot channel COMP reads.
+    fn publish1(&self) {
+        if !self.publishes_pins() { return; }
+        let v = if self.cr & 1 != 0 { (1 << 31) | (self.dor1 & 0xFFF) } else { 0 };
+        DAC_OUT1_LEVEL.store(v, Ordering::Relaxed);
+    }
+    fn publish2(&self) {
+        if !self.publishes_pins() { return; }
+        let v = if self.cr & (1 << 16) != 0 { (1 << 31) | (self.dor2 & 0xFFF) } else { 0 };
+        DAC_OUT2_LEVEL.store(v, Ordering::Relaxed);
+    }
+
+    /// TENx==0: DHR writes transfer straight to DOR (no trigger source
+    /// configured — RM0090 §13.5.5). With TENx=1 the write only stages;
+    /// DOR loads on the next matching trigger.
+    fn ten1(&self) -> bool { self.cr & (1 << 2) != 0 }
+    fn ten2(&self) -> bool { self.cr & (1 << 18) != 0 }
 
     /// Hardware trigger arrival on channel `ch` from source `src`
     /// (0..7 = TIM6/TIM8/TIM7/TIM5/TIM2/TIM4/EXTI9/SW). With DMAENx set
@@ -174,33 +289,62 @@ impl Peripheral for Dac {
             0x2C => self.dor1,
             0x30 => self.dor2,
             0x34 => self.sr,
+            0x38..=0x60 => {
+                let i = ((offset - 0x38) / 4) as usize;
+                self.extra.get(i).copied().unwrap_or(0)
+            }
             _ => 0,
         }
     }
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         match offset {
-            0x00 => self.cr = value & 0x3F3F_FFFF,
+            0x00 => { self.cr = value & 0x3F3F_FFFF; self.publish1(); self.publish2(); }
             0x04 => {
                 self.swtrigr = value;
                 if value & 1 != 0 { self.advance_waveform(1); self.update_dor1(); }
                 if value & (1 << 1) != 0 { self.advance_waveform(2); self.update_dor2(); }
             }
-            0x08 => { self.dhr12r1 = value & 0xFFF; self.update_dor1(); }
-            0x0C => { self.dhr12l1 = value & 0xFFF0; self.update_dor1(); }
-            0x10 => { self.dhr8r1 = value & 0xFF; self.update_dor1(); }
-            0x14 => { self.dhr12r2 = value & 0xFFF; self.update_dor2(); }
-            0x18 => { self.dhr12l2 = value & 0xFFF0; self.update_dor2(); }
-            0x1C => { self.dhr8r2 = value & 0xFF; self.update_dor2(); }
-            0x20 => { self.dhr12rd = value; self.update_dor1(); self.update_dor2(); }
-            0x24 => { self.dhr12ld = value; self.update_dor1(); self.update_dor2(); }
-            0x28 => { self.dhr8rd = value; self.update_dor1(); self.update_dor2(); }
+            0x08 => { self.dhr12r1 = value & 0xFFF; self.in1 = value & 0xFFF; if !self.ten1() { self.update_dor1(); } }
+            0x0C => { self.dhr12l1 = value & 0xFFF0; self.in1 = (value >> 4) & 0xFFF; if !self.ten1() { self.update_dor1(); } }
+            0x10 => { self.dhr8r1 = value & 0xFF; self.in1 = (value & 0xFF) << 4; if !self.ten1() { self.update_dor1(); } }
+            0x14 => { self.dhr12r2 = value & 0xFFF; self.in2 = value & 0xFFF; if !self.ten2() { self.update_dor2(); } }
+            0x18 => { self.dhr12l2 = value & 0xFFF0; self.in2 = (value >> 4) & 0xFFF; if !self.ten2() { self.update_dor2(); } }
+            0x1C => { self.dhr8r2 = value & 0xFF; self.in2 = (value & 0xFF) << 4; if !self.ten2() { self.update_dor2(); } }
+            // Dual synchronous writes split into both channels
+            // (RM0090: 12RD ch1 bits11:0 / ch2 bits27:16; 12LD ch1
+            // bits15:4 / ch2 bits31:16-lane; 8RD ch1 bits7:0 / ch2 15:8).
+            0x20 => {
+                self.dhr12rd = value;
+                self.dhr12r1 = value & 0xFFF; self.in1 = value & 0xFFF;
+                self.dhr12r2 = (value >> 16) & 0xFFF; self.in2 = (value >> 16) & 0xFFF;
+                if !self.ten1() { self.update_dor1(); }
+                if !self.ten2() { self.update_dor2(); }
+            }
+            0x24 => {
+                self.dhr12ld = value;
+                self.dhr12l1 = value & 0xFFF0; self.in1 = (value >> 4) & 0xFFF;
+                self.dhr12l2 = value & 0xFFF0_0000; self.in2 = (value >> 20) & 0xFFF;
+                if !self.ten1() { self.update_dor1(); }
+                if !self.ten2() { self.update_dor2(); }
+            }
+            0x28 => {
+                self.dhr8rd = value;
+                self.dhr8r1 = value & 0xFF; self.in1 = (value & 0xFF) << 4;
+                self.dhr8r2 = (value >> 8) & 0xFF; self.in2 = ((value >> 8) & 0xFF) << 4;
+                if !self.ten1() { self.update_dor1(); }
+                if !self.ten2() { self.update_dor2(); }
+            }
             0x2C | 0x30 => {} // DOR is read-only
             // SR: DMAUDR1 (bit 13) / DMAUDR2 (bit 29) clear on 1-write
             // (silicon w1c for the underrun flags; other bits reserved).
             0x34 => {
                 if value & (1 << 13) != 0 { self.sr &= !(1 << 13); }
                 if value & (1 << 29) != 0 { self.sr &= !(1 << 29); }
+            }
+            0x38..=0x60 => {
+                let i = ((offset - 0x38) / 4) as usize;
+                if let Some(r) = self.extra.get_mut(i) { *r = value; }
             }
             _ => {}
         }
@@ -220,7 +364,7 @@ mod gap10_tests {
         let _sys = test_dummy_system();
         let mut d = Dac::default();
         d.cr = 1 | (4 << 3) | (1 << 2); // EN1 + TSEL1=TIM2(4) + TEN1
-        d.dhr12r1 = 0xABC;
+        d.write(&_sys, 0x08, 0xABC); // DHR12R1 via the real write path
         d.hw_trigger(1, 4, true); // TIM2: match → DOR loads
         assert_eq!(d.dor1, 0xABC, "matching TSEL fires");
         d.dor1 = 0;
@@ -243,7 +387,7 @@ mod gap10_tests {
         let _sys = test_dummy_system();
         let mut d = Dac::default();
         d.cr = 1 | (4 << 3) | (1 << 2) | (1 << 12); // EN1+TSEL+TEN1+DMAEN1
-        d.dhr12r1 = 0x123;
+        d.write(&_sys, 0x08, 0x123);
         d.hw_trigger(1, 4, false); // nothing staged → underrun
         assert!(d.underrun(1), "DMAUDR1 latches");
         assert_eq!(d.dor1, 0, "DOR holds on underrun");
@@ -252,5 +396,99 @@ mod gap10_tests {
         assert!(d.underrun(1), "DMAUDR sticky until cleared");
         d.write(&_sys, 0x34, 1 << 13); // w1c clear
         assert!(!d.underrun(1), "DMAUDR clears on 1-write");
+    }
+
+    // WAVE/MAMP seats (RM0090): WAVE1 bits7:6, MAMP1 bits11:8,
+    // WAVE2 bits23:22, MAMP2 bits27:24. Pre-fix decode read DMAEN/MAMP.
+    #[test]
+    fn wave_mamp_decode_seats() {
+        let mut d = Dac::default();
+        d.cr = (1 << 6) | (3 << 8) | (2 << 22) | (5 << 24); // W1=01 M1=3 W2=10 M2=5
+        assert_eq!((d.wave1(), d.mamp1()), (1, 3), "ch1 wave/mamp");
+        assert_eq!((d.wave2(), d.mamp2()), (2, 5), "ch2 wave/mamp");
+    }
+
+    // TEN law: DHR writes load DOR immediately only with TEN=0;
+    // with TEN=1 they stage until a trigger (SWTRIG always converts).
+    #[test]
+    fn ten_gates_dhr_write_update() {
+        let sys = test_dummy_system();
+        let mut d = Dac::default();
+        d.cr = 1; // EN1, TEN clear
+        d.write(&sys, 0x08, 0x111);
+        assert_eq!(d.dor1, 0x111, "TEN=0: write loads DOR");
+        d.cr = 1 | (1 << 2); // TEN1 set
+        d.write(&sys, 0x08, 0x222);
+        assert_eq!(d.dor1, 0x111, "TEN=1: write only stages");
+        d.write(&sys, 0x04, 1); // SWTRIG1
+        assert_eq!(d.dor1, 0x222, "SWTRIG converts the staged value");
+    }
+
+    // Format scaling: 12L shifts >>4, 8R shifts <<4 into DOR.
+    #[test]
+    fn dhr_left_and_8bit_scaling() {
+        let sys = test_dummy_system();
+        let mut d = Dac::default();
+        d.cr = 1; // EN1, TEN=0 → immediate loads
+        d.write(&sys, 0x0C, 0xABC0); // DHR12L1
+        assert_eq!(d.dor1, 0xABC, "12L >>4");
+        d.write(&sys, 0x10, 0xAB); // DHR8R1
+        assert_eq!(d.dor1, 0xAB0, "8R <<4");
+        assert_eq!(d.read(&sys, 0x0C), 0xABC0, "12L readback stays left-aligned");
+        assert_eq!(d.read(&sys, 0x10), 0xAB, "8R readback raw");
+    }
+
+    // Dual synchronous write splits into both channels (fields + DORs).
+    #[test]
+    fn dual_write_splits_channels() {
+        let sys = test_dummy_system();
+        let mut d = Dac::default();
+        d.cr = 1 | (1 << 16); // EN1+EN2, TEN=0
+        d.write(&sys, 0x20, 0x0DEF_0ABC); // DHR12RD: ch2 hi, ch1 lo
+        assert_eq!(d.read(&sys, 0x08), 0xABC, "DHR12R1 gets low half");
+        assert_eq!(d.read(&sys, 0x14), 0xDEF, "DHR12R2 gets high half");
+        assert_eq!((d.dor1, d.dor2), (0xABC, 0xDEF), "both DORs load");
+        d.write(&sys, 0x28, 0x34AB); // DHR8RD
+        assert_eq!((d.dor1, d.dor2), (0xAB0, 0x340), "8-bit dual scaling");
+    }
+
+    // Waveform modulation reaches DOR: noise replaces the low
+    // MAMP+1 bits with the LFSR; triangle outputs the counter.
+    #[test]
+    fn waveform_modulates_dor() {
+        let sys = test_dummy_system();
+        let mut d = Dac::default();
+        d.cr = 1 | (1 << 6); // EN1 + WAVE1=noise(01), MAMP1=0 (1 LSB)
+        d.write(&sys, 0x08, 0x800); // bit0=0 staged (TEN=0 loads shaped)
+        // LFSR init 0xAAAA; one advance: bit=(b0^b2^b6^b7)=1 → 0x5955,
+        // low bit 1 replaces DHR bit0=0 → DOR 0x801 after SWTRIG.
+        d.write(&sys, 0x04, 1);
+        assert_eq!(d.dor1, 0x801, "noise LSB replaced by LFSR");
+        // Triangle: WAVE=10, MAMP=2 → counter peaks at (1<<(2-1))-1 = 1.
+        let mut d2 = Dac::default();
+        d2.cr = 1 | (2 << 6) | (2 << 8);
+        d2.write(&sys, 0x08, 0x777);
+        d2.write(&sys, 0x04, 1);
+        assert_eq!(d2.dor1, 1, "triangle counter reaches its peak");
+    }
+
+    // G474 audit outcome: DAC1-4 claim by name at F4-identical seats
+    // (CR@0..SR@0x34); G4-only CCR/MCR stores read back; DAC5 unclaimed.
+    #[test]
+    fn g4_dac_claims_and_extra_stores() {
+        let sys = test_dummy_system();
+        for n in ["DAC1", "DAC2", "DAC3", "DAC4"] {
+            assert!(Dac::new(n).is_some(), "{n} claimed");
+        }
+        assert!(Dac::new("DAC5").is_none(), "DAC5 is not G474 silicon");
+        let mut boxed = Dac::new("DAC3").unwrap();
+        let d = boxed.as_any_mut().downcast_mut::<Dac>().unwrap();
+        d.write(&sys, 0x00, 1); // EN1, TEN=0
+        d.write(&sys, 0x08, 0x555); // DHR12R1
+        assert_eq!(d.read(&sys, 0x2C), 0x555, "DOR1 at F4 seat on DAC3");
+        d.write(&sys, 0x3C, 0x1234); // MCR
+        assert_eq!(d.read(&sys, 0x3C), 0x1234, "MCR store at G4 seat");
+        d.write(&sys, 0x38, 0x9); // CCR
+        assert_eq!(d.read(&sys, 0x38), 0x9, "CCR store at G4 seat");
     }
 }

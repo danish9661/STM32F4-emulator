@@ -49,10 +49,10 @@
 //     status {text,cls} .. status line updates (same text as page setStatus)
 //     measureResult {id,mips,runs} reply to measure
 //     fault {info} ....... guest fault (faultInfo, for the fault panel)
-import * as bindings from './vendor/stm32_periph_wasm.js?v=78';
-import { createEmulator } from './emulator.js?v=23';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=114';
+import { createEmulator } from './emulator.js?v=31';
 import { createNetSim } from './netsim.js';
-import { createUsbHost } from './usbhost.js?v=1';
+import { createUsbHost } from './usbhost.js?v=2';
 
 // Burst sizing mirrors the Step-1 page loop (6 x 100k, fine-step firmware
 // 6 x 20k; bridge mode never reaches the worker). Wall budget caps slow
@@ -173,14 +173,17 @@ async function boot(c) {
         svdFile: c.svdFile,
         flash_size: c.flash_size,
         ram_size: c.ram_size,
-        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=78',
+        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=114',
         extra_mem: c.extraMem || [],
+        extra_ram: c.extraRam || [],
+        fpDp: !!c.fpDp,
         uart_addr: c.uartAddr,
         enable_irqs: !!c.enable_irqs,
         irq_eth: !!c.irq_eth,
         freertos: !!c.freertos,
         lowpower: !!c.lowpower,
         tb: !!c.tb,
+        caches: !!c.caches,
         tb_direct: c.tb_direct === undefined ? null : c.tb_direct,
         flat: !!c.flat,
         tbMinRun: c.tbMinRun,
@@ -199,7 +202,7 @@ async function boot(c) {
         try { netsim = createNetSim(); } catch { netsim = null; }
     }
     if (c.usbhost) {
-        try { usbhost = createUsbHost(bindings); } catch { usbhost = null; }
+        try { usbhost = createUsbHost(bindings, { kind: c.usbKind || 'cdc' }); } catch { usbhost = null; }
     }
     if (c.featHooks && typeof bindings.eth_arm_collision === 'function') {
         featHooks = { collideDone: 0, linkDown: false, linkUp: false };

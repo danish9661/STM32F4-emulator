@@ -26,10 +26,19 @@
 #define NVIC_ISER1  (*(volatile unsigned int *)0xE000E104)
 
 #define USART1_BASE 0x40011000
+#ifdef USART_NEW_LAYOUT
+#define USART_SR    (*(volatile unsigned int *)(USART1_BASE + 0x1C))
+#define USART_DR    (*(volatile unsigned int *)(USART1_BASE + 0x28))
+#define USART_BRR   (*(volatile unsigned int *)(USART1_BASE + 0x0C))
+#define USART_CR1   (*(volatile unsigned int *)(USART1_BASE + 0x00))
+#define USART_UE_BIT (1 << 0)
+#else
 #define USART_SR    (*(volatile unsigned int *)(USART1_BASE + 0x00))
 #define USART_DR    (*(volatile unsigned int *)(USART1_BASE + 0x04))
 #define USART_BRR   (*(volatile unsigned int *)(USART1_BASE + 0x08))
 #define USART_CR1   (*(volatile unsigned int *)(USART1_BASE + 0x0C))
+#define USART_UE_BIT (1 << 13)
+#endif
 
 static void uart_init(void) {
     RCC_AHB1ENR |= (1 << 0); // GPIOA
@@ -37,7 +46,7 @@ static void uart_init(void) {
     *(volatile unsigned int *)0x40020000 = (*(volatile unsigned int *)0x40020000 & ~0xF) | 0xA; // PA9 AF
     *(volatile unsigned int *)0x40020024 = (*(volatile unsigned int *)0x40020024 & ~0xF0) | 0x70; // PA10 AF
     USART_BRR = 16000000 / 115200;
-    USART_CR1 = (1 << 13) | (1 << 3) | (1 << 2);
+    USART_CR1 = USART_UE_BIT | (1 << 3) | (1 << 2);
 }
 
 static void uart_putchar(char c) {

@@ -1,4 +1,4 @@
-// Build bare-metal demos for the F401/F411/F429 board families.
+// Build bare-metal demos for the F401/F411/F429 board families (+ F746).
 // Same sources, family link script (flash/RAM LENGTH) + -DSTACK_TOP.
 // Usage: node tools/build_family.mjs [demo...]   (default: all portable)
 // Requires TOOLCHAIN env (xpack arm-none-eabi) like the Makefiles.
@@ -7,13 +7,18 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const EXPECT_SP = { f401: '0x20010000', f411: '0x20020000', f429: '0x20040000' };
+const EXPECT_SP = { f401: '0x20010000', f411: '0x20020000', f429: '0x20040000', f746: '0x20050000' };
 const TC = process.env.TOOLCHAIN || (process.env.HOME + '/.arduino15/packages/STMicroelectronics/tools/xpack-arm-none-eabi-gcc/14.2.1-1.1/bin/arm-none-eabi-');
 
 const FAMS = {
     f401: { flash: '256K', ram: '64K', sp: '0x20010000' },
     f411: { flash: '512K', ram: '128K', sp: '0x20020000' },
     f429: { flash: '2M', ram: '256K', sp: '0x20040000' },
+    // STM32F746ZG (Cortex-M7): 1M flash / 320K RAM @0x20000000, SP top
+    // 0x20050000. No DEMOS entry uses it yet — blinky_f746 (firmware/
+    // blinky_f746/) is a hand-copy like blinky_f401/f429 and builds via
+    // its own Makefile (-mcpu=cortex-m7), not this loop.
+    f746: { flash: '1M', ram: '320K', sp: '0x20050000' },
 };
 // demo -> { fams, flags }  (flags: soft | hard | O0 | freertos)
 const DEMOS = {
@@ -32,9 +37,9 @@ const DEMOS = {
     fsmc_test: { fams: ['f429'] }, dcmi_test: { fams: ['f429'] },
     qspi_test: { fams: ['f429'] }, deep_sleep_demo: {}, standby_demo: {}, ltdc_test: { fams: ['f429'] },
     gap10_sdio: {}, gap10_qspi: {}, gap10_ltdc: {}, gap10_i2c: {}, gap10_dma: {}, gap10_dac: {},
-    eth_http: { fams: ['f429'], srcs: ['startup.c', 'eth_http.ino'] },
-    eth_dhcp: { fams: ['f429'], srcs: ['startup.c', 'eth_dhcp.ino'] },
-    eth_test: { fams: ['f429'] },
+    eth_http: { fams: ['f429', 'f746'], srcs: ['startup.c', 'eth_http.ino'] },
+    eth_dhcp: { fams: ['f429', 'f746'], srcs: ['startup.c', 'eth_dhcp.ino'] },
+    eth_test: { fams: ['f429', 'f746'] },
     eth_adv: { fams: ['f429'] },
     eth_feat_test: { fams: ['f429'] },
     lwip_demo: { fams: ['f429'], srcs: ['startup.c', 'main.c', 'netif_f4.c', 'lwip_sock.c', 'arch/sys_arch.c',
@@ -72,7 +77,9 @@ for (const [demo, cfg] of Object.entries(DEMOS)) {
     if (only.size && !only.has(demo)) continue;
     const flags = cfg.flags || 'soft';
     const fams = cfg.fams || ['f401', 'f411', 'f429'];
-    const dir = `${root}/${demo}`;
+    // Demos live under firmware/ since the repo restructure; fall back
+    // to the historical root-level layout when present.
+    const dir = existsSync(`${root}/${demo}/link.ld`) ? `${root}/${demo}` : `${root}/firmware/${demo}`;
     const linkSrc = readFileSync(`${dir}/link.ld`, 'utf8');
     if (!linkSrc.includes('LENGTH')) { console.log(`${demo}: no LENGTH link script, SKIP`); fail++; continue; }
     const srcs = flags === 'freertos' ? FREERTOS_SRCS : (cfg.srcs || ['startup.c', 'main.c']);
@@ -87,7 +94,7 @@ for (const [demo, cfg] of Object.entries(DEMOS)) {
         writeFileSync(`${dir}/link_${fam}.ld`, link);
         const out = `${demo}_${fam}`;
         try {
-            execFileSync(`${TC}gcc`, [...BASEFLAGS[flags].split(' '), ...(cfg.incs || []), `-DSTACK_TOP=${F.sp}`, `-DEXPECT_SP=${EXPECT_SP[fam]}`,
+            execFileSync(`${TC}gcc`, [...BASEFLAGS[flags].split(' '), ...(cfg.incs || []), `-DSTACK_TOP=${F.sp}`, `-DEXPECT_SP=${EXPECT_SP[fam]}`, ...(fam === 'f746' ? ['-DUSART_NEW_LAYOUT'] : []),
                 '-x', 'c', ...srcs, '-x', 'none', ...BASELD[flags].split(' '), '-T', `link_${fam}.ld`, '-o', `${out}.elf`],
                 { cwd: dir, stdio: 'pipe' });
             execFileSync(`${TC}objcopy`, ['-O', 'binary', `${out}.elf`, `${out}.bin`], { cwd: dir });

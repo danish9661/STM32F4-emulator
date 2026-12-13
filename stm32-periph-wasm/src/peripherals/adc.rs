@@ -21,6 +21,15 @@ pub struct AdcCommon {
     ccr: u32,
     /// Latched simultaneous pair (dual-mode CDR): (lo, hi, valid).
     dual_pair: (u16, u16, bool),
+    /// New-family common seats (H7 ADC12_Common/ADC3_Common; F303
+    /// ADC1_2/ADC3_4 share them): CSR@0x00 CCR@0x08 CDR@0x0C
+    /// CDR2@0x10, where F4 has CSR@0/CCR@4/CDR@8. Set by construction
+    /// in `new()` from the SVD block name. `pair3` selects the ADC3
+    /// common (master bits from ADC3 alone); otherwise ADC1 is the
+    /// master and ADC2 the slave.
+    new_layout: bool,
+    pair3: bool,
+    new_cdr2: u32,
 }
 
 impl AdcCommon {
@@ -30,45 +39,37 @@ impl AdcCommon {
         matches!(self.ccr & 0x1F, 1 | 2)
     }
 
+    /// Snapshot (eoc, ovr, dr) of the ADC named `want`, found by slot
+    /// type+name (NOT by F4 base: H7/G4/F3 seat ADC1/2/3 elsewhere).
+    /// Non-consuming peek — never the SR/DR read arms.
+    fn adc_snapshot(sys: &System, want: &str) -> Option<(bool, bool, u32)> {
+        for slot in &sys.p.peripherals {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
+                if a.name == want {
+                    return Some((a.sr_eoc(), a.sr_ovr(), a.dr));
+                }
+            }
+        }
+        None
+    }
+
     /// Both ADC1+ADC2 conversion-ready (EOC set in their SR)?
     /// Non-consuming: peeks at the stored SR word, never touches DR/SR
     /// (a CDR read must not consume the conversions it samples — the
     /// latch holds them until BOTH sides are fresh).
     fn both_ready(sys: &System) -> bool {
-        let mut ready = [false, false];
-        for slot in &sys.p.peripherals {
-            for (i, base) in [0x4001_2000u32, 0x4001_2100].iter().enumerate() {
-                if slot.start == *base {
-                    let mut b = slot.peripheral.borrow_mut();
-                    if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
-                        ready[i] = a.sr_eoc();
-                    }
-                    break;
-                }
-            }
-        }
-        ready[0] && ready[1]
+        let r1 = Self::adc_snapshot(sys, "ADC1").map(|s| s.0).unwrap_or(false);
+        let r2 = Self::adc_snapshot(sys, "ADC2").map(|s| s.0).unwrap_or(false);
+        r1 && r2
     }
 
     /// Sample both DR halves WITHOUT consuming EOC (peek, not a DR read:
     /// Adc::read(0x4C) clears EOC, which would eat the other side's flag
     /// mid-sample and the latch could never hold across reads).
     fn peek_halves(sys: &System) -> (u16, u16) {
-        let mut lo = 0u16;
-        let mut hi = 0u16;
-        for slot in &sys.p.peripherals {
-            if slot.start == 0x4001_2000 {
-                let mut b = slot.peripheral.borrow_mut();
-                if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
-                    lo = (a.dr & 0xFFFF) as u16;
-                }
-            } else if slot.start == 0x4001_2100 {
-                let mut b = slot.peripheral.borrow_mut();
-                if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
-                    hi = (a.dr & 0xFFFF) as u16;
-                }
-            }
-        }
+        let lo = Self::adc_snapshot(sys, "ADC1").map(|s| s.2).unwrap_or(0) as u16;
+        let hi = Self::adc_snapshot(sys, "ADC2").map(|s| s.2).unwrap_or(0) as u16;
         (lo, hi)
     }
 
@@ -82,6 +83,7 @@ impl AdcCommon {
 fn adc_irq(name: &str) -> i32 {
     match name {
         "ADC3" => 47,
+        "ADC4" => 61, // STM32F303 ADC4 (SVD ADC4 interrupt)
         _ => 18, // ADC1 and ADC2 share IRQ 18
     }
 }
@@ -110,6 +112,32 @@ pub struct Adc {
     /// a conversion starts on the 0→1 transition only, not while held.
     /// (Same edge discipline as the regular SWSTART path.)
     jsw_was_set: bool,
+    /// New-family reseating (G4/F3/H7 ADC: ISR@0x00 IER@0x04 CR@0x08
+    /// CFGR@0x0C CFGR2@0x10 SMPR1@0x14 SMPR2@0x18 ... DR@0x40
+    /// JSQR@0x4C OFR1-4@0x60 JDR1-4@0x80; set from SVD content by
+    /// `from_svd` — an ISR register present, where the F4 block names
+    /// SR). Canonical fields keep F4 bit positions; the new layer
+    /// translates offsets AND bit positions at the boundary (ISR
+    /// EOC@2/OVR@4/JEOC@5/AWD1@7 <-> canonical SR; IER EOCIE@2/
+    /// OVRIE@4/JEOCIE@5/AWD1IE@7 <-> canonical CR1; CR ADEN@0/
+    /// ADSTART@2/JADSTART@3 <-> canonical CR2 ADON/SWSTART/JSWSTART;
+    /// CFGR CONT@13/EXTEN@10-11/EXTSEL@5-9/AWD1SGL@22/AWD1EN@23/
+    /// JAWD1EN@24/JAUTO@25/AWDCH1CH@26-30/DMNGT@0-1 <-> canonical
+    /// CR1/CR2 watchdog+trigger fields). Seats with no canonical
+    /// source (CFGR2 oversampling, PCSEL, SQR4, AWD2/3CR, DIFSEL,
+    /// CALFACT, LTR2/3.., CR BOOST/ADCAL-family bits, IER extras,
+    /// CFGR RES/DISC bits) store verbatim in `new_store` /
+    /// new_cr_extra / new_ier_extra / new_cfgr_extra. H7 differs
+    /// from G4 only in DIFSEL/CALFACT seats (0xC0/0xC4 vs 0xB0/0xB4)
+    /// and PCSEL — verbatim-by-offset covers both. Off = F4 map.
+    new_layout: bool,
+    /// SVD IRQ override (from_svd, LPTIM/TIM pattern): 0 = name
+    /// default (ADC3 = 47 everywhere except H7 = 127).
+    irq_override: i32,
+    new_store: std::collections::HashMap<u32, u32>,
+    new_cr_extra: u32,
+    new_ier_extra: u32,
+    new_cfgr_extra: u32,
 }
 
 impl Default for Adc {
@@ -133,6 +161,12 @@ impl Default for Adc {
             last_conv_start: 0,
             last_inj_start: 0,
             jsw_was_set: false,
+            new_layout: false,
+            irq_override: 0,
+            new_store: std::collections::HashMap::new(),
+            new_cr_extra: 0,
+            new_ier_extra: 0,
+            new_cfgr_extra: 0,
         }
     }
 }
@@ -142,11 +176,36 @@ impl Adc {
         // ADC1/2/3 only — "ADC_Common" is served by AdcCommon below, and a
         // prefix match here would swallow it (same class of bug as the
         // DMA1/DMA2 vs DMA2D prefix match).
+        // ADC4: STM32F303's fourth ADC (same claim-by-name as ADC1-3;
+        // the F3 register map differs — see the f3 census note in mod.rs).
         match name {
-            "ADC1" | "ADC2" | "ADC3" => Some(Box::new(Self { name: name.to_string(), ..Self::default() })),
+            "ADC1" | "ADC2" | "ADC3" | "ADC4" | "ADC5" => Some(Box::new(Self { name: name.to_string(), ..Self::default() })),
             _ => None,
         }
     }
+    /// New-family reseating flip (SVD-content detection in
+    /// `from_svd`: ISR register present). See the field doc.
+    pub fn set_new_layout(&mut self, v: bool) {
+        self.new_layout = v;
+        if v {
+            // New-family reset seats (RM0435/RM0440): CR ADVREGEN@29 and
+            // CFGR bit31 read as set at reset (G4 census pin); canonical
+            // ADON (cr2 bit0) resets clear on these families (ADEN=0).
+            self.new_cr_extra |= 1 << 29;
+            self.new_cfgr_extra |= 1 << 31;
+            self.cr2 &= !(1 << 0);
+        }
+    }
+    pub fn new_layout(&self) -> bool { self.new_layout }
+
+    /// SVD IRQ override (mod.rs from_svd, LPTIM/TIM pattern).
+    pub(crate) fn set_irq(&mut self, irq: i32) { self.irq_override = irq; }
+
+    /// Effective IRQ line (name default unless overridden).
+    pub fn irq_num(&self) -> i32 {
+        if self.irq_override != 0 { self.irq_override } else { adc_irq(&self.name) }
+    }
+
     fn eoc_enabled(&self) -> bool { self.cr1 & (1 << 5) != 0 }
     fn ovr_enabled(&self) -> bool { self.cr1 & (1 << 4) != 0 }
     fn jeoc_enabled(&self) -> bool { self.cr1 & (1 << 7) != 0 }
@@ -158,7 +217,7 @@ impl Adc {
     fn sr_ovr(&self) -> bool { self.sr & (1 << 5) != 0 }
 
     fn fire_interrupts(&mut self, sys: &System) {
-        let irq = adc_irq(&self.name);
+        let irq = self.irq_num();
         if (self.sr & (1 << 1) != 0 && self.eoc_enabled()) ||
            (self.sr & (1 << 5) != 0 && self.ovr_enabled()) ||
            (self.sr & 1 != 0 && self.awd_enabled()) ||
@@ -337,6 +396,182 @@ impl Adc {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Adc {
+    /// Canonical CR2 write (shared by the F4 arm and the new-family CR
+    /// translation): SWSTART/JSWSTART edge arming + masks.
+    fn write_cr2_canon(&mut self, value: u32) {
+        let was_swstart = self.cr2 & (1 << 30);
+        // JSWSTART (bit 22) is an edge trigger: capture the
+        // pre-write level BEFORE the mask stores the new one.
+        let was_jsw = self.cr2 & (1 << 22) != 0;
+        // CR2 mask keeps DMA (bit 8) + DDS (bit 9): 0x7FF0_0EFF has
+        // bit 8 = 0 (DMA was silently dropped on every write — no
+        // DMA request could ever arm). Correct mask: 0x7FF0_0FFF.
+        // (Bit 22 survives the mask and reads back the level.)
+        self.cr2 = value & 0x7FF0_0FFF;
+        if value & (1 << 30) != 0 && was_swstart == 0 {
+            self.last_conv_start = instruction_count();
+        }
+        // Arm one injected sequence on the 0→1 transition only
+        // (silicon starts the injected group on the edge; holding
+        // the bit does not retrigger). Writing 0 clears a pending
+        // (not-yet-launched) arm; a launched sequence runs out.
+        if value & (1 << 22) != 0 && !was_jsw {
+            self.last_inj_start = instruction_count();
+            self.jsw_was_set = true;
+        } else if value & (1 << 22) == 0 {
+            self.jsw_was_set = false;
+        }
+    }
+
+    fn new_store_get(&self, off: u32) -> u32 { self.new_store.get(&off).copied().unwrap_or(0) }
+
+    /// New-family read layer (see the field doc for the seat/bit map).
+    /// EOS/EOSMP/JEOS/JQOVF/AWD2/AWD3 ISR bits have no canonical
+    /// source and read 0 (documented, like other unmodeled status).
+    fn new_read(&mut self, sys: &System, offset: u32) -> u32 {
+        match offset {
+            0x00 => { // ISR compose (peek; STRT/JSTRT canon bits cleared like SR read)
+                let sr = self.sr;
+                let mut v = 0u32;
+                if self.cr2 & 1 != 0 { v |= 1 << 0; }        // ADRDY = ADEN
+                if sr & (1 << 1) != 0 { v |= 1 << 2; }       // EOC
+                if sr & (1 << 5) != 0 { v |= 1 << 4; }       // OVR
+                if sr & (1 << 2) != 0 { v |= 1 << 5; }       // JEOC
+                if sr & 1 != 0 { v |= 1 << 7; }              // AWD1
+                self.sr &= !((1 << 4) | (1 << 3));
+                v
+            }
+            0x04 => { // IER compose
+                let mut v = self.new_ier_extra;
+                if self.cr1 & (1 << 5) != 0 { v |= 1 << 2; } // EOCIE
+                if self.cr1 & (1 << 4) != 0 { v |= 1 << 4; } // OVRIE
+                if self.cr1 & (1 << 7) != 0 { v |= 1 << 5; } // JEOCIE
+                if self.cr1 & (1 << 6) != 0 { v |= 1 << 7; } // AWD1IE
+                v
+            }
+            0x08 => { // CR compose; the read also drives conversion (canon CR2 law)
+                if self.cr2 & 1 != 0 {
+                    self.start_conversion(sys);
+                }
+                let mut v = self.new_cr_extra;
+                if self.cr2 & 1 != 0 { v |= 1 << 0; }             // ADEN
+                if self.cr2 & (1 << 30) != 0 { v |= 1 << 2; }     // ADSTART level
+                if self.cr2 & (1 << 22) != 0 { v |= 1 << 3; }     // JADSTART level
+                v
+            }
+            0x0C => { // CFGR compose
+                let mut v = self.new_cfgr_extra
+                    & ((0x7 << 2) | (1 << 12) | (1 << 16) | (0x7 << 17) | (1 << 20) | (1 << 21) | (1 << 31));
+                if self.cr2 & (1 << 1) != 0 { v |= 1 << 13; }      // CONT
+                if self.cr2 & (1 << 8) != 0 { v |= 1 << 0; }       // DMNGT=01 (DMA)
+                v |= ((self.cr2 >> 16) & 0x3) << 10;               // EXTEN
+                v |= ((self.cr2 >> 12) & 0xF) << 5;                // EXTSEL
+                if self.cr1 & (1 << 9) != 0 { v |= 1 << 22; }      // AWD1SGL
+                if self.cr1 & (1 << 23) != 0 { v |= 1 << 23; }     // AWD1EN
+                if self.cr1 & (1 << 22) != 0 { v |= 1 << 24; }     // JAWD1EN
+                if self.cr1 & (1 << 10) != 0 { v |= 1 << 25; }     // JAUTO
+                v |= (self.cr1 & 0x1F) << 26;                      // AWDCH1CH
+                v
+            }
+            0x14 => self.smpr1,
+            0x18 => self.smpr2,
+            0x20 => self.ltr,
+            0x24 => self.htr,
+            0x30 => self.sqr1,
+            0x34 => self.sqr2,
+            0x38 => self.sqr3,
+            0x40 => { // DR: canonical clear discipline (EOC+OVR+AWD)
+                let dr = self.dr;
+                self.sr &= !((1 << 1) | (1 << 5) | 1);
+                dr
+            }
+            0x4C => self.jsqr,
+            0x60..=0x6C => { // OFR1-4 == canonical JOFR1-4
+                let i = ((offset - 0x60) / 4) as usize;
+                self.jofr.get(i).copied().unwrap_or(0)
+            }
+            0x80..=0x8C => { // JDR1-4: canonical drain discipline
+                let i = ((offset - 0x80) / 4) as usize;
+                let v = self.jdr.get(i).copied().unwrap_or(0);
+                if i == 0 {
+                    self.sr &= !(1 << 3); // JSTRT
+                }
+                let jl = ((self.jsqr >> 20) & 3) as usize;
+                if i >= jl {
+                    self.sr &= !(1 << 2); // JEOC
+                }
+                v
+            }
+            _ => self.new_store_get(offset),
+        }
+    }
+
+    fn new_write(&mut self, sys: &System, offset: u32, value: u32) {
+        match offset {
+            0x00 => { // ISR w1c onto the canonical flags
+                if value & (1 << 2) != 0 { self.sr &= !(1 << 1); }
+                if value & (1 << 4) != 0 { self.sr &= !(1 << 5); }
+                if value & (1 << 5) != 0 { self.sr &= !(1 << 2); }
+                if value & (1 << 7) != 0 { self.sr &= !1; }
+                self.fire_interrupts(sys);
+            }
+            0x04 => { // IER -> canonical CR1 enables; extras verbatim
+                self.new_ier_extra = value & ((1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (0x7 << 8));
+                let mut c = self.cr1 & !((1 << 5) | (1 << 4) | (1 << 7) | (1 << 6));
+                if value & (1 << 2) != 0 { c |= 1 << 5; }
+                if value & (1 << 4) != 0 { c |= 1 << 4; }
+                if value & (1 << 5) != 0 { c |= 1 << 7; }
+                if value & (1 << 7) != 0 { c |= 1 << 6; }
+                self.cr1 = c;
+                self.fire_interrupts(sys);
+            }
+            0x08 => { // CR -> canonical CR2 (edge logic in the helper)
+                self.new_cr_extra = value
+                    & ((1 << 8) | (1 << 16) | (0xF << 22) | (0xF << 28));
+                let mut canon = self.cr2
+                    & ((1 << 8) | (1 << 9) | (1 << 1) | (1 << 11) | (0xF << 12) | (0x3 << 16));
+                if value & 1 != 0 { canon |= 1; }                 // ADEN -> ADON
+                if value & (1 << 2) != 0 { canon |= 1 << 30; }    // ADSTART -> SWSTART
+                if value & (1 << 3) != 0 { canon |= 1 << 22; }    // JADSTART -> JSWSTART
+                self.write_cr2_canon(canon);
+            }
+            0x0C => { // CFGR -> canonical CR1/CR2 fields
+                self.new_cfgr_extra = value
+                    & ((0x7 << 2) | (1 << 12) | (1 << 16) | (0x7 << 17) | (1 << 20) | (1 << 21) | (1 << 31));
+                let mut c1 = self.cr1 & !((1 << 9) | (1 << 23) | (1 << 22) | (1 << 10) | 0x1F);
+                if value & (1 << 22) != 0 { c1 |= 1 << 9; }
+                if value & (1 << 23) != 0 { c1 |= 1 << 23; }
+                if value & (1 << 24) != 0 { c1 |= 1 << 22; }
+                if value & (1 << 25) != 0 { c1 |= 1 << 10; }
+                c1 |= (value >> 26) & 0x1F;
+                self.cr1 = c1;
+                let mut c2 = self.cr2 & !((1 << 1) | (1 << 8) | (0x3 << 16) | (0xF << 12));
+                if value & (1 << 13) != 0 { c2 |= 1 << 1; }
+                if value & 0x3 != 0 { c2 |= 1 << 8; } // DMNGT != 0 -> DMA
+                c2 |= ((value >> 10) & 0x3) << 16;
+                c2 |= ((value >> 5) & 0xF) << 12;
+                self.cr2 = c2;
+                self.fire_interrupts(sys);
+            }
+            0x14 => self.smpr1 = value,
+            0x18 => self.smpr2 = value,
+            0x20 => self.ltr = value & 0xFFF,
+            0x24 => self.htr = value & 0xFFF,
+            0x30 => self.sqr1 = value,
+            0x34 => self.sqr2 = value,
+            0x38 => self.sqr3 = value,
+            0x4C => self.jsqr = value,
+            0x60..=0x6C => {
+                let i = ((offset - 0x60) / 4) as usize;
+                if let Some(r) = self.jofr.get_mut(i) { *r = value & 0xFFF; }
+            }
+            0x40 | 0x80..=0x8C => {}
+            _ => { self.new_store.insert(offset, value); }
         }
     }
 }
@@ -644,11 +879,84 @@ mod tests {
         drop(p);
         drop(sys);
     }
+
+    // New-family seats (ISR@0 IER@4 CR@8 CFGR@0xC SMPR1@0x14 SQR3@0x38
+    // DR@0x40): ADEN+ADSTART converts channel 5, EOC lands at ISR@2,
+    // DR@0x40 reads the override; IER EOCIE@2 and CFGR AWD1EN@23/
+    // CONT@13 translate to canonical CR1/CR2 bits and read back.
+    #[test]
+    fn new_family_seats_convert_and_flags() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Adc::new("ADC1").unwrap();
+        let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
+        adc.set_new_layout(true);
+        adc_set_override("ADC1", 5, 0xABC);
+        adc.write(&sys, 0x38, 5); // SQR3 CH5
+        adc.write(&sys, 0x04, 1 << 2); // IER EOCIE
+        assert_eq!(adc.read(&sys, 0x04) & (1 << 2), 1 << 2, "IER EOCIE readback");
+        adc.write(&sys, 0x0C, (1 << 23) | (1 << 13)); // CFGR AWD1EN + CONT
+        let cfgr = adc.read(&sys, 0x0C);
+        assert_ne!(cfgr & (1 << 23), 0, "CFGR AWD1EN readback");
+        assert_ne!(cfgr & (1 << 13), 0, "CFGR CONT readback");
+        adc.write(&sys, 0x08, 1 | (1 << 2)); // CR ADEN + ADSTART
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08); // CR read drives the conversion
+        assert_ne!(adc.read(&sys, 0x00) & (1 << 2), 0, "ISR EOC@2 set");
+        assert_eq!(adc.read(&sys, 0x40), 0xABC, "DR@0x40 override sample");
+        adc_clear_override("ADC1", 5);
+        // IRQ override: name default ADC3=47, H7 seat 127.
+        let mut b3 = Adc::new("ADC3").unwrap();
+        let a3 = b3.as_any_mut().downcast_mut::<Adc>().unwrap();
+        assert_eq!(a3.irq_num(), 47, "ADC3 name default IRQ47");
+        a3.set_irq(127);
+        assert_eq!(a3.irq_num(), 127, "ADC3 SVD override IRQ127 (H7)");
+    }
+
+    // H7 map integration: from_svd flips ADC1/2/3 to the new layout
+    // (ISR present), ADC3 pends 127, and ADC12_Common claims at the
+    // new CCR@0x08/CDR@0x0C/CDR2@0x10 seats.
+    #[test]
+    fn h7_map_adc_new_family_claims() {
+        let sys = crate::system::test_dummy_system();
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        for (base, name) in [(0x4002_2000u32, "ADC1"), (0x4002_2100, "ADC2"), (0x5802_6000, "ADC3")] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no {name} slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let a = b.as_any_mut().downcast_mut::<Adc>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not an Adc"));
+            assert!(a.new_layout(), "{name} must flip to the new-family layout on H7");
+        }
+        let adc3 = p.peripherals.iter().find(|s| s.start == 0x5802_6000).unwrap();
+        let mut b3 = adc3.peripheral.borrow_mut();
+        assert_eq!(b3.as_any_mut().downcast_mut::<Adc>().unwrap().irq_num(), 127,
+            "H7 ADC3 slot pends IRQ127");
+        drop(b3);
+        let common = p.peripherals.iter().find(|s| s.start == 0x4002_2300)
+            .expect("ADC12_Common slot claimed at 0x40022300 on H7 map");
+        {
+            let mut b = common.peripheral.borrow_mut();
+            let c = b.as_any_mut().downcast_mut::<AdcCommon>()
+                .expect("H7 0x40022300 slot is an AdcCommon");
+            assert!(c.new_layout(), "ADC12_Common takes the new seats on H7");
+        }
+        p.write(&sys, 0x4002_2308, 4, 0x123); // CCR@0x08
+        assert_eq!(p.read(&sys, 0x4002_2308, 4), 0x123, "ADC12_Common CCR readback");
+        p.write(&sys, 0x4002_2310, 4, 0xDEAD_BEEF); // CDR2@0x10
+        assert_eq!(p.read(&sys, 0x4002_2310, 4), 0xDEAD_BEEF, "ADC12_Common CDR2 readback");
+        drop(p);
+        drop(sys);
+    }
 }
 
 impl Peripheral for Adc {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.new_layout { return self.new_read(sys, offset); }
         match offset {
             0x00 => {
                 // SR read clears STRT/JSTRT (start flags are edge
@@ -709,6 +1017,7 @@ impl Peripheral for Adc {
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.new_layout { self.new_write(sys, offset, value); return; }
         match offset {
             0x00 => {
                 self.sr = value & 0x3F;
@@ -718,30 +1027,7 @@ impl Peripheral for Adc {
                 self.cr1 = value & 0x7FFF_FFFF;
                 self.fire_interrupts(sys);
             }
-            0x08 => {
-                let was_swstart = self.cr2 & (1 << 30);
-                // JSWSTART (bit 22) is an edge trigger: capture the
-                // pre-write level BEFORE the mask stores the new one.
-                let was_jsw = self.cr2 & (1 << 22) != 0;
-                // CR2 mask keeps DMA (bit 8) + DDS (bit 9): 0x7FF0_0EFF has
-                // bit 8 = 0 (DMA was silently dropped on every write — no
-                // DMA request could ever arm). Correct mask: 0x7FF0_0FFF.
-                // (Bit 22 survives the mask and reads back the level.)
-                self.cr2 = value & 0x7FF0_0FFF;
-                if value & (1 << 30) != 0 && was_swstart == 0 {
-                    self.last_conv_start = instruction_count();
-                }
-                // Arm one injected sequence on the 0→1 transition only
-                // (silicon starts the injected group on the edge; holding
-                // the bit does not retrigger). Writing 0 clears a pending
-                // (not-yet-launched) arm; a launched sequence runs out.
-                if value & (1 << 22) != 0 && !was_jsw {
-                    self.last_inj_start = instruction_count();
-                    self.jsw_was_set = true;
-                } else if value & (1 << 22) == 0 {
-                    self.jsw_was_set = false;
-                }
-            }
+            0x08 => self.write_cr2_canon(value),
             0x0C => self.smpr1 = value,
             0x10 => self.smpr2 = value,
             0x14..=0x20 => {
@@ -765,15 +1051,27 @@ impl AdcCommon {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         // F407 SVD names it ADC_Common; the F429 Keil SVD calls the same
         // block C_ADC (same base 0x40012300, same CSR/CCR/CDR layout).
-        if name == "ADC_Common" || name == "ADCCommon" || name == "C_ADC" {
-            Some(Box::new(Self { ccr: 0, dual_pair: (0, 0, false) }))
-        } else {
-            None
-        }
+        // New-family maps split the commons per ADC pair with the
+        // CSR@0/CCR@8/CDR@0xC/CDR2@0x10 seats: STM32F303 ADC1_2/ADC3_4
+        // and STM32H7 ADC12_Common/ADC3_Common (SVD-verified seats).
+        let (new_layout, pair3) = match name {
+            "ADC_Common" | "ADCCommon" | "C_ADC" => (false, false),
+            "ADC1_2" | "ADC12_Common" => (true, false),
+            "ADC3_4" | "ADC3_Common" | "ADC345_Common" => (true, true),
+            _ => return None,
+        };
+        Some(Box::new(Self {
+            ccr: 0, dual_pair: (0, 0, false),
+            new_layout, pair3, new_cdr2: 0,
+        }))
     }
 
+    /// New-family common flip state (scope probe for the census pin).
+    pub fn new_layout(&self) -> bool { self.new_layout }
+    pub fn set_new_layout(&mut self, v: bool) { self.new_layout = v; }
+
     /// CSR bit positions for ADCn (n = 0/1/2): EOC at 1+8n, OVR at 5+8n.
-    fn csr_bits(sys: &System) -> u32 {
+    fn csr_bits(&self, sys: &System) -> u32 {
         // Read-only mirror of the per-ADC EOC/OVR flags: must NOT consume
         // them. Clearing happens only via the ADC's own SR/DR reads.
         // NOTE: this reads the stored flag WORD directly (sr_eoc/sr_ovr),
@@ -782,19 +1080,27 @@ impl AdcCommon {
         // latch could never hold across reads (caught by the mock's
         // one-sided-reconversion pin, not by review).
         let mut v = 0u32;
-        for (i, base) in [0x4001_2000u32, 0x4001_2100, 0x4001_2200].iter().enumerate() {
-            for slot in &sys.p.peripherals {
-                if slot.start == *base {
-                    let mut b = slot.peripheral.borrow_mut();
-                    if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
-                        if a.sr_eoc() {
-                            v |= 1 << (1 + 8 * i);
-                        }
-                        if a.sr_ovr() {
-                            v |= 1 << (5 + 8 * i);
-                        }
-                    }
-                    break;
+        if self.new_layout {
+            // New-family commons: MST (= first ADC of the pair) at
+            // bits 0.., SLV at +16 (G474 ADC12_Common/ADC345_Common
+            // seat law; EOC@+2, OVR@+4 within each half).
+            let names: &[&str] = if self.pair3 { &["ADC3", "ADC4", "ADC5"] } else { &["ADC1", "ADC2"] };
+            for (i, nm) in names.iter().enumerate() {
+                let base = if i == 0 { 0 } else { 16 };
+                if let Some((eoc, ovr, _)) = Self::adc_snapshot(sys, nm) {
+                    if eoc { v |= 1 << (base + 2); }
+                    if ovr { v |= 1 << (base + 4); }
+                }
+            }
+            return v;
+        }
+        for (i, nm) in ["ADC1", "ADC2", "ADC3"].iter().enumerate() {
+            if let Some((eoc, ovr, _)) = Self::adc_snapshot(sys, nm) {
+                if eoc {
+                    v |= 1 << (1 + 8 * i);
+                }
+                if ovr {
+                    v |= 1 << (5 + 8 * i);
                 }
             }
         }
@@ -812,21 +1118,8 @@ impl AdcCommon {
     /// `dual_latched` reports whether the last CDR read was a latched
     /// simultaneous pair (harness scope probe for the simultaneity).
     fn cdr_halves(sys: &System) -> u32 {
-        let mut lo = 0u32;
-        let mut hi = 0u32;
-        for slot in &sys.p.peripherals {
-            if slot.start == 0x4001_2000 {
-                let mut b = slot.peripheral.borrow_mut();
-                if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
-                    lo = a.dr & 0xFFFF;
-                }
-            } else if slot.start == 0x4001_2100 {
-                let mut b = slot.peripheral.borrow_mut();
-                if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
-                    hi = a.dr & 0xFFFF;
-                }
-            }
-        }
+        let lo = Self::adc_snapshot(sys, "ADC1").map(|s| s.2 & 0xFFFF).unwrap_or(0);
+        let hi = Self::adc_snapshot(sys, "ADC2").map(|s| s.2 & 0xFFFF).unwrap_or(0);
         lo | (hi << 16)
     }
 }
@@ -834,10 +1127,50 @@ impl AdcCommon {
 impl Peripheral for AdcCommon {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.new_layout {
+            // New-family seats: CSR@0x00 CCR@0x08 CDR@0x0C CDR2@0x10.
+            // CSR composes the MST/SLV status groups (EOC/OVR only —
+            // the remaining new-family bits have no canonical source);
+            // CDR reuses the canonical dual-latch discipline.
+            return match offset {
+                0x00 => {
+                    let mut v = 0u32;
+                    let (mst, slv) = if self.pair3 {
+                        (Self::adc_snapshot(sys, "ADC3"), None)
+                    } else {
+                        (Self::adc_snapshot(sys, "ADC1"), Self::adc_snapshot(sys, "ADC2"))
+                    };
+                    if let Some((eoc, ovr, _)) = mst {
+                        if eoc { v |= 1 << 2; }
+                        if ovr { v |= 1 << 4; }
+                    }
+                    if let Some((eoc, ovr, _)) = slv {
+                        if eoc { v |= 1 << 18; }
+                        if ovr { v |= 1 << 20; }
+                    }
+                    v
+                }
+                0x08 => self.ccr,
+                0x0C => {
+                    if self.dual_mode() && Self::both_ready(sys) {
+                        let (lo, hi) = Self::peek_halves(sys);
+                        self.dual_pair = (lo, hi, true);
+                        (lo as u32) | ((hi as u32) << 16)
+                    } else if self.dual_pair.2 && self.dual_mode() {
+                        (self.dual_pair.0 as u32) | ((self.dual_pair.1 as u32) << 16)
+                    } else {
+                        self.dual_pair.2 = false;
+                        Self::cdr_halves(sys)
+                    }
+                }
+                0x10 => self.new_cdr2,
+                _ => 0,
+            };
+        }
         match offset {
             // CSR mirrors the per-ADC EOC/OVR flags (read-only; the ADC's
             // own SR read clears them).
-            0x00 => Self::csr_bits(sys),
+            0x00 => self.csr_bits(sys),
             0x04 => self.ccr,
             // CDR: dual-mode simultaneous latch when DUAL[4:0] is 1/2 and
             // both sides are conversion-ready; else live halves. The
@@ -864,6 +1197,20 @@ impl Peripheral for AdcCommon {
     }
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
+        if self.new_layout {
+            match offset {
+                0x08 => { // CCR verbatim; mode change drops the CDR latch
+                    let was_dual = self.dual_mode();
+                    self.ccr = value;
+                    if self.dual_mode() != was_dual {
+                        self.dual_pair.2 = false;
+                    }
+                }
+                0x10 => self.new_cdr2 = value,
+                _ => {}
+            }
+            return;
+        }
         match offset {
             // CSR is read-only (flags clear via the ADC's own SR).
             // CCR: leaving/entering a dual mode drops the latch (fresh

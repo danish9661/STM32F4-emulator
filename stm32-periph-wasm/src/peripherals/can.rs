@@ -49,6 +49,10 @@ impl Can {
         let (irq_base, node, filter_off) = match name {
             "CAN1" => (19, 1u8, 0usize),
             "CAN2" => (63, 2u8, 14usize),
+            // STM32F303 carries a single bxCAN node the ST SVD names
+            // plain "CAN" @0x40006400 (the CAN1 seat; shared vectors
+            // USB_HP_CAN_TX=19 etc). Same register map as CAN1.
+            "CAN" => (19, 1u8, 0usize),
             _ => return None,
         };
         Some(Box::new(Can {

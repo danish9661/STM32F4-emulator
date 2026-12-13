@@ -14,6 +14,8 @@ pub mod pwr;
 pub mod wwdg;
 pub mod iwdg;
 pub mod rtc;
+pub mod rtc_f1;
+pub mod bkp;
 pub mod crc;
 pub mod rng;
 pub mod dac;
@@ -38,7 +40,34 @@ pub mod dwt;
 pub mod itm;
 pub mod stir;
 pub mod usb;
+pub mod usb_wb;
 pub mod dma2d;
+pub mod ipcc;
+pub mod cec;
+pub mod spdifrx;
+pub mod hsem;
+pub mod hrtim;
+pub mod fdcan;
+pub mod comp;
+pub mod comp_h7;
+pub mod lptim;
+pub mod pka;
+pub mod lcd;
+pub mod tsc;
+pub mod crs;
+pub mod jpeg;
+pub mod mdma;
+pub mod bdma;
+pub mod dmamux;
+pub mod opamp;
+pub mod vrefbuf;
+pub mod cordic;
+pub mod fmac;
+pub mod ucpd;
+pub mod tamp;
+pub mod swpmi;
+pub mod dfsdm;
+pub mod firewall;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -61,8 +90,37 @@ use mpu::Mpu;
 use dwt::{Dwt, Demcr};
 use itm::Itm;
 use stir::Stir;
-use usb::UsbFs;
+use usb::{UsbFs, UsbFsFrag};
+use usb_wb::UsbWb;
 use dma2d::Dma2d;
+use ipcc::Ipcc;
+use cec::Cec;
+use spdifrx::SpdifRx;
+use hsem::Hsem;
+use hrtim::Hrtim;
+use fdcan::{Fdcan, FdcanRam};
+use comp::Comp;
+use comp_h7::CompH7;
+use lptim::Lptim;
+use pka::Pka;
+use lcd::Lcd;
+use tsc::Tsc;
+use crs::Crs;
+use jpeg::Jpeg;
+use mdma::Mdma;
+use bdma::Bdma;
+use dmamux::Dmamux;
+use opamp::Opamp;
+use vrefbuf::Vrefbuf;
+use cordic::Cordic;
+use fmac::Fmac;
+use ucpd::Ucpd;
+use tamp::Tamp;
+use swpmi::Swpmi;
+use dfsdm::Dfsdm;
+use firewall::Firewall;
+use bkp::Bkp;
+use rtc_f1::RtcF1;
 use gpio::GpioPorts;
 use svd_parser::svd::{MaybeArray, PeripheralInfo};
 
@@ -86,8 +144,38 @@ pub struct PeripheralSlot<T> {
 pub struct Peripherals {
 pub(crate) peripherals: Vec<PeripheralSlot<RefCell<Box<dyn Peripheral>>>>,
     pub nvic: RefCell<nvic::Nvic>,
+    /// CPU2 (CM0+) NVIC view for dual-core phase 1 (WB55): only the
+    /// E000E100-window MMIO dispatch selects it (by `current_core()`).
+    /// Everything else — peripheral IRQ pends, CPU1 exception delivery,
+    /// SysTick state (which lives in `nvic`) — serves CPU1 only; CPU2
+    /// delivery is phase 2. See lib.rs `cpu2_step`.
+    pub nvic2: RefCell<nvic::Nvic>,
+    /// Per-core SCB instances (dual-core phase 2, WB55): the
+    /// E000ED00..E000ED90 window dispatch (below, before slot lookup)
+    /// selects by `current_core()` — CPU1 gets `scb`, CPU2 `scb2`, so
+    /// VTOR/CCR/SHPR/CPACR(+0x88) are independent per core. The SVD /
+    /// ensure_core SCB slot objects still register (the window shadows
+    /// them; nothing downcasts a slot Scb). MPU stays single-instance
+    /// (see the dispatch note); FPU is M4F-only silicon.
+    pub scb: RefCell<scb::Scb>,
+    pub scb2: RefCell<scb::Scb>,
+    /// Per-core SysTick register files (phase 2): the
+    /// E000E010..E000E020 window selects by `current_core()`. Fire
+    /// state (period/last/COUNTFLAG) lives in each core's `Nvic`, and
+    /// `System::tick` ticks both (see system.rs).
+    pub systick: RefCell<SysTick>,
+    pub systick2: RefCell<SysTick>,
     pub gpio: RefCell<GpioPorts>,
     pub syscfg: RefCell<syscfg::Syscfg>,
+    /// Base of the named-field SYSCFG dispatch window. Follows the map's
+    /// SVD SYSCFG base (F4/F7 0x40013800; WB55 SYSCFG_VREFBUF 0x40010000);
+    /// defaults to the F4 base on the no-SVD map.
+    pub syscfg_base: u32,
+    /// F1-family map (SVD-content detected in from_svd: a GPIO block
+    /// defining CRL+CRH and no MODER). Gates the superset-SVD
+    /// suppressions (CAN2 slot, MPU slot) whose silicon is absent on
+    /// F1 parts. False on the no-SVD (new_wasm) F4 map.
+    pub(crate) f1_family: bool,
 }
 
 pub const SYSCFG_BASE: u32 = 0x4001_3800;
@@ -98,8 +186,14 @@ impl Peripherals {
     /// The JS driver applied the queued FLASH erase to guest memory; tell the
     /// FLASH model so it can clear BSY and let the firmware's busy-wait exit.
     pub fn flash_erase_applied(&self) {
+        // Downcast scan, not the F4 base: FLASH_REGS_BASE is the F407
+        // seat (0x40023C00); F3/F1 maps seat the controller at
+        // 0x40022000, where the old base-equality lookup never found it
+        // and erase_busy never cleared. Only one Flash slot exists.
         for slot in &self.peripherals {
-            if slot.start == FLASH_REGS_BASE {
+            if slot.peripheral.borrow_mut().as_any_mut()
+                .downcast_mut::<crate::peripherals::flash::Flash>().is_some()
+            {
                 slot.peripheral.borrow_mut().flash_erase_applied();
                 break;
             }
@@ -121,14 +215,19 @@ impl Peripherals {
 
     /// Harness = the failing oscillator: mark RCC HSE (bit 0) / PLL
     /// (bit 1) dead or alive (SWS falls back to HSI while dead).
+    /// A CSS event (HSE died with HSEON+CSSON+CSSIE on) pends RCC IRQ 5.
     pub fn rcc_inject_failure(&self, src_mask: u32, dead: bool) {
+        let mut pend = false;
         for slot in &self.peripherals {
             if slot.start == 0x4002_3800 {
                 if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::rcc::Rcc>() {
-                    u.inject_failure(src_mask, dead);
+                    pend = u.inject_failure(src_mask, dead);
                 }
                 break;
             }
+        }
+        if pend {
+            self.nvic.borrow_mut().set_intr_pending(crate::peripherals::rcc::RCC_IRQ);
         }
     }
     /// Run a closure on the DAC peripheral (single instance).
@@ -337,6 +436,14 @@ impl Peripherals {
     /// `name` at `clock_hz` (scope probe backing the Servo component).
     pub fn tim_pwm_pulse_us(&self, name: &str, ch: u32, clock_hz: f64) -> f64 {
         self.with_tim(name, |u| u.pwm_pulse_us(ch as usize, clock_hz)).unwrap_or(0.0)
+    }
+
+    /// Live complementary (OCxN) PWM pulse width in microseconds —
+    /// dead-time-shaped (see Timer::pwm_pulse_us_n). Needed because
+    /// the N-channel pulse is otherwise unobservable from JS: the
+    /// stub probes compute duty from raw CCR.
+    pub fn tim_pwm_pulse_us_n(&self, name: &str, ch: u32, clock_hz: f64) -> f64 {
+        self.with_tim(name, |u| u.pwm_pulse_us_n(ch as usize, clock_hz)).unwrap_or(0.0)
     }
 
     /// Whether the USART receiver at `base` is muted (RWU set).
@@ -552,6 +659,50 @@ impl Peripherals {
         self.with_can(base, |u| u.note_error(sys, lec, recover));
     }
 
+    /// Host injection onto one FDCAN node (`node` 1/2; 0 = all nodes),
+    /// through the real filter/FIFO path (can_inject analogue).
+    pub fn fdcan_inject(&self, sys: &System, node: u32, id: u32, data: &[u8], ext: bool, rtr: bool, fd: bool, brs: bool) {
+        crate::peripherals::fdcan::inject_in(sys, self, node as u8, id, data, ext, rtr, fd, brs);
+    }
+
+    /// Harness error event on FDCAN node `node` (1/2): TEC+8, LEC
+    /// latched (DLEC when `data_phase`); `recover=true` models the
+    /// bus-off recovery restart (counters + flags cleared).
+    pub fn fdcan_note_error(&self, sys: &System, node: u32, lec: u8, data_phase: bool, recover: bool) {
+        for slot in &self.peripherals {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(f) = b.as_any_mut().downcast_mut::<Fdcan>() {
+                if f.node_index() as u32 == node {
+                    f.core_rc().borrow_mut().note_error(sys, lec, data_phase, recover);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Physical HRTIM output level probe (timer 0=A..5=F, out 0/1)
+    /// after enable/deadtime/fault/polarity — the tim_pwm-style scope.
+    pub fn hrtim_output(&self, timer: u32, out: u32) -> u32 {
+        for slot in &self.peripherals {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(h) = b.as_any_mut().downcast_mut::<Hrtim>() {
+                return h.output_level(timer as usize, out as usize);
+            }
+        }
+        0
+    }
+
+    /// Harness HRTIM fault input (flt 0..5 = FLT1..6 pin level).
+    pub fn hrtim_fault_input(&self, sys: &System, flt: u32, level: bool) {
+        for slot in &self.peripherals {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(h) = b.as_any_mut().downcast_mut::<Hrtim>() {
+                h.set_fault_input(sys, flt as usize, level);
+                return;
+            }
+        }
+    }
+
     /// Run a closure on the internal FLASH controller (single instance).
     fn with_flash<R>(&self, f: impl FnOnce(&mut crate::peripherals::flash::Flash) -> R) -> Option<R> {
         for slot in &self.peripherals {
@@ -593,30 +744,67 @@ impl Peripherals {
         self.with_itm(|u| u.port_pending(port as usize)).unwrap_or(0)
     }
 
+    /// Run a closure on the USB OTG model at one exact slot start
+    /// (host-side test API). Both seat shapes work: a monolithic UsbFs
+    /// slot and a fragmented-seat UsbFsFrag page over a shared core.
+    fn with_usb_at<R>(&self, base: u32, f: impl FnOnce(&mut UsbFs) -> R) -> Option<R> {
+        use crate::peripherals::usb::{UsbFs, UsbFsFrag};
+        let idx = self.peripherals.iter().position(|s| s.start == base)?;
+        let slot = &self.peripherals[idx];
+        let mut b = slot.peripheral.borrow_mut();
+        let any = b.as_any_mut();
+        if let Some(u) = any.downcast_mut::<UsbFs>() {
+            Some(f(u))
+        } else if let Some(fr) = any.downcast_mut::<UsbFsFrag>() {
+            let rc = fr.core_rc();
+            let mut c = rc.borrow_mut();
+            Some(f(&mut c))
+        } else {
+            None
+        }
+    }
+
+    /// True when the slot at `base` exists but is a fragmented-seat
+    /// UsbFsFrag page (the H743 phantom FS seat around LTDC), i.e. not a
+    /// monolithic USB core — used to demote it below the real OTG2 core.
+    fn usb_slot_is_fragmented(&self, base: u32) -> bool {
+        use crate::peripherals::usb::UsbFsFrag;
+        self.peripherals.iter()
+            .find(|s| s.start == base)
+            .map(|s| s.peripheral.borrow_mut().as_any_mut()
+                .downcast_mut::<UsbFsFrag>().is_some())
+            .unwrap_or(false)
+    }
+
     /// Run a closure on a USB OTG device model (host-side test API).
     /// `hs=false` selects the FS block (0x50000000), `hs=true` the HS block
     /// (0x40040000, FS-mode personality). Falls back to whichever USB block
     /// exists so single-controller maps keep working.
+    ///
+    /// H7 demotion: when the FS seat at 0x50000000 is only the fragmented
+    /// phantom (UsbFsFrag pages around LTDC silicon) and the OTG2 core
+    /// (@0x40080000, the real H7 FS core) is registered, the FS harness
+    /// prefers OTG2 — F4-compiled firmware cannot complete EP0 over the
+    /// fragmented seat (its DFIFO0 page is LTDC's). Maps without OTG2
+    /// (every F4/F7 map, monolithic FS) resolve exactly as before:
+    /// exact base first, then the other seat.
     fn with_usb_hs<R>(&self, hs: bool, f: impl FnOnce(&mut UsbFs) -> R) -> Option<R> {
-        use crate::peripherals::usb::{UsbFs, USB_HS_BASE};
-        let want = if hs { USB_HS_BASE } else { 0x5000_0000 };
-        for slot in &self.peripherals {
-            if slot.start == want {
-                if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<UsbFs>() {
-                    return Some(f(u));
-                }
-                break;
-            }
-        }
-        // Fallback: whichever USB block exists (single-controller maps).
-        for slot in &self.peripherals {
-            if slot.start == 0x5000_0000 || slot.start == USB_HS_BASE {
-                if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<UsbFs>() {
-                    return Some(f(u));
-                }
-            }
-        }
-        None
+        use crate::peripherals::usb::{USB_HS_BASE, USB_OTG2_BASE};
+        const FS_BASE: u32 = 0x5000_0000;
+        let otg2_present = self.peripherals.iter().any(|s| s.start == USB_OTG2_BASE);
+        let chain: &[u32] = if hs {
+            &[USB_HS_BASE, USB_OTG2_BASE, FS_BASE]
+        } else if otg2_present && self.usb_slot_is_fragmented(FS_BASE) {
+            &[USB_OTG2_BASE, FS_BASE, USB_HS_BASE]
+        } else {
+            &[FS_BASE, USB_OTG2_BASE, USB_HS_BASE]
+        };
+        // Pick the first chain base with a slot (type-checked inside
+        // with_usb_at, exactly as the old position+downcast did), then
+        // apply f once.
+        let base = chain.iter().copied()
+            .find(|&b| self.peripherals.iter().any(|s| s.start == b))?;
+        self.with_usb_at(base, f)
     }
 
     /// Run a closure on the USB OTG FS device model (host-side test API).
@@ -731,6 +919,54 @@ impl Peripherals {
         self.with_usb_hs(true, |u| u.ulpi_rate_mbps()).unwrap_or(0)
     }
 
+    /// Run a closure on the WB55 USB device model (0x40006800).
+    fn with_usb_wb<R>(&self, f: impl FnOnce(&mut UsbWb) -> R) -> Option<R> {
+        for slot in &self.peripherals {
+            if slot.start == crate::peripherals::usb_wb::USB_WB_BASE {
+                if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<UsbWb>() {
+                    return Some(f(u));
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    /// Harness bus reset on the WB USB block (ISTR.RESET latched).
+    pub fn usbwb_reset(&self, sys: &System) {
+        // Clear the INSTANCE irq seats (WB defaults 19/20; F303
+        // USB_FS overrides to 74/75 via set_irqs in from_svd).
+        if let Some((hp, lp)) = self.with_usb_wb(|u| u.irqs()) {
+            self.with_usb_wb(|u| u.host_reset(sys));
+            sys.p.nvic.borrow_mut().clear_pending(hp);
+            sys.p.nvic.borrow_mut().clear_pending(lp);
+        }
+    }
+
+    pub fn usbwb_enumerated(&self, sys: &System) {
+        self.with_usb_wb(|u| u.host_enumerated(sys));
+    }
+
+    pub fn usbwb_inject_setup(&self, sys: &System, data: &[u8]) {
+        self.with_usb_wb(|u| u.inject_setup(sys, data));
+    }
+
+    pub fn usbwb_inject_out(&self, sys: &System, ep: u32, data: &[u8]) {
+        self.with_usb_wb(|u| u.inject_out(sys, ep as usize, data));
+    }
+
+    pub fn usbwb_take_in(&self, sys: &System, ep: u32) -> Vec<u8> {
+        self.with_usb_wb(|u| u.take_in(sys, ep as usize)).unwrap_or_default()
+    }
+
+    pub fn usbwb_in_status(&self, ep: u32) -> u32 {
+        self.with_usb_wb(|u| u.in_status(ep as usize)).unwrap_or(0)
+    }
+
+    pub fn usbwb_out_status(&self, ep: u32) -> u32 {
+        self.with_usb_wb(|u| u.out_status(ep as usize)).unwrap_or(0)
+    }
+
     /// DWT EXCCNT tick: one exception entry (called from every take path
     /// in the CPU). Gated on DEMCR.TRCENA like the rest of the unit.
     pub fn dwt_count_exc(&self, sys: &System) {
@@ -766,12 +1002,11 @@ impl Peripherals {
     }
 
     pub fn pwr_wakeup(&self) {
+        // Downcast scan, not the F4 base: H7 PWR sits at 0x58024800.
         for slot in &self.peripherals {
-            if slot.start == 0x4000_7000 {
-                use crate::peripherals::pwr::Pwr;
-                if let Some(pwr) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Pwr>() {
-                    pwr.wakeup();
-                }
+            use crate::peripherals::pwr::Pwr;
+            if let Some(pwr) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Pwr>() {
+                pwr.wakeup();
                 break;
             }
         }
@@ -781,11 +1016,9 @@ impl Peripherals {
     /// (PWR CSR bit 1) so later wakeup firmware can tell STANDBY from STOP.
     pub fn pwr_enter_standby(&self) {
         for slot in &self.peripherals {
-            if slot.start == 0x4000_7000 {
-                use crate::peripherals::pwr::Pwr;
-                if let Some(pwr) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Pwr>() {
-                    pwr.enter_standby();
-                }
+            use crate::peripherals::pwr::Pwr;
+            if let Some(pwr) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Pwr>() {
+                pwr.enter_standby();
                 break;
             }
         }
@@ -795,11 +1028,9 @@ impl Peripherals {
     /// clears it via CR CSBF.
     pub fn pwr_wakeup_standby(&self) {
         for slot in &self.peripherals {
-            if slot.start == 0x4000_7000 {
-                use crate::peripherals::pwr::Pwr;
-                if let Some(pwr) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Pwr>() {
-                    pwr.wakeup_standby();
-                }
+            use crate::peripherals::pwr::Pwr;
+            if let Some(pwr) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Pwr>() {
+                pwr.wakeup_standby();
                 break;
             }
         }
@@ -879,6 +1110,16 @@ impl Peripherals {
     /// execute violation, Some(false) on data, None when allowed (or when
     /// the MPU is disabled / has no slot — fail-open, the pre-MPU path).
     /// Fast gate first: one predictable-false branch when disabled.
+    ///
+    /// Dual-core phase-2 limit (documented, deliberate): the MPU is
+    /// SHARED — one slot instance + the global `MPU_ENABLED` atomic
+    /// gate both cores. Splitting it needs per-core enforcement state
+    /// (the enable sticky, CURRENT_PRIV/HFNMI context, and this scan
+    /// would all key off the running core), which buys nothing while
+    /// CPU2 runs M0-strict (faults collapse to HardFault and the
+    /// decoder never programs regions the delivery path consults).
+    /// CPU1-only MPU enforcement is retained as-is; a CPU2 CTRL write
+    /// flips the shared regions/enable exactly like a CPU1 write.
     pub fn mpu_check(&self, addr: u32, size: u32, write: bool, exec: bool) -> Option<bool> {
         if !crate::system::is_mpu_enabled() {
             return None;
@@ -978,6 +1219,18 @@ fn extract_svd_max_offset(p: &PeripheralInfo) -> u32 {
 impl Peripherals {
     pub const NVIC_REGS_BASE: u32 = 0xE000_E100;
     pub const NVIC_REGS_END: u32 = 0xE000_E500;
+    /// Per-core SCB window (phase 2): [ED00, ED90) — the exact span
+    /// `ensure_core_system_slots` claims for the SCB slot and new_wasm
+    /// sizes it to (next neighbor MPU at ED90). Includes CPACR at
+    /// ED88 (the Scb model's 0x88 arm; on F407 maps this window also
+    /// shadows the separate FPU_CPACR slot — one cpacr store per core
+    /// field either way, observably identical). Excludes MPU (ED90),
+    /// DEMCR (EDFC), FPU (EF34): those stay slot-dispatched/shared.
+    pub const SCB_REGS_BASE: u32 = 0xE000_ED00;
+    pub const SCB_REGS_END: u32 = 0xE000_ED90;
+    /// Per-core SysTick window (phase 2): [E010, E020).
+    pub const SYSTICK_REGS_BASE: u32 = 0xE000_E010;
+    pub const SYSTICK_REGS_END: u32 = 0xE000_E020;
 
     pub const MEMORY_MAPS: [(u32, u32); 2] = [
         (0x4000_0000, 0xB000_0000),
@@ -990,11 +1243,25 @@ impl Peripherals {
 
         device.peripherals.sort_by_key(|p| p.base_address);
 
+        // MCO pin mirrors (PA8/PC9): atomics-only IDR callbacks (see
+        // the MCO mirrors in system.rs); registered here because every
+        // production construction funnels through from_svd/new_wasm.
+        let mut gpio = gpio;
+        gpio.add_read_callback(gpio::Pin::new(0, 8), |_| crate::system::mco1_pin_level());
+        gpio.add_read_callback(gpio::Pin::new(2, 9), |_| crate::system::mco2_pin_level());
+
         let mut peripherals = Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
+            nvic2: RefCell::new(nvic::Nvic::default()),
+            scb: RefCell::new(scb::Scb::default()),
+            scb2: RefCell::new(scb::Scb::for_core2()),
+            systick: RefCell::new(SysTick::default()),
+            systick2: RefCell::new(SysTick::for_core2()),
             gpio: RefCell::new(gpio),
             syscfg: RefCell::new(syscfg::Syscfg::default()),
+            syscfg_base: SYSCFG_BASE,
+            f1_family: false,
         };
 
         let svd_map: HashMap<&str, &PeripheralInfo> = device.peripherals.iter()
@@ -1004,11 +1271,46 @@ impl Peripherals {
             })
             .collect();
 
+        // F1-family pre-scan (SVD-content based, same predicate as the
+        // GPIO-flip block further down): a GPIO block defining
+        // CRL+CRH and no MODER marks an F1 map. Computed BEFORE the
+        // registration loop so superset-SVD artifacts absent on F1
+        // silicon never claim slots: CAN2 (the family SVD derives it
+        // from CAN1 although F103 parts carry a single bxCAN node)
+        // and the MPU block (F103's Cortex-M3 has no MPU — an inert
+        // slot would let guest CTRL writes enable enforcement that
+        // silicon cannot). Suppressed windows read as benign-0 holes.
+        let f1_family = {
+            fn has_reg(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            device.peripherals.iter().filter_map(|p| match p {
+                MaybeArray::Single(p) => Some(p),
+                MaybeArray::Array(_, _) => None,
+            }).any(|p| {
+                if !p.name.starts_with("GPIO") { return false; }
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                has_reg(resolved, "CRL") && has_reg(resolved, "CRH")
+                    && !has_reg(resolved, "MODER")
+            })
+        };
+        peripherals.f1_family = f1_family;
+
         for p in &device.peripherals {
             let p = match p {
                 MaybeArray::Single(p) => p,
                 MaybeArray::Array(_, _) => continue,
             };
+
+            // F1 superset artifacts: never claim (see the pre-scan).
+            if f1_family && (p.name == "CAN2" || p.name == "MPU") {
+                continue;
+            }
 
             let resolved = p.derived_from.as_ref()
                 .and_then(|d| svd_map.get(d.as_str()).copied())
@@ -1016,18 +1318,92 @@ impl Peripherals {
 
             let name = &p.name;
             let size = extract_svd_max_offset(resolved).max(0x10).min(0x400);
-            let (start, end) = if name.as_str() == "FSMC" {
+            // F103 SVD lists registers only on GPIOA — derived blocks
+            // (GPIOC..) would claim the 0x10 floor and lose BSRR@+0x10.
+            // BKP: the SVD omits the reserved word at +0x00 (DR1 listed
+            // at +0x00, silicon +0x04 — see bkp.rs), so its max offset
+            // (0xBC) would cut DR42's silicon seat (+0xBC..+0xC0).
+            let size = if name.as_str() == "BKP" {
+                size.max(0xC0)
+            } else if name.as_str().starts_with("GPIO") {
+                size.max(0x1C)
+            } else { size };
+            let (start, end) = if (name.as_str() == "FSMC" || name.as_str() == "FMC")
+                && (p.base_address as u32) >= 0x6000_0000 {
+                // F4-style seat: one full-span slot (regs at +0x4000_0000).
+                // H7 FMC's SVD base is the register window itself
+                // (0x52004000 < 0x60000000) — the else arm claims it there
+                // and the reg_off flip marks it regs_at_zero.
                 (0x6000_0000, 0xA000_1000)
             } else if name.as_str() == "FPU" {
                 // The SVD only describes FPCCR/FPCAR/FPDSCR (0x10 bytes) but
                 // the MVFR0-2 ID regs follow at +0xC/+0x10/+0x14: claim them.
                 (0xE000_EF34, 0xE000_EF34 + 0x18)
+            } else if name.as_str() == "USB" || name.as_str() == "USB_FS_device" || name.as_str() == "USB_FS" {
+                // WB55 USB (F1-style @0x40006800): the SVD registers end at
+                // +0x92 but the packet-RAM window lives at +0x100..+0x300
+                // (inside the SVD 0x800 addressBlock) — claim the full
+                // register+PMA span or PMA accesses fall outside the slot.
+                // Follow the SVD base (WB55 = 0x40006800; F103's USB sits
+                // elsewhere on its superset map and must not collide with
+                // CAN2's slot on that map).
+                (p.base_address as u32, p.base_address as u32 + 0x400)
+            } else if name.as_str() == "JPEG" {
+                // The SVD describes only CONFR0..DOR (+0x48), but RM0433
+                // places QMEM/HUFFMIN/BASE/SYMB/DHTMEM/HUFFENC memories
+                // out to +0x800 — claim the full window or every table
+                // access falls outside the slot (same class as PKA).
+                (p.base_address as u32, p.base_address as u32 + 0x800)
+            } else if name.as_str() == "HRTIM_Master" {
+                // One combined HRTIM object (Master+Timers+Common)
+                // claims the whole window: Common ends at +0x380+0x90
+                // on both G474 (0x40016800) and H743 (0x40017400).
+                (p.base_address as u32, p.base_address as u32 + 0x410)
+            } else if name.as_str() == "MDMA" {
+                // 16 channels x 0x40 from +0x40: regs end at +0x438
+                // (C15 MDR), past the generic 0x400 cap. Claim through
+                // +0x440 (next SVD neighbor DMA2D is at +0x1000).
+                (p.base_address as u32, p.base_address as u32 + 0x440)
+            } else if name.as_str() == "PKA" {
+                // The generic size cap (0x400) would cut the slot at the
+                // RAM window (+0x400); the PKA block is 0x2000 deep
+                // (RAM 894 words at +0x400, ID regs at +0x1FF4).
+                (p.base_address as u32, p.base_address as u32 + 0x2000)
+            } else if name.as_str() == "LCD" {
+                // The SVD names only the even RAM words (RAM_COM0..7 at
+                // stride 8, last at +0x4C -> generic size 0x50), but
+                // CMSIS/HAL use 16 consecutive RAM words ending at
+                // +0x50: claim through the last word or RAM[15]
+                // falls outside the slot.
+                (p.base_address as u32, p.base_address as u32 + 0x54)
             } else if name.as_str() == "FPU_CPACR" {
                 // Single register (CPACR at +0x0); the SVD-derived 0x10
                 // would overlap the MPU slot at 0xE000ED90 (hard fault).
                 (0xE000_ED88, 0xE000_ED8C)
             } else {
                 (p.base_address as u32, p.base_address as u32 + size)
+            };
+            // SYSCFG is named-field-only (Syscfg::new = None): point the
+            // dispatch window at this map's SYSCFG base when the SVD has one.
+            if name.starts_with("SYSCFG") || name.as_str() == "AFIO" {
+                peripherals.syscfg_base = start;
+                // F1 AFIO block: the named-field Syscfg speaks the
+                // EVCR/MAPR/EXTICR/MAPR2 map (see syscfg.rs) and the
+                // SWJ_CFG byte gates GPIO config via Gpio::f1_swj_mask.
+                if name.as_str() == "AFIO" {
+                    peripherals.syscfg.borrow_mut().set_f1_layout(true);
+                }
+            }
+            // F1 RTC counter claim (SVD-content based, sibling of the
+            // f1_family pre-scan): an RTC block defining CRL+CNTH and
+            // no TR (the F4 BCD calendar's first register) is the F1
+            // counter peripheral — claim rtc_f1 instead of rtc.
+            let rtc_is_f1 = name.as_str() == "RTC" && {
+                let has = |want: &str| resolved.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                });
+                has("CRL") && has("CNTH") && !has("TR")
             };
             let peri: Option<Box<dyn Peripheral>> = None
                 .or_else(|| nvic::NvicWrapper::new(name))
@@ -1036,11 +1412,23 @@ impl Peripherals {
                 .or_else(|| Gpio::new(name))
                 .or_else(|| Usart::new(name, ext_devices))
                 .or_else(|| Rcc::new(name))
-                .or_else(|| Flash::new(name))
+                // F3 names the block "Flash" (ST SVD) at 0x40022000 with
+                // the F1/F4 offset map (KEYR@+0x04) — claim it there only.
+                // WB55's "Flash" (@0x58004000, KEYR@+0x08, OPTR map) keeps
+                // the benign hole it has today: Flash::new would mis-seat it.
+                .or_else(|| if name.as_str() == "Flash"
+                    && (p.base_address as u32 == 0x4002_2000
+                        || p.base_address as u32 == 0x5200_2000) {
+                    Flash::new("FLASH")
+                } else {
+                    Flash::new(name)
+                })
                 .or_else(|| Pwr::new(name))
                 .or_else(|| Wwdg::new(name))
                 .or_else(|| Iwdg::new(name))
+                .or_else(|| if rtc_is_f1 { RtcF1::new(name) } else { None })
                 .or_else(|| Rtc::new(name))
+                .or_else(|| Bkp::new(name))
                 .or_else(|| Crc::new(name))
                 .or_else(|| Rng::new(name))
                 .or_else(|| Dac::new(name))
@@ -1049,14 +1437,18 @@ impl Peripherals {
                 .or_else(|| Dma2d::new(name))
                 .or_else(|| Spi::new(name, ext_devices))
                 .or_else(|| Timer::new(name))
+                .or_else(|| Hrtim::new(name))
                 .or_else(|| Adc::new(name))
                 .or_else(|| adc::AdcCommon::new(name))
                 .or_else(|| Can::new(name))
+                .or_else(|| Fdcan::new(name))
                 .or_else(|| Sdio::new(name))
                 .or_else(|| Dcmi::new(name))
                 .or_else(|| Fsmc::new(name, ext_devices))
                 .or_else(|| I2s::new(name))
                 .or_else(|| Sai::new(name))
+                .or_else(|| Cec::new(name))
+                .or_else(|| SpdifRx::new(name))
                 .or_else(|| Ltdc::new(name))
                 .or_else(|| Exti::new(name))
                 .or_else(|| Syscfg::new(name))
@@ -1065,14 +1457,57 @@ impl Peripherals {
                 .or_else(|| Dbgmcu::new(name))
                 .or_else(|| EthernetMac::new(name))
                 .or_else(|| Qspi::new(name))
+                .or_else(|| Jpeg::new(name))
                 .or_else(|| Mpu::new(name))
                 .or_else(|| Fpu::new(name))
                 .or_else(|| Dwt::new(name))
                 .or_else(|| Demcr::new(name))
                 .or_else(|| Stir::new(name))
+                .or_else(|| Ipcc::new(name))
+                .or_else(|| Hsem::new(name))
+                .or_else(|| Comp::new(name))
+                .or_else(|| CompH7::new(name))
+                .or_else(|| Lptim::new(name))
+                .or_else(|| Pka::new(name))
+                .or_else(|| Lcd::new(name))
+                .or_else(|| Tsc::new(name))
+                .or_else(|| Crs::new(name))
+                .or_else(|| UsbWb::new(name))
+                .or_else(|| Mdma::new(name))
+                .or_else(|| Bdma::new(name))
+                .or_else(|| Dmamux::new(name))
+                .or_else(|| Opamp::new(name))
+                .or_else(|| Vrefbuf::new(name))
+                .or_else(|| Cordic::new(name))
+                .or_else(|| Fmac::new(name))
+                .or_else(|| Ucpd::new(name))
+                .or_else(|| Tamp::new(name))
+                .or_else(|| Swpmi::new(name))
+                .or_else(|| Dfsdm::new(name))
+                .or_else(|| Firewall::new(name))
             ;
 
             if let Some(peri) = peri {
+                let mut peri = peri;
+                if name.starts_with("HRTIM") {
+                    if let Some(h) = peri.as_any_mut().downcast_mut::<Hrtim>() {
+                        h.set_variant(start);
+                    }
+                }
+                if name.starts_with("FDCAN") {
+                    if let Some(f) = peri.as_any_mut().downcast_mut::<Fdcan>() {
+                        f.set_variant(start);
+                    }
+                }
+                if name == "OPAMP" {
+                    if let Some(o) = peri.as_any_mut().downcast_mut::<Opamp>() {
+                        let has_tcmr = resolved.registers().any(|r| match r {
+                            MaybeArray::Single(reg) => reg.name == "TCMR1",
+                            MaybeArray::Array(reg, _) => reg.name == "TCMR1",
+                        });
+                        o.set_variant(start, has_tcmr);
+                    }
+                }
                 peripherals.peripherals.push(PeripheralSlot {
                     start, end,
                     peripheral: RefCell::new(peri),
@@ -1081,13 +1516,18 @@ impl Peripherals {
         }
 
         // QUADSPI is absent from the F407 SVD; register it explicitly at its
-        // conventional base so SVD-based init also models it.
-        if let Some(p) = Qspi::new("QUADSPI") {
-            peripherals.peripherals.push(PeripheralSlot {
-                start: 0xA000_1000,
-                end: 0xA000_1400,
-                peripheral: RefCell::new(p),
-            });
+        // conventional base so SVD-based init also models it. Guarded like
+        // the FSMC fallback below: SVDs that DO describe it (F746) already
+        // registered it in the loop above — an unconditional push panics
+        // on the overlap assert in finish_registration.
+        if !peripherals.peripherals.iter().any(|p| p.start == 0xA000_1000) {
+            if let Some(p) = Qspi::new("QUADSPI") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: 0xA000_1000,
+                    end: 0xA000_1400,
+                    peripheral: RefCell::new(p),
+                });
+            }
         }
         // Same for the DWT cycle counter + DEMCR TRCENA gate (both absent
         // from the SVD; tight slots — the map asserts on overlaps).
@@ -1132,23 +1572,108 @@ impl Peripherals {
         // USB OTG FS device block (regs + EP0-3 FIFO strides to 0x50005000).
         // The four SVD OTG_FS_* entries stay dropped (UsbFs::new only
         // matches the combined name). HS-in-FS gets its own slot below.
-        if let Some(p) = UsbFs::new("USB_OTG_FS") {
-            peripherals.peripherals.push(PeripheralSlot {
-                start: 0x5000_0000,
-                end: 0x5000_5000,
-                peripheral: RefCell::new(p),
-            });
+        // Guarded on occupancy like QSPI/FSMC above: on maps where
+        // 0x50000000 belongs to a real peripheral (STM32G474 ADC1 —
+        // and every other ADC/DAC at 0x50000000), the unconditional
+        // push overlapped that slot and finish_registration panicked
+        // (G474 boot probe: "Overlap: 0x50000000-0x500000c4 vs
+        // 0x50000000-0x50005000"). Such maps have no OTG-FS silicon
+        // at this base, so the slot simply stays unregistered.
+        // Range-overlap (not start-equality): STM32H743 seats LTDC at
+        // 0x50001000 *inside* the FS span — the start-only guard still
+        // panicked there (H7 census pin). SVD slots win; skip ours.
+        let usb_range_free = |peripherals: &Peripherals, start: u32, end: u32| {
+            !peripherals.peripherals.iter().any(|p| p.start < end && start < p.end)
+        };
+        if usb_range_free(&peripherals, 0x5000_0000, 0x5000_5000) {
+            if let Some(p) = UsbFs::new("USB_OTG_FS") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: 0x5000_0000,
+                    end: 0x5000_5000,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        } else if usb_range_free(&peripherals, 0x5000_0000, 0x5000_1000) {
+            // Fragmented seat (H743): the register page at 0x50000000 is
+            // free (the H7 SVD claims no peripheral there), but LTDC
+            // (0x50001000, 0x1000) and WWDG (0x50003000, 0x400 — its page
+            // starts occupied) carve pages out of the F4 span. Claim
+            // each wholly-free 0x1000 page over ONE shared core
+            // (FdcanRam pattern): regs page + EP1/EP3 DFIFO pages on H7.
+            // The EP0 DFIFO page belongs to LTDC, so F4-compiled
+            // firmware (USB_BASE 0x50000000, FIFO0 at +0x1000) still
+            // lands its EP0 traffic on LTDC — H7 silicon's FS-capable
+            // second core is OTG2 at 0x40080000, not this seat (see the
+            // h743 census pin for the full layout finding).
+            // Maps whose base page is occupied (G474 ADC1) claim nothing.
+            if let Some(core) = UsbFs::new_rc("USB_OTG_FS") {
+                for i in 0..5u32 {
+                    let (s, e) = (0x5000_0000 + i * 0x1000, 0x5000_0000 + (i + 1) * 0x1000);
+                    if usb_range_free(&peripherals, s, e) {
+                        peripherals.peripherals.push(PeripheralSlot {
+                            start: s,
+                            end: e,
+                            peripheral: RefCell::new(UsbFsFrag::new(core.clone(), i * 0x1000)),
+                        });
+                    }
+                }
+            }
         }
         // USB OTG HS in FS mode (SVD OTG_HS_GLOBAL @0x40040000, IRQ 77):
         // same device core as FS, own register window + IRQ line. The
         // SVD's OTG_HS_* sub-entries stay dropped like the FS ones.
-        if let Some(p) = UsbFs::new("USB_OTG_HS") {
-            peripherals.peripherals.push(PeripheralSlot {
-                start: crate::peripherals::usb::USB_HS_BASE,
-                end: crate::peripherals::usb::USB_HS_BASE + 0x5000,
-                peripheral: RefCell::new(p),
-            });
+        if usb_range_free(&peripherals, crate::peripherals::usb::USB_HS_BASE,
+                          crate::peripherals::usb::USB_HS_BASE + 0x5000) {
+            if let Some(p) = UsbFs::new("USB_OTG_HS") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: crate::peripherals::usb::USB_HS_BASE,
+                    end: crate::peripherals::usb::USB_HS_BASE + 0x5000,
+                    peripheral: RefCell::new(p),
+                });
+            }
         }
+        // H7 second OTG core (SVD OTG2_HS_GLOBAL @0x40080000, IRQ 101
+        // OTG_FS): the FS-capable core on STM32H743/H745 — the F4-style
+        // seat at 0x50000000 is fragmented around LTDC there, so EP0
+        // data over that seat is lost. Same 0x5000 window shape (regs +
+        // EP0-3 DFIFO pages at +0x1000+n*0x1000); the SVD's OTG2_HS_*
+        // sub-entries stay dropped like the FS/HS ones. SVD-presence
+        // gated (any OTG2_HS_* peripheral): maps without it (F4/F7/…)
+        // never claim the window, and a range collision keeps the SVD
+        // owner's slot (usb_range_free).
+        let otg2_present = device.peripherals.iter().any(|p| match p {
+            MaybeArray::Single(p) => p.name.starts_with("OTG2_HS"),
+            MaybeArray::Array(_, _) => false,
+        });
+        if otg2_present
+            && usb_range_free(&peripherals, crate::peripherals::usb::USB_OTG2_BASE,
+                              crate::peripherals::usb::USB_OTG2_BASE + 0x5000)
+        {
+            if let Some(p) = UsbFs::new("USB_OTG2_HS") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: crate::peripherals::usb::USB_OTG2_BASE,
+                    end: crate::peripherals::usb::USB_OTG2_BASE + 0x5000,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+        // Ethernet DMA fallback (H745 SVDs list Ethernet_MAC @0x40028000
+        // but no Ethernet_DMA block — CM7-view SVDs carry it @0x40029000
+        // size 0x400, MTL benign-hole there as on H743 today). Push the
+        // DMA block only when the MAC slot claimed and the range is free.
+        {
+            let mac_present = peripherals.peripherals.iter().any(|p| p.start == 0x4002_8000);
+            if mac_present && usb_range_free(&peripherals, 0x4002_9000, 0x4002_9400) {
+                if let Some(p) = EthernetMac::new("Ethernet_DMA") {
+                    peripherals.peripherals.push(PeripheralSlot {
+                        start: 0x4002_9000,
+                        end: 0x4002_9400,
+                        peripheral: RefCell::new(p),
+                    });
+                }
+            }
+        }
+
         // FSMC full-range fallback (new_wasm registers it unconditionally;
         // the SVD loop above only covers maps with an "FSMC" entry — Keil
         // calls it "FMC" (F429) or omits it (F401/F411), though the F429
@@ -1162,6 +1687,1048 @@ impl Peripherals {
                 });
             }
         }
+
+        // FDCAN message-RAM windows (SRAMCAN_BASE seats): each claimed
+        // FDCAN node's RAM is a second MMIO slot sharing the node core
+        // (G4: 0x4000A400 + node*0x350, H7: 0x4000AC00 + node*0x1400).
+        // Pushed only when the range is free (SVD seats win).
+        {
+            let mut ram_pushes: Vec<(u8, bool, std::rc::Rc<std::cell::RefCell<fdcan::Core>>)> = Vec::new();
+            for slot in &peripherals.peripherals {
+                let mut b = slot.peripheral.borrow_mut();
+                if let Some(f) = b.as_any_mut().downcast_mut::<Fdcan>() {
+                    ram_pushes.push((f.node_index(), f.is_h7(), f.core_rc()));
+                }
+            }
+            for (node, h7, core) in ram_pushes {
+                let (rb, re) = if h7 {
+                    (0x4000_AC00 + (node as u32 - 1) * 0x1400, 0x4000_AC00 + node as u32 * 0x1400)
+                } else {
+                    (0x4000_A400 + (node as u32 - 1) * 0x350, 0x4000_A400 + node as u32 * 0x350)
+                };
+                if usb_range_free(&peripherals, rb, re) {
+                    peripherals.peripherals.push(PeripheralSlot {
+                        start: rb,
+                        end: re,
+                        peripheral: RefCell::new(FdcanRam::new(core)),
+                    });
+                }
+            }
+        }
+        // New-style USART layout detection (SVD-content based, never
+        // chip name): a USART/UART block defining ISR+TDR registers
+        // uses the CR1@0x00/BRR@0x0C/ISR@0x1C/ICR@0x20/RDR@0x24/TDR@0x28
+        // map (WB55 USART1/LPUART1; F746 USART/UART blocks derive
+        // from USART6 and share it) instead of the F4 SR@0x00/DR@0x04
+        // map — see Usart::set_wb_layout. Blocks with no Usart slot
+        // are skipped by the base lookup.
+        {
+            let mut wb_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if !(p.name.starts_with("USART") || p.name.starts_with("UART")
+                    || p.name.starts_with("LPUART"))
+                {
+                    continue;
+                }
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                let (mut has_isr, mut has_tdr) = (false, false);
+                for reg in resolved.registers() {
+                    // Register-name scan only (USART blocks have no
+                    // clusters/arrays in the shipped SVDs).
+                    let rname = match reg {
+                        MaybeArray::Single(r) => r.name.as_str(),
+                        MaybeArray::Array(r, _) => r.name.as_str(),
+                    };
+                    has_isr |= rname == "ISR";
+                    has_tdr |= rname == "TDR";
+                }
+                if has_isr && has_tdr {
+                    wb_bases.push(p.base_address as u32);
+                }
+            }
+            if !wb_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if wb_bases.contains(&slot.start) {
+                        if let Some(u) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<usart::Usart>()
+                        {
+                            u.set_wb_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // WB55 register-layout detection (SVD-content based, sibling of
+        // the USART hook above):
+        // - RCC reseating when APB1ENR1 is present (WB-unique; F407/F746
+        //   carry APB1ENR — AHB2ENR exists on all three and is NOT a
+        //   discriminator). See Rcc::set_wb_layout.
+        // - New-style I2C when TIMINGR+ISR are present (WB55 + F746
+        //   share this map); the EV/ER IRQ pair comes from the SVD
+        //   interrupt values (WB55 I2C1 = 30/31 where F4 is 31/32).
+        // - RNG WB bits (SR DRDY@0, CR BYP@6, IRQ53) when an IPCC
+        //   peripheral exists — the WB-family signal, since RNG
+        //   register names (CR/SR/DR) are identical across families.
+        // - EXTI reseating when C1IMR1 is present.
+        {
+            fn svd_has_reg(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut rcc_bases: Vec<u32> = Vec::new();
+            let mut i2c_flips: Vec<(u32, i32, i32)> = Vec::new();
+            let mut exti_bases: Vec<u32> = Vec::new();
+            let wb_family = svd_map.contains_key("IPCC");
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if p.name == "RCC" && svd_has_reg(resolved, "APB1ENR1") {
+                    rcc_bases.push(p.base_address as u32);
+                }
+                if p.name.starts_with("I2C")
+                    && svd_has_reg(resolved, "TIMINGR")
+                    && svd_has_reg(resolved, "ISR")
+                {
+                    // Interrupts come from the peripheral itself when
+                    // declared (F746 I2C2/3/4 derive registers from I2C1
+                    // but carry their own EV/ER values); fall back to
+                    // the derived-from block only when undeclared.
+                    let ints: &Vec<svd_parser::svd::Interrupt> =
+                        if p.interrupt.is_empty() { &resolved.interrupt } else { &p.interrupt };
+                    let mut ev = None;
+                    let mut er = None;
+                    for int in ints.iter() {
+                        if int.name.ends_with("_EV") { ev = Some(int.value as i32); }
+                        if int.name.ends_with("_ER") { er = Some(int.value as i32); }
+                    }
+                    if let (Some(ev), Some(er)) = (ev, er) {
+                        i2c_flips.push((p.base_address as u32, ev, er));
+                    }
+                }
+                if p.name == "EXTI" && svd_has_reg(resolved, "C1IMR1") {
+                    exti_bases.push(p.base_address as u32);
+                }
+            }
+            let rng_base: Option<u32> = if wb_family {
+                svd_map.get("RNG").map(|r| r.base_address as u32)
+            } else { None };
+            if !rcc_bases.is_empty() || !i2c_flips.is_empty()
+                || !exti_bases.is_empty() || rng_base.is_some()
+            {
+                for slot in &mut peripherals.peripherals {
+                    if rcc_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_wb_layout(true);
+                        }
+                    }
+                    for (base, ev, er) in &i2c_flips {
+                        if slot.start == *base {
+                            if let Some(i) = slot.peripheral.borrow_mut().as_any_mut()
+                                .downcast_mut::<i2c::I2c>()
+                            {
+                                i.set_wb_layout(true);
+                                i.set_irqs(*ev, *er);
+                            }
+                        }
+                    }
+                    if exti_bases.contains(&slot.start) {
+                        if let Some(e) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<exti::Exti>()
+                        {
+                            e.set_wb_layout(true);
+                        }
+                    }
+                    if rng_base == Some(slot.start) {
+                        if let Some(g) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rng::Rng>()
+                        {
+                            g.set_wb_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // WB55 AES layout flip (name-based, sibling of the USART
+        // hook above): AES1/AES2 blocks speak the shifted WB map
+        // (KEYR @0x10, IVR @0x20, SUSP @0x40, WB CR/SR bitfields)
+        // instead of the F4 CRYP map — see Cryp::set_wb_layout.
+        // CRYP-named blocks (F4/F7) keep the canonical layout.
+        {
+            let mut aes_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name == "AES1" || p.name == "AES2" || p.name == "AES" {
+                    aes_bases.push(p.base_address as u32);
+                }
+            }
+            if !aes_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if aes_bases.contains(&slot.start) {
+                        if let Some(c) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<cryp::Cryp>()
+                        {
+                            c.set_wb_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // TIM-family IRQ override (SVD-content based, LPTIM/USART
+        // pattern): collect (base, first-interrupt) for TIM* blocks
+        // whose first interrupt NAME starts with the block name, and
+        // apply it over the tim_irq() name default. The name-prefix
+        // filter matters: several SVDs list SHARED vectors first on
+        // a block (F303 TIM20 lists TIM1_CC first — not TIM20's seat;
+        // F407 TIM9 lists only TIM1_BRK_TIM9, which does not start
+        // with TIM9, so TIM9 keeps its name default). Blocks with no
+        // own-named interrupt (G474/F303 TIM15/16/17 share TIM1
+        // vectors named on the TIM1 entry) keep their name defaults
+        // (24/25/26 — the shared seats). Resolves per map: TIM15
+        // H7=116 vs G474/F303=24; TIM16 H7=117 vs 25; TIM8 H7=46
+        // (TIM8_CC first) vs G474/F303/F407=43 (TIM8_BRK first);
+        // TIM20 G474/F303=77 (TIM20_BRK) vs name default 78.
+        // Placement is deliberately BEFORE the F1 block below: the
+        // F103 TIM1 override (UP=25) must win over this block's
+        // first-interrupt seat (BRK=24) on F1 maps.
+        {
+            let mut tim_irqs: Vec<(u32, i32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let nm = p.name.as_str();
+                if !(nm.starts_with("TIM") && nm.len() > 3
+                    && nm[3..].chars().all(|c| c.is_ascii_digit()))
+                {
+                    continue;
+                }
+                if let Some(intr) = p.interrupt.iter().find(|i| i.name.starts_with(nm)) {
+                    tim_irqs.push((p.base_address as u32, intr.value as i32));
+                }
+            }
+            if !tim_irqs.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if let Some(&(_, irq)) = tim_irqs.iter().find(|&&(b, _)| b == slot.start) {
+                        if let Some(t) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<tim::Timer>()
+                        {
+                            t.set_irq(irq);
+                        }
+                    }
+                }
+            }
+        }
+
+        // F103 (F1) layout detection (SVD-content based, sibling of the
+        // USART hook above): a GPIO block defining CRL+CRH and no MODER
+        // flips every GPIO slot to the F1 nibble map (this SVD lists
+        // registers only on GPIOA — GPIOB..G are empty derived blocks,
+        // so the flip is family-wide on any match); an RCC defining
+        // CIR+AHBENR and no APB1ENR1 (the WB discriminator) flips to
+        // the F1 seat map. See Gpio::set_f1_layout / Rcc::set_f1_layout.
+        {
+            fn svd_has_reg_f1(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut f1_gpio = false;
+            let mut rcc_f1_bases: Vec<u32> = Vec::new();
+            let mut rcc_f3_bases: Vec<u32> = Vec::new();
+            let mut tim1_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if p.name.starts_with("GPIO")
+                    && svd_has_reg_f1(resolved, "CRL")
+                    && svd_has_reg_f1(resolved, "CRH")
+                    && !svd_has_reg_f1(resolved, "MODER")
+                {
+                    f1_gpio = true;
+                }
+                if p.name == "RCC"
+                    && svd_has_reg_f1(resolved, "AHBENR")
+                    && svd_has_reg_f1(resolved, "CIR")
+                    && !svd_has_reg_f1(resolved, "APB1ENR1")
+                    && !svd_has_reg_f1(resolved, "CFGR3")
+                {
+                    rcc_f1_bases.push(p.base_address as u32);
+                }
+                // STM32F303 RCC: same AHBENR/CIR seats as F1 but CFGR3
+                // present (F103 has none) and F3 ENR bit seats — see
+                // Rcc::set_f3_layout. Excluded from the F1 flip above.
+                if p.name == "RCC"
+                    && svd_has_reg_f1(resolved, "AHBENR")
+                    && svd_has_reg_f1(resolved, "CFGR3")
+                {
+                    rcc_f3_bases.push(p.base_address as u32);
+                }
+                if p.name == "TIM1" {
+                    tim1_bases.push(p.base_address as u32);
+                }
+            }
+            if f1_gpio || !rcc_f1_bases.is_empty() || !rcc_f3_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if f1_gpio {
+                        if let Some(g) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<gpio::Gpio>()
+                        {
+                            g.set_f1_layout(true);
+                        }
+                    }
+                    if rcc_f3_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_f3_layout(true);
+                        }
+                    } else if rcc_f1_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_f1_layout(true);
+                        }
+                    }
+                    // TIM1 IRQ override (F1 GPIO flip present): the
+                    // Timer name default pends TIM1 events on IRQ24
+                    // (the F4 BRK seat); on F1 maps TIM1_UP is 25
+                    // (this family SVD names it on its TIM10 entry),
+                    // so the update line must pend 25. LPTIM-style
+                    // set_irq override; F4 maps keep 24.
+                    if f1_gpio && tim1_bases.contains(&slot.start) {
+                        if let Some(t) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<tim::Timer>()
+                        {
+                            t.set_irq(25);
+                        }
+                    }
+                }
+            }
+        }
+
+        // LPTIM IRQ override (SVD-content based): the LPTIM1 vector
+        // differs per chip (WB55 = 47, F746 = 93), so the name default
+        // in Lptim::new (WB) is overridden from the SVD's own
+        // interrupt value for that peripheral's base.
+        {
+            let mut lptim_irqs: Vec<(u32, i32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name != "LPTIM1" && p.name != "LPTIM2" && p.name != "LPTIM3"
+                    && p.name != "LPTIM4" && p.name != "LPTIM5" {
+                    continue;
+                }
+                if let Some(intr) = p.interrupt.first() {
+                    lptim_irqs.push((p.base_address as u32, intr.value as i32));
+                }
+            }
+            if !lptim_irqs.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if let Some(&(_, irq)) = lptim_irqs.iter().find(|&&(b, _)| b == slot.start) {
+                        if let Some(l) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<lptim::Lptim>()
+                        {
+                            l.set_irq(irq);
+                        }
+                    }
+                }
+            }
+        }
+
+        // SDMMC2 IRQ override (LPTIM pattern): the H743 SVD derives
+        // SDMMC2 from SDMMC1 (@0x48022400) with no interrupt entry of
+        // its own; SDMMC2_IRQn = 124 (RM0433) vs SDMMC1's 49. The
+        // Sdio name default already assigns 124; re-assert from the
+        // SVD peripheral name so a future SVD with an explicit entry
+        // (or a default change) cannot silently pend the wrong vector.
+        {
+            let mut sdmmc2_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name == "SDMMC2" {
+                    sdmmc2_bases.push(p.base_address as u32);
+                }
+            }
+            if !sdmmc2_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if sdmmc2_bases.contains(&slot.start) {
+                        if let Some(sd) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<sdio::Sdio>()
+                        {
+                            sd.set_irq(crate::peripherals::sdio::SDMMC2_IRQ);
+                        }
+                    }
+                }
+            }
+        }
+
+        // USART-family IRQ override (SVD-content based, LPTIM
+        // pattern): usart_irq() name defaults are the F4/WB seats
+        // (USART1=37, USART2=38, ..., LPUART1=37 WB); the SVD's own
+        // interrupt value wins when it differs — STM32G474 LPUART1
+        // is 91 (its USART1-3/UART4/5 values happen to match the F4
+        // defaults, so the override is a no-op there). Derived
+        // blocks carry their own interrupt entries in these SVDs.
+        {
+            let mut usart_irqs: Vec<(u32, i32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if !(p.name.starts_with("USART") || p.name.starts_with("UART")
+                    || p.name.starts_with("LPUART"))
+                {
+                    continue;
+                }
+                if let Some(intr) = p.interrupt.first() {
+                    usart_irqs.push((p.base_address as u32, intr.value as i32));
+                }
+            }
+            if !usart_irqs.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if let Some(&(_, irq)) = usart_irqs.iter().find(|&&(b, _)| b == slot.start) {
+                        if let Some(u) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<usart::Usart>()
+                        {
+                            u.set_irq(irq);
+                        }
+                    }
+                }
+            }
+        }
+
+        // F303 completion flips (SVD-content based):
+        // - SYSCFG_COMP_OPAMP present -> Syscfg F3 layout (COMP1-7 +
+        //   OPAMP1-4 CSRs inside SYSCFG); EXTI with an IMR2 register
+        //   (and SYSCFG_COMP_OPAMP present, so H7's IMR2 does not
+        //   flip) -> Exti F3 layout (COMP123/456/7 group IRQs).
+        // - G474 COMP flips: a COMP block carrying COMP_C7CSR (G4
+        //   names its CSRs COMP_C1CSR..C7CSR; WB/L4 use COMP1_CSR)
+        //   -> Comp G4 layout (7 CSRs, G4 masks/pins); EXTI with an
+        //   IMR2 register on such a map -> Exti G4 layout (COMP
+        //   group IRQs 64/65/66 on lines 21,22,29,30,31,32,33).
+        // - USB_FS -> UsbWb with HP/LP seats from its SVD interrupts
+        //   (F303: 74/75; WKUP=42 rides LP — residual, see usb_wb.rs).
+        // - FMC/FSMC SVD base -> Fsmc reg_off (base - 0x60000000):
+        //   F3 regs @0xA0000400 vs F4/F429 @0xA0000000.
+        // - TIM8 first SVD interrupt -> Timer.set_irq (the BRK seat;
+        //   the name default 70 matches no chip's quad). LPTIM
+        //   pattern; F4/F3 both resolve to 43.
+        // (ADC new-family flips landed with the G4/H7 work above;
+        // the F3 ADC4 IRQ61 residual is in adc.rs.)
+        {
+            fn svd_reg_named(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut f3_syscfg = false;
+            let mut comp_g4_bases: Vec<u32> = Vec::new();
+            let mut exti_f3_bases: Vec<u32> = Vec::new();
+            let mut usb_irqs: Vec<(u32, i32, i32)> = Vec::new();
+            let mut fsmc_reg_off: Option<(u32, u32)> = None; // (SVD base, base-0x60000000)
+            let mut tim8_irqs: Vec<(u32, i32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                let base = p.base_address as u32;
+                if p.name == "SYSCFG_COMP_OPAMP" {
+                    f3_syscfg = true;
+                }
+                if p.name == "COMP" && svd_reg_named(resolved, "COMP_C7CSR") {
+                    comp_g4_bases.push(base);
+                }
+                if p.name == "EXTI" && svd_reg_named(resolved, "IMR2") {
+                    exti_f3_bases.push(base);
+                }
+                if p.name == "USB_FS" {
+                    let mut hp = crate::peripherals::usb_wb::USB_WB_HP_IRQ;
+                    let mut lp = crate::peripherals::usb_wb::USB_WB_LP_IRQ;
+                    for intr in &p.interrupt {
+                        if intr.name.contains("HP") { hp = intr.value as i32; }
+                        if intr.name.contains("LP") { lp = intr.value as i32; }
+                    }
+                    usb_irqs.push((base, hp, lp));
+                }
+                if p.name == "FMC" || p.name == "FSMC" {
+                    if fsmc_reg_off.is_none() {
+                        fsmc_reg_off = Some((base, base.wrapping_sub(0x6000_0000)));
+                    }
+                }
+                if p.name == "TIM8" {
+                    if let Some(intr) = p.interrupt.first() {
+                        tim8_irqs.push((base, intr.value as i32));
+                    }
+                }
+            }
+            if f3_syscfg {
+                peripherals.syscfg.borrow_mut().set_f3_layout(true);
+            }
+            let exti_f3 = f3_syscfg && !exti_f3_bases.is_empty();
+            let exti_g4 = !comp_g4_bases.is_empty() && !exti_f3_bases.is_empty();
+            for slot in &mut peripherals.peripherals {
+                if exti_f3 && exti_f3_bases.contains(&slot.start) {
+                    if let Some(e) = slot.peripheral.borrow_mut().as_any_mut()
+                        .downcast_mut::<exti::Exti>() {
+                        e.set_f3_layout(true);
+                    }
+                }
+                if !comp_g4_bases.is_empty() && comp_g4_bases.contains(&slot.start) {
+                    if let Some(c) = slot.peripheral.borrow_mut().as_any_mut()
+                        .downcast_mut::<comp::Comp>() {
+                        c.set_g4_layout(true);
+                    }
+                }
+                if exti_g4 && exti_f3_bases.contains(&slot.start) {
+                    if let Some(e) = slot.peripheral.borrow_mut().as_any_mut()
+                        .downcast_mut::<exti::Exti>() {
+                        e.set_g4_layout(true);
+                    }
+                }
+                if let Some(&(_, hp, lp)) = usb_irqs.iter().find(|&&(b, _, _)| b == slot.start) {
+                    if let Some(u) = slot.peripheral.borrow_mut().as_any_mut()
+                        .downcast_mut::<usb_wb::UsbWb>() {
+                        u.set_irqs(hp, lp);
+                    }
+                }
+                if let Some((fbase, off)) = fsmc_reg_off {
+                    // The SVD-seat slot (start == FMC/FSMC base) always
+                    // takes the flip. The 0x60000000 full-span fallback
+                    // takes it too for non-wrapped bases (F303: regs at
+                    // slot+0x40000400) — but for wrapped H7 bases it must
+                    // keep the default (its data windows would otherwise
+                    // translate into the register table).
+                    if slot.start == fbase || (slot.start == 0x6000_0000 && off < 0x8000_0000) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<fsmc::Fsmc>() {
+                            f.set_reg_off(off);
+                        }
+                    }
+                }
+                if let Some(&(_, irq)) = tim8_irqs.iter().find(|&&(b, _)| b == slot.start) {
+                    if let Some(t) = slot.peripheral.borrow_mut().as_any_mut()
+                        .downcast_mut::<tim::Timer>() {
+                        t.set_irq(irq);
+                    }
+                }
+            }
+        }
+
+        // STM32L4 RCC/PWR layout detection (SVD-content based):
+        // - RCC seats are WB-identical on L4 (APB1ENR1 @0x58 flips
+        //   wb_layout above) but the ENR/RSTR bit maps carry L4-only
+        //   enables (TIM3-7, SPI2/3, USART2/3, I2C2/3, LPUART1...) the
+        //   WB masks drop. PLLSAI2CFGR is L4-unique (WB names only
+        //   PLLSAI1CFGR; F7 calls it PLLSAICFGR) — set_l4_layout
+        //   widens the WB-seat stores to verbatim + L4 CSR watchdog
+        //   bits (see rcc.rs).
+        // - PWR CR1+SR1 register names are L4-unique (F4 spells
+        //   CR/CSR) — set_l4_layout reseats SR1@0x10/SCR@0x18 (pwr.rs).
+        {
+            fn svd_has_reg_l4(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut rcc_l4_bases: Vec<u32> = Vec::new();
+            let mut pwr_l4_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if p.name == "RCC" && svd_has_reg_l4(resolved, "PLLSAI2CFGR")
+                    && svd_has_reg_l4(resolved, "APB1ENR1")
+                {
+                    rcc_l4_bases.push(p.base_address as u32);
+                }
+                if p.name == "PWR" && svd_has_reg_l4(resolved, "CR1")
+                    && svd_has_reg_l4(resolved, "SR1")
+                {
+                    pwr_l4_bases.push(p.base_address as u32);
+                }
+            }
+            if !rcc_l4_bases.is_empty() || !pwr_l4_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if rcc_l4_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_l4_layout(true);
+                        }
+                    }
+                    if pwr_l4_bases.contains(&slot.start) {
+                        if let Some(p) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<pwr::Pwr>()
+                        {
+                            p.set_l4_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // DMA1/DMA2 F1-layout detection (SVD-content based): a DMA1
+        // block defining CCR1+CNDTR1 uses the F1 channel register map
+        // (ISR/IFCR + per-channel CCR/CNDTR/CPAR/CMAR, 0x14 stride)
+        // instead of the F4 stream map — see Dma::set_f1_layout.
+        // F4/F7 DMA1 blocks define no such registers. DMA2 flips by
+        // content too (F303, below) and, on f1_family maps, by family:
+        // the F103 superset SVD lists DMA2 with an empty register
+        // block, but high-density F103 silicon carries a real
+        // 5-channel DMA2 on the same channel map (Dma::f1_channels).
+        {
+            fn svd_has_reg_dma(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut dma_f1_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                // DMA2 too: F303's DMA2 derives from DMA1 (CCR1 map);
+                // F4 DMA2 defines stream registers, never CCR1.
+                if p.name != "DMA1" && p.name != "DMA2" {
+                    continue;
+                }
+                // F103 DMA2: empty superset block (no CCR1 to detect),
+                // but f1_family silicon has the 5-channel DMA2 — flip
+                // by family (complements the content test below).
+                if p.name == "DMA2" && f1_family {
+                    dma_f1_bases.push(p.base_address as u32);
+                    continue;
+                }
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if svd_has_reg_dma(resolved, "CCR1") && svd_has_reg_dma(resolved, "CNDTR1") {
+                    dma_f1_bases.push(p.base_address as u32);
+                }
+            }
+            if !dma_f1_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if dma_f1_bases.contains(&slot.start) {
+                        if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<dma::Dma>()
+                        {
+                            d.set_f1_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // STM32H7 reseating flips (SVD-content based) + new-family ADC
+        // flip (family-wide: G4/F3/H7 share the ISR-seat ADC map):
+        // - RCC: PLL1DIVR present (H7-unique register name; the shared
+        //   PLLCFGR name exists on F7 too) -> Rcc::set_h7_layout.
+        // - PWR: CPUCR present (H7-unique) -> Pwr::set_h7_layout. The
+        //   L4 detector above (CR1+SR1) cannot fire here (H7: CSR1).
+        // - EXTI: CPUIMR1 present -> Exti::set_h7_layout (WB uses the
+        //   C1IMR1 name — distinct).
+        // - Flash: "Flash" block at the H7 base 0x52002000 ->
+        //   Flash::set_h7_layout (WB55 Flash @0x58004000 stays a hole).
+        // - ADC1-4: ISR register present (F4 blocks name SR) ->
+        //   Adc::set_new_layout; the block's first interrupt overrides
+        //   the name IRQ default (H7 ADC3 = 127 vs 47 elsewhere).
+        {
+            fn h7_has_reg(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut rcc_bases: Vec<u32> = Vec::new();
+            let mut pwr_bases: Vec<u32> = Vec::new();
+            let mut exti_bases: Vec<u32> = Vec::new();
+            let mut flash_bases: Vec<u32> = Vec::new();
+            let mut adc_flips: Vec<(u32, Option<i32>)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                match p.name.as_str() {
+                    "RCC" if h7_has_reg(resolved, "PLL1DIVR") => {
+                        rcc_bases.push(p.base_address as u32);
+                    }
+                    "PWR" if h7_has_reg(resolved, "CPUCR") => {
+                        pwr_bases.push(p.base_address as u32);
+                    }
+                    "EXTI" if h7_has_reg(resolved, "CPUIMR1") => {
+                        exti_bases.push(p.base_address as u32);
+                    }
+                    "Flash" if p.base_address as u32 == 0x5200_2000 => {
+                        flash_bases.push(p.base_address as u32);
+                    }
+                    "ADC1" | "ADC2" | "ADC3" | "ADC4" if h7_has_reg(resolved, "ISR") => {
+                        let irq = p.interrupt.first().map(|i| i.value as i32);
+                        adc_flips.push((p.base_address as u32, irq));
+                    }
+                    _ => {}
+                }
+            }
+            if !rcc_bases.is_empty() || !pwr_bases.is_empty() || !exti_bases.is_empty()
+                || !flash_bases.is_empty() || !adc_flips.is_empty()
+            {
+                for slot in &mut peripherals.peripherals {
+                    if rcc_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_h7_layout(true);
+                        }
+                    }
+                    if pwr_bases.contains(&slot.start) {
+                        if let Some(p) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<pwr::Pwr>()
+                        {
+                            p.set_h7_layout(true);
+                        }
+                    }
+                    if exti_bases.contains(&slot.start) {
+                        if let Some(e) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<exti::Exti>()
+                        {
+                            e.set_h7_layout(true);
+                        }
+                    }
+                    if flash_bases.contains(&slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>()
+                        {
+                            f.set_h7_layout(true);
+                        }
+                    }
+                    for (base, irq) in &adc_flips {
+                        if slot.start == *base {
+                            if let Some(a) = slot.peripheral.borrow_mut().as_any_mut()
+                                .downcast_mut::<adc::Adc>()
+                            {
+                                a.set_new_layout(true);
+                                if let Some(irq) = irq {
+                                    a.set_irq(*irq);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // FLASH F1-layout detection (SVD-content based): a FLASH
+        // block defining AR+WRPR and no OPTCR uses the F1 page-erase
+        // seat map (CR LOCK7/STRT6/PER2/MER1/OPG0, AR@0x14, OBR@0x1C,
+        // WRPR@0x20; SR BSY0/PGERR1/WRPRTERR4/EOP5) instead of the F4
+        // sector map — see Flash::set_f1_layout. F4/F7 FLASH blocks
+        // define OPTCR/OPTCR1 and no AR/WRPR.
+        {
+            fn svd_has_reg_flash(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut flash_f1_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name != "FLASH" {
+                    continue;
+                }
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if svd_has_reg_flash(resolved, "AR") && svd_has_reg_flash(resolved, "WRPR")
+                    && !svd_has_reg_flash(resolved, "OPTCR")
+                {
+                    flash_f1_bases.push(p.base_address as u32);
+                }
+            }
+            if !flash_f1_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if flash_f1_bases.contains(&slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>()
+                        {
+                            f.set_f1_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // G474-family seat flips (SVD-content based, WB-seat pattern):
+        // - FLASH defining FLASH_PDKEYR -> G4 seat map (PDKEYR@4/KEYR@8/
+        //   OPTKEYR@C/SR@0x10/CR@0x14/OPTR@0x20). See Flash::set_g4_layout.
+        // - PWR defining PWR_CR1+PWR_SR1 -> G4 map (CR1/SR1/SCR).
+        //   See Pwr::set_g4_layout.
+        // - ADCn defining ISR@0x00+CFGR@0x0C -> new-family map; the
+        //   slot's SVD interrupt value overrides the name-default IRQ
+        //   (G474 ADC5=62 differs from every F4 default). Common blocks
+        //   (ADC12_Common/ADC345_Common) flip with them.
+        // - USB_FS_device: HP/LP IRQ lines come from the SVD's own
+        //   interrupt values (G474 seats 19/20 match the UsbWb defaults;
+        //   the override keeps future maps honest).
+        {
+            fn svd_has_reg_g4(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut flash_bases: Vec<u32> = Vec::new();
+            let mut pwr_bases: Vec<u32> = Vec::new();
+            let mut adc_flips: Vec<(u32, i32)> = Vec::new();
+            let mut adc_common_bases: Vec<u32> = Vec::new();
+            let mut usb_irqs: Vec<(u32, i32, i32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                let base = p.base_address as u32;
+                if p.name == "FLASH" && svd_has_reg_g4(resolved, "FLASH_PDKEYR") {
+                    flash_bases.push(base);
+                }
+                if p.name == "PWR" && svd_has_reg_g4(resolved, "PWR_CR1") && svd_has_reg_g4(resolved, "PWR_SR1") {
+                    pwr_bases.push(base);
+                }
+                if (p.name.starts_with("ADC") && p.name.len() == 4 && svd_has_reg_g4(resolved, "ISR") && svd_has_reg_g4(resolved, "CFGR")) {
+                    let irq = p.interrupt.first().map(|i| i.value as i32).unwrap_or(18);
+                    adc_flips.push((base, irq));
+                }
+                if p.name == "ADC12_Common" || p.name == "ADC345_Common" {
+                    adc_common_bases.push(base);
+                }
+                if p.name == "USB_FS_device" || p.name == "USB_FS" {
+                    let mut hp = None;
+                    let mut lp = None;
+                    for int in &p.interrupt {
+                        if int.name.contains("HP") { hp = Some(int.value as i32); }
+                        if int.name.contains("LP") { lp = Some(int.value as i32); }
+                    }
+                    if let (Some(hp), Some(lp)) = (hp, lp) {
+                        usb_irqs.push((base, hp, lp));
+                    }
+                }
+            }
+            if !flash_bases.is_empty() || !pwr_bases.is_empty() || !adc_flips.is_empty()
+                || !usb_irqs.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if flash_bases.contains(&slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>() {
+                            f.set_g4_layout(true);
+                        }
+                    }
+                    if pwr_bases.contains(&slot.start) {
+                        if let Some(pw) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<pwr::Pwr>() {
+                            pw.set_g4_layout(true);
+                        }
+                    }
+                    for (base, irq) in &adc_flips {
+                        if slot.start == *base {
+                            if let Some(a) = slot.peripheral.borrow_mut().as_any_mut()
+                                .downcast_mut::<adc::Adc>() {
+                                a.set_new_layout(true);
+                                a.set_irq(*irq);
+                            }
+                        }
+                    }
+                    for (base, hp, lp) in &usb_irqs {
+                        if slot.start == *base {
+                            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut()
+                                .downcast_mut::<usb_wb::UsbWb>() {
+                                u.set_irqs(*hp, *lp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+
+
+        // STM32L4 FLASH/ADC layout detection (SVD-content based,
+        // sibling of the RCC/PWR hook above):
+        // - FLASH defining PDKEYR speaks the L4 seat map + page
+        //   erase (flash.rs set_l4_layout).
+        // - An ADC block defining ISR+CFGR speaks the L4
+        //   new-family map (adc.rs set_l4_layout); the common block
+        //   at ADC1-base+0x300 (CDR@0xC seats) flips with it.
+        // - A VREFBUF / SYSCFG_VREFBUF peripheral enables the
+        //   SYSCFG-window VREFBUF regs at +0x30/+0x34 (syscfg.rs).
+        // - "AES" (L4) flips with the AES1/AES2 hook above: its SVD
+        //   seats are the WB map verbatim (cryp.rs audit).
+        {
+            fn svd_has_reg_l4b(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut flash_l4_bases: Vec<u32> = Vec::new();
+            let mut adc_l4_bases: Vec<u32> = Vec::new();
+            let mut common_bases: Vec<u32> = Vec::new();
+            let mut has_vrefbuf = false;
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                match p.name.as_str() {
+                    "FLASH" if svd_has_reg_l4b(resolved, "PDKEYR") => {
+                        flash_l4_bases.push(p.base_address as u32);
+                    }
+                    "ADC1" | "ADC2" | "ADC3"
+                        if svd_has_reg_l4b(resolved, "ISR") && svd_has_reg_l4b(resolved, "CFGR") => {
+                        adc_l4_bases.push(p.base_address as u32);
+                    }
+                    "ADC_Common" | "C_ADC" => {
+                        common_bases.push(p.base_address as u32);
+                    }
+                    "VREFBUF" | "SYSCFG_VREFBUF" => {
+                        has_vrefbuf = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_vrefbuf {
+                peripherals.syscfg.borrow_mut().set_vrefbuf(true);
+            }
+            if !flash_l4_bases.is_empty() || !adc_l4_bases.is_empty() {
+                let adc1_base = adc_l4_bases.iter().min().copied();
+                for slot in &mut peripherals.peripherals {
+                    if flash_l4_bases.contains(&slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>()
+                        {
+                            f.set_l4_layout(true);
+                        }
+                    }
+                    if adc_l4_bases.contains(&slot.start) {
+                        if let Some(a) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<adc::Adc>()
+                        {
+                            a.set_new_layout(true);
+                        }
+                    }
+                    if let Some(b0) = adc1_base {
+                        if slot.start == b0 + 0x300 && common_bases.contains(&slot.start) {
+                            if let Some(c) = slot.peripheral.borrow_mut().as_any_mut()
+                                .downcast_mut::<adc::AdcCommon>()
+                            {
+                                c.set_new_layout(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // DMA1 F1-layout detection (SVD-content based): a DMA1 block
+        // defining CCR1+CNDTR1 uses the F1 channel register map
+        // (ISR/IFCR + per-channel CCR/CNDTR/CPAR/CMAR, 0x14 stride)
+        // instead of the F4 stream map — see Dma::set_f1_layout.
+        // F4/F7 DMA1 blocks define no such registers.
+        {
+            fn svd_has_reg_dma(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut dma_f1_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name != "DMA1" {
+                    continue;
+                }
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if svd_has_reg_dma(resolved, "CCR1") && svd_has_reg_dma(resolved, "CNDTR1") {
+                    dma_f1_bases.push(p.base_address as u32);
+                }
+            }
+            if !dma_f1_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if dma_f1_bases.contains(&slot.start) {
+                        if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<dma::Dma>()
+                        {
+                            d.set_f1_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
 
         peripherals.wire_spi_flash_cs_callbacks();
         peripherals.finish_registration();
@@ -1183,11 +2750,23 @@ impl Peripherals {
     }
 
     pub fn new_wasm(gpio: GpioPorts, ext_devices: &ExtDevices) -> Self {
+        // MCO pin mirrors (PA8/PC9) — see from_svd.
+        let mut gpio = gpio;
+        gpio.add_read_callback(gpio::Pin::new(0, 8), |_| crate::system::mco1_pin_level());
+        gpio.add_read_callback(gpio::Pin::new(2, 9), |_| crate::system::mco2_pin_level());
+
         let mut peripherals = Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
+            nvic2: RefCell::new(nvic::Nvic::default()),
+            scb: RefCell::new(scb::Scb::default()),
+            scb2: RefCell::new(scb::Scb::for_core2()),
+            systick: RefCell::new(SysTick::default()),
+            systick2: RefCell::new(SysTick::for_core2()),
             gpio: RefCell::new(gpio),
             syscfg: RefCell::new(syscfg::Syscfg::default()),
+            syscfg_base: SYSCFG_BASE,
+            f1_family: false,
         };
 
         // STM32F407 peripheral base addresses (sorted)
@@ -1195,6 +2774,11 @@ impl Peripherals {
             (0x4000_0000, "TIM2"),  (0x4000_0400, "TIM3"),  (0x4000_0800, "TIM4"),
             (0x4000_0C00, "TIM5"),  (0x4000_1000, "TIM6"),  (0x4000_1400, "TIM7"),
             (0x4000_1800, "TIM12"), (0x4000_1C00, "TIM13"), (0x4000_2000, "TIM14"),
+            // LPTIM1 at its F746 base (0x40002400) — a free gap on the
+            // F4 map. The WB55 base (0x40007C00) aliases F4 UART8 here,
+            // so WB LPTIM1 is from_svd-only (as are TIM16/TIM17, whose
+            // WB bases 0x40014400/0x40014800 alias F4 TIM10/TIM11).
+            (0x4000_2400, "LPTIM1"),
             (0x4000_2800, "RTC"),  (0x4000_2C00, "WWDG"),  (0x4000_3000, "IWDG"),
             (0x4000_3400, "I2S2ext"), (0x4000_3800, "SPI2"),  (0x4000_3C00, "SPI3"),
             (0x4000_4000, "I2S3ext"),
@@ -1202,26 +2786,46 @@ impl Peripherals {
             (0x4000_4C00, "UART4"),  (0x4000_5000, "UART5"),
             (0x4000_5400, "I2C1"), (0x4000_5800, "I2C2"), (0x4000_5C00, "I2C3"),
             (0x4000_6000, "DMA1"),
-            (0x4000_6400, "CAN1"), (0x4000_6800, "CAN2"),
+            (0x4000_6400, "CAN1"), (0x4000_6800, "CAN2"), (0x4000_6C00, "CEC"),
             (0x4000_7000, "PWR"),  (0x4000_7400, "DAC"),  (0x4000_7800, "UART7"),
             (0x4000_7C00, "UART8"),
-            (0x4001_1000, "USART1"), (0x4001_1400, "USART6"),
+            // WB55 blocks at F4-map gaps (harmless there; from_svd
+            // seats them at the same bases on WB maps): LPUART1
+            // @0x40008000, LPTIM2 @0x40009400, COMP @0x40010200.
+            (0x4000_8000, "LPUART1"), (0x4000_8800, "SWPMI1"), (0x4000_9400, "LPTIM2"), (0x4001_0200, "COMP"),
+            (0x4001_1000, "USART1"), (0x4001_1400, "USART6"), (0x4001_1C00, "FIREWALL"),
             (0x4001_2000, "ADC1"), (0x4001_2100, "ADC2"), (0x4001_2200, "ADC3"),
             (0x4001_2300, "ADC_Common"),
             (0x4001_2C00, "TIM8"),  (0x4001_3000, "SPI1"),
             (0x4001_3400, "SPI4"),  (0x4001_4000, "TIM9"),  (0x4001_4400, "TIM10"),
             (0x4001_4800, "TIM11"), (0x4001_5000, "SPI5"), (0x4001_5400, "SPI6"),
-            (0x4001_5800, "SAI1"),  (0x4001_6800, "LTDC"),
+            (0x4001_5800, "SAI1"),  (0x4001_5C00, "SAI2"),  (0x4001_6000, "DFSDM1"),  (0x4001_6800, "LTDC"),
             (0x4002_0000, "GPIOA"), (0x4002_0400, "GPIOB"), (0x4002_0800, "GPIOC"),
             (0x4002_0C00, "GPIOD"), (0x4002_1000, "GPIOE"), (0x4002_1400, "GPIOF"),
             (0x4002_1800, "GPIOG"), (0x4002_1C00, "GPIOH"), (0x4002_2000, "GPIOI"),
             (0x4002_3000, "CRC"),  (0x4002_3800, "RCC"),  (0x4002_3C00, "FLASH"),
-            (0x4002_5800, "RNG"),  (0x4002_6400, "DMA2"),
+            // WB55 TSC @0x40024000: a free gap on the F4 map (FLASH
+            // above caps at 0x400, so this entry is collision-free).
+            (0x4002_4000, "TSC"),
+            (0x4002_6400, "DMA2"),
             (0x4002_8000, "Ethernet_MAC"),
             (0x4002_8100, "Ethernet_MMC"),
             (0x4002_8700, "Ethernet_PTP"),
             (0x4002_9000, "Ethernet_DMA"),
             (0x5005_0000, "DCMI"),
+            // RNG real base is 0x5006_0800 (SVD) — the old 0x4002_5800
+            // entry in the AHB1 run was wrong (no-svd path only;
+            // from_svd registers it by SVD name at the right base).
+            // AES1 (WB55 @0x50060000) claims via the Cryp name alias
+            // (offset shift documented at Cryp::new); gap before RNG.
+            (0x5006_0000, "AES1"),
+            (0x5006_0800, "RNG"),
+            // IPCC (STM32WB55 @0x58000C00, SVD claim in from_svd): also
+            // present on the no-SVD map so WB firmware poking it works
+            // unmapped-map probes; harmless on F4 maps (no silicon there).
+            (0x5800_0C00, "IPCC"),
+            // HSEM @0x58001400 + AES2 @0x58001800 (WB55, same deal).
+            (0x5800_1400, "HSEM"), (0x5800_1800, "AES2"),
             // QUADSPI is not in the F407 SVD (the F4 family lacks it), but we
             // model it anyway at its conventional base for completeness.
             (0xA000_1000, "QUADSPI"),
@@ -1237,6 +2841,7 @@ impl Peripherals {
             (0xE000_EDFC, "DEMCR"),
             (0xE000_EF00, "STIR"),
             (0xE000_EF34, "FPU"),
+            (0xE000_EF50, "SCB_Cache"),
             (0xE004_2000, "DBGMCU"),
         ];
 
@@ -1273,6 +2878,8 @@ impl Peripherals {
                 .or_else(|| Fsmc::new(name, ext_devices))
                 .or_else(|| I2s::new(name))
                 .or_else(|| Sai::new(name))
+                .or_else(|| Cec::new(name))
+                .or_else(|| SpdifRx::new(name))
                 .or_else(|| Ltdc::new(name))
                 .or_else(|| Exti::new(name))
                 .or_else(|| Syscfg::new(name))
@@ -1281,11 +2888,24 @@ impl Peripherals {
                 .or_else(|| Dbgmcu::new(name))
                 .or_else(|| EthernetMac::new(name))
                 .or_else(|| Qspi::new(name))
+                .or_else(|| Jpeg::new(name))
                 .or_else(|| Mpu::new(name))
                 .or_else(|| Fpu::new(name))
                 .or_else(|| Dwt::new(name))
                 .or_else(|| Demcr::new(name))
                 .or_else(|| Stir::new(name))
+                .or_else(|| Ipcc::new(name))
+                .or_else(|| Hsem::new(name))
+                .or_else(|| Comp::new(name))
+                .or_else(|| CompH7::new(name))
+                .or_else(|| Lptim::new(name))
+                .or_else(|| Pka::new(name))
+                .or_else(|| Lcd::new(name))
+                .or_else(|| Tsc::new(name))
+                .or_else(|| Crs::new(name))
+                .or_else(|| Swpmi::new(name))
+                .or_else(|| Dfsdm::new(name))
+                .or_else(|| Firewall::new(name))
             ;
 
             if let Some(p) = p {
@@ -1320,9 +2940,125 @@ impl Peripherals {
                 peripheral: RefCell::new(p),
             });
         }
+        // WB55 USB device block (F1-style @0x40006800; regs + PMA window
+        // to +0x400). Address-shared with F4 CAN2, so the fallthrough is
+        // guarded like QSPI/FSMC: on the F4 map CAN2 owns the slot and
+        // this stays unregistered; from_svd claims it via the SVD "USB"
+        // name on WB maps (WB SVD has no CAN2).
+        if !peripherals.peripherals.iter().any(|p| p.start == crate::peripherals::usb_wb::USB_WB_BASE) {
+        if let Some(p) = UsbWb::new("USB") {
+            peripherals.peripherals.push(PeripheralSlot {
+                start: crate::peripherals::usb_wb::USB_WB_BASE,
+                end: crate::peripherals::usb_wb::USB_WB_BASE + 0x400,
+                peripheral: RefCell::new(p),
+            });
+        }
+        }
 
         // Wire SPI-flash CS pins to GPIO write callbacks so deassert edges
         // (which commit flash transactions) are observed immediately.
+                // PKA (WB55 @0x58002000): explicit 0x2000 slot — the regs-table
+        // sizing above caps at 0x400, which would cut off the RAM window
+        // at +0x400. No neighbor anywhere near it on either map.
+        if let Some(p) = Pka::new("PKA") {
+            peripherals.peripherals.push(PeripheralSlot {
+                start: 0x5800_2000,
+                end: 0x5800_2000 + 0x2000,
+                peripheral: RefCell::new(p),
+            });
+        }
+
+                // WB55 LCD (@0x40002400) and CRS (@0x40006000): both bases are
+        // owned on this F4-oriented map (LPTIM1 at its F746 base and
+        // DMA1), so — like WB USB above and WB LPTIM1 in the table —
+        // they register here only if the base ever comes up empty;
+        // from_svd claims them by SVD name on WB maps. Slots sized
+        // through the last register (LCD RAM[15] ends at +0x54;
+        // CRS ends at +0x10).
+        if !peripherals.peripherals.iter().any(|p| p.start == crate::peripherals::lcd::LCD_BASE) {
+            if let Some(p) = Lcd::new("LCD") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: crate::peripherals::lcd::LCD_BASE,
+                    end: crate::peripherals::lcd::LCD_BASE + 0x54,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+        if !peripherals.peripherals.iter().any(|p| p.start == crate::peripherals::crs::CRS_BASE) {
+            if let Some(p) = Crs::new("CRS") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: crate::peripherals::crs::CRS_BASE,
+                    end: crate::peripherals::crs::CRS_BASE + 0x10,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+
+                // JPEG codec (H7 @0x52003000): explicit 0x800 slot (through the
+        // HUFFENC_DC1 memory) — the regs-table sizing caps at 0x400.
+        // No neighbor anywhere near it on either map; guarded anyway.
+        if !peripherals.peripherals.iter().any(|p| p.start <= 0x5200_3000 && 0x5200_3000 < p.end) {
+            if let Some(p) = Jpeg::new("JPEG") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: 0x5200_3000,
+                    end: 0x5200_3000 + 0x800,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+
+                // H7 DMA-family blocks (MDMA/BDMA/DMAMUX1/DMAMUX2/SDMMC2/OPAMP/
+        // VREFBUF): explicit guarded slots on the no-SVD map at their
+        // H743 bases (harmless on F4 maps — every base is a free gap
+        // there; from_svd claims them by SVD name on H7 maps). MDMA
+        // sized +0x440 (regs end +0x438, past the 0x400 table cap);
+        // BDMA +0x400 would touch DMAMUX2's base exactly, so +0xA8
+        // through its last register suffices and stays disjoint.
+        for (start, end, p) in [
+            (0x5200_0000u32, 0x5200_0440u32, Mdma::new("MDMA")),
+            (0x5802_5400, 0x5802_5400 + 0xA8, Bdma::new("BDMA")),
+            (0x4002_0800, 0x4002_0800 + 0x150, Dmamux::new("DMAMUX1")),
+            (0x5802_5800, 0x5802_5800 + 0x150, Dmamux::new("DMAMUX2")),
+            (0x4802_2400, 0x4802_2400 + 0x400, Sdio::new("SDMMC2")),
+            (0x4000_9000, 0x4000_9000 + 0x1C, Opamp::new("OPAMP")),
+            (0x5800_3C00, 0x5800_3C00 + 0x08, Vrefbuf::new("VREFBUF")),
+        ] {
+            if !peripherals.peripherals.iter().any(|s| s.start < end && start < s.end) {
+                if let Some(p) = p {
+                    peripherals.peripherals.push(PeripheralSlot {
+                        start, end, peripheral: RefCell::new(p),
+                    });
+                }
+            }
+        }
+
+                // WB55 LCD (@0x40002400) and CRS (@0x40006000): both bases are
+        // owned on this F4-oriented map (LPTIM1 at its F746 base and
+        // DMA1), so — like WB USB above and WB LPTIM1 in the table —
+        // they register here only if the base ever comes up empty;
+        // from_svd claims them by SVD name on WB maps. Slots sized
+        // through the last register (LCD RAM[15] ends at +0x54;
+        // CRS ends at +0x10).
+        if !peripherals.peripherals.iter().any(|p| p.start == crate::peripherals::lcd::LCD_BASE) {
+            if let Some(p) = Lcd::new("LCD") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: crate::peripherals::lcd::LCD_BASE,
+                    end: crate::peripherals::lcd::LCD_BASE + 0x54,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+        if !peripherals.peripherals.iter().any(|p| p.start == crate::peripherals::crs::CRS_BASE) {
+            if let Some(p) = Crs::new("CRS") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: crate::peripherals::crs::CRS_BASE,
+                    end: crate::peripherals::crs::CRS_BASE + 0x10,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+
+
         peripherals.wire_spi_flash_cs_callbacks();
 
         peripherals.finish_registration();
@@ -1345,19 +3081,28 @@ impl Peripherals {
     /// DFP family files). Skips any base an SVD entry already claims, so
     /// fully-described maps (F407 vendor SVD) are untouched. Windows mirror new_wasm.
     fn ensure_core_system_slots(&mut self) {
-        let want: [(u32, u32, &str); 4] = [
+        let want: [(u32, u32, &str); 5] = [
             (0xE000_E010, 0xE000_E020, "SysTick"),
             (0xE000_ED00, 0xE000_ED90, "SCB"),
             (0xE000_ED90, 0xE000_EDFC, "MPU"),
             (0xE000_EF34, 0xE000_EF50, "FPU"),
+            // SCB cache-maintenance window (ICIALLU..BPIALL, EF50..EF7C):
+            // separate slot (SCB ends ED90, MPU/FPU sit between).
+            (0xE000_EF50, 0xE000_EF80, "SCB_Cache"),
         ];
         for (start, end, name) in want {
+            // F1 maps carry no MPU silicon (see the from_svd pre-scan):
+            // an SVD that omits the block must not resurrect it here.
+            if name == "MPU" && self.f1_family {
+                continue;
+            }
             if self.peripherals.iter().any(|p| p.start == start) {
                 continue;
             }
             let peri: Option<Box<dyn Peripheral>> = match name {
                 "SysTick" => SysTick::new(name),
                 "SCB" => Scb::new(name),
+                "SCB_Cache" => Scb::new(name),
                 "MPU" => Mpu::new(name),
                 "FPU" => Fpu::new(name),
                 _ => None,
@@ -1397,7 +3142,7 @@ impl Peripherals {
         } else { None }
     }
 
-    fn is_register(addr: u32) -> bool { !(0x6000_0000..0xA000_0000).contains(&addr) }
+    pub(crate) fn is_register(addr: u32) -> bool { !(0x6000_0000..0xA000_0000).contains(&addr) }
 
     fn align_addr_4(addr: u32) -> (u32, u8) {
         let byte_offset = (addr % 4) as u8;
@@ -1414,9 +3159,32 @@ impl Peripherals {
             Self::align_addr_4(addr)
         } else { (addr, 0) };
         let value = if Self::NVIC_REGS_BASE <= addr && addr < Self::NVIC_REGS_END {
-            self.nvic.borrow_mut().read(sys, addr - Self::NVIC_REGS_BASE)
-        } else if SYSCFG_BASE <= addr && addr < SYSCFG_END {
-            self.syscfg.borrow_mut().read(sys, addr - SYSCFG_BASE)
+            if crate::system::current_core() == 1 {
+                let v = self.nvic2.borrow_mut().read(sys, addr - Self::NVIC_REGS_BASE);
+                crate::system::set_any_pending(
+                    self.nvic.borrow().any_pending() || self.nvic2.borrow().any_pending());
+                v
+            } else {
+                self.nvic.borrow_mut().read(sys, addr - Self::NVIC_REGS_BASE)
+            }
+        } else if Self::SCB_REGS_BASE <= addr && addr < Self::SCB_REGS_END {
+            // Phase 2: per-core SCB (VTOR/CCR/SHPR/CPACR...). The core2
+            // arm re-publishes ANY_PENDING OR-ed: its ICSR reads don't
+            // pend, but the borrow pattern mirrors the NVIC2 arm and
+            // keeps the mirror honest if a future arm does.
+            if crate::system::current_core() == 1 {
+                self.scb2.borrow_mut().read(sys, addr - Self::SCB_REGS_BASE)
+            } else {
+                self.scb.borrow_mut().read(sys, addr - Self::SCB_REGS_BASE)
+            }
+        } else if Self::SYSTICK_REGS_BASE <= addr && addr < Self::SYSTICK_REGS_END {
+            if crate::system::current_core() == 1 {
+                self.systick2.borrow_mut().read(sys, addr - Self::SYSTICK_REGS_BASE)
+            } else {
+                self.systick.borrow_mut().read(sys, addr - Self::SYSTICK_REGS_BASE)
+            }
+        } else if self.syscfg_base <= addr && addr < self.syscfg_base + (SYSCFG_END - SYSCFG_BASE) {
+            self.syscfg.borrow_mut().read(sys, addr - self.syscfg_base)
         } else if let Some(p) = Self::get_peripheral(&self.peripherals, addr) {
             p.peripheral.borrow_mut().read(sys, addr - p.start)
         } else { 0 };
@@ -1438,11 +3206,47 @@ impl Peripherals {
             value = (value << 8 * byte_offset) | (v & (0xFFFF_FFFF >> (32 - 8 * byte_offset)));
         }
         if Self::NVIC_REGS_BASE <= addr && addr < Self::NVIC_REGS_END {
-            self.nvic.borrow_mut().write(sys, addr - Self::NVIC_REGS_BASE, value);
-        } else if SYSCFG_BASE <= addr && addr < SYSCFG_END {
-            self.syscfg.borrow_mut().write(sys, addr - SYSCFG_BASE, value);
+            if crate::system::current_core() == 1 {
+                self.nvic2.borrow_mut().write(sys, addr - Self::NVIC_REGS_BASE, value);
+                crate::system::set_any_pending(
+                    self.nvic.borrow().any_pending() || self.nvic2.borrow().any_pending());
+            } else {
+                self.nvic.borrow_mut().write(sys, addr - Self::NVIC_REGS_BASE, value);
+            }
+        } else if Self::SCB_REGS_BASE <= addr && addr < Self::SCB_REGS_END {
+            // Phase 2: per-core SCB. A core2 ICSR write may pend on
+            // nvic2 (whose publish would clobber the ANY_PENDING mirror
+            // with nvic2-only state) — re-publish OR-ed like NVIC2.
+            if crate::system::current_core() == 1 {
+                self.scb2.borrow_mut().write(sys, addr - Self::SCB_REGS_BASE, value);
+                crate::system::set_any_pending(
+                    self.nvic.borrow().any_pending() || self.nvic2.borrow().any_pending());
+            } else {
+                self.scb.borrow_mut().write(sys, addr - Self::SCB_REGS_BASE, value);
+            }
+        } else if Self::SYSTICK_REGS_BASE <= addr && addr < Self::SYSTICK_REGS_END {
+            if crate::system::current_core() == 1 {
+                self.systick2.borrow_mut().write(sys, addr - Self::SYSTICK_REGS_BASE, value);
+            } else {
+                self.systick.borrow_mut().write(sys, addr - Self::SYSTICK_REGS_BASE, value);
+            }
+        } else if self.syscfg_base <= addr && addr < self.syscfg_base + (SYSCFG_END - SYSCFG_BASE) {
+            self.syscfg.borrow_mut().write(sys, addr - self.syscfg_base, value);
         } else if let Some(p) = Self::get_peripheral(&self.peripherals, addr) {
-            p.peripheral.borrow_mut().write(sys, addr - p.start, value);
+            let off = addr - p.start;
+            p.peripheral.borrow_mut().write(sys, off, value);
+            // MCO mux publication: GPIOA/GPIOC MODER (0x00) / AFRH
+            // (0x24) writes feed the atomics the MCO IDR callbacks gate
+            // on (PA8/PC9 AF0 check). Config lives in the GPIO slot
+            // structs above — borrowed during IDR reads, so callbacks
+            // cannot read it back; publish the stored word here, after
+            // the write borrow drops (readback is a pure stored read).
+            // NB the SVD bases: GPIOA 0x40020000, GPIOB 0x40020400,
+            // GPIOC 0x40020800 — MCO1 gates on A, MCO2 on C.
+            if (p.start == 0x4002_0000 || p.start == 0x4002_0800) && (off == 0 || off == 0x24) {
+                let v = p.peripheral.borrow_mut().read(sys, off);
+                crate::system::mco_mux_store(p.start == 0x4002_0800, off == 0x24, v);
+            }
         }
     }
 
@@ -1479,3 +3283,716 @@ use rcc::Rcc;
 use can::Can;
 use sdio::Sdio;
 use dcmi::Dcmi;
+
+#[cfg(test)]
+mod f1_tests {
+    use super::*;
+
+    fn g474_peripherals() -> Peripherals {
+        Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32g474.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+
+    #[test]
+    fn g4_seat_census_and_new_claims() {
+        let sys = crate::system::test_dummy_system();
+        let g4 = g474_peripherals();
+        assert_eq!(g4.read(&sys, 0x4002_2014, 4), 0xC000_0000, "G4 FLASH CR@0x14 reset");
+        assert_eq!(g4.read(&sys, 0x4000_7000, 4), 0x200, "G4 PWR CR1 reset");
+        assert_eq!(g4.read(&sys, 0x5000_0008, 4), 0x2000_0000, "G4 ADC1 CR reset");
+        // USB_FS_device slot + EP0R reset (NAK|control|VALID = 0x3220).
+        assert!(g4.peripherals.iter().any(|s| s.start == 0x4000_5C00), "USB_FS_device claimed");
+        assert_eq!(g4.read(&sys, 0x4000_5C00, 4) & 0xFFFF, 0x3220, "EP0R reset readback");
+        for base in [0x4002_0800u32, 0x4002_0C00, 0x4002_1400, 0x4001_0300, 0x4001_0030, 0x4000_A000, 0x4000_2400] {
+            assert!(g4.peripherals.iter().any(|s| s.start == base), "new-model slot at {base:#x}");
+        }
+        // DAC1-4 claims at their G4 bases.
+        for base in [0x5000_0800u32, 0x5000_0C00, 0x5000_1000, 0x5000_1400] {
+            assert!(g4.peripherals.iter().any(|s| s.start == base), "DAC slot at {base:#x}");
+        }
+        // F4 map unchanged: FLASH CR seat is 0x40023C10 with LOCK set,
+        // and no DMAMUX instance claims anywhere on it (0x40020800 is
+        // GPIOC's base there — type check, not address check).
+        let f4 = f407_peripherals();
+        assert_ne!(f4.read(&sys, 0x4002_3C10, 4) & (1 << 31), 0, "F4 FLASH CR LOCK at F4 seat");
+        for slot in &f4.peripherals {
+            let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
+            assert!(b.as_any_mut().downcast_mut::<dmamux::Dmamux>().is_none(),
+                "no DMAMUX instance on F4 map");
+        }
+    }
+
+    fn f103_peripherals() -> Peripherals {
+        Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f103cb.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    fn f407_peripherals() -> Peripherals {
+        Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f407.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    // F1 superset artifacts (round-9 item 2): the F103 family SVD
+    // derives CAN2 from CAN1 and lists an MPU block, but F103 parts
+    // carry a single bxCAN node and no MPU — neither may claim a
+    // slot (a claimed MPU slot would let guest CTRL writes enable
+    // enforcement silicon cannot perform). F407 keeps both.
+    #[test]
+    fn f1_suppresses_can2_and_mpu() {
+        let sys = crate::system::test_dummy_system();
+        let p = f103_peripherals();
+        assert!(p.f1_family, "F103 SVD must trip the F1 pre-scan");
+        assert!(p.peripherals.iter().all(|s| s.start != 0x4000_6800),
+            "CAN2 slot must not claim on the F103 map");
+        assert!(p.peripherals.iter().all(|s| s.start != 0xE000_ED90),
+            "MPU slot must not claim on the F103 map");
+        assert!(p.peripherals.iter().any(|s| s.start == 0x4000_6400),
+            "CAN1 still claims");
+        assert_eq!(p.read(&sys, 0x4000_6400, 4), 0x0001_0002, "CAN1 MCR reset reads back");
+        assert_eq!(p.read(&sys, 0x4000_6800, 4), 0, "CAN2 window is a benign-0 hole");
+        assert_eq!(p.read(&sys, 0xE000_ED90, 4), 0, "MPU TYPER hole reads 0");
+
+        let p4 = f407_peripherals();
+        assert!(!p4.f1_family);
+        assert!(p4.peripherals.iter().any(|s| s.start == 0x4000_6800), "F407 CAN2 claims");
+        assert!(p4.peripherals.iter().any(|s| s.start == 0xE000_ED90), "F407 MPU claims");
+    }
+
+    // Derived-family slot floors (round-9 item 3): on the F103 SVD
+    // TIM3/USART2/SPI2/I2C2 are empty derived blocks. The resolver
+    // must size their slots from the source block's register map so
+    // model dispatch reaches the mid-map registers (boot readback
+    // proof — no floor sprinkling needed if this passes as-is).
+    #[test]
+    fn f1_derived_family_readbacks() {
+        let sys = crate::system::test_dummy_system();
+        let p = f103_peripherals();
+        for (base, what) in [
+            (0x4000_0400u32, "TIM3 (derived TIM2)"),
+            (0x4000_4400, "USART2 (derived USART1)"),
+            (0x4000_3800, "SPI2 (derived SPI1)"),
+            (0x4000_5800, "I2C2 (derived I2C1)"),
+        ] {
+            assert!(p.peripherals.iter().any(|s| s.start == base),
+                "{what} slot must claim at {base:#x}");
+        }
+        p.write(&sys, 0x4000_0400 + 0x2C, 4, 0x1234); // TIM3 ARR
+        assert_eq!(p.read(&sys, 0x4000_0400 + 0x2C, 4), 0x1234, "TIM3 ARR readback");
+        p.write(&sys, 0x4000_4400 + 0x0C, 4, 0x2008); // USART2 CR1 = UE|TE
+        assert_eq!(p.read(&sys, 0x4000_4400 + 0x0C, 4) & 0x2008, 0x2008, "USART2 CR1 readback");
+        p.write(&sys, 0x4000_3800 + 0x00, 4, 0x44); // SPI2 CR1 = SPE|MSTR
+        assert_eq!(p.read(&sys, 0x4000_3800 + 0x00, 4) & 0x44, 0x44, "SPI2 CR1 readback");
+        p.write(&sys, 0x4000_5800 + 0x00, 4, 0x0001); // I2C2 CR1 = PE
+        assert_eq!(p.read(&sys, 0x4000_5800 + 0x00, 4) & 0x1, 0x1, "I2C2 CR1 readback");
+    }
+
+    // DMA1 F1-layout detection (round-9 item 4): the F103 DMA1
+    // block defines CCR1/CNDTR1, so its slot flips to the channel
+    // map; the F407 DMA1 block defines neither and stays F4.
+    #[test]
+    fn f1_dma1_layout_detected() {
+        fn dma_f1_at(p: &Peripherals, base: u32) -> bool {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no DMA slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let d = b.as_any_mut().downcast_mut::<dma::Dma>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Dma"));
+            d.f1_layout()
+        }
+        assert!(dma_f1_at(&f103_peripherals(), 0x4002_0000), "F103 DMA1 flips to F1 layout");
+        assert!(!dma_f1_at(&f407_peripherals(), 0x4002_6000), "F407 DMA1 stays F4 layout");
+    }
+
+    // DMA2-on-F1 (variant decision): the F103 superset SVD lists DMA2
+    // at 0x40020400 (empty register block, F1 channel interrupts
+    // 56..59); high-density F103 silicon has a real 5-channel DMA2
+    // with the F1 channel map (F1 repo dma.rs), so the slot flips to
+    // F1 layout on f1_family maps instead of claiming the F4 stream
+    // map. F407 DMA2 stays F4.
+    #[test]
+    fn f1_dma2_layout_detected() {
+        fn dma_f1_at(p: &Peripherals, base: u32) -> bool {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no DMA slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let d = b.as_any_mut().downcast_mut::<dma::Dma>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Dma"));
+            d.f1_layout()
+        }
+        assert!(dma_f1_at(&f103_peripherals(), 0x4002_0400), "F103 DMA2 flips to F1 layout");
+        assert!(!dma_f1_at(&f407_peripherals(), 0x4002_6400), "F407 DMA2 stays F4 layout");
+    }
+
+    // FLASH F1-layout detection: the F103 FLASH block defines
+    // AR+WRPR and no OPTCR, so its slot flips to the page-erase map;
+    // the F407 block (OPTCR/OPTCR1) stays sector layout.
+    #[test]
+    fn f1_flash_layout_detected() {
+        fn flash_f1_at(p: &Peripherals, base: u32) -> bool {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no FLASH slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let f = b.as_any_mut().downcast_mut::<flash::Flash>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Flash"));
+            f.f1_layout()
+        }
+        assert!(flash_f1_at(&f103_peripherals(), 0x4002_2000), "F103 FLASH flips to F1 page map");
+        assert!(!flash_f1_at(&f407_peripherals(), 0x4002_3C00), "F407 FLASH stays sector map");
+    }
+
+    // BKP claim + slot floor: F103 claims Bkp at 0x40006C00 with the
+    // silicon 0xC0 span (the SVD max offset 0xBC would cut DR42);
+    // F4 maps have no BKP model (0x40006C00 is CEC silicon there).
+    #[test]
+    fn f1_bkp_claimed_with_silicon_span() {
+        let p = f103_peripherals();
+        let slot = p.peripherals.iter().find(|s| s.start == 0x4000_6C00)
+            .expect("F103 BKP slot claims");
+        assert!(slot.end - slot.start >= 0xC0, "BKP span covers DR42 silicon seat");
+        {
+            let mut b = slot.peripheral.borrow_mut();
+            assert!(b.as_any_mut().downcast_ref::<bkp::Bkp>().is_some(), "slot is a Bkp");
+        }
+        let p4 = f407_peripherals();
+        assert!(p4.peripherals.iter().all(|s| {
+            let mut b = s.peripheral.borrow_mut();
+            b.as_any_mut().downcast_ref::<bkp::Bkp>().is_none()
+        }), "F407 map carries no Bkp model");
+    }
+
+    // F1 RTC claim: the F103 RTC block (CRL+CNTH, no TR) claims the
+    // counter model; the F407 block (TR/DR BCD calendar) keeps rtc.rs.
+    #[test]
+    fn f1_rtc_claims_counter_model() {
+        fn rtc_kind(p: &Peripherals) -> &'static str {
+            let slot = p.peripherals.iter().find(|s| s.start == 0x4000_2800)
+                .expect("RTC slot claims");
+            let mut b = slot.peripheral.borrow_mut();
+            let any = b.as_any_mut();
+            if any.downcast_ref::<rtc_f1::RtcF1>().is_some() { "f1" }
+            else if any.downcast_ref::<rtc::Rtc>().is_some() { "f4" }
+            else { "other" }
+        }
+        assert_eq!(rtc_kind(&f103_peripherals()), "f1", "F103 RTC is the F1 counter");
+        assert_eq!(rtc_kind(&f407_peripherals()), "f4", "F407 RTC stays BCD calendar");
+    }
+
+    // AFIO claim: the F103 map's AFIO block (0x40010000) flips the
+    // named-field Syscfg to the EVCR/MAPR map and repoints the
+    // dispatch window; F407 SYSCFG keeps the F4 layout at its base.
+    #[test]
+    fn f1_afio_syscfg_flip_and_base() {
+        let p = f103_peripherals();
+        assert!(p.syscfg.borrow().f1_layout(), "F103 Syscfg is AFIO layout");
+        assert_eq!(p.syscfg_base, 0x4001_0000, "dispatch window follows AFIO base");
+        let p4 = f407_peripherals();
+        assert!(!p4.syscfg.borrow().f1_layout(), "F407 Syscfg stays F4");
+        assert_eq!(p4.syscfg_base, SYSCFG_BASE, "F407 window at SYSCFG base");
+    }
+
+    fn f103_system() -> &'static crate::system::WasmSystem {
+        let s = crate::system::WasmSystem::new_svd(
+            include_str!("../../../site/vendor/stm32f103cb.svd"));
+        crate::init_for_test(s);
+        crate::sys()
+    }
+
+    // BDRST end-to-end (through the installed F103 system, so the
+    // RCC BDCR cross-slot scan is live): DR + RTC counter presets,
+    // one BDCR.BDRST write clears both backup-domain blocks.
+    #[test]
+    fn f1_bdrst_resets_bkp_and_rtc() {
+        let sys = f103_system();
+        let bkp = 0x4000_6C00u32;
+        sys.p.write(sys, bkp + 0x04, 4, 0xABCD); // DR1
+        sys.p.write(sys, bkp + 0xBC, 4, 0x1234); // DR42
+        assert_eq!(sys.p.read(sys, bkp + 0x04, 4), 0xABCD, "DR1 preset");
+        let rtc = 0x4000_2800u32;
+        sys.p.write(sys, rtc + 0x1C, 4, 0x4321); // CNTL
+        assert_eq!(sys.p.read(sys, rtc + 0x1C, 4), 0x4321, "CNTL preset");
+        // RCC BDCR (F1 seat +0x20) with BDRST (bit 16).
+        sys.p.write(sys, 0x4002_1000 + 0x20, 4, 1 << 16);
+        assert_eq!(sys.p.read(sys, bkp + 0x04, 4), 0, "DR1 cleared by BDRST");
+        assert_eq!(sys.p.read(sys, bkp + 0xBC, 4), 0, "DR42 cleared by BDRST");
+        assert_eq!(sys.p.read(sys, rtc + 0x1C, 4), 0, "CNTL cleared by BDRST");
+        assert_eq!(sys.p.read(sys, rtc + 0x04, 4), 0x20, "CRL back at reset (RTOFF)");
+    }
+
+    // SWJ_CFG end-to-end: at reset (000 full SWJ) PA15/PB4 GPIO config
+    // is reserved (nibbles frozen); 001 frees PB4 only; 010 frees
+    // PA15/PB4 while PA13/14 stay SWD-reserved (F1 repo gpio.rs
+    // dbg_reserved semantics, through the AFIO dispatch window).
+    #[test]
+    fn f1_swj_cfg_gates_gpio_pins() {
+        let sys = f103_system();
+        let afio = 0x4001_0000u32;
+        let gpioa = 0x4001_0800u32;
+        let gpiob = 0x4001_0C00u32;
+        // EVCR + MAPR storage through the window.
+        sys.p.write(sys, afio + 0x00, 4, 0x5A);
+        assert_eq!(sys.p.read(sys, afio + 0x00, 4), 0x5A, "EVCR roundtrip");
+        let crh_pa15 = |v: u32| (v >> 28) & 0xF;
+        let crh_pa13 = |v: u32| (v >> 20) & 0xF;
+        let crl_pb4 = |v: u32| (v >> 16) & 0xF;
+        let crh_reset = sys.p.read(sys, gpioa + 0x04, 4);
+        assert_eq!(crh_reset, 0x4444_4444, "CRH reset (floating inputs)");
+        // SWJ=000: PA15 write ignored.
+        let want15 = (crh_reset & !(0xFu32 << 28)) | (0x3 << 28);
+        sys.p.write(sys, gpioa + 0x04, 4, want15);
+        assert_eq!(crh_pa15(sys.p.read(sys, gpioa + 0x04, 4)), 0x4, "PA15 reserved at SWJ=000");
+        let crl_reset = sys.p.read(sys, gpiob + 0x00, 4);
+        let want_pb4 = (crl_reset & !(0xFu32 << 16)) | (0x3 << 16);
+        sys.p.write(sys, gpiob + 0x00, 4, want_pb4);
+        assert_eq!(crl_pb4(sys.p.read(sys, gpiob + 0x00, 4)), 0x4, "PB4 reserved at SWJ=000");
+        // SWJ=001 (no NJTRST): PB4 frees, PA15 stays reserved.
+        sys.p.write(sys, afio + 0x04, 4, 0b001 << 24);
+        assert_eq!(sys.p.syscfg.borrow().swj_cfg(), 0b001, "SWJ_CFG=001 stored");
+        sys.p.write(sys, gpiob + 0x00, 4, want_pb4);
+        assert_eq!(crl_pb4(sys.p.read(sys, gpiob + 0x00, 4)), 0x3, "PB4 free at SWJ=001");
+        sys.p.write(sys, gpioa + 0x04, 4, want15);
+        assert_eq!(crh_pa15(sys.p.read(sys, gpioa + 0x04, 4)), 0x4, "PA15 still reserved at 001");
+        // SWJ=010 (JTAG off): PA15 frees, PA13/14 stay reserved.
+        sys.p.write(sys, afio + 0x04, 4, 0b010 << 24);
+        sys.p.write(sys, gpioa + 0x04, 4, want15);
+        assert_eq!(crh_pa15(sys.p.read(sys, gpioa + 0x04, 4)), 0x3, "PA15 free at SWJ=010");
+        let cur = sys.p.read(sys, gpioa + 0x04, 4);
+        let want13 = (cur & !(0xFu32 << 20)) | (0x3 << 20);
+        sys.p.write(sys, gpioa + 0x04, 4, want13);
+        assert_eq!(crh_pa13(sys.p.read(sys, gpioa + 0x04, 4)), 0x4, "PA13 stays SWD at 010");
+    }
+}
+#[cfg(test)]
+mod f2_tests {
+    use super::*;
+
+    fn f207_peripherals() -> Peripherals {
+        Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f207.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    // STM32F207 (agent/f2): the ST 1.20.0 SVD claims through the F4
+    // name chains with NO layout flips — USART1 derivedFrom USART6
+    // defines SR/DR (no ISR/TDR, so no WB USART flip), RCC defines
+    // APB1ENR (no APB1ENR1; CIR without AHBENR, so no WB/F1 RCC flip),
+    // I2C1 derivedFrom I2C3 defines CR1/SR1 (no TIMINGR/ISR, so no WB
+    // I2C flip), GPIO defines MODER (no F1 flip), DMA1 derivedFrom
+    // DMA2 defines S0CR (no CCR1/CNDTR1, so no F1 DMA flip). The
+    // "DBG" SVD name aliases Dbgmcu; the eight OTG_* sub-blocks are
+    // covered by the explicit USB_OTG_FS/HS slots; CRYP/HASH are
+    // silicon-absent on F207 (CMSIS stm32f207xx.h has no CRYP_BASE/
+    // HASH_BASE — F215/F217 headers do) and stay benign-0 holes.
+    #[test]
+    fn f207_map_claims_no_flips() {
+        let sys = crate::system::test_dummy_system();
+        let p = f207_peripherals();
+        assert!(!p.f1_family, "F207 must not trip the F1 pre-scan");
+        for (base, what) in [
+            (0x4001_1000u32, "USART1 (derived USART6)"),
+            (0x4000_3800, "RCC"),
+            (0x4002_0C00, "GPIOD"),
+            (0x4002_8000, "Ethernet_MAC"),
+            (0x4002_9000, "Ethernet_DMA"),
+            (0x4000_6400, "CAN1 (derived CAN2)"),
+            (0x4000_6800, "CAN2"),
+            (0xE004_2000, "DBG (DBGMCU alias)"),
+            (0x5000_0000, "USB_OTG_FS explicit slot"),
+            (0x4004_0000, "USB_OTG_HS explicit slot"),
+            (0x6000_0000, "FSMC window"),
+        ] {
+            assert!(p.peripherals.iter().any(|s| s.start == base),
+                "{what} slot must claim at {base:#x}");
+        }
+        // Old-map readbacks prove no WB/F1 flip fired.
+        p.write(&sys, 0x4001_1000 + 0x0C, 4, 0x2008); // USART1 CR1 = UE|TE
+        assert_eq!(p.read(&sys, 0x4001_1000 + 0x0C, 4) & 0x2008, 0x2008,
+            "USART1 CR1 at +0x0C (old SR/DR map)");
+        p.write(&sys, 0x4002_3800 + 0x30, 4, 0x8); // RCC AHB1ENR GPIOD
+        assert_eq!(p.read(&sys, 0x4002_3800 + 0x30, 4) & 0x8, 0x8,
+            "RCC AHB1ENR at +0x30");
+        p.write(&sys, 0x4002_0C00 + 0x00, 4, 0x0100_0000); // GPIOD MODER PD12 out
+        assert_eq!(p.read(&sys, 0x4002_0C00 + 0x00, 4) & 0x0100_0000, 0x0100_0000,
+            "GPIOD MODER at +0x00");
+        p.write(&sys, 0x4002_0C00 + 0x14, 4, 1 << 12); // GPIOD ODR PD12
+        assert_eq!(p.read(&sys, 0x4002_0C00 + 0x14, 4) & (1 << 12), 1 << 12,
+            "GPIOD ODR PD12");
+        // DBG alias serves IDCODE at +0x00 (F407 default until the
+        // chip-named init pins 0x411 — see lib.rs init_svd_chip).
+        assert_eq!(p.read(&sys, 0xE004_2000, 4), 0x1001_6413, "DBG IDCODE default");
+        // CRYP/HASH: no silicon on F207, no slot, benign-0 hole.
+        assert!(p.peripherals.iter().all(|s| s.start != 0x5006_0000),
+            "no CRYP slot on the F207 map");
+        assert!(p.peripherals.iter().all(|s| s.start != 0x5006_0400),
+            "no HASH slot on the F207 map");
+        assert_eq!(p.read(&sys, 0x5006_0000, 4), 0, "CRYP window benign-0");
+    }
+}
+
+#[cfg(test)]
+mod f3_tests {
+    use super::*;
+
+    fn f303_peripherals() -> Peripherals {
+        Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f303.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    // F303 ADC seat vs the supplemental USB-OTG push: ADC1 sits at
+    // 0x50000000 on this map, inside the OTG span. The guarded push
+    // must yield (an unconditional push panics in finish_registration
+    // and the whole F3 map never builds), and ADC1..4 claim by name.
+    #[test]
+    fn f3_adc_seat_wins_over_usb_otg_supplement() {
+        let p = f303_peripherals();
+        for base in [0x5000_0000u32, 0x5000_0100, 0x5000_0400, 0x5000_0500] {
+            assert!(p.peripherals.iter().any(|s| s.start == base),
+                "ADC slot must claim at {base:#x}");
+        }
+        let slot = p.peripherals.iter().find(|s| s.start == 0x5000_0000).unwrap();
+        assert!(slot.peripheral.borrow_mut().as_any_mut()
+            .downcast_mut::<adc::Adc>().is_some(), "0x50000000 is ADC1, not USB OTG");
+        // ADC pair commons claim under their F3 names.
+        for base in [0x5000_0300u32, 0x5000_0700] {
+            assert!(p.peripherals.iter().any(|s| s.start == base),
+                "ADC common slot must claim at {base:#x}");
+        }
+    }
+
+    // F303 name claims added this round: "Flash" @0x40022000 (F4 offset
+    // map), single "CAN" @0x40006400 (CAN1 seat), TIM15/TIM20.
+    #[test]
+    fn f3_flash_can_tim15_claimed() {
+        let sys = crate::system::test_dummy_system();
+        let p = f303_peripherals();
+        let flash = p.peripherals.iter().find(|s| s.start == 0x4002_2000)
+            .expect("Flash slot at the F3 seat");
+        assert!(flash.peripheral.borrow_mut().as_any_mut()
+            .downcast_mut::<crate::peripherals::flash::Flash>().is_some(),
+            "F3 Flash claims the Flash model");
+        assert_eq!(p.read(&sys, 0x4000_6400, 4), 0x0001_0002,
+            "CAN MCR reset reads back (single-node seat)");
+        for (base, what) in [(0x4001_4000u32, "TIM15"), (0x4001_5000, "TIM20")] {
+            assert!(p.peripherals.iter().any(|s| s.start == base),
+                "{what} slot must claim at {base:#x}");
+        }
+        p.write(&sys, 0x4001_4000 + 0x2C, 4, 0x1234); // TIM15 ARR
+        assert_eq!(p.read(&sys, 0x4001_4000 + 0x2C, 4), 0x1234, "TIM15 ARR readback");
+    }
+
+    // F303 DMA2 derives from DMA1 (CCR1 map) and must flip with it;
+    // F407 DMA2 (stream map) must not.
+    #[test]
+    fn f3_dma2_flips_to_f1_layout() {
+        fn dma_f1_at(p: &Peripherals, base: u32) -> bool {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no DMA slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            b.as_any_mut().downcast_mut::<dma::Dma>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Dma")).f1_layout()
+        }
+        assert!(dma_f1_at(&f303_peripherals(), 0x4002_0400), "F303 DMA2 flips to F1 layout");
+        assert!(dma_f1_at(&f303_peripherals(), 0x4002_0000), "F303 DMA1 flips to F1 layout");
+    }
+
+    // F303 RCC reseat: CFGR3 present -> f3_layout (never f1_layout);
+    // F3 ENR seats round-trip (IOPAEN in AHBENR, USART2EN in APB1ENR,
+    // PREDIV verbatim in CFGR2).
+    #[test]
+    fn f3_rcc_reseat_and_enr_seats() {
+        let sys = crate::system::test_dummy_system();
+        let p = f303_peripherals();
+        let slot = p.peripherals.iter().find(|s| s.start == 0x4002_1000)
+            .expect("RCC slot at the F3 seat");
+        {
+            let mut b = slot.peripheral.borrow_mut();
+            let r = b.as_any_mut().downcast_mut::<rcc::Rcc>().unwrap();
+            assert!(r.f3_layout(), "F303 RCC must take the F3 reseat");
+            assert!(!r.f1_layout(), "F303 RCC must not also take the F1 reseat");
+        }
+        p.write(&sys, 0x4002_1000 + 0x14, 4, (1 << 17) | 1); // AHBENR: IOPAEN|DMA1EN
+        assert_eq!(p.read(&sys, 0x4002_1000 + 0x14, 4) & ((1 << 17) | 1), (1 << 17) | 1,
+            "AHBENR F3 seats round-trip");
+        p.write(&sys, 0x4002_1000 + 0x1C, 4, 1 << 17); // APB1ENR: USART2EN
+        assert_eq!(p.read(&sys, 0x4002_1000 + 0x1C, 4) & (1 << 17), 1 << 17,
+            "APB1ENR USART2EN round-trips");
+        p.write(&sys, 0x4002_1000 + 0x2C, 4, 0x5); // CFGR2 PREDIV
+        assert_eq!(p.read(&sys, 0x4002_1000 + 0x2C, 4), 0x5, "CFGR2 verbatim readback");
+    }
+
+    // F303 USART2/USART3/UART4/5 derive from USART1 (new-style map):
+    // the WB-layout flip must reach the derived blocks too.
+    #[test]
+    fn f3_usart2_wb_layout() {
+        let p = f303_peripherals();
+        for base in [0x4000_4400u32, 0x4000_4800, 0x4000_4C00, 0x4000_5000] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no USART slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let u = b.as_any_mut().downcast_mut::<usart::Usart>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not an Usart"));
+            assert!(u.wb_layout(), "USART slot {base:#x} must flip to the new-style map");
+        }
+    }
+
+    // F303 EXTI *2 group on the canonical path: IMR2 stores lines
+    // 32-35, SWIER2 latches PR2 gated by IMR2, PR2 w1c clears.
+    #[test]
+    fn f3_exti_imr2_group() {
+        let sys = crate::system::test_dummy_system();
+        let p = f303_peripherals();
+        p.write(&sys, 0x4001_0400 + 0x18, 4, 0x5); // IMR2: lines 32+34
+        assert_eq!(p.read(&sys, 0x4001_0400 + 0x18, 4), 0x5, "IMR2 readback");
+        p.write(&sys, 0x4001_0400 + 0x28, 4, 0x3); // SWIER2: bits 0,1 (1 masked out)
+        assert_eq!(p.read(&sys, 0x4001_0400 + 0x2C, 4) & 0x3, 0x1, "PR2 latched gated bit");
+        p.write(&sys, 0x4001_0400 + 0x2C, 4, 0x1); // PR2 w1c
+        assert_eq!(p.read(&sys, 0x4001_0400 + 0x2C, 4) & 0x1, 0, "PR2 cleared");
+        p.write(&sys, 0x4001_0400 + 0x20, 4, 0x3); // RTSR2
+        assert_eq!(p.read(&sys, 0x4001_0400 + 0x20, 4), 0x3, "RTSR2 readback");
+    }
+}
+
+#[cfg(test)]
+mod h7_tests {
+    use super::*;
+
+    fn h743_peripherals() -> Peripherals {
+        Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    // STM32H743ZI bring-up census pin: the H7 map must build without
+    // the finish_registration overlap panic (the unconditional USB
+    // FS push at 0x50000000 used to collide with the SVD-claimed
+    // LTDC @0x50001000 / WWDG @0x50003000), key H7-seated blocks must
+    // claim at their 0x5802/0x4802/0x5200 bases, the known missing
+    // models must stay benign holes, and the new-style USART layout
+    // flip must fire (ISR+TDR) while RCC stays unflipped (H7 RCC has
+    // no APB1ENR1 — its reseat is future work, pinned here so the
+    // flip detection cannot silently change meaning).
+    #[test]
+    fn h743_map_claims_and_holes() {
+        let p = h743_peripherals();
+        for (base, what) in [
+            (0x5802_4400u32, "RCC (H7 AHB4 seat)"),
+            (0x5802_4800, "PWR"),
+            (0x4000_4800, "USART3 (VCP)"),
+            (0x4001_1000, "USART1"),
+            (0x5802_0000, "GPIOA"),
+            (0x5802_0400, "GPIOB (LED PB0)"),
+            (0x5802_0C00, "GPIOD (USART3 PD8/PD9)"),
+            (0x5000_1000, "LTDC (inside the old USB-FS push range)"),
+            (0x5000_0000, "USB_OTG_FS regs page (fragmented seat)"),
+            (0x5000_2000, "USB_OTG_FS EP1 DFIFO page (fragmented seat)"),
+            (0x5000_4000, "USB_OTG_FS EP3 DFIFO page (fragmented seat)"),
+            (0x4008_0000, "OTG2_HS (H7 FS core, IRQ101, SVD-presence gated)"),
+            (0x5200_5000, "QUADSPI (SVD claim, not the 0xA0001000 fallback)"),
+            (0x5802_6400, "HSEM"),
+            (0x4002_8000, "Ethernet_MAC"),
+            (0x5200_7000, "SDMMC1 (SDIO alias)"),
+            (0x5200_3000, "JPEG (H7 codec, full 0x800 window)"),
+            (0x5200_0000, "MDMA (16ch, +0x440 special-case size)"),
+            (0x5802_5400, "BDMA"),
+            (0x4002_0800, "DMAMUX1"),
+            (0x5802_5800, "DMAMUX2"),
+            (0x4802_2400, "SDMMC2 (SDIO alias)"),
+            (0x4000_9000, "OPAMP (H7)"),
+            (0x5800_3800, "COMP1 (H7 dedicated comp_h7 model)"),
+            (0x5800_3C00, "VREFBUF"),
+            (0x5200_2000, "Flash (H7 CR1/SR1 seats, reseated)"),
+            (0x5800_0000, "EXTI (CPUIMR1 reseat)"),
+            (0x4002_2000, "ADC1 (new-family ISR seats)"),
+            (0x4000_A000, "FDCAN1 (fdcan model)"),
+            (0x4000_AC00, "FDCAN1 message RAM window"),
+            (0x4000_A400, "FDCAN2 (fdcan model)"),
+            (0x4002_0000, "DMA1"),
+            (0x4000_4000, "SPDIFRX (H7 name alias)"),
+            (0x4001_4000, "TIM15"),
+            (0x5800_2800, "LPTIM3"),
+            (0x5800_2C00, "LPTIM4"),
+            (0x5800_3000, "LPTIM5"),
+        ] {
+            assert!(p.peripherals.iter().any(|s| s.start == base),
+                "{what} slot must claim at {base:#x}");
+        }
+        // (COMP1 @0x58003800 moved to the claimed list above: the
+        // H7 dedicated comp_h7 model claims it by exact SVD name.)
+        // Exactly one slot covers the LTDC base (no USB-FS shadow).
+        let covering: Vec<u32> = p.peripherals.iter()
+            .filter(|s| s.start <= 0x5000_1000 && 0x5000_1000 < s.end)
+            .map(|s| s.start).collect();
+        assert_eq!(covering, vec![0x5000_1000], "LTDC window has exactly its own slot");
+        // New-style USART flip fires on H7 (USART1 carries ISR+TDR;
+        // USART3/UART blocks derive from it), RCC does not flip.
+        let usart3 = p.peripherals.iter().find(|s| s.start == 0x4000_4800).unwrap();
+        assert!(usart3.peripheral.borrow_mut().as_any_mut()
+            .downcast_mut::<usart::Usart>().unwrap().wb_layout(),
+            "USART3 must flip to the new layout on H7");
+        let rcc = p.peripherals.iter().find(|s| s.start == 0x5802_4400).unwrap();
+        assert!(!rcc.peripheral.borrow_mut().as_any_mut()
+            .downcast_mut::<rcc::Rcc>().unwrap().wb_layout(),
+            "H7 RCC has no APB1ENR1: WB flip must not fire");
+        // Readback proof at H7 seats: USART3 CR1 (new layout, +0x00)
+        // and GPIOB MODER/ODR (PB0 output high).
+        let sys = crate::system::test_dummy_system();
+        p.write(&sys, 0x4000_4800, 4, 0x2008); // CR1 = UE|TE
+        assert_eq!(p.read(&sys, 0x4000_4800, 4) & 0x2008, 0x2008, "USART3 CR1 readback");
+        p.write(&sys, 0x5802_0400, 4, 1); // GPIOB MODER: PB0 output
+        assert_eq!(p.read(&sys, 0x5802_0400, 4) & 3, 1, "GPIOB MODER readback");
+        p.write(&sys, 0x5802_0414, 4, 1); // GPIOB ODR: PB0 high
+        assert_eq!(p.read(&sys, 0x5802_0414, 4) & 1, 1, "GPIOB ODR readback");
+        // H7 reseat readbacks at the real bases: RCC AHB4ENR@+0xE0
+        // (the probe_h743 case that read 0 pre-flip), PWR CR1 SVOS,
+        // EXTI CPUIMR1, FLASH KEYR1 unlock at CR1 LOCK1.
+        p.write(&sys, 0x5802_44E0, 4, 1 << 3); // RCC AHB4ENR GPIODEN
+        assert_eq!(p.read(&sys, 0x5802_44E0, 4) & (1 << 3), 1 << 3, "RCC AHB4ENR readback");
+        p.write(&sys, 0x5802_4800, 4, (1 << 4) | (1 << 14)); // PWR CR1 PVDE+SVOS=01
+        assert_eq!(p.read(&sys, 0x5802_4800, 4) & ((1 << 4) | (0x3 << 14)),
+            (1 << 4) | (1 << 14), "PWR CR1 readback");
+        p.write(&sys, 0x5800_0080, 4, 1 << 5); // EXTI CPUIMR1 line5
+        assert_eq!(p.read(&sys, 0x5800_0080, 4) & (1 << 5), 1 << 5, "EXTI CPUIMR1 readback");
+        assert_eq!(p.read(&sys, 0x5200_200C, 4) & 1, 1, "FLASH CR1 LOCK1 at reset");
+        p.write(&sys, 0x5200_2004, 4, 0x45670123); // FLASH KEYR1 key1
+        p.write(&sys, 0x5200_2004, 4, 0xCDEF89AB); // FLASH KEYR1 key2
+        assert_eq!(p.read(&sys, 0x5200_200C, 4) & 1, 0, "FLASH KEYR1 unlock clears LOCK1");
+    }
+
+    // H7 FMC register seat (regs live AT the SVD slot base 0x52004000)
+    // + H745 claims: Ethernet_DMA fallback (MAC claimed, DMA block
+    // absent in H745 SVDs) and IWDG1/2 + WWDG1/2 watchdog aliases.
+    #[test]
+    fn h7_fmc_eth_dma_watchdog_claims() {
+        let sys = crate::system::test_dummy_system();
+        let p = h743_peripherals();
+        p.write(&sys, 0x5200_4000, 4, 0x1234_5678); // FMC BCR1
+        assert_eq!(p.read(&sys, 0x5200_4000, 4), 0x1234_5678, "H743 FMC BCR1 at SVD base");
+        p.write(&sys, 0x5200_4004, 4, 0xFFFF_FFFF); // FMC BTR1 (30-bit mask)
+        assert_eq!(p.read(&sys, 0x5200_4004, 4), 0x3FFF_FFFF, "H743 FMC BTR1 masked");
+        let p = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h745.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        p.write(&sys, 0x4002_9000, 4, 1); // ETH DMA DMABMR
+        assert_eq!(p.read(&sys, 0x4002_9000, 4) & 1, 1, "H745 ETH DMA fallback claimed");
+        p.write(&sys, 0x5800_4800, 4, 0x5555); // IWDG1 KR unlock (PR/RLR are KR-gated)
+        p.write(&sys, 0x5800_4804, 4, 2); // IWDG1 PR
+        assert_eq!(p.read(&sys, 0x5800_4804, 4) & 7, 2, "H745 IWDG1 alias claimed");
+        p.write(&sys, 0x5800_4C00, 4, 0x5555); // IWDG2 KR unlock
+        p.write(&sys, 0x5800_4C08, 4, 0x123); // IWDG2 RLR
+        assert_eq!(p.read(&sys, 0x5800_4C08, 4) & 0xFFF, 0x123, "H745 IWDG2 alias claimed");
+        p.write(&sys, 0x5000_3000, 4, 0xFF); // WWDG1 CR (WDGA + counter)
+        assert_eq!(p.read(&sys, 0x5000_3000, 4) & 0xFF, 0xFF, "H745 WWDG1 alias claimed");
+        p.write(&sys, 0x4000_2C00, 4, 0xC0); // WWDG2 CR
+        assert_eq!(p.read(&sys, 0x4000_2C00, 4) & 0xFF, 0xC0, "H745 WWDG2 alias claimed");
+    }
+
+    // H743 fragmented USB FS seat, end-to-end through the real SVD map:
+    // harness enumeration + SETUP status pop on the regs page, an EP1
+    // IN roundtrip whose data word enters via the translated EP1 DFIFO
+    // page (0x50002000 -> model offset 0x2000), and LTDC/WWDG neighbor
+    // readbacks proving the SVD owners kept their pages. The EP0 DFIFO
+    // page (0x50001000) is LTDC's — F4-compiled firmware cannot drive
+    // EP0 data over this seat (documented blocker; H7 silicon's FS
+    // core is OTG2 at 0x40080000).
+    #[test]
+    fn h743_usb_fs_fragmented_smoke() {
+        let p = h743_peripherals();
+        let sys = crate::system::test_dummy_system();
+        assert_ne!(p.read(&sys, 0x5000_0900, 4) & (1 << 15), 0,
+            "DIEPCTL0 USBACTEP at reset");
+        assert_eq!(p.read(&sys, 0x5000_0014, 4), 1, "GINTSTS CMOD=device only at reset");
+        // Harness calls address the fragmented core EXPLICITLY: the FS
+        // harness (usb_*) now prefers the real OTG2 core on H7 maps
+        // (see with_usb_hs demotion + h743_otg2_hs_fs_seat_smoke).
+        p.with_usb_at(0x5000_0000, |u| u.host_reset(&sys));
+        p.with_usb_at(0x5000_0000, |u| u.host_enumerated(&sys));
+        p.with_usb_at(0x5000_0000, |u| u.inject_setup(&sys,
+            &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]));
+        assert_eq!(p.read(&sys, 0x5000_0020, 4), (6 << 21) | (8 << 4),
+            "GRXSTSP SETUP word (ep0, len 8, pktsts SETUP)");
+        // EP1 IN: DIEPTSIZ1 XFRSIZ=64, DFIFO word "ABCD" via the
+        // fragmented page, then DIEPCTL1 EPENA|MPSIZ64 completes it.
+        p.write(&sys, 0x5000_0930, 4, 64);
+        p.write(&sys, 0x5000_2000, 4, 0x4443_4241);
+        p.write(&sys, 0x5000_0920, 4, (1 << 31) | 64);
+        assert_eq!(p.with_usb_at(0x5000_0000, |u| u.take_in(1)).unwrap_or_default(),
+            b"ABCD".to_vec(), "EP1 IN blob via translated DFIFO page");
+        // SVD neighbors keep their pages after USB activity.
+        p.write(&sys, 0x5000_1008, 4, 0x0007_0007); // LTDC SSCR
+        assert_eq!(p.read(&sys, 0x5000_1008, 4), 0x0007_0007, "LTDC SSCR readback");
+        p.write(&sys, 0x5000_3000, 4, 0x40); // WWDG CR: WDGA + counter 0x40
+        assert_eq!(p.read(&sys, 0x5000_3000, 4) & 0xFF, 0x40, "WWDG CR readback");
+    }
+
+    // H7 OTG2 FS seat (the real FS core on H743/H745, SVD OTG2_HS_*
+    // @0x40080000, IRQ 101), end-to-end through the real SVD map:
+    // DIEPCTL0 USBACTEP at +0x900 via absolute 0x40080900, harness
+    // enumeration + SETUP GRXSTSP pop through the FS harness (usb_*,
+    // which demotes the fragmented phantom below OTG2), SETUP bytes
+    // read back through the EP0 DFIFO page @0x40081000 (LTDC's twin
+    // page at 0x50001000 is exactly what this seat fixes), an EP1 IN
+    // roundtrip via the EP1 DFIFO page @0x40082000, and LTDC/WWDG
+    // neighbors intact. Mirrors h743_usb_fs_fragmented_smoke at the
+    // OTG2 offsets; the H745 map claims the same seat.
+    #[test]
+    fn h743_otg2_hs_fs_seat_smoke() {
+        let p = h743_peripherals();
+        let sys = crate::system::test_dummy_system();
+        assert!(p.peripherals.iter().any(|s| s.start == 0x4008_0000),
+            "OTG2 slot must claim at 0x40080000 on H743");
+        assert_ne!(p.read(&sys, 0x4008_0900, 4) & (1 << 15), 0,
+            "OTG2 DIEPCTL0 USBACTEP at reset (absolute 0x40080900)");
+        assert_eq!(p.read(&sys, 0x4008_0014, 4), 1, "OTG2 GINTSTS CMOD=device only at reset");
+        // FS harness (usb_*) must resolve to OTG2 here, not the
+        // fragmented phantom — that resolution is what the H7-native
+        // firmware proof drives.
+        p.usb_reset(&sys);
+        p.usb_enumerated(&sys);
+        p.usb_inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
+        assert_eq!(p.read(&sys, 0x4008_0020, 4), (6 << 21) | (8 << 4),
+            "OTG2 GRXSTSP SETUP word (ep0, len 8, pktsts SETUP)");
+        // SETUP bytes through the EP0 DFIFO page (guest FIFO0 reads).
+        assert_eq!(p.read(&sys, 0x4008_1000, 4), 0x0100_0680, "OTG2 FIFO0 SETUP word0");
+        assert_eq!(p.read(&sys, 0x4008_1000, 4), 0x0012_0000, "OTG2 FIFO0 SETUP word1");
+        // EP1 IN: DIEPTSIZ1 XFRSIZ=64, DFIFO word "ABCD" via the EP1
+        // DFIFO page, then DIEPCTL1 EPENA|MPSIZ64 completes it.
+        p.write(&sys, 0x4008_0930, 4, 64);
+        p.write(&sys, 0x4008_2000, 4, 0x4443_4241);
+        p.write(&sys, 0x4008_0920, 4, (1 << 31) | 64);
+        assert_eq!(p.usb_take_in(1), b"ABCD".to_vec(),
+            "OTG2 EP1 IN blob via DFIFO1 page (FS harness -> OTG2)");
+        // SVD neighbors keep their pages after USB activity.
+        p.write(&sys, 0x5000_1008, 4, 0x0007_0007); // LTDC SSCR
+        assert_eq!(p.read(&sys, 0x5000_1008, 4), 0x0007_0007, "LTDC SSCR readback");
+        p.write(&sys, 0x5000_3000, 4, 0x40); // WWDG CR
+        assert_eq!(p.read(&sys, 0x5000_3000, 4) & 0xFF, 0x40, "WWDG CR readback");
+        // H745 claims the same OTG2 seat (same SVD-presence detection).
+        let p745 = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h745.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        assert!(p745.peripherals.iter().any(|s| s.start == 0x4008_0000),
+            "OTG2 slot must claim at 0x40080000 on H745");
+        assert_ne!(p745.read(&sys, 0x4008_0900, 4) & (1 << 15), 0,
+            "H745 OTG2 DIEPCTL0 USBACTEP at reset");
+    }
+}

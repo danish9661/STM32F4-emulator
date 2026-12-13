@@ -30,10 +30,19 @@
 #define NVIC_ISER2 (*(volatile uint32_t *)0xE000E108)
 
 // USART1
+#ifdef USART_NEW_LAYOUT
+#define USART_SR  (*(volatile uint32_t *)0x4001101C)
+#define USART_DR  (*(volatile uint32_t *)0x40011028)
+#define USART_BRR (*(volatile uint32_t *)0x4001100C)
+#define USART_CR1 (*(volatile uint32_t *)0x40011000)
+#define USART_UE_BIT (1 << 0)
+#else
 #define USART_SR  (*(volatile uint32_t *)0x40011000)
 #define USART_DR  (*(volatile uint32_t *)0x40011004)
 #define USART_BRR (*(volatile uint32_t *)0x40011008)
 #define USART_CR1 (*(volatile uint32_t *)0x4001100C)
+#define USART_UE_BIT (1 << 13)
+#endif
 
 // SYSTICK
 #define STK_CTRL  (*(volatile uint32_t *)0xE000E010)
@@ -77,7 +86,7 @@ static void uart_init(void) {
     *(volatile uint32_t *)0x40020000 = (*(volatile uint32_t *)0x40020000 & ~0xF) | 0xA;
     *(volatile uint32_t *)0x40020024 = (*(volatile uint32_t *)0x40020024 & ~0xF0) | 0x70;
     USART_BRR = 16000000 / 115200;
-    USART_CR1 = (1 << 13) | (1 << 3) | (1 << 2);
+    USART_CR1 = USART_UE_BIT | (1 << 3) | (1 << 2);
 }
 
 static void uart_putchar(char c) {

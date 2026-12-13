@@ -2,6 +2,18 @@ use crate::system::System;
 use super::Peripheral;
 
 const SDIO_IRQ: i32 = 49;
+/// H7 SDMMC2 vector (RM0433 SDMMC2_IRQn). The H743 SVD derives SDMMC2
+/// from SDMMC1 and lists no interrupt of its own on the derived entry,
+/// so the IRQ is name-assigned here (and re-asserted by the mod.rs
+/// SVD-override block, LPTIM pattern); SDMMC1/F4 SDIO keep 49.
+pub const SDMMC2_IRQ: i32 = 124;
+
+/// TX staging retention bound (words): pushes past this drop. 64K words
+/// (256KiB) is far beyond any single CMD24/25 transfer in tests or
+/// typical firmware (one CMD25 session committing more would stage
+/// through multiple completions) while still bounding guest-driven
+/// growth inside one tick-timed window.
+const TX_STAGE_CAP: usize = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq)]
 enum SdState { Idle, Ready, Ident, Stby, Tran }
@@ -23,6 +35,9 @@ pub struct Sdio {
     /// the FIFO port while the transfer is armed. Drained into `card`
     /// at completion (silicon streams them onto DAT; the model commits
     /// them to the image — the observable contract is the round-trip).
+    /// Bounded at TX_STAGE_CAP words (pushes beyond drop): the staging
+    /// window is tick-timed, and a guest spinning FIFO writes against a
+    /// long DLEN window must not grow this without limit.
     tx_stage: Vec<u32>,
     /// APP_CMD latch (CMD55 completed, next command is ACMD<n>).
     app_pending: bool,
@@ -60,18 +75,35 @@ pub struct Sdio {
     /// stay readable — firmware drains AFTER polling DATAEND — so the
     /// offset must survive completion (reset only by the next CMD arm).
     fifo_done: u32,
+    /// Vector number this instance pends on (49 default; 124 for SDMMC2).
+    irq: i32,
 }
 
 impl Sdio {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "SDIO" {
-            Some(Box::new(Sdio { sta: 0x7E48_0000, ..Default::default() }))
+        // F7 SVDs name the same controller (same 0x40012C00 base, IRQ 49)
+        // SDMMC1; F4 SVDs call it SDIO. H7 SDMMC2 is derived-identical
+        // in the SVD (derivedFrom SDMMC1, @0x48022400) and claims the
+        // same model with its own vector (123..124 class: SDMMC2=124).
+        if name == "SDIO" || name == "SDMMC1" || name == "SDMMC2" {
+            let irq = if name == "SDMMC2" { SDMMC2_IRQ } else { SDIO_IRQ };
+            Some(Box::new(Sdio { sta: 0x7E48_0000, irq, ..Default::default() }))
         } else { None }
+    }
+
+    /// SVD-vector override (mod.rs from_svd, LPTIM pattern).
+    pub fn set_irq(&mut self, irq: i32) {
+        self.irq = irq;
+    }
+
+    /// Current vector (scope probe for the override pins).
+    pub fn irq(&self) -> i32 {
+        self.irq
     }
 
     fn fire_interrupts(&mut self, sys: &System) {
         if self.sta & self.mask != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(SDIO_IRQ);
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
         }
     }
 }
@@ -88,6 +120,7 @@ impl Default for Sdio {
             wide_bus: 0, sdio_it: false,
             data_start: 0, data_done_at: 0, xfer_len: 0,
             data_crc_fault: false, xfer_is_write: false, fifo_done: 0,
+            irq: SDIO_IRQ,
         }
     }
 }
@@ -230,9 +263,12 @@ impl Sdio {
         self.fire_interrupts(sys);
     }
 
-    /// Commit CMD24 staged TX words into the card image at the latched
-    /// block address (ARG at CMD time). Short stages zero-pad (silicon
-    /// clocks exactly DLEN bytes; unwritten tail stays erased).
+    /// Commit CMD24/CMD25 staged TX words into the card image at the
+    /// latched block address (ARG at CMD time), spanning consecutive
+    /// blocks linearly (the image is contiguous, like the CMD18
+    /// read-back offset). Short stages (≤512 B, the CMD24 shape)
+    /// zero-pad to one block (silicon clocks exactly DLEN bytes;
+    /// unwritten tail stays erased).
     fn commit_tx_stage(&mut self) {
         // Latch BEFORE the card borrow (both touch &mut self — split the
         // borrow like the I2C PEC path does, or the borrow checker sees
@@ -242,12 +278,14 @@ impl Sdio {
         if let Some(card) = self.card.as_mut() {
             let o = block as usize * 512;
             if o < card.len() {
-                let mut bytes = Vec::with_capacity(512);
+                let mut bytes = Vec::with_capacity(staged.len() * 4);
                 for w in &staged {
                     bytes.extend_from_slice(&w.to_le_bytes());
                 }
-                bytes.resize(512, 0);
-                let n = (o + 512).min(card.len()) - o;
+                if bytes.len() <= 512 {
+                    bytes.resize(512, 0);
+                }
+                let n = (o + bytes.len()).min(card.len()) - o;
                 card[o..o + n].copy_from_slice(&bytes[..n]);
             }
         }
@@ -370,6 +408,14 @@ impl Peripheral for Sdio {
                         // card-programming direction; TX words stream via
                         // the FIFO port and commit at completion).
                         (SdState::Tran, 24) => { self.resp[0] = 0x1D0_0000; }
+                        // CMD25 WRITE_MULTIPLE_BLOCK: R1 like CMD24; the
+                        // data arm below shares the write path and the
+                        // commit spans every staged block (DLEN bytes
+                        // past ARG, image is contiguous). CMD12
+                        // STOP_TRANSMISSION terminates CMD18/25 streams
+                        // (real drivers always send it) — R1b here.
+                        (SdState::Tran, 25) => { self.resp[0] = 0x1D0_0000; }
+                        (SdState::Tran, 12) => { self.resp[0] = 0x1D0_0000; }
                         (SdState::Tran, 55) => { self.resp[0] = 0x1D0_0000; }
                         (_, 8) => { self.resp[0] = 0x1AA; }
                         _ => {}
@@ -426,11 +472,11 @@ impl Peripheral for Sdio {
                     // normal).
                     self.sta |= 1 << 6;
 
-                    if cmd_index == 17 || cmd_index == 18 || cmd_index == 24 {
+                    if cmd_index == 17 || cmd_index == 18 || cmd_index == 24 || cmd_index == 25 {
                         // Latch the direction NOW (see xfer_is_write docs)
                         // and reset the FIFO drain snapshot (new transfer,
                         // FIFO refills from the block start).
-                        self.xfer_is_write = cmd_index == 24;
+                        self.xfer_is_write = cmd_index == 24 || cmd_index == 25;
                         self.fifo_done = 0;
                         // Data transfer: arm the timed completion (DATAEND/
                         // DBCKEND latch at data_done_at, not instantly).
@@ -518,10 +564,10 @@ impl Peripheral for Sdio {
                 if self.data_xfer_active && self.dcount > 0 {
                     self.dcount = self.dcount.saturating_sub(4);
                     self.fifocnt = self.dcount.min(512);
-                    if self.xfer_is_write {
+                    if self.xfer_is_write && self.tx_stage.len() < TX_STAGE_CAP {
                         self.tx_stage.push(value);
                     }
-                } else if self.xfer_is_write && self.data_xfer_active {
+                } else if self.xfer_is_write && self.data_xfer_active && self.tx_stage.len() < TX_STAGE_CAP {
                     self.tx_stage.push(value);
                 }
                 self.fifo = value;
@@ -586,5 +632,67 @@ mod gap10_tests {
         let _ = s.read(&sys, 0x34);
         assert_eq!(s.read(&sys, 0x80), 0x11111111, "round-trip word 0");
         assert_eq!(s.read(&sys, 0x80), 0x22222222, "round-trip word 1");
+    }
+
+    // CMD25 multi-block write: R1 armed, data path arms as write, and
+    // the commit spans consecutive blocks (not just the first 512 B).
+    // CMD12 answers R1 (drivers terminate CMD18/25 streams with it).
+    #[test]
+    fn cmd25_write_spans_two_blocks_and_cmd12_answers() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio();
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        s.write(&sys, 0x08, 0x01D0_0000);
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, 1024);
+        s.write(&sys, 0x2C, 0);
+        cmd(&sys, &mut s, 25, 1);
+        assert_eq!(s.read(&sys, 0x14), 0x1D0_0000, "CMD25 R1 response");
+        let pat = |i: u32| 0xC0FF_EE00u32.wrapping_add(i);
+        for i in 0..256u32 {
+            s.write(&sys, 0x80, pat(i));
+        }
+        let mut sta = 0;
+        for _ in 0..50 {
+            INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+            sta = s.read(&sys, 0x34);
+            if sta & (1 << 8) != 0 { break; }
+        }
+        assert_ne!(sta & (1 << 8), 0, "DATAEND after CMD25, sta={:#x}", sta);
+        let d = s.as_any_mut().downcast_mut::<Sdio>().unwrap();
+        let b1 = d.read_block(1);
+        let b2 = d.read_block(2);
+        for i in 0..128u32 {
+            let w1 = u32::from_le_bytes(b1[(i as usize) * 4..(i as usize) * 4 + 4].try_into().unwrap());
+            let w2 = u32::from_le_bytes(b2[(i as usize) * 4..(i as usize) * 4 + 4].try_into().unwrap());
+            assert_eq!(w1, pat(i), "block1 word {i}");
+            assert_eq!(w2, pat(128 + i), "block2 word {i}");
+        }
+        cmd(&sys, &mut s, 12, 0);
+        assert_eq!(s.read(&sys, 0x14), 0x1D0_0000, "CMD12 R1 response");
+    }
+
+    // Retention cap (round-6 audit): guest FIFO spam inside one CMD24
+    // window stages at most TX_STAGE_CAP words.
+    #[test]
+    fn tx_stage_capped() {
+        let (sys, mut s) = sdio();
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        s.write(&sys, 0x08, 0x01D0_0000);
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, ((super::TX_STAGE_CAP + 100) * 4) as u32);
+        cmd(&sys, &mut s, 24, 0);
+        for _ in 0..(super::TX_STAGE_CAP + 100) {
+            s.write(&sys, 0x80, 0xDEADBEEF);
+        }
+        let d = s.as_any_mut().downcast_mut::<Sdio>().unwrap();
+        assert_eq!(d.tx_stage.len(), super::TX_STAGE_CAP, "tx_stage capped");
     }
 }

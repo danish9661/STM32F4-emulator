@@ -9,6 +9,12 @@ pub struct SysTick {
     /// read back while disabled — silicon holds the counter stopped).
     cvr: u32,
     calib: u32,
+    /// Dual-core phase 2 (WB55): this instance serves CPU2. The fire
+    /// state (period/last-reload/COUNTFLAG) lives in the NVIC struct,
+    /// so this flag selects `nvic2` vs `nvic` for every arm below —
+    /// each core's SysTick pends its own NVIC. The register file
+    /// (csr/rvr/cvr) is per-instance state.
+    core2: bool,
 }
 
 /// Live down-counter value for a given reload + last-reload stamp:
@@ -28,13 +34,29 @@ fn val_at(rvr: u32, last_reload: u64, now: u64) -> u32 {
     rvr - phase as u32
 }
 
+impl Default for SysTick {
+    fn default() -> Self {
+        Self { csr: 0, rvr: 0, cvr: 0, calib: 0, core2: false }
+    }
+}
+
 impl SysTick {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "SysTick" || name == "STK" {
-            Some(Box::new(Self { csr: 0, rvr: 0, cvr: 0, calib: 0 }))
+            Some(Box::new(Self { csr: 0, rvr: 0, cvr: 0, calib: 0, core2: false }))
         } else {
             None
         }
+    }
+
+    /// CPU2's SysTick instance (dual-core phase 2).
+    pub fn for_core2() -> Self {
+        Self { csr: 0, rvr: 0, cvr: 0, calib: 0, core2: true }
+    }
+
+    /// This instance's NVIC cell (fire state lives there).
+    fn nvic_cell<'a>(sys: &'a System, core2: bool) -> &'a std::cell::RefCell<crate::peripherals::nvic::Nvic> {
+        if core2 { &sys.p.nvic2 } else { &sys.p.nvic }
     }
 
     fn now() -> u64 {
@@ -55,7 +77,7 @@ impl Peripheral for SysTick {
                 // re-setting it on a same-count re-read.
                 let now = Self::now();
                 let (flag, last, cleared_at) = {
-                    let n = sys.p.nvic.borrow();
+                    let n = Self::nvic_cell(sys, self.core2).borrow();
                     (n.systick_countflag, n.last_systick_trigger, n.systick_cf_cleared_at)
                 };
                 let phase_hit = if self.csr & 1 != 0 && self.rvr != 0 {
@@ -66,7 +88,7 @@ impl Peripheral for SysTick {
                 };
                 let show = (flag || phase_hit) && cleared_at != now;
                 if show {
-                    let mut n = sys.p.nvic.borrow_mut();
+                    let mut n = Self::nvic_cell(sys, self.core2).borrow_mut();
                     n.systick_countflag = false;
                     n.systick_cf_cleared_at = now;
                 }
@@ -75,7 +97,7 @@ impl Peripheral for SysTick {
             0x04 => self.rvr,
             0x08 => {
                 if self.csr & 1 != 0 {
-                    let last = sys.p.nvic.borrow().last_systick_trigger;
+                    let last = Self::nvic_cell(sys, self.core2).borrow().last_systick_trigger;
                     self.cvr = val_at(self.rvr, last, Self::now());
                 }
                 self.cvr
@@ -93,11 +115,11 @@ impl Peripheral for SysTick {
                 if was_enabled && !enabled {
                     // Freeze the counter at its live value (silicon:
                     // disabling stops the down-count where it stands).
-                    let last = sys.p.nvic.borrow().last_systick_trigger;
+                    let last = Self::nvic_cell(sys, self.core2).borrow().last_systick_trigger;
                     self.cvr = val_at(self.rvr, last, Self::now());
                 }
                 self.csr = value & 0x7;
-                let mut nvic = sys.p.nvic.borrow_mut();
+                let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
                 if enabled && self.rvr != 0 {
                     nvic.systick_period = Some(self.rvr);
                     if !was_enabled {
@@ -116,7 +138,7 @@ impl Peripheral for SysTick {
                 // Any write reloads the counter (VAL reads LOAD next)
                 // and clears COUNTFLAG.
                 self.cvr = self.rvr;
-                let mut nvic = sys.p.nvic.borrow_mut();
+                let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
                 nvic.last_systick_trigger = Self::now();
                 nvic.systick_countflag = false;
             }
@@ -205,5 +227,32 @@ mod tests {
         // VAL restarts from LOAD, not from the stale phase.
         sys.p.write(&sys, 0xE000_E010, 4, 0x7);
         assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 999);
+    }
+
+    /// Dual-core phase 2 pin: CPU2's SysTick register file + fire state
+    /// are independent — programming under `current_core()==1` arms
+    /// nvic2 only (period latched there, SysTick pends there after one
+    /// period), while CPU1's nvic stays unarmed; CPU2's RVR readback
+    /// does not appear in CPU1's register file.
+    #[test]
+    fn core2_systick_arms_nvic2_only() {
+        let sys = crate::system::test_dummy_system();
+        crate::system::set_current_core(1);
+        sys.p.write(&sys, 0xE000_E014, 4, 99); // RVR2
+        sys.p.write(&sys, 0xE000_E010, 4, 0x7); // CSR2: ENABLE|TICKINT|CLKSOURCE
+        assert_eq!(sys.p.nvic2.borrow().systick_period, Some(99), "nvic2 armed");
+        assert_eq!(sys.p.nvic.borrow().systick_period, None, "CPU1 nvic armed by CPU2 write");
+        assert_eq!(sys.p.read(&sys, 0xE000_E014, 4), 99, "CPU2 RVR readback");
+        // One period later the SysTick exception pends on nvic2 only.
+        advance(100);
+        sys.p.nvic2.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(sys.p.nvic2.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "SysTick pended on nvic2");
+        assert!(!sys.p.nvic.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "SysTick leaked to CPU1 nvic");
+        // CPU1 register file untouched.
+        crate::system::set_current_core(0);
+        assert_eq!(sys.p.read(&sys, 0xE000_E014, 4), 0, "CPU1 RVR leaked from CPU2 write");
+        crate::system::set_current_core(0);
     }
 }
