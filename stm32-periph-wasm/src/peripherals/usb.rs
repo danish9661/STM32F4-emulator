@@ -368,8 +368,12 @@ impl UsbFs {
     /// TX FIFO depth in words for IN EP (from programmed sizes; 0 until
     /// the firmware programs FSIZ, exactly like silicon reset).
     fn tx_depth_words(&self, ep: usize) -> u32 {
+        // GNPTXFSIZ/DIEPTXF layout: [31:16] TXnFSTADDR (start),
+        // [15:0] TXnFDEP (depth in words). The old extraction took the
+        // START field as depth (PYBV11: GNPTXFSIZ=0x00200080 -> space
+        // reported 32 instead of 128).
         let v = if ep == 0 { self.nptxfifo } else { self.ptxfifo[ep - 1] };
-        (v >> 16) & 0xFFFF
+        v & 0xFFFF
     }
 
     fn tx_space_words(&self, ep: usize) -> u32 {
@@ -1915,6 +1919,21 @@ mod tests {
             assert_eq!(usb.in_status(0), 1, "complete when XFRSIZ reached");
             assert_eq!(usb.take_in(0), vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
             assert_ne!(usb.read(sys, 0x908) & 1, 0, "XFRC after completion");
+        });
+    }
+
+    #[test]
+    fn gnptxsts_reports_programmed_depth() {
+        // GNPTXFSIZ layout: [31:16]=start addr, [15:0]=depth. The old
+        // tx_depth_words took the start field (0x20) as depth, so
+        // GNPTXSTS/DIEPTXFSTS reported 32 words for a 128-word FIFO.
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x028, 0x0020_0080); // GNPTXFSIZ: start 32, depth 128
+            assert_eq!(usb.read(sys, 0x02C), 128, "GNPTXSTS space = programmed depth");
+            usb.write(sys, 0x104, 0x0040_0020); // DIEPTXF1: start 64, depth 32
+            assert_eq!(usb.read(sys, 0x918) & 0xFFFF, 128, "EP0 DTXFSTS still GNPTX depth");
+            let ep1sts = usb.read(sys, 0x938) & 0xFFFF; // DIEPTXFSTS1 (ep1 block +0x18)
+            assert_eq!(ep1sts, 32, "EP1 DTXFSTS = DIEPTXF1 depth");
         });
     }
 

@@ -488,7 +488,20 @@ impl Peripheral for Rtc {
                 v = (v & !((1 << 6) | (1 << 4)))
                     | if v & (1 << 7) != 0 { (1 << 6) | (1 << 4) } else { 0 };
                 self.isr = v;
-                self.check_alarm(sys);
+                // No alarm re-check here: clearing ALRAF/ALRBF must not
+                // combinationally re-latch them in the same write just
+                // because TR still equals a masked alarm. Silicon latches
+                // the flags at calendar-match events (the 1 Hz tick in
+                // advance_time calls check_alarm), so a cleared flag stays
+                // clear until the next tick — re-checking here made
+                // HAL_RTC_AlarmIRQHandler's clear-and-deactivate sequence
+                // storm IRQ41 forever whenever DeactivateAlarmA first
+                // returned HAL_BUSY (handle lock held mid-SetAlarm):
+                // clear -> instant relatch+pend -> handler -> busy -> ...
+                // with the thread starved at the exception boundary.
+                // (CircuitPython pyboard_v11 11.0.0 boot: live ISR=0x127,
+                // CR=0x1123, masked ALRMAR — handler/wrapper PCs dominated
+                // every sample; see cpyrtc probe.)
             }
             0x10 => self.prer = value,
             0x14 => {
@@ -652,5 +665,33 @@ mod tests {
         r.write(&sys, 0x0C, isr_now & !(1 << 7)); // exit init
         r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(10_000_000);
         assert_ne!(r.read(&sys, 0x00), 0x0012_3050u32, "TR advances outside init mode");
+    }
+
+    // Clearing ALRAF via an ISR write must not re-latch it in the same
+    // write even when TR still matches a fully-masked alarm (the
+    // CircuitPython pyboard boot storm: HAL_RTC_AlarmIRQHandler clears
+    // ALRAF after a HAL_BUSY DeactivateAlarmA, and the instant re-check
+    // re-latched + re-pended IRQ41 forever, starving the thread). The
+    // next calendar tick re-latches (masked alarm matches every second).
+    #[test]
+    fn alarm_clear_does_not_relatch_until_next_tick() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Rtc::new("RTC").unwrap();
+        let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
+        r.write(&sys, 0x0C, 0); // exit init
+        r.write(&sys, 0x10, 999); // PRER: 1000 ticks/sec
+        r.write(&sys, 0x00, 0x0012_3050); // TR 12:30:50
+        // Fully-masked alarm A: matches every second.
+        r.write(&sys, 0x1C, (1 << 31) | (1 << 23) | (1 << 15) | (1 << 7));
+        r.write(&sys, 0x08, 1 << 8); // ALRAE: instant match on enable
+        assert_ne!(r.isr & (1 << 8), 0, "ALRAF latched on alarm enable");
+        // Clear ALRAF exactly as the IRQ handler does (write ISR bit8=0):
+        // must stay clear despite TR still matching the masked alarm.
+        r.write(&sys, 0x0C, r.isr & !(1 << 8));
+        assert_eq!(r.isr & (1 << 8), 0, "ALRAF stays cleared after ISR write (no combinational relatch)");
+        // Next calendar tick re-latches (masked alarm, next second).
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(2000);
+        let _ = r.read(&sys, 0x00); // advance_time ticks one second
+        assert_ne!(r.isr & (1 << 8), 0, "ALRAF re-latches at next second tick");
     }
 }
