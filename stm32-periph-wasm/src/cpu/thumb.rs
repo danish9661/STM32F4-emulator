@@ -3560,33 +3560,60 @@ pub fn exec32(
                 _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             }
         };
-        // addressing: T2-imm12 (c>=8) vs T3-PUW/register (c<8)
-        if c >= 8 {
+        // PC-relative literal (T2): Rn==15 in ANY class — never the T3
+        // register-offset/PUW arms below. c bit3 is U: c>=8 adds imm12,
+        // c<8 subtracts it (GAS: ldr.w pc,[pc] = F8DF F000,
+        // ldr.w pc,[pc,#-8] = F85F F008; the F7DISC firmware's long-call
+        // veneers are exactly F85F F000, which the old c>=8-only literal
+        // arm misrouted into register-offset with Rm=R0). Stores have no
+        // literal form. Rt==15: in the word space it is a load-to-PC
+        // branch; in the byte/half/signed spaces it is PLD/PLI (GAS:
+        // pld [pc] = F89F F000, pli [pc] = F99F F000).
+        if rn == 15 {
+            if !is_load {
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
             let imm12 = o2 & 0xFFF;
-            if rn == 15 {
-                // literal pool
-                if !is_load {
-                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+            let base = (pc + 4) & !3;
+            let addr = if c >= 8 {
+                base.wrapping_add(imm12)
+            } else {
+                base.wrapping_sub(imm12)
+            };
+            if rt == 15 {
+                if size == 4 && !signed {
+                    let v = mem.read32(addr);
+                    cpu.regs.r[15] = v;
+                    return branch(cpu, sys, mem, v, pc, op1, op2, 4);
                 }
-                if rt == 15 {
-                    adv(cpu, pc, 4); // PLD/PLI
-                    return true;
-                }
-                let base = (pc + 4) & !3;
-                let v = mem.read32(base.wrapping_add(imm12));
-                cpu.regs.r[rt] = match (size, signed) {
-                    (1, false) => v & 0xFF,
-                    (2, false) => v & 0xFFFF,
-                    (1, true) => sx(v & 0xFF, 8),
-                    (2, true) => sx(v & 0xFFFF, 16),
-                    _ => v,
-                };
-                adv(cpu, pc, 4);
+                adv(cpu, pc, 4); // PLD/PLI literal: hint, writes nothing
                 return true;
             }
+            let v = mem.read32(addr);
+            cpu.regs.r[rt] = match (size, signed) {
+                (1, false) => v & 0xFF,
+                (2, false) => v & 0xFFFF,
+                (1, true) => sx(v & 0xFF, 8),
+                (2, true) => sx(v & 0xFFFF, 16),
+                _ => v,
+            };
+            adv(cpu, pc, 4);
+            return true;
+        }
+        // addressing: T2-imm12 (c>=8) vs T3-PUW/register (c<8); Rn!=15 here
+        if c >= 8 {
+            let imm12 = o2 & 0xFFF;
             if rt == 15 {
+                if is_load && size == 4 && !signed {
+                    // LDR.W pc,[rn,#imm12]: interworking branch (GAS:
+                    // ldr.w pc,[r0,#8] = F8D0 F008), not PLD.
+                    let addr = rr(cpu, rn, pc).wrapping_add(imm12);
+                    let v = mem.read32(addr);
+                    cpu.regs.r[15] = v;
+                    return branch(cpu, sys, mem, v, pc, op1, op2, 4);
+                }
                 if is_load {
-                    adv(cpu, pc, 4); // PLD/PLI
+                    adv(cpu, pc, 4); // PLD/PLI (byte/half/signed spaces)
                     return true;
                 }
                 return fault(cpu, sys, mem, pc, op1, op2, 4);

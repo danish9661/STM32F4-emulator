@@ -370,6 +370,90 @@ fn tbb_index_by_value() {
 }
 
 #[test]
+fn f8_pc_literal_loads() {
+    // F8xF PC-literal loads for every class (GAS encodings): Rn==15 is
+    // ALWAYS the literal form (U=c bit3: c>=8 add / c<8 subtract imm12),
+    // never T3 register-offset. Rt==15 in the word space branches
+    // (long-call veneers: STM32F7DISC `ldr.w pc,[pc]` = F85F F000 faulted
+    // here pre-fix); in byte/half/signed spaces Rt==15 is PLD/PLI (a hint
+    // that writes nothing). Target stub at 0x20002010: movs r1,#42; b .
+    let _g = lock_boot();
+    // veneer target stub: movs r1,#0x2A (212A); b . (E7FE)
+    let veneer = |mem: &mut FlatMemory| {
+        mem.write16(0x20002010, 0x212A);
+        mem.write16(0x20002012, 0xE7FE);
+    };
+    // A: subtract-form word veneer F85F F000 (the F7DISC fault shape).
+    // R0 holds garbage: the pre-fix register-offset misroute added it.
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    veneer(&mut mem);
+    mem.write16(0x20002000, 0xF85F);
+    mem.write16(0x20002002, 0xF000);
+    mem.write32(0x20002004, 0x20002011);
+    cpu.regs.r[0] = 0x2004FF70;
+    cpu.regs.r[15] = 0x20002001;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 2);
+    assert!(cpu.fault.is_none(), "subtract veneer faulted: {:?}", cpu.fault);
+    assert_eq!(cpu.regs.r[1], 42);
+    // B: add-form word veneer F8DF F000 (pre-fix: PLD-skipped, no branch).
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    veneer(&mut mem);
+    mem.write16(0x20002000, 0xF8DF);
+    mem.write16(0x20002002, 0xF000);
+    mem.write32(0x20002004, 0x20002011);
+    cpu.regs.r[15] = 0x20002001;
+    cpu.run(sys, &mut mem, 2);
+    assert!(cpu.fault.is_none(), "add veneer faulted: {:?}", cpu.fault);
+    assert_eq!(cpu.regs.r[1], 42);
+    // C: subtract-form word data load F85F 0008 at 0x20002010:
+    // addr = Align(0x20002014) - 8 = 0x2000200C.
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    mem.write16(0x20002010, 0xF85F);
+    mem.write16(0x20002012, 0x0008);
+    mem.write32(0x2000200C, 0xDEADBEEF);
+    cpu.regs.r[0] = 0x11111111;
+    cpu.regs.r[15] = 0x20002011;
+    cpu.run(sys, &mut mem, 1);
+    assert!(cpu.fault.is_none(), "subtract data load faulted: {:?}", cpu.fault);
+    assert_eq!(cpu.regs.r[0], 0xDEADBEEF);
+    // D: subtract-form byte load F81F 0008, same address math.
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    mem.write16(0x20002010, 0xF81F);
+    mem.write16(0x20002012, 0x0008);
+    mem.write8(0x2000200C, 0x5A);
+    cpu.regs.r[0] = 0x11111111;
+    cpu.regs.r[15] = 0x20002011;
+    cpu.run(sys, &mut mem, 1);
+    assert!(cpu.fault.is_none(), "byte literal faulted: {:?}", cpu.fault);
+    assert_eq!(cpu.regs.r[0], 0x5A);
+    // E: PLD literal F89F F000 must hint-skip (no write, pc advances);
+    // PLI literal F99F F000 likewise.
+    for op2_first in [0xF89Fu16, 0xF99F] {
+        let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+        mem.write16(0x20002000, op2_first);
+        mem.write16(0x20002002, 0xF000);
+        cpu.regs.r[0] = 0x11111111;
+        cpu.regs.r[15] = 0x20002001;
+        cpu.run(sys, &mut mem, 1);
+        assert!(cpu.fault.is_none(), "PLD/PLI faulted: {:?}", cpu.fault);
+        assert_eq!(cpu.regs.r[0], 0x11111111);
+        assert_eq!(cpu.regs.r[15] & !1, 0x20002004);
+    }
+    // F: word load-to-PC with register base F8D0 F008 (pre-fix: PLD-skip).
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    veneer(&mut mem);
+    mem.write16(0x20002000, 0xF8D0);
+    mem.write16(0x20002002, 0xF008);
+    mem.write32(0x20002008, 0x20002011);
+    cpu.regs.r[0] = 0x20002000;
+    cpu.regs.r[15] = 0x20002001;
+    cpu.run(sys, &mut mem, 2);
+    assert!(cpu.fault.is_none(), "reg-base veneer faulted: {:?}", cpu.fault);
+    assert_eq!(cpu.regs.r[1], 42);
+}
+
+#[test]
 fn sdiv_plain_and_it() {
     // sdiv r1,r1,r3 (FB91 F1F3): plain, IT-taken, IT-skipped (sentinel kept).
     let (mut cpu, _) = run_snippet(&[0xFB91, 0xF1F3], &[(1, 1680), (3, 10)]);

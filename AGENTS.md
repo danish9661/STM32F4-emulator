@@ -6093,3 +6093,27 @@ ArduPilot past clock+heap+UID (continuation lane); PX4/NuttX schedules
 then HardFaults on an EXC_RETURN bx lr (fix lane); CircuitPython past
 LSE into a later HAL poll (identification lane); Flipper stalls at
 strlen(0x34) post-OTP + core2 bins are FUS-encrypted (asset blocker).
+
+## 54. F8 PC-literal decoder gap closed (2026-12-13)
+
+MicroPython STM32F7DISC faulted on step 1 at `0x0807fd68` (`F85F F000`,
+`ldr.w pc,[pc]` veneer): the F8 arm routed Rn=15 literals only for
+`c>=8`, so the U=0 form fell into T3 register-offset (`addr = Align(pc+4)
++ R0`). GAS-probed (`docs/encodings`-style probes in `.pw-scratch/f8probe*.s`):
+Rn=15 is ALWAYS the literal form in every F8/F9 load class (U = c bit3:
+add for c>=8, subtract for c<8, imm12); Rt=15 branches only in the word
+space (c=5/13) and is PLD/PLI in the byte/half/signed spaces (PLD `[pc]`
+= F89F F000, PLI `[pc]` = F99F F000). The fix unifies all of that in one
+Rn==15 arm before the T2/T3 split, and also stops the `c>=8, Rn!=15`
+arm PLD-skipping word load-to-PC (`ldr.w pc,[rn,#imm12]`). TB needs no
+change: its classifier already Stops every Rn/Rt=15 F8 form to the
+interpreter. Pin `f8_pc_literal_loads` (subtract/add veneers, subtract
+word+byte data loads, PLD/PLI skips, register-base veneer; each fails
+pre-fix). Cargo 642/642 single-threaded; vendor v115.
+
+F7DISC re-probe (`.pw-scratch/probe_mp_reprobe.mjs F7`, DFU
+178f0a35…): the fault is GONE — 200M inst fault-free, now stalled with
+no UART in a wait loop at 0x08076962 (the PYBV11-class USB-connect wait;
+next step is the USB-CDC enumeration harness lane, already running).
+PYBV11 itself still stalls at its USB wait (0x08055ecc) -> USB-CDC REPL
+poll (0x08043e58), zero UART — harness work, not a model change.
