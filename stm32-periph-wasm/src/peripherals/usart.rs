@@ -484,6 +484,12 @@ impl Usart {
                 } else {
                     isr &= !(1 << 19);
                 }
+                // TEACK (bit21) / REACK (bit22) mirror CR1 TE/RE:
+                // HAL_UART_Init polls TEACK after setting UE|TE|RE —
+                // never composed here, F7DISC MicroPython spun in that
+                // wait forever (0x01FFFFFF-tick timeout).
+                if self.cr1 & (1 << 3) != 0 { isr |= 1 << 21; } else { isr &= !(1 << 21); }
+                if self.cr1 & (1 << 2) != 0 { isr |= 1 << 22; } else { isr &= !(1 << 22); }
                 self.sr |= 0x00C0; // TXE and TC stay set after reading ISR
                 isr
             }
@@ -762,6 +768,23 @@ mod tests {
         let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
         let isr = u.read(&sys, 0x1C);
         assert_eq!(isr & 0xC0, 0xC0, "ISR TXE|TC set when idle: {isr:#x}");
+    }
+
+    #[test]
+    fn wb_isr_teack_reack_mirror_cr1() {
+        // HAL_UART_Init polls ISR TEACK (bit21) after UE|TE|RE; never
+        // composed, F7DISC MicroPython spun there forever. TEACK/REACK
+        // mirror CR1 TE(bit3)/RE(bit2) live (WB CR1 readback layout).
+        let (sys, mut boxed) = wb_usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        u.write(&sys, 0x00, 0xD); // WB CR1: UE|RE|TE
+        let isr = u.read(&sys, 0x1C);
+        assert_ne!(isr & (1 << 21), 0, "TEACK mirrors TE");
+        assert_ne!(isr & (1 << 22), 0, "REACK mirrors RE");
+        u.write(&sys, 0x00, 0x1); // UE only
+        let isr = u.read(&sys, 0x1C);
+        assert_eq!(isr & (1 << 21), 0, "TEACK drops with TE");
+        assert_eq!(isr & (1 << 22), 0, "REACK drops with RE");
     }
 
     #[test]
