@@ -6117,3 +6117,72 @@ no UART in a wait loop at 0x08076962 (the PYBV11-class USB-connect wait;
 next step is the USB-CDC enumeration harness lane, already running).
 PYBV11 itself still stalls at its USB wait (0x08055ecc) -> USB-CDC REPL
 poll (0x08043e58), zero UART — harness work, not a model change.
+(Corrected below in §55: the wait-exit was PB3-driven, and the real
+blockers were two USB model bugs.)
+
+## 55. Real-firmware batch 2: VCVT rounding, USB CMOD+pktsts, QSPI TC, SDIO slot-empty, PWR BRE/BRRDY, SFTRSTF (2026-12-13)
+
+Six more model defects found by booting real firmware (OpenMV, PYBV11,
+PX4, Betaflight MATEK, CircuitPython), each pinned + probe-verified.
+Cargo 651/651 single-threaded; vendor v118.
+
+- **VCVT rounding forms** (`cpu/thumb.rs`): the FE-space
+  `vcvtp/m/n.s32/u32.f32/f64` group (FEFE 7AC7…) never entered the FPU
+  block (`(o1 & 0xF000) == 0xE000` gate). Standalone FE arm after
+  S-numbering: opc2[1:0] 01=N (ties away, new rmode 4 in
+  `fpu_round_int`/`dp_round_up` via `dp_to_int_r`), 10=P (+inf),
+  11=M (−inf); signed = opb3==6. OpenMV4 died at `vcvtp.s32.f32` in
+  `stm_pwm_start`. Pin `fpu_vcvt_rounding_modes`.
+- **USB `GINTSTS.CMOD` polarity** (`usb.rs`): model had device=1;
+  RM0090 says 0=device, 1=host. HAL/TinyUSB handlers exit immediately
+  when CMOD≠0, so PYBV11 never serviced a single USB interrupt.
+  Flipped + 4 asserts. Polling firmware (usb_cdc_test) never checked
+  CMOD — invisible until real stacks ran.
+- **USB GRXSTSP layout** (`usb.rs` `rx_status_word`): STM32 silicon is
+  EPNUM[3:0] BCNT[14:4] DPID[16:15] PKTSTS[20:17] FRMNUM[24:21] (SVD
+  GRXSTSP_Device) — the model used generic DWC_otg PKTSTS[24:21], so
+  TinyUSB decoded every SETUP as pktsts=0 (global NAK) and discarded
+  it after popping the status word. Fixed encoder + 2 asserts +
+  `usb_cdc_test` firmware decode (>>21→>>17, BCNT mask 0x7FFF→0x7FF,
+  bins rebuilt + bundle regenerated).
+- **QSPI indirect-read TC** (`qspi.rs`): TC latched only after the
+  guest drained DR; HAL polls TCF *before* reading DR → deadlock
+  (OpenMV4P `qspi_read_cmd` burned 400M+ inst, SR stuck BUSY).
+  Refill now fills FIFO capacity; SR reads advance the transfer and
+  latch TC when the last byte lands (mode stays drainable until FIFO
+  empties). Pin `indirect_read_tc_before_drain_and_large_transfer`.
+- **SDIO slot-empty** (`sdio.rs`, lane-integrated): unbound card ⇒
+  commands never complete (CMDSENT-only or CTIMEOUT@128 clocks;
+  doomed DPSM for data), bound path byte-identical. 3 native pins +
+  mock checks; comprehensive/matrix/browser presets bind a card.
+- **PWR BRE/BRR (F4)** (`pwr.rs`): CSR writes dropped BRE (bit 9) and
+  BRR (bit 3) never composed — NuttX `stm32_pwr_enablebkp` (PX4)
+  spun forever. EWUP|BRE now replace on write; BRR := BRE on read.
+  Pin `bre_brr_handshake_and_ewup_replace`.
+- **PWR BRRDY (H7)** (`pwr.rs`): CR2 readback was verbatim storage;
+  BRRDY (bit16, read-only) could never set and VBAT bits were
+  writable. Read composes BRRDY after BREN (bit0) + 1000-inst settle;
+  write mask is BREN|MONEN only. Pin `h7_cr2_brrdy_after_bren_settle`.
+  (OpenMV4 burned its HAL 1000-tick timeout polling BRRDY.)
+- **RCC SFTRSTF** (`system.rs`/`scb.rs`/`rcc.rs`): AIRCR SYSRESETREQ
+  latched no reset-cause bit, so every software reset looked like
+  power-on — Betaflight MATEK looped 178 resets/120M inst zeroing
+  BKPDR[1] (HSE_VALUE) each boot. Cause bit 2 now latches
+  `SFTRST_FLAG`, composed at CSR bit 28, cleared by RMVF. Pin
+  `sftrst_set_by_sysresetreq_cleared_by_rmvf`. Post-fix MATEK boots
+  once, detects ICM42688 over SPI1/CS=PC14 (`gyrosDetected=1`), MSP
+  on UART1; unified target stays config-gated by design
+  (busType=NONE defaults — needs CLI board preset, not a model bug).
+
+PYBV11 status after CMOD+pktsts fixes: handler now runs, SETUP is
+consumed correctly (fifo read in handler), but EP0 IN is still never
+armed — TinyUSB task processing never produces a control transfer
+(event/tud_task scheduling inside the guest; dedicated lane). The
+earlier "60 s USB-connect wait" reading was wrong: the wait fn keys
+off GPIOB PB3 (IDR bit3), which the model's pull-up already reads
+high, so boot reaches the REPL poll loop immediately. PX4 status
+after GC-tap + BRE/BRR: boots 2B inst fault-free (!), silent stall
+after "[boot] Fault Log is Armed" (next-wall lane: tasks blocked on
+an event/DMA/SPI completion that never posts). CircuitPython's next
+wall is RTC HAL init (ISR bits poll loop @0x08037DCA), before SDIO
+is ever touched — separate lane.

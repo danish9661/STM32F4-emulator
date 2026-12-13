@@ -91,8 +91,12 @@ impl Scb {
                 let sysreset = (value >> 2) & 1;
                 if sysreset == 1 {
                     // System reset request (AIRCR SYSRESETREQ) — reboot the
-                    // guest but don't latch a watchdog-specific cause bit.
-                    crate::system::request_watchdog_reset(0);
+                    // guest and latch RCC_CSR SFTRSTF (cause bit2): silicon
+                    // sets it on software reset, and backup-domain state
+                    // (RTC BKPDR) SURVIVES it. Firmware that parks a value
+                    // in BKPDR and resets (Betaflight HSE_VALUE) depends on
+                    // both halves.
+                    crate::system::request_watchdog_reset(4);
                 }
             }
         }

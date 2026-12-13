@@ -77,6 +77,9 @@ pub struct Pwr {
     h7_cpucr: u32,
     h7_d3cr: u32,
     h7_wkupepr: u32,
+    /// H7 CR2 backup-regulator settle stamp: BRRDY (CR2 bit16, read-only)
+    /// composes 1 once BREN (bit0) has been set for this window.
+    bren_settle_until: u64,
 }
 // PVD/VOSRDY model note: PLS[7:5] is observable — PVDO (CSR bit 2) follows
 // it against a fixed emulated supply. The emulator has no analog rail, so
@@ -105,6 +108,7 @@ impl Default for Pwr {
             h7_layout: false,
             g4_layout: false, cr2: 0, cr3: 0, cr4: 0, cr5: 0, pucr_pdcr: [0; 14],
             h7_cr2: 0, h7_cr3: 0, h7_cpucr: 0, h7_d3cr: 0, h7_wkupepr: 0,
+            bren_settle_until: 0,
         }
     }
 }
@@ -236,7 +240,18 @@ impl Peripheral for Pwr {
                     if self.cr & (1 << 16) != 0 { v |= 1 << 16; }
                     v
                 }
-                0x08 => self.h7_cr2,
+                // CR2: BREN@0/MONEN@4 stored; BRRDY@16 composed (1 once
+                // BREN's settle window elapses, 0 while BREN clear);
+                // VBATL/VBATH@20-21 read 0 (no VBAT rail modeled).
+                0x08 => {
+                    let mut v = self.h7_cr2;
+                    if self.h7_cr2 & 1 != 0 && instruction_count() >= self.bren_settle_until {
+                        v |= 1 << 16;
+                    } else {
+                        v &= !(1 << 16);
+                    }
+                    v
+                }
                 // CR3: writables stored; USB33RDY@26 follows USBREGEN@25.
                 0x0C => {
                     let mut v = self.h7_cr3;
@@ -320,6 +335,11 @@ impl Peripheral for Pwr {
                 let now = instruction_count();
                 let mut v = self.csr;
                 if self.cr & (1 << 4) != 0 { v &= !(1 << 2); } else { v |= 1 << 2; }
+                // BRR (bit 3): backup regulator ready follows BRE
+                // (bit 9). NuttX stm32_pwr_enablebkp sets BRE then
+                // polls BRR; without this compose the wait never ends
+                // (found by PX4 fmu-v3 boot, spinning at the poll).
+                if self.csr & (1 << 9) != 0 { v |= 1 << 3; } else { v &= !(1 << 3); }
                 // STOP low-power regulator (LPDS/FPDS): VOSRDY reads 0
                 // while the regulator is in low-power (until wake + settle).
                 if self.stop_regulator { v &= !(1 << 14); }
@@ -355,8 +375,14 @@ impl Peripheral for Pwr {
                 // CSR1 is read-only status (composed on read).
                 0x04 => {}
                 0x08 => {
-                    const CR2_MASK: u32 = 1 | (1 << 4) | (1 << 16) | (0xF << 20);
+                    use crate::system::instruction_count;
+                    const CR2_MASK: u32 = 1 | (1 << 4); // BREN + MONEN only
+                    let old_bren = self.h7_cr2 & 1;
                     self.h7_cr2 = value & CR2_MASK;
+                    if old_bren == 0 && self.h7_cr2 & 1 != 0 {
+                        self.bren_settle_until =
+                            instruction_count().wrapping_add(1_000);
+                    }
                 }
                 0x0C => {
                     const CR3_MASK: u32 = 1 | (1 << 1) | (1 << 2) | (1 << 8)
@@ -488,12 +514,13 @@ impl Peripheral for Pwr {
                 self.underdrive_en = uden;
             }
             // CSR bit 0 (WUF) clears via CR CWUF (bit 2); bit 1 (SBF)
-            // clears via CR CSBF (bit 3). Direct CSR writes only OR the
-            // VOSRDY-adjacent reserved bit the old code allowed (0x100);
-            // WUF/SBF themselves are NOT writable (silicon: read-only,
-            // cleared via CR).
+            // clears via CR CSBF (bit 3). WUF/SBF themselves are NOT
+            // writable (silicon: read-only, cleared via CR). The two
+            // rw config bits EWUP (bit 8) and BRE (bit 9) replace
+            // verbatim — OR-only (the old mask) could neither set BRE
+            // at all nor clear EWUP/BRE on an RMW clear.
             0x04 => {
-                self.csr |= value & 0x100;
+                self.csr = (self.csr & !0x300) | (value & 0x300);
             }
             _ => {}
         }
@@ -560,6 +587,33 @@ mod tests {
         p.write(&sys, 0x00, 1 << 8);
         crate::system::INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
         assert_ne!(p.read(&sys, 0x04) & (1 << 14), 0, "VOSRDY with LPDS/FPDS clear");
+    }
+
+    /// BRE (CSR bit 9) latches on write and BRR (bit 3) follows it;
+    /// EWUP (bit 8) likewise replaces. RMW clears must clear. WUF
+    /// latch is untouched by CSR writes. (PX4 fmu-v3 boot spun forever
+    /// polling BRR with BRE dropped by the old 0x100-only OR mask.)
+    #[test]
+    fn bre_brr_handshake_and_ewup_replace() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Pwr::new("PWR").unwrap();
+        let p = boxed.as_any_mut().downcast_mut::<Pwr>().unwrap();
+        assert_eq!(p.read(&sys, 0x04) & (1 << 3), 0, "BRR 0 at reset (BRE=0)");
+        p.write(&sys, 0x04, 1 << 9); // BRE on
+        let v = p.read(&sys, 0x04);
+        assert_ne!(v & (1 << 9), 0, "BRE latched");
+        assert_ne!(v & (1 << 3), 0, "BRR ready follows BRE");
+        p.write(&sys, 0x04, 0); // RMW clear (NuttX enablebkp(false) path)
+        let v = p.read(&sys, 0x04);
+        assert_eq!(v & (1 << 9), 0, "BRE cleared by write");
+        assert_eq!(v & (1 << 3), 0, "BRR drops with BRE");
+        p.write(&sys, 0x04, 1 << 8); // EWUP on
+        assert_ne!(p.read(&sys, 0x04) & (1 << 8), 0, "EWUP latched");
+        p.write(&sys, 0x04, 0);
+        assert_eq!(p.read(&sys, 0x04) & (1 << 8), 0, "EWUP cleared by write");
+        p.wakeup();
+        p.write(&sys, 0x04, 0x300);
+        assert_ne!(p.read(&sys, 0x04) & 1, 0, "WUF survives CSR writes");
     }
 
     // STM32L4 seats: CR1 LPMS=STOP2 stores + STOP latch; wakeup lands
@@ -661,6 +715,28 @@ mod tests {
         assert_eq!(r.read(&sys, 0x10) & 0x1F, 0x5, "CPUCR HOLD2 release");
         r.write(&sys, 0x10, (1 << 4) | 0x2); // HOLD1 + PDDS_D2
         assert_eq!(r.read(&sys, 0x10) & 0x1F, 0x12, "CPUCR HOLD1 store");
+    }
+
+    // H7 CR2 BRRDY: read-only, composes 1 after BREN's settle window,
+    // 0 while BREN clear; VBATL/VBATH read-only 0. (OpenMV4 burned its
+    // 1000-tick HAL timeout in HAL_PWREx_EnableBkUpReg polling BRRDY.)
+    #[test]
+    fn h7_cr2_brrdy_after_bren_settle() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Pwr::new("PWR").unwrap();
+        let p = boxed.as_any_mut().downcast_mut::<Pwr>().unwrap();
+        p.set_h7_layout(true);
+        assert_eq!(p.read(&sys, 0x08) & (1 << 16), 0, "BRRDY 0 at reset (BREN clear)");
+        p.write(&sys, 0x08, 1); // BREN on
+        assert_eq!(p.read(&sys, 0x08) & (1 << 16), 0, "BRRDY settling");
+        crate::system::INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
+        assert_ne!(p.read(&sys, 0x08) & (1 << 16), 0, "BRRDY after settle");
+        p.write(&sys, 0x08, 0); // BREN off
+        assert_eq!(p.read(&sys, 0x08) & (1 << 16), 0, "BRRDY drops with BREN");
+        // Read-only VBAT bits ignore writes.
+        p.write(&sys, 0x08, 0xF << 20);
+        assert_eq!(p.read(&sys, 0x08) & (0xF << 20), 0, "VBATL/VBATH read-only 0");
     }
     #[test]
     fn g4_seats_cr1_sr1_scr() {

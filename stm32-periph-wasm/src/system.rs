@@ -196,6 +196,13 @@ pub fn latch_memmanage_fault(sys: &WasmSystem, mmfsr_bits: u32, mmfar: Option<u3
 // clears them via RCC->CSR RMVF. Bit 29 (IWDGRSTF) / bit 30 (WWDGRSTF).
 static IWDG_RESET_FLAG: AtomicBool = AtomicBool::new(false);
 static WWDG_RESET_FLAG: AtomicBool = AtomicBool::new(false);
+// RCC_CSR SFTRSTF (bit 28): latched by an AIRCR SYSRESETREQ software reset.
+// Firmware (e.g. Betaflight persistentObjectInit) uses it to distinguish a
+// software reset — where RTC backup registers SURVIVE — from power-on,
+// where they must be re-initialised. Never setting it made every SYSRESETREQ
+// look like a power-on, so BKPDR consumers (HSE_VALUE) could never persist
+// across the reset they themselves requested (infinite reset loop).
+static SFTRST_FLAG: AtomicBool = AtomicBool::new(false);
 
 // Software SPI configs queued before init, registered after GPIO exists
 static SOFTWARE_SPI_CONFIGS: OnceLock<Mutex<Vec<(String, Option<String>, String, String, String)>>> = OnceLock::new();
@@ -204,20 +211,25 @@ pub fn get_software_spi_configs() -> &'static Mutex<Vec<(String, Option<String>,
 }
 pub fn get_sys_for_cpu() -> &'static WasmSystem { crate::sys() }
 pub fn is_watchdog_reset_requested() -> bool { WATCHDOG_RESET_EVENT.swap(false, Ordering::Acquire) }
-/// Latch a watchdog reset event. cause: bit0 = IWDG, bit1 = WWDG (so a single
-/// call can set both if needed). The event flag is consumed by the JS driver
-/// (is_watchdog_reset_requested); the per-source flag persists for RCC->CSR.
+/// Latch a watchdog reset event. cause: bit0 = IWDG, bit1 = WWDG, bit2 =
+/// software reset (AIRCR SYSRESETREQ -> RCC_CSR SFTRSTF). The event flag is
+/// consumed by the JS driver (is_watchdog_reset_requested); the per-source
+/// flags persist for RCC->CSR.
 pub fn request_watchdog_reset(cause: u8) {
     WATCHDOG_RESET_EVENT.store(true, Ordering::Release);
     if cause & 1 != 0 { IWDG_RESET_FLAG.store(true, Ordering::Release); }
     if cause & 2 != 0 { WWDG_RESET_FLAG.store(true, Ordering::Release); }
+    if cause & 4 != 0 { SFTRST_FLAG.store(true, Ordering::Release); }
 }
 pub fn iwdg_reset_flag() -> bool { IWDG_RESET_FLAG.load(Ordering::Acquire) }
 pub fn wwdg_reset_flag() -> bool { WWDG_RESET_FLAG.load(Ordering::Acquire) }
-/// Clear the latched watchdog reset-cause bits (RCC->CSR RMVF write).
+pub fn sftrst_flag() -> bool { SFTRST_FLAG.load(Ordering::Acquire) }
+/// Clear the latched reset-cause bits (RCC->CSR RMVF write clears ALL reset
+/// flags on silicon, SFTRSTF included — RM0090 §5.4.2).
 pub fn clear_watchdog_reset_flags() {
     IWDG_RESET_FLAG.store(false, Ordering::Release);
     WWDG_RESET_FLAG.store(false, Ordering::Release);
+    SFTRST_FLAG.store(false, Ordering::Release);
 }
 
 // Ethernet MAC event flags
@@ -1363,6 +1375,7 @@ pub fn reset_globals() {
     // that path is untouched; this only covers instance turnover.)
     IWDG_RESET_FLAG.store(false, Relaxed);
     WWDG_RESET_FLAG.store(false, Relaxed);
+    SFTRST_FLAG.store(false, Relaxed);
     if let Some(m) = AUDIO_SOURCE.get() { *m.lock().unwrap() = None; }
     if let Some(m) = AUDIO_CAPTURE.get() { m.lock().unwrap().clear(); }
     if let Some(m) = DCMI_FRAME.get() { *m.lock().unwrap() = None; }

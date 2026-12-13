@@ -2,12 +2,12 @@
 // Preset + custom (.bin/.hex/.elf/.map) firmware loading, Run/Stop/Reset,
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=115';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=118';
 import { createEmulator } from './emulator.js?v=31';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
 import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=10';
-import { FIRMWARES } from './firmware.js?v=35';
+import { FIRMWARES } from './firmware.js?v=36';
 import { parseIntelHex, parseElf, parseMap } from './loaders.js';
 import { createRemoteEmulator } from './remote-emu.js';
 
@@ -115,8 +115,8 @@ const DEVICE_FIRMWARES = {
     // new_periph_test exercises DCMI polled capture (DR increments + FNE),
     // which needs a sensor frame — same idea as the audio_test WAV seed.
     // Ramp pixels so consecutive DR reads differ.
-    new_periph_test: { camera: { width: 64, height: 48, pixels: Uint8Array.from({ length: 64 * 48 }, (_, i) => i & 0xFF) } },
-    deep_periph_test: { camera: { width: 64, height: 48, pixels: Uint8Array.from({ length: 64 * 48 }, (_, i) => i & 0xFF) } },
+    new_periph_test: { camera: { width: 64, height: 48, pixels: Uint8Array.from({ length: 64 * 48 }, (_, i) => i & 0xFF) }, sdio: { blocks: 4 } },
+    deep_periph_test: { camera: { width: 64, height: 48, pixels: Uint8Array.from({ length: 64 * 48 }, (_, i) => i & 0xFF) }, sdio: { blocks: 4 } },
     // periph_test talks to an I2C EEPROM at 0x50 (write/readback + blank
     // check at addr 0). Blank image; the model handles the R/W protocol.
     periph_test: { i2c_eeprom: [{ peripheral: 'I2C1', address: 0x50, data: new Uint8Array(256).fill(0xFF) }] },
@@ -156,6 +156,12 @@ const DEVICE_FIRMWARES = {
     spi_tft_test_f429: { spi_flash: [{ peripheral: 'SPI3', jedec_id: 0xEF4015, size: 0x200000, cs: 'PB12', data: new Uint8Array(0x200000).fill(0xFF) }] },
     qspi_test_f429: { qspi: [{ peripheral: 'QUADSPI', size: 256 }] },
     gap10_sdio: { sdio: { blocks: 4 } },
+    // comprehensive_test's SDIO section polls CMDREND on CMD0: slot-empty
+    // (unbound) correctly never answers, so bind a card for the preset.
+    comprehensive_test: { sdio: { blocks: 4 } },
+    comprehensive_test_f401: { sdio: { blocks: 4 } },
+    comprehensive_test_f411: { sdio: { blocks: 4 } },
+    comprehensive_test_f429: { sdio: { blocks: 4 } },
     gap10_qspi: { qspi: [{ peripheral: 'QUADSPI', size: 256 }] },
     // Arduino-family builds: same devices as the base preset, per board.
     // The page boots these through boardForSelection (own SVD/sizes), but
@@ -195,7 +201,7 @@ const DEVICE_FIRMWARES = {
         fam('qspi_test', { qspi: [{ peripheral: 'QUADSPI', size: 256 }] });
         fam('fsmc_test', { fsmcDevices: [{ bank: 0, handler: fsmcRddidSink }] });
         fam('edge_test', { i2c_eeprom: [{ peripheral: 'I2C1', address: 0x50, data: new Uint8Array(256).fill(0xFF) }], spi_flash: [{ peripheral: 'SPI3', jedec_id: 0xEF4016, size: 0x200000, cs: null, data: new Uint8Array(0x200000).fill(0xFF) }] });
-        const cam = { camera: { width: 64, height: 48, pixels: Uint8Array.from({ length: 64 * 48 }, (_, i) => i & 0xFF) } };
+        const cam = { camera: { width: 64, height: 48, pixels: Uint8Array.from({ length: 64 * 48 }, (_, i) => i & 0xFF) }, sdio: { blocks: 4 } };
         fam('new_periph_test', cam);
         fam('deep_periph_test', cam);
         return D;
@@ -726,7 +732,7 @@ const bootWorker = async (id) => {
     setStatus('booting (worker)…', 'stop');
     let svdXml = '';
     try {
-        svdXml = await fetch('vendor/' + board.svd + '?v=115').then((r) => r.text());
+        svdXml = await fetch('vendor/' + board.svd + '?v=118').then((r) => r.text());
     } catch (e) { setStatus('boot: SVD fetch failed', 'err'); return false; }
     if (id !== session) return false;
     try { if (emuWorker) emuWorker.terminate(); } catch {}
@@ -892,10 +898,10 @@ const boot = async () => {
         if (useWorker) { await bootWorker(id); return; }
         // Board variant per firmware preset (SVD + flash/RAM sizes), honoring
         // the board selector when the preset supports the selected board.
-        // NOTE (VENDOR_V): vendor asset versions (?v=115) must be bumped together
+        // NOTE (VENDOR_V): vendor asset versions (?v=118) must be bumped together
         // after every wasm-pack rebuild, or browsers keep the stale model.
         const { key: boardKey, board } = boardForSelection(image.name, boardSelectEl ? boardSelectEl.value : 'all');
-        const svdXml = await fetch('vendor/' + board.svd + '?v=115').then((r) => r.text());
+        const svdXml = await fetch('vendor/' + board.svd + '?v=118').then((r) => r.text());
         if (id !== session) return;
 
         netsim = gw.connected ? null : createNetSim();
@@ -921,7 +927,7 @@ const boot = async () => {
             svdFile: board.svd,
             flash_size: board.flash_size,
             ram_size: board.ram_size,
-            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=115',
+            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=118',
             extra_mem: image.extraMem,
             extra_ram: board.extra_ram || [],
             fpDp: !!board.fp_dp,

@@ -1157,6 +1157,22 @@ function t_usart_flow_err() {
 // + CLKCR mirror); DAT1 card IRQ latches SDIOIT (IRQ49 when SDIOITIE).
 function t_sdio_acmd() {
     const SD = SDIO;
+    // Slot-empty pin (must run before any bind in this process): unbound
+    // CMD0 never CMDRENDs/DATAENDs, latches CTIMEOUT, RESP stays zero.
+    ok(sdio_card_blocks() === 0, 'sdio-empty: no card bound at pin entry', `blocks=${sdio_card_blocks()}`);
+    W(SD, 1); // POWER on
+    W(SD + 0x38, 0xFFFFFFFF);
+    W(SD + 0x08, 0); W(SD + 0x0C, 0x40 | 0);
+    ok((R(SD + 0x34) & (1 << 6)) === 0, 'sdio-empty: unbound CMD0 no CMDREND');
+    tick_n(200000);
+    ok((R(SD + 0x34) & (1 << 6)) === 0, 'sdio-empty: unbound CMD0 still no CMDREND after window');
+    ok((R(SD + 0x34) & (1 << 2)) !== 0, 'sdio-empty: CTIMEOUT latched');
+    ok((R(SD + 0x34) & (1 << 8)) === 0, 'sdio-empty: no DATAEND');
+    ok(R(SD + 0x14) === 0, 'sdio-empty: RESP1 stays zero');
+    W(SD + 0x38, 0xFFFFFFFF);
+    // Slot-empty semantics: without a bound card the model (like silicon)
+    // answers nothing. This pin is about ACMD responses, so bind a card.
+    sdio_bind_card(4);
     W(SD, 1); // POWER on
     // Bare ACMD41 (no prefix): illegal, no response.
     W(SD + 0x08, 0); W(SD + 0x0C, 0x40 | 41);
@@ -1225,6 +1241,9 @@ function t_rtc_wut_ts() {
 // RXOVERR/TXUNDERR by direction.
 function t_sdio_timing() {
     const SD = SDIO;
+    // Slot-empty semantics (see t_sdio_acmd): width-scaled completion
+    // needs a bound card, so bind one for this pin.
+    sdio_bind_card(4);
     W(SD, 1); // POWER on
     W(SD + 0x24, 0xFFFFFF); // generous DTIMER
     const cost = (wid) => {

@@ -3918,7 +3918,7 @@ mod h7_tests {
         let sys = crate::system::test_dummy_system();
         assert_ne!(p.read(&sys, 0x5000_0900, 4) & (1 << 15), 0,
             "DIEPCTL0 USBACTEP at reset");
-        assert_eq!(p.read(&sys, 0x5000_0014, 4), 1, "GINTSTS CMOD=device only at reset");
+        assert_eq!(p.read(&sys, 0x5000_0014, 4), 0, "GINTSTS at reset: CMOD=device(0), nothing latched");
         // Harness calls address the fragmented core EXPLICITLY: the FS
         // harness (usb_*) now prefers the real OTG2 core on H7 maps
         // (see with_usb_hs demotion + h743_otg2_hs_fs_seat_smoke).
@@ -3926,7 +3926,7 @@ mod h7_tests {
         p.with_usb_at(0x5000_0000, |u| u.host_enumerated(&sys));
         p.with_usb_at(0x5000_0000, |u| u.inject_setup(&sys,
             &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]));
-        assert_eq!(p.read(&sys, 0x5000_0020, 4), (6 << 21) | (8 << 4),
+        assert_eq!(p.read(&sys, 0x5000_0020, 4), (6 << 17) | (8 << 4),
             "GRXSTSP SETUP word (ep0, len 8, pktsts SETUP)");
         // EP1 IN: DIEPTSIZ1 XFRSIZ=64, DFIFO word "ABCD" via the
         // fragmented page, then DIEPCTL1 EPENA|MPSIZ64 completes it.
@@ -3960,14 +3960,14 @@ mod h7_tests {
             "OTG2 slot must claim at 0x40080000 on H743");
         assert_ne!(p.read(&sys, 0x4008_0900, 4) & (1 << 15), 0,
             "OTG2 DIEPCTL0 USBACTEP at reset (absolute 0x40080900)");
-        assert_eq!(p.read(&sys, 0x4008_0014, 4), 1, "OTG2 GINTSTS CMOD=device only at reset");
+        assert_eq!(p.read(&sys, 0x4008_0014, 4), 0, "OTG2 GINTSTS at reset: CMOD=device(0), nothing latched");
         // FS harness (usb_*) must resolve to OTG2 here, not the
         // fragmented phantom — that resolution is what the H7-native
         // firmware proof drives.
         p.usb_reset(&sys);
         p.usb_enumerated(&sys);
         p.usb_inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
-        assert_eq!(p.read(&sys, 0x4008_0020, 4), (6 << 21) | (8 << 4),
+        assert_eq!(p.read(&sys, 0x4008_0020, 4), (6 << 17) | (8 << 4),
             "OTG2 GRXSTSP SETUP word (ep0, len 8, pktsts SETUP)");
         // SETUP bytes through the EP0 DFIFO page (guest FIFO0 reads).
         assert_eq!(p.read(&sys, 0x4008_1000, 4), 0x0100_0680, "OTG2 FIFO0 SETUP word0");

@@ -175,7 +175,7 @@ static unsigned int ep0_out_recv(unsigned char *dst, unsigned int maxlen) {
     ep0_out_arm();
     WAIT(GINTSTS & G_RXFLVL, "ep0rx");
     unsigned int st = GRXSTSP;
-    unsigned int bcnt = (st >> 4) & 0x7FFF;
+    unsigned int bcnt = (st >> 4) & 0x7FF; // GRXSTSP BCNT[14:4]
     if (bcnt > maxlen) bcnt = maxlen;
     unsigned int words = (bcnt + 3) / 4;
     for (unsigned int i = 0; i < words; i++) {
@@ -359,13 +359,13 @@ int main(void) {
     for (;;) {
         WAIT(GINTSTS & G_RXFLVL, "rx");
         unsigned int st = GRXSTSP;
-        unsigned int ep = st & 0xF, pkt = (st >> 21) & 0xF;
+        unsigned int ep = st & 0xF, pkt = (st >> 17) & 0xF; // STM32 GRXSTSP: PKTSTS[20:17]
         if (ep == 0 && pkt == 6) {
             handle_setup();
         } else if (ep == 1 && pkt == 2 && configured) {
             // EP1-OUT data arrives via the shared RXFIFO (all OUT traffic
             // does on silicon — never the TX window).
-            unsigned int bcnt = (st >> 4) & 0x7FFF;
+            unsigned int bcnt = (st >> 4) & 0x7FF;
             if (bcnt > sizeof(echo_buf)) bcnt = sizeof(echo_buf);
             unsigned int words = (bcnt + 3) / 4;
             for (unsigned int i = 0; i < words; i++) {
@@ -387,7 +387,7 @@ int main(void) {
             }
         } else {
             // Stale/unknown RX event: pop data if any and continue.
-            unsigned int bcnt = (st >> 4) & 0x7FFF;
+            unsigned int bcnt = (st >> 4) & 0x7FF;
             for (unsigned int i = 0; i < (bcnt + 3) / 4; i++) (void)FIFO0;
         }
     }

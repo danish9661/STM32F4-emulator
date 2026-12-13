@@ -1475,6 +1475,42 @@ fn fpu_vcvt_int() {
 }
 
 #[test]
+fn fpu_vcvt_rounding_modes() {
+    // FE-space rounding conversions (GAS vcvtprobe.s in .pw-scratch):
+    // vcvtp/m/n.s32.f32 s15,s14 = FEFE/FEFF/FEFD 7AC7; vcvtp.u32.f32 =
+    // FEFE 7A47. The rounding mode is FORCED by the encoding — FPSCR
+    // RMode (seeded RZ) must not leak in. Pre-fix every FE form faulted
+    // (OpenMV4 hit vcvtp.s32.f32 in stm_pwm_start and died).
+    let f = |x: f32| x.to_bits();
+    let rz = 3 << 22;
+    for (code, x, want) in [
+        (0xFEFEu16, -1.5f32, 0xFFFF_FFFFu32), // P: ceil(-1.5) = -1
+        (0xFEFF, -1.5, 0xFFFF_FFFEu32),       // M: floor(-1.5) = -2
+        (0xFEFD, 2.5, 3u32),                  // N: ties away (RNE gives 2)
+        (0xFEFD, -2.5, 0xFFFF_FFFDu32),       // N: ties away -> -3
+        (0xFEFE, 0.5, 1u32),                  // P
+        (0xFEFF, 0.5, 0u32),                  // M
+    ] {
+        let (cpu, _) = run_fpu_snippet(&[code, 0x7AC7], &[], &[(14, f(x))], rz, 1);
+        assert_eq!(cpu.regs.s[15], want, "code={code:04x} x={x}");
+        assert_ne!(cpu.regs.control & 4, 0, "FPCA set by FPU use");
+    }
+    // Unsigned: vcvtp.u32.f32 FEFE 7A47: 0.5 -> 1; -1.5 -> saturate 0 + IOC.
+    let (cpu, _) = run_fpu_snippet(&[0xFEFE, 0x7A47], &[], &[(14, f(0.5))], 0, 1);
+    assert_eq!(cpu.regs.s[15], 1);
+    let (cpu, _) = run_fpu_snippet(&[0xFEFE, 0x7A47], &[], &[(14, f(-1.5))], 0, 1);
+    assert_eq!((cpu.regs.s[15], cpu.regs.fpscr & 0x1F), (0, 0x01), "u32 neg invalid");
+    // DP forms (GAS vcvtprobe3.s): vcvtp.s32.f64 s0,d0 = FEBE 0BC0;
+    // vcvtn.s32.f64 s0,d0 = FEBD 0BC0.
+    let (cpu, _) = run_fpdp_snippet(
+        &[0xFEBE, 0x0BC0], &[], &[], &[(0, (-1.5f64).to_bits())], 0, 1, true);
+    assert_eq!(cpu.regs.s[0], 0xFFFF_FFFF, "DP vcvtp ceil(-1.5)");
+    let (cpu, _) = run_fpdp_snippet(
+        &[0xFEBD, 0x0BC0], &[], &[], &[(0, (2.5f64).to_bits())], 0, 1, true);
+    assert_eq!(cpu.regs.s[0], 3, "DP vcvtn ties away");
+}
+
+#[test]
 fn fpu_vcvt_fixed() {
     let f = |x: f32| x.to_bits();
     // GAS: vcvt.f32.s32 #16=EEBA 0AC8; vcvt.s32.f32 #16=EEBE 0AC8;

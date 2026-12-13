@@ -375,9 +375,13 @@ impl UsbFs {
         self.tx_depth_words(ep).saturating_sub(used)
     }
 
-    /// GRXST status word: EPNUM[3:0] BCNT[18:4] DPID[20:19] PKTSTS[24:21].
+    /// GRXST status word (STM32 GRXSTSP_Device layout per SVD):
+    /// EPNUM[3:0] BCNT[14:4] DPID[16:15] PKTSTS[20:17] FRMNUM[24:21].
+    /// (Generic DWC_otg puts PKTSTS at [24:21]; STM32 silicon — and every
+    /// HAL/TinyUSB guest — decodes [20:17]. PYBV11's handler masked
+    /// 0x1E0000 and silently discarded our SETUPs as pktsts=0/global-NAK.)
     fn rx_status_word(ep: u32, bcnt: u32, dpid: u32, pktsts: u32) -> u32 {
-        (ep & 0xF) | ((bcnt & 0x7FFF) << 4) | ((dpid & 3) << 19) | ((pktsts & 0xF) << 21)
+        (ep & 0xF) | ((bcnt & 0x7FF) << 4) | ((dpid & 3) << 15) | ((pktsts & 0xF) << 17)
     }
 
     /// FHMOD (GUSBCFG bit 29, stored value): host registers exposed.
@@ -401,12 +405,12 @@ impl UsbFs {
     }
 
     /// GINTSTS live value: stored W1C bits plus computed RXFLVL/NPTXFE/
-    /// IEPINT/OEPINT/SOF/ESUSP/CMOD(device=1, host=0)/HCHINT. SOF latches
+    /// IEPINT/OEPINT/SOF/ESUSP/CMOD(host=1, device=0)/HCHINT. SOF latches
     /// in tick(); ESUSP mirrors DSTS SUSPSTS.
     fn gintsts(&self) -> u32 {
         let mut v = self.gint_sticky;
-        if !self.host_mode() {
-            v |= 1 << 0; // CMOD = device (host mode reads 0)
+        if self.host_mode() {
+            v |= 1 << 0; // CMOD = host (device mode reads 0, RM0090)
         }
         if self.host_mode() && self.haint() & self.haintmsk != 0 {
             v |= 1 << 17; // HCHINT: masked host-channel interrupt live
@@ -1855,18 +1859,18 @@ mod tests {
             assert_eq!(usb.read(sys, 0x440), 0, "HPRT reads 0 in device mode");
             assert_eq!(usb.read(sys, 0x520), 0, "HAINT reads 0 in device mode");
             assert_eq!(usb.read(sys, 0x500), 0, "HCCHAR0 reads 0 in device mode");
-            assert_ne!(usb.read(sys, 0x014) & 1, 0, "CMOD=device bit0 set");
+            assert_eq!(usb.read(sys, 0x014) & 1, 0, "CMOD=device bit0 clear (RM0090: 0=device)");
             assert_eq!(usb.read(sys, 0x014) & (1 << 17), 0, "no HCHINT in device mode");
         });
     }
 
     #[test]
-    fn fhmod_set_exposes_host_regs_clears_cmod() {
+    fn fhmod_set_exposes_host_regs_sets_cmod() {
         with_fs_usb(|usb, sys| {
             usb.write(sys, 0x00C, 1 << 29); // GUSBCFG FHMOD
             assert_ne!(usb.read(sys, 0x00C) & (1 << 29), 0, "FHMOD readback");
             assert_eq!(usb.read(sys, 0x400), 12, "HCSIZ reports 12 channels");
-            assert_eq!(usb.read(sys, 0x014) & 1, 0, "CMOD=host bit0 clear");
+            assert_ne!(usb.read(sys, 0x014) & 1, 0, "CMOD=host bit0 set");
         });
     }
 

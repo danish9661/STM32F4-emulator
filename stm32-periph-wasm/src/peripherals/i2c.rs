@@ -1323,6 +1323,34 @@ mod tests {
         w(&sys, I2C1, 1 | (1 << 9)); // STOP (clean)
     }
 
+    /// PX4/NuttX bus reset: general-call write (addr 0x00, byte 0x06).
+    /// Without ENGC and with no device at 0, silicon latches AF only
+    /// (SR1 bit 10) — the GC ACK is optional per slave, so a bus with
+    /// no GC-ACKing device NACKs. ERRIE (CR2 bit 8) then pends the ER
+    /// IRQ (32). With ENGC set the address matches in hardware
+    /// (ADDR + GENCALL, no AF). Pins the PX4 fmu-v3 boot epoch where
+    /// this exact transfer pended IRQ32 at ~21.67M instructions.
+    #[test]
+    fn gencall_addr0_no_engc_latches_af_only_and_pends_er() {
+        let sys = system_with_regfile();
+        w(&sys, I2C1 + 4, 1 << 8); // CR2 ERRIE
+        w(&sys, I2C1, 1); // PE, ENGC clear
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0x00); // general-call address, write
+        assert_eq!(r(&sys, I2C1 + 0x14), 1 << 10, "AF only");
+        assert!(sys.p.nvic.borrow().irq_pending(32), "ER pended by ERRIE");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP
+
+        let sys = system_with_regfile();
+        w(&sys, I2C1, 1 | (1 << 6)); // PE + ENGC
+        w(&sys, I2C1, 1 | (1 << 6) | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0x00);
+        assert_eq!(r(&sys, I2C1 + 0x14), 1 << 1, "ADDR, no AF");
+        let _ = r(&sys, I2C1 + 0x14);
+        assert_ne!(r(&sys, I2C1 + 0x18) & (1 << 4), 0, "GENCALL in SR2");
+        w(&sys, I2C1, 1 | (1 << 6) | (1 << 9)); // STOP
+    }
+
     /// Master read seats: RXNE at bit6 after ADDR clear; BTF joins only
     /// for POS-positioned reads (the HAL 2-byte flow), never for plain
     /// single-byte reads (a spurious BTF would over-read them).

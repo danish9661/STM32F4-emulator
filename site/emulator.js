@@ -539,10 +539,12 @@ export async function createEmulator(opts) {
     for (const cfg of (ext_devices.qspi || [])) {
         qspi_register_flash(cfg.peripheral || 'QUADSPI', new Uint8Array(cfg.data || new Uint8Array(cfg.size || 256)));
     }
-    // SD card image backend. The SDIO model boots with NO card bound
-    // (card_blocks()==0, reads erased) — real silicon always has a card
-    // in the slot, so the driver binds the image pre-boot (same pattern
-    // as qspi above). `ext_devices.sdio: {blocks: N}` (default 4×512B).
+    // SD card image backend. Unbound, the SDIO model is silicon
+    // SLOT-EMPTY (card_blocks()==0): commands get no response (CTIMEOUT
+    // / CMDSENT only, never CMDREND/DATAEND), so firmware sees a disk
+    // error like hardware with no card. Drivers that want a card bind
+    // the image explicitly pre-boot (same pattern as qspi above).
+    // `ext_devices.sdio: {blocks: N}` (default 4×512B).
     // NOTE: sdio_bind_card lands on the live model (not a pre-init
     // global like qspi_register_flash), so it runs AFTER init_svd below
     // (see the second sdio block after init); this pre-init loop only

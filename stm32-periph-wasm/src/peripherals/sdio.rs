@@ -26,10 +26,18 @@ pub struct Sdio {
     /// Card image for block read/write (harness = the flash array):
     /// 512-byte blocks, indexed by block number (ARG for CMD17/18/24).
     /// Bound by `sdio_bind_card` AFTER init on the live model (emulator.js
-    /// binds after init_svd and re-binds after every model reset — the
-    /// model boots slot-empty like silicon boots with no card). Reads
-    /// return the stored block (erased = 0xFF when unbound); CMD24 writes
-    /// land here, so a write-then-read round-trips.
+    /// binds after init_svd and re-binds after every model reset).
+    /// UNBOUND (`card == None`) is silicon SLOT-EMPTY, not an erased card:
+    /// commands get no response at all (see `cmd_slot_empty`) — no
+    /// CMDREND, no DATAEND, no card state advance — so firmware poll loops
+    /// reach their own timeouts and report e.g. FR_DISK_ERR, exactly as
+    /// on hardware with no card in the slot. (Completing reads with
+    /// erased 0xFF data here made CircuitPython's init718 f_mount see a
+    /// filesystem-less "card", f_mkfs into the void, then reset-loop.)
+    /// Alternative considered and REJECTED: seeding a formatted-FAT image
+    /// by default so f_mount succeeds — that invents a card silicon does
+    /// not have; the harness binds an image explicitly when it wants one.
+    /// CMD24 writes land here, so a write-then-read round-trips.
     card: Option<Vec<u8>>,
     /// TX staging for CMD24 (host-to-card): words the guest pushed to
     /// the FIFO port while the transfer is armed. Drained into `card`
@@ -77,6 +85,12 @@ pub struct Sdio {
     fifo_done: u32,
     /// Vector number this instance pends on (49 default; 124 for SDMMC2).
     irq: i32,
+    /// Slot-empty command timeout (unbound card only): clock at which a
+    /// response-expecting command latches CTIMEOUT (STA bit 2), and
+    /// whether one is pending. Bound-card commands complete at CMD time
+    /// in this model and never arm it.
+    cmd_to_at: u64,
+    cmd_no_card_pending: bool,
 }
 
 impl Sdio {
@@ -121,6 +135,7 @@ impl Default for Sdio {
             data_start: 0, data_done_at: 0, xfer_len: 0,
             data_crc_fault: false, xfer_is_write: false, fifo_done: 0,
             irq: SDIO_IRQ,
+            cmd_to_at: 0, cmd_no_card_pending: false,
         }
     }
 }
@@ -156,11 +171,12 @@ impl Sdio {
     /// blocks, erased 0xFF. Call AFTER init on the live model (emulator.js
     /// binds after init_svd and re-binds after every model reset — unlike
     /// QSPI/FSMC there is no pre-init global to seed; a bind before init
-    /// is lost when init installs the fresh peripheral tree). The model
-    /// boots slot-empty (card_blocks() == 0, reads erased 0xFF) like
-    /// silicon boots with no card in the slot. CMD17/18 read from the
-    /// image; CMD24 writes land in it, so a guest write-then-read
-    /// round-trips through the image.
+    /// is lost when init installs the fresh peripheral tree). Unbound
+    /// (card_blocks() == 0) is silicon slot-empty: commands get no
+    /// response (CTIMEOUT / CMDSENT only, never CMDREND/DATAEND — see
+    /// `cmd_slot_empty`). CMD17/18 read from the image; CMD24 writes
+    /// land in it, so a guest write-then-read round-trips through the
+    /// image.
     pub fn bind_card(&mut self, blocks: u32) {
         let n = (blocks.max(1) as usize) * 512;
         self.card = Some(vec![0xFF; n]);
@@ -235,6 +251,12 @@ impl Sdio {
             self.sta |= 1 << 3; // DTIMEOUT
             self.data_xfer_active = false;
             self.fifocnt = 0;
+            if self.card.is_none() {
+                // Slot-empty transfer: staged words went nowhere (no
+                // card exists to commit them to) — drop them so a later
+                // bound transfer cannot inherit stale TX data.
+                self.tx_stage.clear();
+            }
             self.fire_interrupts(sys);
             return;
         }
@@ -259,6 +281,81 @@ impl Sdio {
                 self.commit_tx_stage();
             }
             self.sta |= (1 << 8) | (1 << 10); // DATAEND + DBCKEND
+        }
+        self.fire_interrupts(sys);
+    }
+
+    /// Latch CTIMEOUT for a slot-empty response-expecting command once
+    /// its response window has elapsed (called on STA reads and tick()).
+    /// Clears CMDACT — the CPSM abandons the command, as on silicon.
+    fn poll_cmd_timeout(&mut self, sys: &System) {
+        if !self.cmd_no_card_pending {
+            return;
+        }
+        use crate::system::instruction_count;
+        if instruction_count() < self.cmd_to_at {
+            return;
+        }
+        self.cmd_no_card_pending = false;
+        self.sta |= 1 << 2; // CTIMEOUT
+        self.sta &= !(1 << 11); // CMDACT clears
+        self.fire_interrupts(sys);
+    }
+
+    /// Slot-empty command issue (`card == None`): silicon with no card in
+    /// the slot clocks the command out and hears nothing back. No
+    /// response registers fill, the card state machine does not advance,
+    /// APP_CMD does not latch, ACMD6 does not latch a bus width — the
+    /// NEXT command therefore also gets no response, and firmware error
+    /// paths (HAL flag poll / tick timeout -> FR_DISK_ERR) are what
+    /// terminate the sequence, exactly as on hardware.
+    /// - WAITRESP == 0 (no response expected, e.g. CMD0): CMDSENT
+    ///   latches (the command was sent; nothing was expected back).
+    ///   NB: STA bit 7 is CMDSENT on silicon; the bound path's bit 6 is
+    ///   CMDREND (legacy firmware labels it CMDSENT — same bit here).
+    /// - WAITRESP != 0: CMDACT sets and CTIMEOUT latches after a
+    ///   128-SDIO-clock response window (poll_cmd_timeout).
+    /// - Data commands (17/18/24/25): the DPSM never starts, so DATAEND
+    ///   can never latch — the transfer is armed only to end in
+    ///   DTIMEOUT after DTIMER clocks (existing poll_data_done path),
+    ///   with data_done_at pinned at u64::MAX.
+    fn cmd_slot_empty(&mut self, sys: &System, value: u32) {
+        use crate::system::instruction_count;
+        let cmd_index = value as u8 & 0x3F;
+        self.respcmd = cmd_index as u32;
+        self.resp = [0; 4];
+        self.app_pending = false;
+        self.cmd_no_card_pending = false;
+        let waitresp = (value >> 6) & 3;
+        if waitresp == 0 {
+            self.sta |= 1 << 7; // CMDSENT (no response required)
+            self.sta &= !(1 << 11); // CMDACT
+        } else {
+            let div = ((self.clkcr & 0xFF) as u64) + 1;
+            self.cmd_to_at = instruction_count().wrapping_add(128 * div);
+            self.cmd_no_card_pending = true;
+            self.sta |= 1 << 11; // CMDACT: awaiting a response that never comes
+        }
+        if matches!(cmd_index, 17 | 18 | 24 | 25) {
+            self.xfer_is_write = cmd_index == 24 || cmd_index == 25;
+            self.fifo_done = 0;
+            self.tx_stage.clear();
+            let now = instruction_count();
+            self.xfer_len = self.dlen;
+            self.data_start = now;
+            self.data_done_at = u64::MAX; // DATAEND never latches slot-empty
+            self.data_xfer_active = true;
+            self.dcount = self.dlen;
+            self.sta |= 1 << 11; // CMDACT
+            self.sta |= (1 << 12) | (1 << 13); // TXACT+RXACT (armed, doomed)
+            self.fifocnt = self.dlen.min(512);
+            if self.dlen == 0 {
+                if self.dctrl & (1 << 1) != 0 {
+                    self.sta |= 1 << 4; // TXUNDERR (to card)
+                } else {
+                    self.sta |= 1 << 5; // RXOVERR (from card)
+                }
+            }
         }
         self.fire_interrupts(sys);
     }
@@ -311,6 +408,7 @@ impl Peripheral for Sdio {
             0x2C => self.dctrl,
             0x30 => self.dcount,
             0x34 => {
+                self.poll_cmd_timeout(sys);
                 self.poll_data_done(sys);
                 self.sta
             }
@@ -369,7 +467,13 @@ impl Peripheral for Sdio {
             0x08 => self.arg = value,
             0x0C => {
                 self.cmd = value & 0xFFFF;
-                if value & 0x40 != 0 {
+                // Slot-empty gate: with no card bound, a command issue
+                // (legacy trigger bit 0x40, or real CPSMEN bit 10 from
+                // HAL-style drivers) gets no response at all — see
+                // cmd_slot_empty. The bound path below is untouched.
+                if self.card.is_none() && (value & 0x40 != 0 || value & 0x400 != 0) {
+                    self.cmd_slot_empty(sys, value);
+                } else if value & 0x40 != 0 {
                     let cmd_index = value as u8 & 0x3F;
                     self.respcmd = cmd_index as u32;
                     self.resp = [0; 4];
@@ -576,6 +680,7 @@ impl Peripheral for Sdio {
         }
     }
     fn tick(&mut self, sys: &System) {
+        self.poll_cmd_timeout(sys);
         self.poll_data_done(sys);
     }
 }
@@ -674,6 +779,76 @@ mod gap10_tests {
         }
         cmd(&sys, &mut s, 12, 0);
         assert_eq!(s.read(&sys, 0x14), 0x1D0_0000, "CMD12 R1 response");
+    }
+
+    // Slot-empty instance (no bind_card): silicon with no card in the
+    // slot. Commands must never complete — see cmd_slot_empty.
+    fn sdio_unbound() -> (std::rc::Rc<System>, Box<dyn Peripheral>) {
+        let sys = crate::system::test_dummy_system();
+        (sys, Sdio::new("SDIO").unwrap())
+    }
+
+    // Unbound CMD0 (legacy 0x40 trigger, WAITRESP=short): no CMDREND /
+    // DATAEND ever, CTIMEOUT after the response window, CMDACT cleared,
+    // response registers stay zero. Bound CMD0 still CMDRENDs instantly
+    // (existing pins above walk the full bound sequence).
+    #[test]
+    fn unbound_cmd0_never_cmdrend_latches_ctimeout() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio_unbound();
+        cmd(&sys, &mut s, 0, 0);
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 6), 0, "no CMDREND immediately after unbound CMD0, sta={:#x}", sta);
+        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 6), 0, "no CMDREND after window, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 8), 0, "no DATAEND, sta={:#x}", sta);
+        assert_ne!(sta & (1 << 2), 0, "CTIMEOUT latched after response window, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 11), 0, "CMDACT cleared at timeout, sta={:#x}", sta);
+        assert_eq!(s.read(&sys, 0x14), 0, "RESP1 stays zero slot-empty");
+    }
+
+    // Unbound CMD17: no CMDREND/DATAEND/DBCKEND ever. The armed data
+    // path can only end in DTIMEOUT once DTIMER clocks elapse.
+    #[test]
+    fn unbound_cmd17_never_dataend_times_out_data() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio_unbound();
+        s.write(&sys, 0x24, 10_000); // DTIMER
+        s.write(&sys, 0x28, 512); // DLEN
+        cmd(&sys, &mut s, 17, 0);
+        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 6), 0, "no CMDREND, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 8), 0, "no DATAEND slot-empty, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 10), 0, "no DBCKEND slot-empty, sta={:#x}", sta);
+        assert_ne!(sta & (1 << 2), 0, "CTIMEOUT latched, sta={:#x}", sta);
+        assert_ne!(sta & (1 << 3), 0, "DTIMEOUT latched past DTIMER, sta={:#x}", sta);
+        assert_eq!(s.read(&sys, 0x14), 0, "RESP1 stays zero slot-empty");
+    }
+
+    // Unbound CMD55 must not latch APP_CMD: a following ACMD41 gets no
+    // OCR response and ACMD6 does not latch a bus width — the card state
+    // machine never advances without a card.
+    #[test]
+    fn unbound_cmd55_does_not_latch_app_cmd() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio_unbound();
+        cmd(&sys, &mut s, 55, 0);
+        cmd(&sys, &mut s, 41, 0);
+        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 6), 0, "no CMDREND for unbound ACMD41, sta={:#x}", sta);
+        assert_eq!(s.read(&sys, 0x14), 0, "no OCR response slot-empty");
+        cmd(&sys, &mut s, 55, 0);
+        s.write(&sys, 0x08, 1);
+        cmd(&sys, &mut s, 6, 1);
+        let d = s.as_any_mut().downcast_mut::<Sdio>().unwrap();
+        assert_eq!(d.bus_width(), 0, "ACMD6 width not latched slot-empty");
+        assert_eq!(d.card_blocks(), 0, "still unbound");
     }
 
     // Retention cap (round-6 audit): guest FIFO spam inside one CMD24

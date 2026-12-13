@@ -1,4 +1,4 @@
-use crate::system::{System, instruction_count, iwdg_reset_flag, wwdg_reset_flag, clear_watchdog_reset_flags};
+use crate::system::{System, instruction_count, iwdg_reset_flag, wwdg_reset_flag, sftrst_flag, clear_watchdog_reset_flags};
 use super::Peripheral;
 
 const HSI_FREQ: u64 = 16_000_000;
@@ -268,7 +268,11 @@ impl Rcc {
     }
 
     fn csr_with_lsi(&self, v: u32) -> u32 {
-        (v & !(1 << 1)) | ((self.lsi_rdy() as u32) << 1)
+        // LSIRDY (bit1) is read-composed live; SFTRSTF (bit28) is the
+        // latched software-reset flag (AIRCR SYSRESETREQ), cleared by RMVF
+        // via clear_watchdog_reset_flags — never stored in `csr` (the CSR
+        // write arms mask it out, matching silicon read-only status bits).
+        (v & !(1 << 1)) | ((self.lsi_rdy() as u32) << 1) | ((sftrst_flag() as u32) << 28)
     }
 
     /// Write-arm settle stamps: only the 0->1 transition (lse_on_inst
@@ -1325,6 +1329,28 @@ mod tests {
         sys.p.rcc_inject_failure(1, true);
         assert_eq!(rd(&sys, CIR) & (1 << 23), 0, "no CSSF when HSEON=0");
         assert!(!sys.p.nvic.borrow().irq_pending(RCC_IRQ), "no pend when HSEON=0");
+    }
+
+    // SFTRSTF (RCC_CSR bit28): AIRCR SYSRESETREQ latches it (software reset
+    // — backup domain survives, so BKPDR consumers like Betaflight's
+    // HSE_VALUE persist across the reset they request); an IWDG reset must
+    // NOT set it; RMVF write clears it (RM0090: RMVF clears all reset flags).
+    #[test]
+    fn sftrst_set_by_sysresetreq_cleared_by_rmvf() {
+        let sys = setup();
+        let csr = RCCB + 0x74;
+        let aircr = 0xE000_ED0C;
+        crate::system::clear_watchdog_reset_flags();
+        assert_eq!(rd(&sys, csr) & (1 << 28), 0, "SFTRSTF clear at power-on");
+        wr(&sys, aircr, 0x05FA_0004); // VECTKEY | SYSRESETREQ
+        assert_ne!(rd(&sys, csr) & (1 << 28), 0, "SFTRSTF latched by SYSRESETREQ");
+        wr(&sys, csr, 1 << 24); // RMVF
+        assert_eq!(rd(&sys, csr) & (1 << 28), 0, "SFTRSTF cleared by RMVF");
+        crate::system::request_watchdog_reset(1); // IWDG cause
+        let v = rd(&sys, csr);
+        assert_ne!(v & (1 << 29), 0, "IWDGRSTF latched by IWDG reset");
+        assert_eq!(v & (1 << 28), 0, "IWDG reset must not set SFTRSTF");
+        crate::system::clear_watchdog_reset_flags();
     }
 
     // LSE/LSI settle is READ-composed (like HSERDY/PLLRDY): after the

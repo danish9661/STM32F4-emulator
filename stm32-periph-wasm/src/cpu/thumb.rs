@@ -522,6 +522,7 @@ fn fpu_round_int(v: f64, signed: bool, rmode: u32) -> (u32, bool) {
         0 => v.round_ties_even(),
         1 => v.ceil(),
         2 => v.floor(),
+        4 => v.round(), // ties away from zero (VCVTN forced mode)
         _ => v.trunc(),
     };
     if signed {
@@ -768,6 +769,7 @@ fn dp_round_up(frac_pos: bool, gt_half: bool, eq_half: bool, lsb: u32, rmode: u3
         0 => gt_half || (eq_half && lsb == 1),
         1 => !neg,
         2 => neg,
+        4 => gt_half || eq_half, // ties away (magnitude up; sign outside)
         _ => false,
     }
 }
@@ -1177,6 +1179,9 @@ fn dp_from_int(iv: u32, signed: bool) -> u64 {
 /// to-fixed uses extra=N; plain vcvt uses 0). Exact integer rounding
 /// per RMode; saturate + IOC on NaN/invalid/overflow (SP vcvt shape).
 fn dp_to_int(w0: u64, fpscr: u32, signed: bool, extra: i32) -> (u32, u32) {
+    dp_to_int_r(w0, fpscr, signed, extra, fpu_rmode(fpscr))
+}
+fn dp_to_int_r(w0: u64, fpscr: u32, signed: bool, extra: i32, rmode: u32) -> (u32, u32) {
     let w = dp_flush(w0, fpscr);
     if dp_nan(w) {
         return (0, FPSCR_IOC);
@@ -1209,7 +1214,7 @@ fn dp_to_int(w0: u64, fpscr: u32, signed: bool, extra: i32) -> (u32, u32) {
             (q, rest != 0, rest > half, rest == half, false)
         }
     };
-    let up = !huge && dp_round_up(frac_pos, gt, eq, (q0 & 1) as u32, fpu_rmode(fpscr), s != 0);
+    let up = !huge && dp_round_up(frac_pos, gt, eq, (q0 & 1) as u32, rmode, s != 0);
     let mag = q0 + up as u128;
     if huge || (signed && s == 0 && mag > 0x7FFF_FFFF) || (signed && s == 1 && mag > 0x8000_0000) {
         return (if s == 0 { sat_pos } else { sat_neg }, FPSCR_IOC);
@@ -4957,8 +4962,8 @@ pub fn exec32(
             return true;
         }
         return fault(cpu, sys, mem, pc, op1, op2, 4);
-    } else if (o1 & 0xF000) == 0xE000 {
-        // ---- EC/ED/EE/EF: FPU (VFPv4-SP, coproc 10/11) ----
+    } else if (o1 & 0xF000) == 0xE000 || (o1 & 0xFF00) == 0xFE00 {
+        // ---- EC/ED/EE/EF + FE rounding-VCVT: FPU (VFPv4-SP, coproc 10/11) ----
         // Bitfield ground truth: docs/encodings/fpu*.s (see README there).
         // (Sd=(Vd<<1)|D, Sn=(Vn<<1)|N, Sm=(Vm<<1)|M; D-lists use D:Vd with
         // D HIGH; VLDM counts imm8 S-regs / imm8/2 D-regs; VCVT frac =
@@ -5074,6 +5079,63 @@ pub fn exec32(
         let sd = (vd4 << 1) | dbit;
         let sn = (((o1 & 0xF) as usize) << 1) | nbit;
         let sm = (((o2 & 0xF) as usize) << 1) | mbit;
+        // ---- FE-space rounding VCVT (vcvtp/m/n.<dt>.f32/f64) ----
+        // GAS (.pw-scratch/vcvtprobe*.s): FEF[x] with opc2[1:0] = 01=N
+        // (nearest, ties away), 10=P (+inf), 11=M (-inf); opc2==0xC (mode
+        // 00) and opc2<0xC are unallocated. Signedness is opb3 (the
+        // op2[7,6,4] selector): 6 = signed, 2 = unsigned. sz (op2[8])
+        // selects the f32 (SP numbering) vs f64 (D numbering, fp_dp only)
+        // source. Body mirrors the plain VCVT-to-int arms with the
+        // rounding mode forced instead of FPSCR.RMode (mode 4 = ties
+        // away). OpenMV4 faulted here: vcvtp.s32.f32 FEFE 7AC7.
+        if (o1 & 0xFF00) == 0xFE00 {
+            let opc2 = o1 & 0xF;
+            let opb3 = (((o2 >> 6) & 0x3) << 1) | ((o2 >> 4) & 0x1);
+            if opc2 < 0xD || (opb3 != 6 && opb3 != 2) {
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
+            let rmode = match opc2 & 3 {
+                1 => 4,
+                2 => 1,
+                _ => 2,
+            };
+            let signed = opb3 == 6;
+            let fpscr0 = cpu.regs.fpscr;
+            if (o2 >> 8) & 1 == 0 {
+                let x = f32::from_bits(fpu_flush(cpu.regs.s[sm], fpscr0)) as f64;
+                let (r, invalid) = fpu_round_int(x, signed, rmode);
+                if invalid {
+                    let sat = if x.is_nan() {
+                        0
+                    } else if x > 0.0 {
+                        if signed { 0x7FFF_FFFF } else { 0xFFFF_FFFF }
+                    } else if signed {
+                        0x8000_0000
+                    } else {
+                        0
+                    };
+                    cpu.regs.s[sd] = sat;
+                    cpu.regs.fpscr |= FPSCR_IOC;
+                } else {
+                    cpu.regs.s[sd] = r;
+                    let exact = if signed { (r as i32) as f64 == x } else { r as f64 == x };
+                    if !exact {
+                        cpu.regs.fpscr |= FPSCR_IXC;
+                    }
+                }
+            } else {
+                if !cpu.fp_dp {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+                }
+                let mm = (mbit << 4) | (o2 & 0xF) as usize;
+                let (r, fl) = dp_to_int_r(cpu.regs.d_read(mm), fpscr0, signed, 0, rmode);
+                cpu.regs.s[sd] = r;
+                cpu.regs.fpscr |= fl;
+            }
+            cpu.regs.control |= 4;
+            adv(cpu, pc, 4);
+            return true;
+        }
         // ---- EE: VMRS/VMSR + VMOV family (prefix-gated: the opc1/op
         // shapes below also match EC/ED multiples — e.g. VPOP ECBD 0A04
         // hits the VMOV-imm shape — so the EE prefix must be verified).

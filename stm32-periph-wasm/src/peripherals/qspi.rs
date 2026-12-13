@@ -178,15 +178,34 @@ impl Qspi {
     }
 
     fn refill_fifo(&mut self) {
-        let thr = ((self.cr >> 8) & 0x1F) as usize;
-        let thr = if thr == 0 { 1 } else { thr };
-        while self.fifo.len() < thr && self.xfer_remaining > 0 {
+        // Fill to FIFO *capacity* (8 words), not the FTHRESH interrupt
+        // threshold: silicon streams bytes into the FIFO as they arrive;
+        // FTHRESH only gates the FT flag/interrupt, not the transfer.
+        while self.fifo.len() < QSPI_FIFO_WORDS && self.xfer_remaining > 0 {
             let w = self.read_flash_word(self.xfer_addr);
             self.fifo.push_back(w);
             self.xfer_addr = self.xfer_addr.wrapping_add(4);
             self.xfer_remaining = self.xfer_remaining.saturating_sub(4);
         }
         self.update_status();
+    }
+
+    /// Advance an indirect read: pull flash bytes into FIFO space and
+    /// latch TC (+ clear BUSY) once the last byte has landed — silicon
+    /// completes the transfer into the FIFO, and the guest drains DR
+    /// *after* seeing TC (HAL_QSPI_Receive polls TCF first). Latching TC
+    /// only on DR drain deadlocked that pattern (OpenMV4P qspi_read_cmd
+    /// polled TCF forever, SR stuck BUSY|FT). xfer_mode stays 1 until
+    /// read_dr empties the FIFO so post-TC reads still pop words.
+    fn advance_xfer(&mut self) {
+        if self.xfer_mode != 1 {
+            return;
+        }
+        self.refill_fifo();
+        if self.xfer_remaining == 0 {
+            self.sr |= 1 << 1; // TC
+            self.sr &= !(1 << 5); // BUSY clears at completion
+        }
     }
 
     fn start_xfer(&mut self) {
@@ -332,6 +351,7 @@ impl Peripheral for Qspi {
             0x00 => self.cr,
             0x04 => self.dcr,
             0x08 => {
+                self.advance_xfer();
                 self.update_status();
                 self.sr
             }
@@ -425,12 +445,14 @@ mod tests {
         q.write(&sys, 0x10, 3); // DLR = 3 -> 4 bytes
         let ccr = (1 << 28) | (1 << 24) | 0xEB; // FMODE read, DMODE 1-line, cmd 0xEB
         q.write(&sys, 0x14, ccr);
-        assert!(q.read(&sys, 0x08) & (1 << 5) != 0, "BUSY set on read start");
+        // Silicon completes into the FIFO: TC latches before any DR read.
+        let sr = q.read(&sys, 0x08);
+        assert!(sr & (1 << 1) != 0, "TC set before DR drain (bytes in FIFO)");
+        assert!(sr & (1 << 5) == 0, "BUSY cleared at completion");
         let w0 = q.read(&sys, 0x20);
         assert_eq!(w0, 0x44_33_22_11, "first word little-endian from flash");
         let sr = q.read(&sys, 0x08);
-        assert!(sr & (1 << 1) != 0, "TC set after all data read");
-        assert!(sr & (1 << 5) == 0, "BUSY cleared after completion");
+        assert!(sr & (1 << 1) != 0, "TC stays latched while draining");
     }
 
     #[test]
@@ -470,14 +492,45 @@ mod tests {
     }
 
     #[test]
+    fn indirect_read_tc_before_drain_and_large_transfer() {
+        let _l = QSPI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        // 64-byte flash image, word i = 0x1000 + i.
+        let mut img = vec![0u8; 64];
+        for i in 0..16u32 {
+            img[(i as usize) * 4..(i as usize) * 4 + 4]
+                .copy_from_slice(&(0x1000 + i).to_le_bytes());
+        }
+        let mut q = Qspi::with_flash("QUADSPI_T7", img);
+        q.write(&sys, 0x00, 1);
+        q.write(&sys, 0x10, 63); // 64 bytes: two FIFO fills
+        q.write(&sys, 0x14, (1 << 28) | (1 << 24) | 0x03);
+        // First poll: FIFO full (8 words), 32 bytes still in flight.
+        let sr = q.read(&sys, 0x08);
+        assert!(sr & (1 << 5) != 0, "BUSY while in flight");
+        assert!(sr & (1 << 1) == 0, "TC not yet (bytes outstanding)");
+        for i in 0..8u32 {
+            assert_eq!(q.read(&sys, 0x20), 0x1000 + i, "word {i}");
+        }
+        // Next poll refills the rest and latches TC (still before drain).
+        let sr = q.read(&sys, 0x08);
+        assert!(sr & (1 << 1) != 0, "TC after final refill, before drain");
+        assert!(sr & (1 << 5) == 0, "BUSY cleared");
+        for i in 8..16u32 {
+            assert_eq!(q.read(&sys, 0x20), 0x1000 + i, "word {i}");
+        }
+        assert_eq!(q.read(&sys, 0x20), 0, "past-end read returns 0");
+    }
+
+    #[test]
     fn abort_clears_flags() {
         let _l = QSPI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sys = test_dummy_system();
         let mut q = Qspi::with_flash("QUADSPI_T5", vec![0u8; 16]);
         q.write(&sys, 0x00, 1);
-        q.write(&sys, 0x10, 7); // 8 bytes
+        q.write(&sys, 0x10, 63); // 64 bytes > FIFO: still in flight after a poll
         q.write(&sys, 0x14, (1 << 28) | (1 << 24));
-        assert!(q.read(&sys, 0x08) & (1 << 5) != 0, "BUSY set");
+        assert!(q.read(&sys, 0x08) & (1 << 5) != 0, "BUSY set while in flight");
         q.write(&sys, 0x00, 1 | (1 << 1)); // ABORT
         let sr = q.read(&sys, 0x08);
         assert!(
