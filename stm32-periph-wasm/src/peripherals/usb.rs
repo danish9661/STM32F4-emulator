@@ -181,6 +181,7 @@ pub struct UsbFs {
     tx_data: [VecDeque<u8>; N_EPS],
     in_ready: [Option<Vec<u8>>; N_EPS], // completed IN blob (empty = ZLP)
     in_stall: [bool; N_EPS],            // STALL handshake pending (IN)
+    in_pending: [bool; N_EPS],          // EPENA armed, awaiting FIFO data to reach XFRSIZ
     out_stall: [bool; N_EPS],           // STALL handshake pending (OUT)
     // ---- minimal host mode (FHMOD=1; inert while FHMOD=0) ----
     hc: [UsbHc; N_HC],
@@ -239,6 +240,7 @@ impl Default for UsbFs {
             tx_data: Default::default(),
             in_ready: Default::default(),
             in_stall: [false; N_EPS],
+            in_pending: [false; N_EPS],
             out_stall: [false; N_EPS],
             hc: Default::default(),
             haintmsk: 0,
@@ -424,10 +426,14 @@ impl UsbFs {
         let mut iep = false;
         let mut oep = false;
         for i in 0..N_EPS {
-            if self.in_ep[i].int & self.diepmsk & ((self.daintmsk >> i) & 1) != 0 {
+            // NB: test the DAINTMSK bit and the masked int separately —
+            // `(int & msk) & bit` drops every int whose lowest set bit
+            // isn't bit0 (STUP-only DOEPINT: (8 & 0xB) & 1 == 0, so
+            // OEPINT never asserted and TinyUSB never saw EP0 SETUPs).
+            if self.in_ep[i].int & self.diepmsk != 0 && (self.daintmsk >> i) & 1 != 0 {
                 iep = true;
             }
-            if self.out_ep[i].int & self.doepmsk & ((self.daintmsk >> (16 + i)) & 1) != 0 {
+            if self.out_ep[i].int & self.doepmsk != 0 && (self.daintmsk >> (16 + i)) & 1 != 0 {
                 oep = true;
             }
         }
@@ -594,13 +600,27 @@ impl UsbFs {
         if (self.in_ep[ep].ctl >> 21) & 1 != 0 {
             // STALL handshake: nothing moves; the harness sees status.
             self.in_stall[ep] = true;
+            self.in_pending[ep] = false;
             return;
         }
         if self.dctl & (1 << 7) != 0 {
             // GNPINNAK set: defer until cleared (see DCTL write path).
+            self.in_pending[ep] = true;
             return;
         }
         let xfrsiz = self.in_ep[ep].tsiz & 0x7FFFF;
+        // FIFO mode (DMAEN clear): guests may arm EPENA *before*
+        // pushing the payload (TinyUSB dcd_edpt_xfer: TSIZ -> EPENA ->
+        // FIFO words). Silicon completes when the last byte lands;
+        // completing at EPENA with an empty FIFO yielded a premature
+        // XFRC + empty blob. Defer until tx_data reaches XFRSIZ (the
+        // DFIFO write arm retries); ZLP (XFRSIZ=0) completes at once.
+        // DMA mode keeps the synchronous contract (attributed at EPENA,
+        // no CPU FIFO writes — as before).
+        if self.gahbcfg & (1 << 5) == 0 && self.tx_data[ep].len() < xfrsiz as usize {
+            self.in_pending[ep] = true;
+            return;
+        }
         let n = (xfrsiz as usize).min(self.tx_data[ep].len());
         let mut pkt = Vec::with_capacity(n);
         for _ in 0..n {
@@ -613,6 +633,7 @@ impl UsbFs {
             self.dma_moved_in[ep] = self.dma_moved_in[ep].wrapping_add(n as u64);
         }
         self.in_ready[ep] = Some(pkt);
+        self.in_pending[ep] = false;
         // Transfer complete clears EPENA like silicon (re-arming
         // re-triggers); XFRC reports it.
         self.in_ep[ep].ctl &= !(1 << 31);
@@ -1022,6 +1043,7 @@ impl UsbFs {
                     // EPDIS: halt the endpoint, report disabled.
                     self.in_ep[ep].ctl &= !(1 << 31);
                     self.in_ep[ep].int |= 1 << 1; // EPDISD
+                    self.in_pending[ep] = false;
                 }
                 if !was_ena && value & (1 << 31) != 0 && !stalling {
                     self.in_send(sys, ep);
@@ -1410,6 +1432,11 @@ impl Peripheral for UsbFs {
                     if self.tx_data[ep].len() < USB_QUEUE_CAP {
                         self.tx_data[ep].push_back(((value >> (8 * i)) & 0xFF) as u8);
                     }
+                }
+                // EPENA-before-data guests complete here, when the
+                // push reaches XFRSIZ (see in_send deferral).
+                if self.in_pending[ep] {
+                    self.in_send(sys, ep);
                 }
                 self.update_irq(sys);
             }
@@ -1830,6 +1857,45 @@ mod tests {
         sys.p.write(sys, 0x5000_0000 + 0x900, 4, (ctl2 | (1 << 26) | (1 << 31)) & !(1 << 31) | (1 << 31));
         let (moved_in2, _) = sys.p.usb_dma_progress(0);
         assert_eq!(moved_in2, 4, "counter frozen with DMAEN off");
+    }
+
+    #[test]
+    fn oepint_asserts_on_stup_only_int() {
+        // Regression (PYBV11): DOEPINT0 = STUP only (bit3), DOEPMSK=0xB,
+        // DAINTMSK bit16 set -> GINTSTS.OEPINT (bit19) must assert. The
+        // old `(int & msk) & daint_bit` composition computed
+        // (8 & 0xB) & 1 == 0 and OEPINT never fired, so TinyUSB never
+        // saw EP0 SETUPs (guest handler beq'd past the DAINT loop).
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x814, 0xB); // DOEPMSK: XFRC|EPDISD|STUP
+            usb.write(sys, 0x81C, 1 << 16); // DAINTMSK: OUT0 (SVD: DAINTMSK@0x81C)
+            usb.write(sys, 0x018, 1 << 19); // GINTMSK: OEPINT
+            usb.write(sys, 0x008, 1); // GAHBCFG: global int unmask
+            usb.inject_setup(sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]);
+            assert_ne!(usb.read(sys, 0x014) & (1 << 19), 0, "OEPINT asserts on STUP-only DOEPINT");
+        });
+    }
+
+    #[test]
+    fn in_epena_before_fifo_data_defers_until_filled() {
+        // TinyUSB dcd_edpt_xfer arms EPENA before pushing payload
+        // bytes (TSIZ -> DIEPCTL EPENA -> FIFO words). The transfer
+        // must complete on the push that reaches XFRSIZ, not at EPENA
+        // with an empty blob + premature XFRC.
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x028, 0x0040_0040); // GNPTXFSIZ depth 64
+            usb.write(sys, 0x910, 8 | (1 << 19)); // DIEPTSIZ0: 8 bytes, 1 pkt
+            let ctl = usb.read(sys, 0x900);
+            usb.write(sys, 0x900, ctl | (1 << 31)); // EPENA, no FIFO data yet
+            assert_eq!(usb.in_status(0), 0, "not complete before data lands");
+            assert_eq!(usb.read(sys, 0x908) & 1, 0, "no premature XFRC");
+            usb.write(sys, 0x1000, 0x4433_2211); // DFIFO word 0
+            assert_eq!(usb.in_status(0), 0, "still short (4/8 bytes)");
+            usb.write(sys, 0x1000, 0x8877_6655); // DFIFO word 1 -> complete
+            assert_eq!(usb.in_status(0), 1, "complete when XFRSIZ reached");
+            assert_eq!(usb.take_in(0), vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+            assert_ne!(usb.read(sys, 0x908) & 1, 0, "XFRC after completion");
+        });
     }
 
     // ---- minimal host mode pins (FHMOD=1) ----

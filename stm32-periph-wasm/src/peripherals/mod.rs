@@ -3930,7 +3930,7 @@ mod h7_tests {
             "GRXSTSP SETUP word (ep0, len 8, pktsts SETUP)");
         // EP1 IN: DIEPTSIZ1 XFRSIZ=64, DFIFO word "ABCD" via the
         // fragmented page, then DIEPCTL1 EPENA|MPSIZ64 completes it.
-        p.write(&sys, 0x5000_0930, 4, 64);
+        p.write(&sys, 0x5000_0930, 4, 4); // DIEPTSIZ1 XFRSIZ=4 (only "ABCD" pushed)
         p.write(&sys, 0x5000_2000, 4, 0x4443_4241);
         p.write(&sys, 0x5000_0920, 4, (1 << 31) | 64);
         assert_eq!(p.with_usb_at(0x5000_0000, |u| u.take_in(1)).unwrap_or_default(),
@@ -3972,9 +3972,9 @@ mod h7_tests {
         // SETUP bytes through the EP0 DFIFO page (guest FIFO0 reads).
         assert_eq!(p.read(&sys, 0x4008_1000, 4), 0x0100_0680, "OTG2 FIFO0 SETUP word0");
         assert_eq!(p.read(&sys, 0x4008_1000, 4), 0x0012_0000, "OTG2 FIFO0 SETUP word1");
-        // EP1 IN: DIEPTSIZ1 XFRSIZ=64, DFIFO word "ABCD" via the EP1
-        // DFIFO page, then DIEPCTL1 EPENA|MPSIZ64 completes it.
-        p.write(&sys, 0x4008_0930, 4, 64);
+        // EP1 IN: DIEPTSIZ1 XFRSIZ=4 (only "ABCD" pushed), DFIFO word
+        // via the EP1 DFIFO page, then DIEPCTL1 EPENA|MPSIZ64 completes it.
+        p.write(&sys, 0x4008_0930, 4, 4);
         p.write(&sys, 0x4008_2000, 4, 0x4443_4241);
         p.write(&sys, 0x4008_0920, 4, (1 << 31) | 64);
         assert_eq!(p.usb_take_in(1), b"ABCD".to_vec(),

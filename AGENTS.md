@@ -6186,3 +6186,26 @@ after "[boot] Fault Log is Armed" (next-wall lane: tasks blocked on
 an event/DMA/SPI completion that never posts). CircuitPython's next
 wall is RTC HAL init (ISR bits poll loop @0x08037DCA), before SDIO
 is ever touched — separate lane.
+
+## 56. USB OEPINT composition + IN completion deferral (2026-12-13)
+
+Two more USB model bugs found by the PYBV11 TinyUSB lane (the guest
+stack was innocent — dispatch is ISR-synchronous, no tud_task needed):
+
+- **IEPINT/OEPINT masking** (`usb.rs` `gintsts()`): the composition
+  `(int & msk) & ((daintmsk >> i) & 1)` drops every interrupt whose
+  lowest set bit isn't bit0 — STUP-only DOEPINT (8 & 0xB) & 1 == 0, so
+  OEPINT never asserted and the guest handler beq'd past the whole
+  DAINT setup-event loop on every SETUP. Now `(int & msk) != 0 &&
+  daint_bit != 0` for both IEP and OEP. Pin
+  `oepint_asserts_on_stup_only_int`. (STM32 SVD offsets verified:
+  DAINT@0x818, DAINTMSK@0x81C — model was already correct there.)
+- **IN completion deferral** (`usb.rs` `in_send`): TinyUSB arms EPENA
+  *before* pushing FIFO payload (TSIZ -> EPENA -> FIFO). Completing
+  synchronously at EPENA produced a premature XFRC + empty blob.
+  FIFO mode now defers until tx_data reaches XFRSIZ (DFIFO write arm
+  retries via `in_pending`; ZLP completes immediately; DMA mode keeps
+  the synchronous EPENA contract). Pin
+  `in_epena_before_fifo_data_defers_until_filled`. Two H7 smoke tests
+  that pushed 4 of 64 XFRSIZ bytes now program XFRSIZ=4 (the deferred
+  contract is the silicon one). Cargo 654/654; vendor v120.
