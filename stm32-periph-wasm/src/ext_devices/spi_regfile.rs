@@ -21,6 +21,13 @@ pub struct SpiRegFileConfig {
     pub status: u8,
     /// FRAMING_MFRC (default) or FRAMING_NRF24.
     pub framing: u8,
+    /// Per-register read-only mask (1 = writes ignored, reads still
+    /// return the seeded value). Empty/short = all writable. Parts
+    /// with read-only status/ID registers overload writable config
+    /// bits the guest writes then polls (e.g. MAX7456 VM0: guest
+    /// writes 0x02, then polls the VP status bit the write would
+    /// otherwise clobber).
+    pub ro_mask: Vec<u8>,
 }
 
 /// Synchronous model-side SPI register file (MFRC522/CC1101 framing):
@@ -40,6 +47,7 @@ pub struct SpiRegFile {
     pub config: SpiRegFileConfig,
     name: String,
     regs: Vec<u8>,
+    ro_mask: Vec<u8>,
     reply: VecDeque<u8>,
     addr_phase: bool,
     is_read: bool,
@@ -68,10 +76,12 @@ impl SpiRegFile {
         let mut regs = vec![0u8; size];
         let n = config.init.len().min(size);
         regs[..n].copy_from_slice(&config.init[..n]);
+        let ro_mask = config.ro_mask.clone();
         SpiRegFile {
             config,
             name: String::new(),
             regs,
+            ro_mask,
             reply: VecDeque::new(),
             addr_phase: true,
             is_read: false,
@@ -220,7 +230,9 @@ impl ExtDevice<(), u8> for SpiRegFile {
             self.reply.push_back(b);
         } else {
             let idx = self.ptr % self.regs.len();
-            self.regs[idx] = v;
+            if self.ro_mask.get(idx).copied().unwrap_or(0) == 0 {
+                self.regs[idx] = v;
+            }
             self.ptr = self.ptr.wrapping_add(1);
             self.reply.push_back(0x00);
         }
@@ -276,7 +288,7 @@ mod tests {
         cfg_init[0x10] = 0x11; cfg_init[0x11] = 0x22; cfg_init[0x12] = 0x33;
         let mut dev = SpiRegFile::new(SpiRegFileConfig {
             peripheral: "SPI1".into(), cs: Some("PA4".into()), size: 128,
-            init: cfg_init, status: 0x00, framing: FRAMING_MFRC,
+            init: cfg_init, status: 0x00, framing: FRAMING_MFRC, ro_mask: vec![],
         });
         let sys = test_dummy_system();
         // burst write 0x10=0x5A, 0x11=0xA5
@@ -292,7 +304,7 @@ mod tests {
     fn nrf_dev(init: Vec<u8>) -> SpiRegFile {
         SpiRegFile::new(SpiRegFileConfig {
             peripheral: "SPI1".into(), cs: Some("PA4".into()), size: 32,
-            init, status: 0x00, framing: FRAMING_NRF24,
+            init, status: 0x00, framing: FRAMING_NRF24, ro_mask: vec![],
         })
     }
 
@@ -352,7 +364,7 @@ mod tests {
     fn regfile_status_byte_and_wrap() {
         let mut dev = SpiRegFile::new(SpiRegFileConfig {
             peripheral: "SPI1".into(), cs: None, size: 4,
-            init: vec![0xA0, 0xA1, 0xA2, 0xA3], status: 0x7E, framing: FRAMING_MFRC,
+            init: vec![0xA0, 0xA1, 0xA2, 0xA3], status: 0x7E, framing: FRAMING_MFRC, ro_mask: vec![],
         });
         let sys = test_dummy_system();
         dev.cs_changed(&sys, true);
@@ -363,6 +375,35 @@ mod tests {
         dev.write(&sys, (), 0x00);
         assert_eq!(dev.read(&sys, ()), 0xA0, "pointer wraps mod size");
         dev.cs_changed(&sys, false);
+    }
+
+    #[test]
+    fn regfile_ro_mask_ignores_writes() {
+        // MAX7456-shaped case: VM0 (0x00) is read-only in the peer
+        // image (guest writes 0x02, VP status bit must survive);
+        // VZERO (0x04) stays writable.
+        let mut init = vec![0u8; 128];
+        init[0x00] = 0x12; init[0x04] = 0x00;
+        let mut ro = vec![0u8; 128];
+        ro[0x00] = 1; ro[0x0A] = 1;
+        let mut dev = SpiRegFile::new(SpiRegFileConfig {
+            peripheral: "SPI2".into(), cs: Some("PB10".into()), size: 128,
+            init, status: 0x00, framing: FRAMING_MFRC, ro_mask: ro,
+        });
+        let sys = test_dummy_system();
+        // Write VM0=0x02 (ignored), VZERO=0x04 (stored).
+        let _ = xfer(&mut dev, &sys, &[0x00, 0x02]);
+        let _ = xfer(&mut dev, &sys, &[0x04, 0x04]);
+        assert_eq!(dev.regs()[0x00], 0x12, "RO VM0 write ignored");
+        assert_eq!(dev.regs()[0x04], 0x04, "writable VZERO stored");
+        // Burst write across the RO byte still advances the pointer.
+        let _ = xfer(&mut dev, &sys, &[0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB]);
+        assert_eq!(dev.regs()[0x00], 0x12);
+        assert_eq!(dev.regs()[0x01], 0xEE);
+        assert_eq!(dev.regs()[0x04], 0xBB);
+        // Readback of the RO register returns the seeded value.
+        let r = xfer(&mut dev, &sys, &[0x80, 0x00]);
+        assert_eq!(r, vec![0x00, 0x12]);
     }
 
     // Retention caps (round-6 audit): host RX pushes, guest TX staging,

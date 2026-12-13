@@ -308,6 +308,14 @@ export function add_spi_flash(peripheral: string, jedec_id: number, data: Uint8A
 export function add_spi_regfile(peripheral: string, cs: string | null | undefined, size: number, init: Uint8Array, status: number, framing: number): void;
 
 /**
+ * Like `add_spi_regfile`, plus a per-register read-only mask
+ * (`ro_mask[i] != 0` = writes to register i are ignored). Parts
+ * whose status bits share an address the guest writes (MAX7456
+ * VM0/VP) need seeded RO bits to survive the guest's own writes.
+ */
+export function add_spi_regfile_masked(peripheral: string, cs: string | null | undefined, size: number, init: Uint8Array, status: number, framing: number, ro_mask: Uint8Array): void;
+
+/**
  * Add an SD card in SPI mode (synchronous model-side protocol engine).
  * Must be called before init(). `blocks` = 512-byte blocks (erased 0xFF);
  * the card answers CMD0/8/55/41/58/16/13/9/10/17/18/24 synchronously per
@@ -1714,6 +1722,7 @@ export interface InitOutput {
     readonly add_software_spi: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly add_spi_flash: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly add_spi_regfile: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+    readonly add_spi_regfile_masked: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
     readonly add_spi_sd_card: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly audio_clear: () => void;
     readonly audio_load_wav: (a: number, b: number, c: number) => void;

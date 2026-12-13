@@ -1915,6 +1915,28 @@ pub fn add_spi_regfile(peripheral: &str, cs: Option<String>, size: u32, init: &[
         init: init.to_vec(),
         status,
         framing,
+        ro_mask: Vec::new(),
+    };
+    let dev = SpiRegFile::new(config);
+    system::get_ext_devices().lock().unwrap().spi_regfiles
+        .push(std::rc::Rc::new(std::cell::RefCell::new(dev)));
+}
+
+/// Like `add_spi_regfile`, plus a per-register read-only mask
+/// (`ro_mask[i] != 0` = writes to register i are ignored). Parts
+/// whose status bits share an address the guest writes (MAX7456
+/// VM0/VP) need seeded RO bits to survive the guest's own writes.
+#[wasm_bindgen]
+pub fn add_spi_regfile_masked(peripheral: &str, cs: Option<String>, size: u32, init: &[u8], status: u8, framing: u8, ro_mask: &[u8]) {
+    use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig};
+    let config = SpiRegFileConfig {
+        peripheral: peripheral.to_string(),
+        cs,
+        size: size as usize,
+        init: init.to_vec(),
+        status,
+        framing,
+        ro_mask: ro_mask.to_vec(),
     };
     let dev = SpiRegFile::new(config);
     system::get_ext_devices().lock().unwrap().spi_regfiles

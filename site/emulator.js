@@ -38,6 +38,46 @@ function imuImage(kind) {
             r[0x75] = kind === 'mpu6500' ? 0x70 : 0x68; // WHO_AM_I
             break;
         }
+        case 'max7456': {
+            // MAX7456 OSD encoder (SPI, MFRC framing: addr byte bit7 =
+            // read). iNav MATEKF405 init (SPI2, CS=PB10): writes VM0
+            // (0x00) = 0x02, polls VM0 readback, fills the 480-cell
+            // display buffer, then reads VM0 bit6 to pick 16 (NTSC) vs
+            // 13 (PAL) rows and stores 30 cols x rows next to the
+            // "MAX7456" name string (init @0x08026446). STATUS (0x0A)
+            // = 0: NTSC, no loss-of-sync, no fatal error — the state a
+            // synced camera presents. VM0 must stay writable (guest
+            // writes 0x02 and reads it back).
+            // VM0 readback: the guest writes 0x02 then polls VP
+            // (bit4, video-present, read-only on silicon) — seed
+            // 0x02|0x10 and mark RO so the write does not clobber VP.
+            // Regs 0x08..0x1F (display timing / STATUS / DMA window)
+            // are seeded and RO as a block: proven on iNav 9.1.0
+            // MATEKF405 (SPI2/PB10) — writable values there are
+            // corrupted by the init sequence's own burst writes and
+            // the guest loops forever in the busRead delay at
+            // 0x08008e44; with the block RO it completes init and
+            // reaches the scheduler (~1.2B inst). STATUS (0x0A) sits
+            // inside the block at the seeded 0x73 replaced below by
+            // the NTSC/no-fatal value (both proven to proceed).
+            r[0x00] = 0x12; // VM0: OE bit written by guest | VP present
+            r.set([0x70,0x6B,0x73,0x64,0x18,0xFC,0x7D,0x8E,0x43,0xD6,0xD0,0x0B,
+                   0x27,0x0B,0x8C,0x00,0xF9,0xFF,0x9C,0x3C,0xF8,0xC6,0x70,0x17], 0x08);
+            r[0x0A] = 0x00; // STATUS: NTSC, sync present, no fatal
+            break;
+        }
+        case 'bmp280': {
+            // BMP280 pressure sensor (SPI). Image is indexed by
+            // (reg & 0x7F): calibration regs 0x88..9F land at 0x08..1F,
+            // chip-id reg 0xD0 at 0x50, status 0xF3 at 0x73, data
+            // 0xF7..FC at 0x77..7C.
+            r[0x50] = 0x58; // CHIP_ID (0xD0)
+            r[0x73] = 0x00; // STATUS (0xF3): not measuring
+            r.set([0x70,0x6B, 0x73,0x64, 0x18,0xFC, 0x7D,0x8E, 0x43,0xD6, 0xD0,0x0B,
+                   0x27,0x0B, 0x8C,0x00, 0xF9,0xFF, 0x9C,0x3C, 0xF8,0xC6, 0x70,0x17], 0x08);
+            r[0x77] = 0x80; r[0x7A] = 0x80; // press/temp raw MSB (1g-equiv)
+            break;
+        }
         case 'bmi270': case 'bmi': {
             r[0x00] = 0x24; // CHIP_ID
             r[0x03] = 0x01; // STATUS: init_ok (config-file load poll)
@@ -49,6 +89,29 @@ function imuImage(kind) {
             return null;
     }
     return r;
+}
+
+// Read-only register mask (128B, 1 = writes ignored) per imu kind.
+// MAX7456: VM0 (VP status bit must survive the guest's 0x02 write)
+// and STATUS. BMP280: chip-id/status/data/calibration are RO on
+// silicon. Other kinds: fully writable (guest config writes must
+// stick — those drivers write-then-readback their config regs).
+function imuRoMask(kind) {
+    const ro = new Uint8Array(128);
+    switch (kind) {
+        case 'max7456':
+            ro[0x00] = 1; ro[0x04] = 1; ro[0x0A] = 1;
+            for (let i = 0x08; i <= 0x1F; i++) ro[i] = 1;
+            break;
+        case 'bmp280':
+            ro[0x50] = 1; ro[0x73] = 1;
+            for (let i = 0x08; i <= 0x1F; i++) ro[i] = 1;
+            for (let i = 0x77; i <= 0x7C; i++) ro[i] = 1;
+            break;
+        default:
+            return null;
+    }
+    return ro;
 }
 
 // `ext_devices.imu: {kind, peripheral?, cs?, address?} | [{...}, ...]`
@@ -76,6 +139,7 @@ function expandImuDevices(ext_devices) {
                 init,
                 status: cfg.status ?? 0,
                 framing: 0,
+                ro: imuRoMask(cfg.kind || 'icm42688'),
             }];
         }
     }
@@ -197,7 +261,7 @@ export async function createEmulator(opts) {
         get_next_pending_interrupt, set_intr_pending, has_pending_interrupt, pwr_wakeup, pwr_enter_standby, pwr_wakeup_standby, uart_rx_byte, systick_next_delta,
         flash_is_programming, flash_take_erase, flash_erase_applied,
         dma2d_take_job, dma2d_job_done, dma2d_convert, dma2d_blend,
-        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile, spi_regfile_push_payload,
+        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile, add_spi_regfile_masked, spi_regfile_push_payload,
         fsmc_tap, fsmc_take_events, fsmc_push_data,
         dcmi_feed_frame, dcmi_clear,
         i2c_register_slave, i2c_take_events, i2c_push_rx, i2c_push_rx_addr, drain_tap_queues,
@@ -523,8 +587,14 @@ export async function createEmulator(opts) {
         try {
             if (typeof add_spi_regfile === 'function') {
                 const framing = cfg.framing === 'nrf24' || cfg.framing === 1 ? 1 : 0;
-                add_spi_regfile(cfg.peripheral, cfg.cs ?? null, cfg.size || 128,
-                    new Uint8Array(cfg.init || []), cfg.status ?? 0, framing);
+                const roMask = cfg.ro ? new Uint8Array(cfg.ro) : null;
+                if (roMask && typeof add_spi_regfile_masked === 'function') {
+                    add_spi_regfile_masked(cfg.peripheral, cfg.cs ?? null, cfg.size || 128,
+                        new Uint8Array(cfg.init || []), cfg.status ?? 0, framing, roMask);
+                } else {
+                    add_spi_regfile(cfg.peripheral, cfg.cs ?? null, cfg.size || 128,
+                        new Uint8Array(cfg.init || []), cfg.status ?? 0, framing);
+                }
                 if (typeof spi_regfile_push_payload === 'function') {
                     for (const p of (cfg.rxPayloads || [])) {
                         spi_regfile_push_payload(cfg.peripheral, p[0] ?? 0, new Uint8Array(p[1] || []));

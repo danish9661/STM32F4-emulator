@@ -810,6 +810,31 @@ export function add_spi_regfile(peripheral, cs, size, init, status, framing) {
 }
 
 /**
+ * Like `add_spi_regfile`, plus a per-register read-only mask
+ * (`ro_mask[i] != 0` = writes to register i are ignored). Parts
+ * whose status bits share an address the guest writes (MAX7456
+ * VM0/VP) need seeded RO bits to survive the guest's own writes.
+ * @param {string} peripheral
+ * @param {string | null | undefined} cs
+ * @param {number} size
+ * @param {Uint8Array} init
+ * @param {number} status
+ * @param {number} framing
+ * @param {Uint8Array} ro_mask
+ */
+export function add_spi_regfile_masked(peripheral, cs, size, init, status, framing, ro_mask) {
+    const ptr0 = passStringToWasm0(peripheral, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    const len0 = WASM_VECTOR_LEN;
+    var ptr1 = isLikeNone(cs) ? 0 : passStringToWasm0(cs, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    var len1 = WASM_VECTOR_LEN;
+    const ptr2 = passArray8ToWasm0(init, wasm.__wbindgen_export2);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passArray8ToWasm0(ro_mask, wasm.__wbindgen_export2);
+    const len3 = WASM_VECTOR_LEN;
+    wasm.add_spi_regfile_masked(ptr0, len0, ptr1, len1, size, ptr2, len2, status, framing, ptr3, len3);
+}
+
+/**
  * Add an SD card in SPI mode (synchronous model-side protocol engine).
  * Must be called before init(). `blocks` = 512-byte blocks (erased 0xFF);
  * the card answers CMD0/8/55/41/58/16/13/9/10/17/18/24 synchronously per

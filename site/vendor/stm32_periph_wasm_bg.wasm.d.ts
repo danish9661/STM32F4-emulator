@@ -15,6 +15,7 @@ export const add_i2c_eeprom: (a: number, b: number, c: number, d: number, e: num
 export const add_software_spi: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
 export const add_spi_flash: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
 export const add_spi_regfile: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+export const add_spi_regfile_masked: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
 export const add_spi_sd_card: (a: number, b: number, c: number, d: number, e: number) => void;
 export const audio_clear: () => void;
 export const audio_load_wav: (a: number, b: number, c: number) => void;
