@@ -8170,3 +8170,21 @@ MicroPython main loop, 100M inst fault-free. Next wall is
 harness (SPI sensor peer + USB host), not MVE — REPL agent
 spawned. Cargo 917/0 at lane close; versions v200. Nothing committed.
 
+## 128. Battery2: steps 1–5 green; U5 blinky USART map was wrong (parent fix) (2026-12-14)
+
+Battery re-run: cargo 917/0, mock 390, versions, TB=1 matrix
+487/487, test:wasm all PASS; both §120 failures closed in-situ
+(qspi export, f0x2 borrow). Step 06 halted at test_m33: U575/
+U585 silent (toggles=0), H5/L5 pass. Root cause (parent probe):
+guest spins polling USART1 ISR TXE at F4-layout offset 0x00 —
+the §125 TF-M lane correctly flipped U575 USART1 to WB layout
+(ISR@0x1C per RM0456), exposing that m33_blinky's U5 build
+wrongly assumed the F4 SR/DR map ("U5 keeps F4 map" — false).
+Model was right; firmware was wrong. Fix: U5 builds now define
+USART_NEW (build script also copied into firmware/m33_blinky/
+as build.sh for reproducibility); bundle regenerated (504),
+firmware.js v50. test_m33 6/6 PASS verified locally. Remaining
+battery steps after test_m33 (browser/REPL suites) covered by
+the commit agent's quiet-tree check + next battery re-run.
+Nothing committed by this fix (commit agent sweeps).
+

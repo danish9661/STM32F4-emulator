@@ -2,8 +2,9 @@
 // Prints a banner, then toggles PA5 with tick prints (F4 blinky shape).
 #define USART1_BASE 0x40013800u
 #ifdef USART_NEW
-// New-style USART map (H5/L5 SVDs define ISR+TDR): CR1@0x00, BRR@0x0C,
-// ISR@0x1C (TXE bit 7), TDR@0x28. U5 keeps the F4 SR/DR map.
+// New-style USART map (U5/H5/L5 all spell ISR+TDR in SVD; U5 USART1
+// ISR_enabled@0x1C per RM0456 — TF-M HAL polls ISR TXE there):
+// CR1@0x00, BRR@0x0C, ISR@0x1C (TXE bit 7), TDR@0x28.
 #define USART_SR    (*(volatile unsigned int *)(USART1_BASE + 0x1C))
 #define USART_DR    (*(volatile unsigned int *)(USART1_BASE + 0x28))
 #define USART_BRR   (*(volatile unsigned int *)(USART1_BASE + 0x0C))
