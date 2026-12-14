@@ -118,6 +118,9 @@ const firmwares = [
     ['arduino_nucleo_g071rb', 'firmware/arduino_board/build-nucleo_g071rb/arduino_board.ino.bin', 'arduino_nucleo_g071rb.bin'],
     ['arduino_nucleo_f030r8', 'firmware/arduino_board/build-nucleo_f030r8/arduino_board.ino.bin', 'arduino_nucleo_f030r8.bin'],
     ['arduino_cantact_f042f6', 'firmware/arduino_board/build-cantact_f042f6/arduino_board.ino.bin', 'arduino_cantact_f042f6.bin'],
+    // STM32WB0 (M0+ BLE): Nucleo WB09KE + generic WB05KZ Arduino builds.
+    ['arduino_nucleo_wb09ke', 'firmware/arduino_board/build-nucleo_wb09ke/arduino_board.ino.bin', 'arduino_nucleo_wb09ke.bin'],
+    ['arduino_generic_wb05kz', 'firmware/arduino_board/build-generic_wb05kz/arduino_board.ino.bin', 'arduino_generic_wb05kz.bin'],
     // host-driven / OS showcases (need IRQs and/or JS devices; see app.js)
     ['exti_test', 'firmware/exti_test/exti_test.bin', 'exti_test.bin'],
     ['flash_test', 'firmware/flash_test/flash_test.bin', 'flash_test.bin'],

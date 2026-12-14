@@ -107,6 +107,21 @@ pub struct Flash {
     /// business, not modeled here).
     wb_layout: bool,
     wb_store: std::collections::HashMap<u32, u32>,
+    /// STM32U5 reseating (stm32u585.svd FLASH @0x40022000; set from SVD
+    /// content by `from_svd` — FLASH_OPTR + FLASH_SECWM1R1 present).
+    /// Seats: ACR@0x00, NSKEYR@0x08, SECKEYR@0x0C, OPTKEYR@0x10,
+    /// PDKEY1R@0x18, PDKEY2R@0x1C, NSSR@0x20, SECSR@0x24, NSCR@0x28,
+    /// SECCR@0x2C, ECCR@0x30, OPSR@0x34, OPTR@0x40, NSBOOTADD0R@0x44,
+    /// NSBOOTADD1R@0x48, SECBOOTADD0R@0x4C, SECWM1R1@0x50, SECWM1R2@0x54,
+    /// WRP1AR/BR@0x58/0x5C, SECWM2R1/R2@0x60/0x64, WRP2AR/BR@0x68/0x6C,
+    /// OEM keys@0x70/0x74, SEC1BBR1..@0x80, PRIVCFGR@0xC4, PRIV1BBR*@0xD0.
+    /// Verbatim word storage seeded with SVD reset values; KEYR writes
+    /// with the canonical keys clear the NSCR/SECCR LOCK fields (the
+    /// only sequenced semantics TF-M's unlock polls observe). SR BSY
+    /// reads stored (0 = idle; guest flash ops complete via the JS
+    /// erase/program path, not these registers).
+    u5_layout: bool,
+    u5_store: [u32; 64],
 }
 
 impl Default for Flash {
@@ -125,6 +140,8 @@ impl Default for Flash {
             h7_store: std::collections::HashMap::new(),
             wb_layout: false,
             wb_store: std::collections::HashMap::new(),
+            u5_layout: false,
+            u5_store: [0; 64],
         }
     }
 }
@@ -150,6 +167,43 @@ impl Flash {
     pub fn h7_layout(&self) -> bool { self.h7_layout }
     pub fn set_wb_layout(&mut self, v: bool) { self.wb_layout = v; }
     pub fn wb_layout(&self) -> bool { self.wb_layout }
+    /// STM32U5 reseating flip (SVD-content detection in `from_svd`:
+    /// FLASH_OPTR + FLASH_SECWM1R1). Seeds SVD reset values.
+    pub fn set_u5_layout(&mut self, v: bool) {
+        self.u5_layout = v;
+        if v {
+            self.u5_store = [0; 64];
+            self.u5_store[0x28 / 4] = 0xC000_0000; // NSCR reset
+            self.u5_store[0x2C / 4] = 0x8000_0000; // SECCR reset
+            self.u5_store[0x44 / 4] = 0x0000_000F; // NSBOOTADD0R reset
+            self.u5_store[0x50 / 4] = 0xFF00_FF00; // SECWM1R1 reset
+            self.u5_store[0x54 / 4] = 0x0F00_0F00; // SECWM1R2 reset
+        }
+    }
+    pub fn u5_layout(&self) -> bool { self.u5_layout }
+
+    fn u5_read(&self, offset: u32) -> u32 {
+        let idx = (offset / 4) as usize;
+        if idx < self.u5_store.len() { self.u5_store[idx] } else { 0 }
+    }
+
+    fn u5_write(&mut self, offset: u32, value: u32) {
+        let idx = (offset / 4) as usize;
+        if idx >= self.u5_store.len() { return; }
+        self.u5_store[idx] = value;
+        // Canonical FLASH unlock keys (NSKEYR/SECKEYR share the F4
+        // pair): correct sequence clears the LOCK field so HAL's
+        // unlock check (LOCK==0) passes; wrong keys leave it set.
+        match offset {
+            0x08 if value == 0x4567_0123 || value == 0xCDEF_89AB => {
+                self.u5_store[0x28 / 4] &= !0xC000_0000; // NSCR LOCK
+            }
+            0x0C if value == 0x4567_0123 || value == 0xCDEF_89AB => {
+                self.u5_store[0x2C / 4] &= !0x8000_0000; // SECCR LOCK
+            }
+            _ => {}
+        }
+    }
     /// SVD-content layout flip (mod.rs from_svd): the map's FLASH defines
     /// FLASH_PDKEYR, so this controller speaks the G4 seat map.
     pub fn set_g4_layout(&mut self, g4: bool) {
@@ -851,6 +905,7 @@ impl Peripheral for Flash {
         Self::tick_inner(self);
     }
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+        if self.u5_layout { return self.u5_read(offset); }
         if self.h7_layout { return self.h7_read(offset); }
         if self.wb_layout { return self.wb_read(offset); }
         if self.g4_layout {
@@ -905,6 +960,7 @@ impl Peripheral for Flash {
     }
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
+        if self.u5_layout { self.u5_write(offset, value); return; }
         if self.h7_layout { self.h7_write(offset, value); return; }
         if self.wb_layout { self.wb_write(offset, value); return; }
         if self.g4_layout {
@@ -1135,6 +1191,28 @@ mod f1_tests {
         f.write(&sys, 0x10, (1 << 6) | (1 << 2));
         assert_eq!(crate::system::take_flash_erase(), None, "protected page queues nothing");
         assert_ne!(f.read(&sys, 0x0C) & (1 << 4), 0, "WRPRTERR latched");
+    }
+
+    // STM32U5 seats (SVD @0x40022000): OPTR@0x40 storage with the
+    // TZEN bit, SECWM1R1 SVD reset, NSCR/SECCR LOCK reset + key
+    // unlock clear. TF-M BL2's LL_SECU_CheckStaticProtections reads
+    // OPTR/BOOTADD0/SECWM via HAL_OBGetConfig and Error_Handler'd
+    // against the F4-layout model (TF-M probe, 2026-12-14).
+    #[test]
+    fn u5_seats_optr_secwm_and_unlock() {
+        let sys = crate::system::test_dummy_system();
+        let mut f = Flash::new("FLASH").unwrap();
+        f.as_any_mut().downcast_mut::<Flash>().unwrap().set_u5_layout(true);
+        assert_eq!(f.read(&sys, 0x28), 0xC000_0000, "NSCR reset LOCK");
+        assert_eq!(f.read(&sys, 0x2C), 0x8000_0000, "SECCR reset LOCK");
+        assert_eq!(f.read(&sys, 0x50), 0xFF00_FF00, "SECWM1R1 SVD reset");
+        assert_eq!(f.read(&sys, 0x40), 0, "OPTR reset 0");
+        f.write(&sys, 0x40, 0x8060_0000); // TZEN|DUALBANK|SWAP_BANK
+        assert_eq!(f.read(&sys, 0x40), 0x8060_0000, "OPTR round-trip");
+        f.write(&sys, 0x08, 0x4567_0123); // NSKEYR key1
+        assert_eq!(f.read(&sys, 0x28), 0, "NSCR LOCK cleared by key");
+        f.write(&sys, 0x0C, 0x4567_0123); // SECKEYR key1
+        assert_eq!(f.read(&sys, 0x2C), 0, "SECCR LOCK cleared by key");
     }
 
     // Pin 3 (seats): ACR reset 0x30 / write mask 0xFF, OBR reset

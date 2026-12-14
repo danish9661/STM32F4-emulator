@@ -32,6 +32,15 @@ pub struct Regs {
     pub dhi: [u64; 16],
     /// FPSCR (NZCV/QC/DN/FZ/RMode/exception flags). Reset 0.
     pub fpscr: u32,
+    /// ARMv8.1-M vector predication register (VPR, DDI0553 MVE
+    /// chapter): P0[15:0] current predicate, MASK01[19:16] /
+    /// MASK23[23:20] the VPST beat masks. Reset P0 = all-ones
+    /// (unpredicated), masks 0. Only consulted under v8m (M55);
+    /// off-v8m this state is never touched.
+    pub vpr: u32,
+    /// Predicate registers P1-P7 (P0 lives in `vpr`). Reachable
+    /// only via VMRS/VMSR; VCMP/VCTP/VPNOT write P0 only.
+    pub p: [u16; 7],
 }
 
 impl Regs {
@@ -40,7 +49,7 @@ impl Regs {
         r[13] = sp;
         r[14] = 0xFFFFFFFD;
         r[15] = pc | 1;
-        Self { r, xpsr: 0x01000000, primask: 0, basepri: 0, faultmask: false, control: 0, msp: sp, psp: 0, msplim: 0, psplim: 0, s: [0u32; 32], dhi: [0u64; 16], fpscr: 0 }
+        Self { r, xpsr: 0x01000000, primask: 0, basepri: 0, faultmask: false, control: 0, msp: sp, psp: 0, msplim: 0, psplim: 0, s: [0u32; 32], dhi: [0u64; 16], fpscr: 0, vpr: 0x0000_FFFF, p: [0u16; 7] }
     }
 
     /// Read double register D`i` (0..31, little-endian pair):
@@ -61,5 +70,42 @@ impl Regs {
         } else {
             self.dhi[i - 16] = v;
         }
+    }
+
+    // ---- MVE vector registers Q0-Q7 (128-bit), aliased over the
+    // S file: Qn lane words are s[4n..4n+4] (Qn = D(2n) low64 +
+    // D(2n+1) high64, so VLDR D6/D7 + VSTRW Q3 interlock exactly
+    // like silicon — AE3's ospi_flash_init does precisely that). ----
+    pub fn q_read(&self, n: usize) -> [u32; 4] {
+        [self.s[4 * n], self.s[4 * n + 1], self.s[4 * n + 2], self.s[4 * n + 3]]
+    }
+
+    pub fn q_write(&mut self, n: usize, v: [u32; 4]) {
+        self.s[4 * n..4 * n + 4].copy_from_slice(&v);
+    }
+}
+
+/// Extract element `e` (of `esize` bytes) from a Q-register word array.
+pub fn q_elem(w: &[u32; 4], esize: usize, e: usize) -> u32 {
+    let bit = e * esize * 8;
+    let m = if esize >= 4 { 0xFFFF_FFFF } else { (1u32 << (esize * 8)) - 1 };
+    (w[bit >> 5] >> (bit & 31)) & m
+}
+
+/// Store element `e` (of `esize` bytes) into a Q-register word array.
+pub fn q_set_elem(w: &mut [u32; 4], esize: usize, e: usize, v: u32) {
+    let bit = e * esize * 8;
+    let m = if esize >= 4 { 0xFFFF_FFFF } else { (1u32 << (esize * 8)) - 1 };
+    let sh = bit & 31;
+    w[bit >> 5] = (w[bit >> 5] & !(m << sh)) | ((v & m) << sh);
+}
+
+/// Sign-extend the low `bits` of `v`.
+pub fn sx_bits(v: u32, bits: u32) -> i64 {
+    if bits >= 32 {
+        v as i32 as i64
+    } else {
+        let sh = 32 - bits;
+        ((v << sh) as i32 >> sh) as i64
     }
 }

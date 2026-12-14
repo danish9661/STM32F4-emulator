@@ -3358,6 +3358,967 @@ fn m3_unsupported(o1: u32, o2: u32) -> bool {
     false
 }
 
+// ---- ARMv8.1-M Helium (MVE) integer core (S7b phase 1) ----
+// Spec: DDI0553 MVE chapter (VPR/VPST/VCTP predication, VLDR/VSTR,
+// VDUP, vector 2-operand + scalar integer ops). Encoding ground
+// truth: clang -mcpu=cortex-m55 probes in
+// .pw-scratch/helium_s7b/probes (p1/p2/p3.s) cross-checked against
+// the QEMU mve.decode patterns (spec-oracle only; code original).
+// Semantics follow the ARM pseudocode GetCurInstrBeat / AdvanceVPT
+// and the saturating-op definitions. v8m-gated: with v8m off no
+// shape below is claimed and every encoding keeps its pre-S7b
+// fate bit-identically. The claim is exact-shape and runs ahead
+// of the FPU arm (MVE shares the EC/ED/EE/EF coprocessor space;
+// §25 lesson). Deferred until the AE3 trace reaches them (loud
+// fault via fallthrough): FP-vector ops, long/widening arith,
+// immediate-shift narrowing family, gather/scatter, deinterleave,
+// horizontal reductions, VMOV (register).
+const FPSCR_QC: u32 = 1 << 27;
+
+fn mve_elem_mask(cpu: &Cpu) -> u16 {
+    let vpr = cpu.regs.vpr;
+    let mut mask = (vpr & 0xFFFF) as u16;
+    if vpr & 0xF_0000 == 0 {
+        mask |= 0x00FF;
+    }
+    if vpr & 0xF0_0000 == 0 {
+        mask |= 0xFF00;
+    }
+    // Tail predication (DLSTP/WLSTP): in the last iteration
+    // (LR <= VLMAX(dt)) only the low LR*esize predicate bits live.
+    if let Some(dt) = cpu.tail_dt {
+        let vlmax = 1u32 << (4 - dt as u32);
+        if cpu.regs.r[14] <= vlmax {
+            let masklen = ((cpu.regs.r[14] << dt) & 0xFFFF).min(16);
+            mask &= if masklen == 0 { 0 } else { ((1u32 << masklen) - 1) as u16 };
+        }
+    }
+    mask
+}
+
+fn mve_advance_vpt(cpu: &mut Cpu) {
+    let mut vpr = cpu.regs.vpr;
+    let mask01 = (vpr >> 16) & 0xF;
+    let mask23 = (vpr >> 20) & 0xF;
+    if mask01 == 0 && mask23 == 0 {
+        return;
+    }
+    // Atomic execution: every beat executed, so invert per the
+    // beat masks (a mask field <= 8 means its half does not invert)
+    // and shift both fields left (beat 1 and beat 3 always run).
+    let mut inv: u32 = 0xFFFF;
+    if mask01 <= 8 {
+        inv &= !0xFF;
+    }
+    if mask23 <= 8 {
+        inv &= !0xFF00;
+    }
+    vpr ^= inv;
+    vpr = (vpr & !(0xFu32 << 16)) | (((mask01 << 1) & 0xF) << 16);
+    vpr = (vpr & !(0xFu32 << 20)) | (((mask23 << 1) & 0xF) << 20);
+    cpu.regs.vpr = vpr;
+}
+
+/// CP10/CP11 access gate for MVE (mirrors the FPU arm): full
+/// CPACR + FPEXC.EN + FPCCR.USER, else the NOCP UsageFault ladder.
+/// Returns Some(result) when the caller must return immediately.
+fn mve_gate(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16, op2: u16) -> Option<bool> {
+    let cpacr_ok = sys.p.read(sys, 0xE000ED88, 4) & 0x00F0_0000 == 0x00F0_0000;
+    let fpccr = sys.p.read(sys, 0xE000EF34, 4);
+    let user_ok = crate::system::current_privileged() || fpccr & 2 != 0;
+    if !cpacr_ok || !sys.p.fpu_fpexc_en() || !user_ok {
+        let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+        sys.p.write(sys, 0xE000ED28, 4, cfsr | 0x0008_0000);
+        if !cpu.deliver_irqs {
+            return Some(fault(cpu, sys, mem, pc, op1, op2, 4));
+        }
+        adv(cpu, pc, 4);
+        let target = if sys.p.read(sys, 0xE000ED24, 4) & (1 << 18) != 0 { -10 } else { -13 };
+        cpu.raise_sync(sys, mem, target);
+        return Some(cpu.fault.is_none());
+    }
+    None
+}
+
+/// Lazy FP stacking completion (shared by the FPU arm and MVE):
+/// stacks S0-S15 (+FPSCR) into the FPCAR frame on first FP/MVE use
+/// in handler mode. Returns true when an MLSPERR fault latched
+/// (caller returns fault()).
+fn fp_lazy_complete(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16, op2: u16) -> bool {
+    if cpu.ipsr == 0 {
+        return false;
+    }
+    let fpccr = sys.p.read(sys, 0xE000EF34, 4);
+    if fpccr & 1 == 0 {
+        return false;
+    }
+    let fpcar = sys.p.read(sys, 0xE000EF38, 4);
+    let vlstm = cpu.exc_stack.last().map_or(false, |e| e.fp_size == 168);
+    if crate::system::is_mpu_enabled()
+        && sys.p.mpu_check(fpcar, if vlstm { 128 } else { 64 }, true, false).is_some()
+    {
+        crate::system::latch_memmanage_fault(sys, 1 << 5, None);
+        let _ = (pc, op1, op2);
+        return true;
+    }
+    for i in 0..16 {
+        mem.write32(fpcar.wrapping_add(4 * i as u32), cpu.regs.s[i]);
+    }
+    if vlstm {
+        for i in 16..32 {
+            mem.write32(fpcar.wrapping_add(0x48 + 4 * (i as u32 - 16)), cpu.regs.s[i]);
+        }
+        for i in 0..32 {
+            cpu.regs.s[i] = 0;
+        }
+        cpu.regs.fpscr = 0;
+    }
+    sys.p.write(sys, 0xE000EF34, 4, fpccr & !1);
+    false
+}
+
+#[derive(Clone, Copy)]
+enum MveKind {
+    LdSt { load: bool, widening: bool, p: bool, a: bool, w: bool, rn: usize, qd: usize, imm: u32, esize: usize, msize: usize, signed: bool },
+    Vdup { qd: usize, rt: usize, esize: usize },
+    Vimm { qd: usize, imm8: u32, cmode: u32, op: bool },
+    Vmov2Gp { to_gp: bool, qd: usize, rt: usize, rt2: usize, idx: usize },
+    Logic { op: u8, qd: usize, qn: usize, qm: usize },
+    Arith { op: u8, unsigned: bool, sz: usize, qd: usize, qn: usize, qm: usize },
+    ShiftVec { sat: bool, round: bool, signed: bool, sz: usize, qd: usize, qsrc: usize, qshift: usize },
+    Scalar { op: u8, sz: usize, qd: usize, qn: usize, rm: usize },
+    Vcmp { cond: u32, sz: usize, scalar: bool, qn: usize, qm_rm: u32, mask: u32 },
+    Vpsel { qd: usize, qn: usize, qm: usize },
+    Vpst { mask: u32 },
+    Vpnot,
+    VmrsP0 { rt: usize },
+    VmrsVpr { rt: usize },
+    VmsrP0 { rt: usize },
+    VmsrVpr { rt: usize },
+    Misc1 { op: u8, sz: usize, qd: usize, qm: usize },
+}
+
+fn mve_decode(i: u32) -> Option<MveKind> {
+    let b = |bit: u32| (i >> bit) & 1;
+    let qd = ((((i >> 22) & 1) << 3) | ((i >> 13) & 7)) as usize;
+    let qn = ((((i >> 7) & 1) << 3) | ((i >> 17) & 7)) as usize;
+    let qm = ((((i >> 5) & 1) << 3) | ((i >> 1) & 7)) as usize;
+    let sz = ((i >> 20) & 3) as usize;
+    let u28 = b(28) == 1;
+    // VMRS/VMSR P0 / VPR (exact o1 + op2lo 0xA10 shape).
+    let o1 = (i >> 16) as u16;
+    let o2 = (i & 0xFFFF) as u16;
+    if matches!(o1, 0xEEFD | 0xEEFC | 0xEEED | 0xEEEC) && (o2 & 0x00FF) == 0x10 && ((o2 >> 8) & 0xF) == 0xA {
+        let rt = ((o2 >> 12) & 0xF) as usize;
+        if rt != 15 {
+            return Some(match o1 {
+                0xEEFD => MveKind::VmrsP0 { rt },
+                0xEEFC => MveKind::VmrsVpr { rt },
+                0xEEED => MveKind::VmsrP0 { rt },
+                _ => MveKind::VmsrVpr { rt },
+            });
+        }
+        return None;
+    }
+    // VPST / VPNOT / VCMP / VPSEL (FE space).
+    if (i >> 24) == 0xFE && b(23) == 0 && b(16) == 1 && ((i >> 8) & 0xF) == 0xF {
+        let mask = ((b(22) << 3) | ((i >> 13) & 7)) as u32;
+        if sz == 3 && ((i >> 17) & 7) == 0 && ((i >> 4) & 0xF) == 4 && (i & 0xF) == 0xD {
+            // VPST (mask!=0) / VPNOT (mask==0, exact shape).
+            return Some(if mask != 0 { MveKind::Vpst { mask } } else { MveKind::Vpnot });
+        }
+        if sz == 3 {
+            if b(12) == 0 && b(6) == 0 && b(0) == 1 && qd < 8 && qn < 8 && qm < 8 {
+                return Some(MveKind::Vpsel { qd, qn, qm });
+            }
+            return None; // FP compare space: loud via fallthrough.
+        }
+        if !u28 {
+            return None; // integer VCMP carries bit28=1; FP forms stay loud.
+        }
+        let scalar = b(6) == 1;
+        let cond = if scalar {
+            (b(12) << 2) | (b(7) << 1) | b(5)
+        } else {
+            if qm >= 8 {
+                return None;
+            }
+            (b(12) << 2) | (b(7) << 1) | b(0)
+        };
+        if qn >= 8 || b(4) != 0 {
+            return None;
+        }
+        return Some(MveKind::Vcmp { cond, sz, scalar, qn, qm_rm: if scalar { i & 0xF } else { qm as u32 }, mask });
+    }
+    // VLDR/VSTR non-widening: 1110110 P a D 1 W L Rn Qd 1111 sz imm7.
+    if (i >> 25) == 0x76 && ((i >> 9) & 0xF) == 0xF && ((i >> 7) & 3) != 3 {
+        let (p, w) = (b(24) == 1, b(21) == 1);
+        let rn = ((i >> 16) & 0xF) as usize;
+        if (p || w) && rn != 15 && !(rn == 13 && w) && qd < 8 {
+            let size = ((i >> 7) & 3) as usize;
+            return Some(MveKind::LdSt {
+                load: b(20) == 1, widening: false, p, a: b(23) == 1, w, rn, qd,
+                imm: i & 0x7F, esize: 1 << size, msize: 1 << size, signed: false,
+            });
+        }
+        return None;
+    }
+    // VLDR/VSTR widening/narrowing: 111 U 110 P a 0 W L 0 Rn3 Qd 0 111 sz imm7.
+    if ((i >> 29) & 7) == 7 && ((i >> 25) & 7) == 6 && b(12) == 0 && ((i >> 9) & 7) == 7
+        && matches!((i >> 7) & 3, 1 | 2) && b(22) == 0
+    {
+        let (p, w) = (b(24) == 1, b(21) == 1);
+        let size = ((i >> 7) & 3) as usize;
+        let halfmem = b(19) == 1;
+        if (p || w) && !(halfmem && size == 1) && qd < 8 {
+            return Some(MveKind::LdSt {
+                load: b(20) == 1, widening: true, p, a: b(23) == 1, w,
+                rn: ((i >> 16) & 7) as usize, qd, imm: i & 0x7F,
+                esize: 1 << size, msize: if halfmem { 2 } else { 1 }, signed: !u28,
+            });
+        }
+        return None;
+    }
+    // VDUP (register): EE 1 BE 10 Qn 0 Rt 1011 . 0 E 1 0000 (B/E encode size).
+    if (i >> 24) == 0xEE && b(23) == 1 && ((i >> 20) & 3) == 2 && b(16) == 0
+        && ((i >> 8) & 0xF) == 0xB && b(6) == 0 && b(4) == 1 && (i & 0xF) == 0
+    {
+        let esize = match (b(22), b(5)) {
+            (1, 0) => 1,
+            (0, 1) => 2,
+            (0, 0) => 4,
+            _ => return None,
+        };
+        if qn < 8 {
+            return Some(MveKind::Vdup { qd: qn, rt: ((i >> 12) & 0xF) as usize, esize });
+        }
+        return None;
+    }
+    // VMOV/VORR/VBIC immediate (Vimm_1r): 111 . 1111 1 D 00 0 nnn Qd 0 cmode . op . 1 imm4.
+    if ((i >> 29) & 7) == 7 && ((i >> 24) & 0xF) == 0xF && b(23) == 1 && ((i >> 20) & 3) == 0
+        && b(19) == 0 && b(12) == 0 && b(6) == 1 && b(4) == 1 && qd < 8
+    {
+        let cmode = (i >> 8) & 0xF;
+        let op = b(5) == 1;
+        if cmode == 15 && op {
+            return None; // unallocated in the MVE Vimm_1r space.
+        }
+        let imm8 = (b(28) << 7) | (((i >> 16) & 7) << 4) | (i & 0xF);
+        return Some(MveKind::Vimm { qd, imm8, cmode, op });
+    }
+    // VMOV two lanes <-> two GP registers (EC space).
+    if (i >> 24) == 0xEC && b(23) == 0 && ((i >> 8) & 0xF) == 0xF && ((i >> 5) & 7) == 0 && b(12) == 0 {
+        let to_gp = match (i >> 20) & 3 {
+            0 => true,
+            1 => false,
+            _ => return None,
+        };
+        let (rt, rt2) = (((i >> 16) & 0xF) as usize, (i & 0xF) as usize);
+        if qd < 8 && rt != 13 && rt != 15 && rt2 != 13 && rt2 != 15 && (!to_gp || rt != rt2) {
+            return Some(MveKind::Vmov2Gp { to_gp, qd, rt, rt2, idx: ((i >> 4) & 1) as usize });
+        }
+        return None;
+    }
+    // Logic 2-operand (VAND/VBIC/VORR/VORN/VEOR): b23=0 b16=0 b12=0 op=0001 b6=1 b4=1 b0=0.
+    if b(23) == 0 && b(16) == 0 && b(12) == 0 && ((i >> 8) & 0xF) == 1 && b(6) == 1 && b(4) == 1 && b(0) == 0
+        && qd < 8 && qn < 8 && qm < 8
+    {
+        let top = (i >> 24) & 0xFF;
+        let lop = ((i >> 20) & 3) as u8;
+        if top == 0xEF {
+            return Some(MveKind::Logic { op: lop, qd, qn, qm });
+        }
+        if top == 0xFF && lop == 0 {
+            return Some(MveKind::Logic { op: 4, qd, qn, qm });
+        }
+        // fall through: arith space shares the prefix bits.
+    }
+    // Vector 2-operand arith/shifts (b16=0 b12=0 b6=1 b0=0, opcode b11:8).
+    if b(23) == 0 && b(16) == 0 && b(12) == 0 && b(6) == 1 && b(0) == 0 && sz != 3 && qd < 8 && qn < 8 && qm < 8 {
+        let top4 = (i >> 28) & 0xF;
+        let opc = ((i >> 8) & 0xF) as u8;
+        let bit4 = b(4) == 1;
+        // VADD/VSUB/VMUL/VQDMULH/VQRDMULH: top4 1110/1111 with b27:24=1111.
+        if ((i >> 24) & 0xF) == 0xF {
+            match (top4, opc, bit4) {
+                (14, 8, false) => return Some(MveKind::Arith { op: 0, unsigned: false, sz, qd, qn, qm }),
+                (15, 8, false) => return Some(MveKind::Arith { op: 1, unsigned: false, sz, qd, qn, qm }),
+                (14, 9, true) => return Some(MveKind::Arith { op: 2, unsigned: false, sz, qd, qn, qm }),
+                (14, 11, false) => return Some(MveKind::Arith { op: 11, unsigned: false, sz, qd, qn, qm }),
+                (15, 11, false) => return Some(MveKind::Arith { op: 12, unsigned: false, sz, qd, qn, qm }),
+                _ => {}
+            }
+        }
+        // VMAX/VMIN/VABD/VHADD/VHSUB/VRHADD/VQADD/VQSUB/shifts: 111 U 1111 prefix.
+        if ((i >> 24) & 0xF) == 0xF && ((i >> 29) & 7) == 7 {
+            match (opc, bit4) {
+                (6, false) => return Some(MveKind::Arith { op: 3, unsigned: u28, sz, qd, qn, qm }),
+                (6, true) => return Some(MveKind::Arith { op: 4, unsigned: u28, sz, qd, qn, qm }),
+                (7, false) => return Some(MveKind::Arith { op: 5, unsigned: u28, sz, qd, qn, qm }),
+                (0, false) => return Some(MveKind::Arith { op: 6, unsigned: u28, sz, qd, qn, qm }),
+                (0, true) => return Some(MveKind::Arith { op: 9, unsigned: u28, sz, qd, qn, qm }),
+                (2, false) => return Some(MveKind::Arith { op: 7, unsigned: u28, sz, qd, qn, qm }),
+                (2, true) => return Some(MveKind::Arith { op: 10, unsigned: u28, sz, qd, qn, qm }),
+                (1, false) => return Some(MveKind::Arith { op: 8, unsigned: u28, sz, qd, qn, qm }),
+                (4, b) => return Some(MveKind::ShiftVec { sat: b, round: false, signed: !u28, sz, qd, qsrc: qm, qshift: qn }),
+                (5, b) => return Some(MveKind::ShiftVec { sat: b, round: true, signed: !u28, sz, qd, qsrc: qm, qshift: qn }),
+                _ => {}
+            }
+        }
+    }
+    // VMULH/VRMULH: 111 U 1110 0 D ss Vn 1 Qd 0 1110 . 0 . 0 Vm 1 (b16=1 b12 varies).
+    if ((i >> 29) & 7) == 7 && ((i >> 24) & 0xF) == 0xE && b(23) == 0 && b(16) == 1
+        && ((i >> 8) & 0xF) == 0xE && b(6) == 0 && b(4) == 0 && b(0) == 1 && sz != 3 && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::Arith { op: if b(12) == 1 { 14 } else { 13 }, unsigned: u28, sz, qd, qn, qm });
+    }
+    // Scalar arith (@2scalar, Rm = bits3:0): b16 split accumulate
+    // forms (MLA/MLAHS) from plain (VMLA/VMLAS/VQDMULH...), b12 the
+    // subtract/shifted-accumulate variants, bits5:4 the op tail.
+    if b(23) == 0 && ((i >> 24) & 0xF) == 0xE && ((i >> 29) & 7) == 7 && qd < 8 && qn < 8 && sz != 3 {
+        let rm = (i & 0xF) as usize;
+        let opc = (i >> 8) & 0xF;
+        let tail = (i >> 4) & 3;
+        if rm == 13 || b(6) != 1 || b(7) != 0 {
+            return None;
+        }
+        let op = match (b(28), b(16), b(12), opc, tail) {
+            (0, 1, 0, 0xF, 0) => 0,  // VADD.scalar
+            (0, 1, 1, 0xF, 0) => 1,  // VSUB.scalar
+            (0, 1, 1, 0xE, 2) => 2,  // VMUL.scalar
+            (_, 1, 0, 0xE, 0) => 3,  // VMLA (scalar, accumulate Qn*Rm+Qd)
+            (_, 1, 1, 0xE, 0) => 4,  // VMLAS (scalar, Qn*Qd+Rm)
+            (0, 1, 0, 0xE, 2) => 5,  // VQDMULH.scalar
+            (1, 1, 0, 0xE, 2) => 6,  // VQRDMULH.scalar
+            (0, 0, 0, 0xE, 2) => 7,  // VQDMLAH
+            (0, 0, 1, 0xE, 2) => 9,  // VQDMLASH
+            (0, 0, 0, 0xE, 0) => 8,  // VQRDMLAH
+            (0, 0, 1, 0xE, 0) => 10, // VQRDMLASH
+            _ => return None,
+        };
+        return Some(MveKind::Scalar { op, sz, qd, qn, rm });
+    }
+    // 1-operand misc (VREV/VCLS/VCLZ/VMVN/VABS/VNEG/VQABS/VQNEG):
+    // 111111111 D 11 ss CC Qd 0 op1 op2 . 0 Vm 0 — size is bits19:18
+    // in the @1op format (probes: vabs.s16 FFB5 = size1@19:18,
+    // vcls.s32 FFB8 = size2), bits17:16 the class (00 plain, 01 abs/neg).
+    if ((i >> 23) & 0x1FF) == 0x1FF && ((i >> 20) & 3) == 3 && b(12) == 0 && b(4) == 0 && b(0) == 0 && qd < 8 && qm < 8 {
+        let sz1 = ((i >> 18) & 3) as usize;
+        if sz1 == 3 {
+            return None;
+        }
+        let hi2 = ((i >> 16) & 3) as u8;
+        let op1 = ((i >> 8) & 0xF) as u8;
+        let op2 = ((i >> 6) & 3) as u8;
+        let op = match (hi2, op1, op2) {
+            (0, 0, 1) => 0, // VREV64
+            (0, 0, 3) => 1, // VREV32
+            (0, 1, 1) => 2, // VREV16
+            (0, 4, 1) => 3, // VCLS
+            (0, 4, 3) => 4, // VCLZ
+            (1, 3, 1) => 5, // VABS
+            (1, 3, 3) => 6, // VNEG
+            (0, 7, 1) => 7, // VQABS
+            (0, 7, 3) => 8, // VQNEG
+            (0, 5, 3) if sz1 == 0 => 9, // VMVN
+            _ => return None,
+        };
+        return Some(MveKind::Misc1 { op, sz: sz1, qd, qm });
+    }
+    None
+}
+
+fn mve_sat_s(val: i64, bits: u32) -> (u32, bool) {
+    let max = if bits >= 32 { i32::MAX as i64 } else { (1i64 << (bits - 1)) - 1 };
+    let min = if bits >= 32 { i32::MIN as i64 } else { -(1i64 << (bits - 1)) };
+    if val > max {
+        (max as u32, true)
+    } else if val < min {
+        (min as u32, true)
+    } else {
+        (val as u32, false)
+    }
+}
+
+fn mve_sat_u(val: i64, bits: u32) -> (u32, bool) {
+    let max = if bits >= 32 { 0xFFFF_FFFFu32 } else { ((1u64 << bits) - 1) as u32 };
+    if val < 0 {
+        (0, true)
+    } else if val as u64 > max as u64 {
+        (max, true)
+    } else {
+        (val as u32, false)
+    }
+}
+
+/// Vector shift by element amount (DDI0553 VSHL/VRSHL/VQSHL pseudocode,
+/// do_sqrshl_bhs shape): amt<0 shifts right, rounding adds the
+/// (v >> (r-1) >> 1) + lsb term. Returns (value-bits, saturated).
+fn mve_shift_elem(vraw: u32, bits: u32, amt: i64, signed: bool, sat: bool, round: bool) -> (u32, bool) {
+    let emask = if bits >= 32 { 0xFFFF_FFFF } else { (1u32 << bits) - 1 };
+    if signed {
+        let v = crate::cpu::regs::sx_bits(vraw, bits) as i128;
+        if amt <= -(bits as i64) {
+            if round {
+                return (0, false);
+            }
+            return (if v < 0 { emask } else { 0 }, false);
+        }
+        if amt < 0 {
+            let r = (-amt) as u32;
+            let res = if round {
+                let t = v >> (r - 1);
+                (t >> 1) + (t & 1)
+            } else {
+                v >> r
+            };
+            return (res as u32 & emask, false);
+        }
+        if amt < bits as i64 {
+            let val = v << (amt as u32);
+            if !sat {
+                return (val as u32 & emask, false);
+            }
+            let (r, q) = mve_sat_s(val as i64, bits);
+            return (r, q);
+        }
+        if !sat || v == 0 {
+            return (0, false);
+        }
+        return (if v >= 0 { emask >> 1 } else { (emask >> 1) + 1 }, true);
+    }
+    let v = (vraw & emask) as i128;
+    if amt <= -(bits as i64 + round as i64) {
+        return (0, false);
+    }
+    if amt < 0 {
+        let r = (-amt) as u32;
+        let res = if round {
+            let t = v >> (r - 1);
+            (t >> 1) + (t & 1)
+        } else {
+            v >> r
+        };
+        return (res as u32 & emask, false);
+    }
+    if amt < bits as i64 {
+        let val = (v << (amt as u32)) as u128;
+        if !sat {
+            return (val as u32 & emask, false);
+        }
+        if val > emask as u128 {
+            return (emask, true);
+        }
+        return (val as u32, false);
+    }
+    if !sat || v == 0 {
+        return (0, false);
+    }
+    (emask, true)
+}
+
+/// AdvSIMDExpandImm (DDI0553): expand imm8 per cmode to the 32-bit
+/// constant (op inverts, VMVN form). cmode 14 op=1 uses the 64-bit
+/// bit-expand and is handled by the caller.
+fn mve_imm_expand(imm8: u32, cmode: u32, op: bool) -> u32 {
+    let mut imm = imm8;
+    match cmode {
+        0 | 1 => {}
+        2 | 3 => imm <<= 8,
+        4 | 5 => imm <<= 16,
+        6 | 7 => imm <<= 24,
+        8 | 9 => imm |= imm << 16,
+        10 | 11 => imm = (imm << 8) | (imm << 24),
+        12 => imm = (imm << 8) | 0xFF,
+        13 => imm = (imm << 16) | 0xFFFF,
+        14 => imm |= (imm << 8) | (imm << 16) | (imm << 24),
+        _ => {
+            // cmode 15 op=0: FP-style pattern in 32 bits.
+            imm = ((imm & 0x80) << 24) | ((imm & 0x3F) << 19) | if imm & 0x40 != 0 { 0x1F << 25 } else { 1 << 30 };
+        }
+    }
+    if op {
+        imm = !imm;
+    }
+    imm
+}
+
+fn mve_active(mask: u16, esize: usize, e: usize) -> bool {
+    (mask >> (e * esize)) & 1 == 1
+}
+
+fn exec_mve(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16, op2: u16) -> bool {
+    let i = ((op1 as u32) << 16) | op2 as u32;
+    let Some(kind) = mve_decode(i) else {
+        return fault(cpu, sys, mem, pc, op1, op2, 4);
+    };
+    if let Some(r) = mve_gate(cpu, sys, mem, pc, op1, op2) {
+        return r;
+    }
+    if fp_lazy_complete(cpu, sys, mem, pc, op1, op2) {
+        return fault(cpu, sys, mem, pc, op1, op2, 4);
+    }
+    cpu.regs.control |= 4;
+    let mask = mve_elem_mask(cpu);
+    match kind {
+        MveKind::LdSt { load, widening, p, a, w, rn, qd, imm, esize, msize, signed } => {
+            let off = imm << (msize.trailing_zeros());
+            let base = rr(cpu, rn, pc);
+            let eff = if p {
+                if a { base.wrapping_add(off) } else { base.wrapping_sub(off) }
+            } else {
+                base
+            };
+            let src = cpu.regs.q_read(qd);
+            let mut out = src;
+            let mut addr = eff;
+            for e in 0..(16 / esize) {
+                if mve_active(mask, esize, e) {
+                    if load {
+                        let mut raw = 0u32;
+                        for k in 0..msize {
+                            raw |= (mem.read8(addr.wrapping_add(k as u32)) as u32) << (8 * k);
+                        }
+                        let v = if widening && signed {
+                            crate::cpu::regs::sx_bits(raw, (msize * 8) as u32) as u32
+                        } else {
+                            raw
+                        };
+                        crate::cpu::regs::q_set_elem(&mut out, esize, e, v);
+                    } else {
+                        let v = crate::cpu::regs::q_elem(&src, esize, e);
+                        for k in 0..msize {
+                            mem.write8(addr.wrapping_add(k as u32), ((v >> (8 * k)) & 0xFF) as u8);
+                        }
+                    }
+                } else if load {
+                    crate::cpu::regs::q_set_elem(&mut out, esize, e, 0);
+                }
+                addr = addr.wrapping_add(msize as u32);
+            }
+            if load {
+                cpu.regs.q_write(qd, out);
+            }
+            if w {
+                cpu.regs.r[rn] = if p {
+                    eff
+                } else if a {
+                    base.wrapping_add(off)
+                } else {
+                    base.wrapping_sub(off)
+                };
+            }
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vdup { qd, rt, esize } => {
+            let emask = if esize >= 4 { 0xFFFF_FFFF } else { (1u32 << (esize * 8)) - 1 };
+            let val = rr(cpu, rt, pc) & emask;
+            let mut out = cpu.regs.q_read(qd);
+            for e in 0..(16 / esize) {
+                if mve_active(mask, esize, e) {
+                    crate::cpu::regs::q_set_elem(&mut out, esize, e, val);
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vimm { qd, imm8, cmode, op } => {
+            let mut out = cpu.regs.q_read(qd);
+            let is_logic = (cmode & 1) == 1 && cmode < 12;
+            if cmode == 14 && op && !is_logic {
+                // VMVN.i8 bit-expand: byte = 0xFF per set imm bit.
+                let mut c64: u64 = 0;
+                for n in 0..8 {
+                    if imm8 & (1 << n) != 0 {
+                        c64 |= 0xFFu64 << (n * 8);
+                    }
+                }
+                let bytes = c64.to_le_bytes();
+                for b in 0..16 {
+                    if mve_active(mask, 1, b) {
+                        let sh = (b & 3) * 8;
+                        out[b >> 2] = (out[b >> 2] & !(0xFF << sh)) | ((bytes[b & 7] as u32) << sh);
+                    }
+                }
+            } else {
+                let c = mve_imm_expand(imm8, cmode, if is_logic { false } else { op });
+                for b in 0..16 {
+                    if mve_active(mask, 1, b) {
+                        let sh = (b & 3) * 8;
+                        let cb = (c >> (sh)) & 0xFF;
+                        let old = (out[b >> 2] >> sh) & 0xFF;
+                        let nv = if is_logic && op {
+                            old & !cb
+                        } else if is_logic {
+                            old | cb
+                        } else {
+                            cb
+                        };
+                        out[b >> 2] = (out[b >> 2] & !(0xFF << sh)) | (nv << sh);
+                    }
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vmov2Gp { to_gp, qd, rt, rt2, idx } => {
+            if to_gp {
+                let w = cpu.regs.q_read(qd);
+                cpu.regs.r[rt] = w[2 * idx];
+                cpu.regs.r[rt2] = w[2 * idx + 1];
+            } else {
+                let (v0, v1) = (rr(cpu, rt, pc), rr(cpu, rt2, pc));
+                let mut out = cpu.regs.q_read(qd);
+                out[2 * idx] = v0;
+                out[2 * idx + 1] = v1;
+                cpu.regs.q_write(qd, out);
+            }
+        }
+        MveKind::Logic { op, qd, qn, qm } => {
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            for b in 0..16 {
+                if mve_active(mask, 1, b) {
+                    let sh = (b & 3) * 8;
+                    let nb = (n[b >> 2] >> sh) & 0xFF;
+                    let mb = (m[b >> 2] >> sh) & 0xFF;
+                    let nv = match op {
+                        0 => nb & mb,
+                        1 => nb & !mb,
+                        2 => nb | mb,
+                        3 => nb | !mb,
+                        _ => nb ^ mb,
+                    };
+                    out[b >> 2] = (out[b >> 2] & !(0xFF << sh)) | ((nv & 0xFF) << sh);
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Arith { op, unsigned, sz, qd, qn, qm } => {
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let esize = 1usize << sz;
+            let bits = (esize * 8) as u32;
+            let mut qc = false;
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let av = crate::cpu::regs::q_elem(&n, esize, e);
+                let bv = crate::cpu::regs::q_elem(&m, esize, e);
+                let (asx, bsx) = (crate::cpu::regs::sx_bits(av, bits), crate::cpu::regs::sx_bits(bv, bits));
+                let emask = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+                let r = match op {
+                    0 => av.wrapping_add(bv) & emask,
+                    1 => av.wrapping_sub(bv) & emask,
+                    2 => av.wrapping_mul(bv) & emask,
+                    3 => {
+                        if unsigned { av.max(bv) } else { (asx.max(bsx)) as u32 }
+                    }
+                    4 => {
+                        if unsigned { av.min(bv) } else { (asx.min(bsx)) as u32 }
+                    }
+                    5 => (asx - bsx).abs() as u32 & emask,
+                    6 => {
+                        if unsigned { (((av as u64 + bv as u64) >> 1) as u32) } else { ((asx + bsx) >> 1) as u32 }
+                    }
+                    7 => {
+                        if unsigned { (((av as i64 - bv as i64) >> 1) as u32) } else { ((asx - bsx) >> 1) as u32 }
+                    }
+                    8 => {
+                        if unsigned { (((av as u64 + bv as u64 + 1) >> 1) as u32) } else { (((asx + bsx + 1) >> 1) as u32) }
+                    }
+                    9 => {
+                        let (v, q) = if unsigned { mve_sat_u(av as i64 + bv as i64, bits) } else { mve_sat_s(asx + bsx, bits) };
+                        qc |= q;
+                        v
+                    }
+                    10 => {
+                        let (v, q) = if unsigned { mve_sat_u(av as i64 - bv as i64, bits) } else { mve_sat_s(asx - bsx, bits) };
+                        qc |= q;
+                        v
+                    }
+                    11 => {
+                        let (v, q) = mve_sat_s((asx * bsx) >> (bits - 1), bits);
+                        qc |= q;
+                        v
+                    }
+                    12 => {
+                        let (v, q) = mve_sat_s((asx * bsx + (1i64 << (bits - 2))) >> (bits - 1), bits);
+                        qc |= q;
+                        v
+                    }
+                    13 => {
+                        let (a2, b2) = if unsigned { (av as i64, bv as i64) } else { (asx, bsx) };
+                        ((a2 * b2) >> bits) as u32 & emask
+                    }
+                    _ => {
+                        let (a2, b2) = if unsigned { (av as i64, bv as i64) } else { (asx, bsx) };
+                        ((a2 * b2 + (1i64 << (bits - 1))) >> bits) as u32 & emask
+                    }
+                };
+                crate::cpu::regs::q_set_elem(&mut out, esize, e, r & emask);
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::ShiftVec { sat, round, signed, sz, qd, qsrc, qshift } => {
+            let src = cpu.regs.q_read(qsrc);
+            let shv = cpu.regs.q_read(qshift);
+            let mut out = cpu.regs.q_read(qd);
+            let esize = 1usize << sz;
+            let bits = (esize * 8) as u32;
+            let mut qc = false;
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let amt = crate::cpu::regs::sx_bits(crate::cpu::regs::q_elem(&shv, esize, e), bits);
+                let (r, q) = mve_shift_elem(crate::cpu::regs::q_elem(&src, esize, e), bits, amt, signed, sat, round);
+                qc |= q;
+                crate::cpu::regs::q_set_elem(&mut out, esize, e, r);
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Scalar { op, sz, qd, qn, rm } => {
+            let n = cpu.regs.q_read(qn);
+            let mut out = cpu.regs.q_read(qd);
+            let esize = 1usize << sz;
+            let bits = (esize * 8) as u32;
+            let emask = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+            let rmv = rr(cpu, rm, pc) & emask;
+            let rm_s = crate::cpu::regs::sx_bits(rmv, bits);
+            let mut qc = false;
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let nv = crate::cpu::regs::q_elem(&n, esize, e);
+                let dv = crate::cpu::regs::q_elem(&out, esize, e);
+                let nsx = crate::cpu::regs::sx_bits(nv, bits);
+                let dsx = crate::cpu::regs::sx_bits(dv, bits);
+                let r = match op {
+                    0 => nv.wrapping_add(rmv) & emask,
+                    1 => nv.wrapping_sub(rmv) & emask,
+                    2 => nv.wrapping_mul(rmv) & emask,
+                    3 => dv.wrapping_add(nv.wrapping_mul(rmv)) & emask,
+                    4 => nv.wrapping_mul(dv).wrapping_add(rmv) & emask,
+                    5 => {
+                        let (v, q) = mve_sat_s((nsx * rm_s) >> (bits - 1), bits);
+                        qc |= q;
+                        v
+                    }
+                    6 => {
+                        let (v, q) = mve_sat_s((nsx * rm_s + (1i64 << (bits - 2))) >> (bits - 1), bits);
+                        qc |= q;
+                        v
+                    }
+                    7 | 8 | 9 | 10 => {
+                        let round: i128 = if op == 8 || op == 10 { 1 << (bits - 1) } else { 0 };
+                        let (a, b, c) = if op >= 9 { (nsx as i128, dsx as i128, rm_s as i128) } else { (nsx as i128, rm_s as i128, dsx as i128) };
+                        let scaled = a * b * 2 + (c << bits) + round;
+                        let dbl_max: i128 = (1i128 << (2 * bits - 1)) - 1;
+                        let dbl_min: i128 = -(1i128 << (2 * bits - 1));
+                        if scaled > dbl_max {
+                            qc = true;
+                            emask >> 1
+                        } else if scaled < dbl_min {
+                            qc = true;
+                            (emask >> 1) + 1
+                        } else {
+                            (scaled >> bits) as u32 & emask
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                crate::cpu::regs::q_set_elem(&mut out, esize, e, r & emask);
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vcmp { cond, sz, scalar, qn, qm_rm, mask: vmask } => {
+            let n = cpu.regs.q_read(qn);
+            let esize = 1usize << sz;
+            let bits = (esize * 8) as u32;
+            let emask = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+            let mut beat: u32 = 0;
+            for e in 0..(16 / esize) {
+                let av = crate::cpu::regs::q_elem(&n, esize, e);
+                let bv = if scalar {
+                    let rv = if qm_rm == 15 { 0 } else { rr(cpu, qm_rm as usize, pc) };
+                    rv & emask
+                } else {
+                    let m = cpu.regs.q_read(qm_rm as usize);
+                    crate::cpu::regs::q_elem(&m, esize, e)
+                };
+                let (asx, bsx) = (crate::cpu::regs::sx_bits(av, bits), crate::cpu::regs::sx_bits(bv, bits));
+                let r = match cond {
+                    0 => av == bv,
+                    1 => av >= bv,
+                    2 => av != bv,
+                    3 => av > bv,
+                    4 => asx >= bsx,
+                    5 => asx > bsx,
+                    6 => asx < bsx,
+                    _ => asx <= bsx,
+                };
+                if r {
+                    // Predicate bits replicate across the element's
+                    // byte lanes: esize bits per element in P0 space.
+                    beat |= ((1u32 << esize) - 1) << (e * esize);
+                }
+            }
+            let p0 = (beat as u16) & mask;
+            cpu.regs.vpr = (cpu.regs.vpr & !0xFFFF) | p0 as u32;
+            mve_advance_vpt(cpu);
+            if vmask != 0 {
+                cpu.regs.vpr = (cpu.regs.vpr & 0xFFFF) | (vmask << 16) | (vmask << 20);
+            }
+        }
+        MveKind::Vpsel { qd, qn, qm } => {
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let p0 = (cpu.regs.vpr & 0xFFFF) as u16;
+            let mut out = cpu.regs.q_read(qd);
+            for b in 0..16 {
+                if mve_active(mask, 1, b) {
+                    let sh = (b & 3) * 8;
+                    let srcw = if (p0 >> b) & 1 == 1 { n } else { m };
+                    let byte = (srcw[b >> 2] >> sh) & 0xFF;
+                    out[b >> 2] = (out[b >> 2] & !(0xFF << sh)) | (byte << sh);
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vpst { mask: vmask } => {
+            cpu.regs.vpr = (cpu.regs.vpr & 0xFFFF) | (vmask << 16) | (vmask << 20);
+        }
+        MveKind::Vpnot => {
+            let p0 = (cpu.regs.vpr & 0xFFFF) as u16;
+            let nv = (!p0) & mask;
+            cpu.regs.vpr = (cpu.regs.vpr & !0xFFFF) | nv as u32;
+            mve_advance_vpt(cpu);
+        }
+        MveKind::VmrsP0 { rt } => {
+            cpu.regs.r[rt] = cpu.regs.vpr & 0xFFFF;
+        }
+        MveKind::VmrsVpr { rt } => {
+            cpu.regs.r[rt] = cpu.regs.vpr;
+        }
+        MveKind::VmsrP0 { rt } => {
+            let v = rr(cpu, rt, pc);
+            cpu.regs.vpr = (cpu.regs.vpr & !0xFFFF) | (v & 0xFFFF);
+        }
+        MveKind::VmsrVpr { rt } => {
+            let v = rr(cpu, rt, pc);
+            cpu.regs.vpr = v & 0x00FF_FFFF;
+        }
+        MveKind::Misc1 { op, sz, qd, qm } => {
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let esize = 1usize << sz;
+            let bits = (esize * 8) as u32;
+            let emask = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+            let mut qc = false;
+            match op {
+                0 | 1 | 2 => {
+                    // VREV64/VREV32/VREV16: reverse bytes in 8/4/2-byte chunks.
+                    let chunk = match op { 0 => 8, 1 => 4, _ => 2 };
+                    let mut full = [0u32; 4];
+                    for c in 0..(16 / chunk) {
+                        for k in 0..chunk {
+                            let sb = c * chunk + k;
+                            let db = c * chunk + (chunk - 1 - k);
+                            let byte = (src[sb >> 2] >> ((sb & 3) * 8)) & 0xFF;
+                            full[db >> 2] |= byte << ((db & 3) * 8);
+                        }
+                    }
+                    for c in 0..(16 / chunk) {
+                        if mve_active(mask, chunk, c) {
+                            for k in 0..chunk {
+                                let db = c * chunk + k;
+                                let sh = (db & 3) * 8;
+                                out[db >> 2] = (out[db >> 2] & !(0xFF << sh)) | (full[db >> 2] & (0xFF << sh));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for e in 0..(16 / esize) {
+                        if !mve_active(mask, esize, e) {
+                            continue;
+                        }
+                        let v = crate::cpu::regs::q_elem(&src, esize, e);
+                        let sx = crate::cpu::regs::sx_bits(v, bits);
+                        let r = match op {
+                            3 => {
+                                // VCLS: leading sign-bit count.
+                                let sign = (v >> (bits - 1)) & 1;
+                                let mut cnt = 0u32;
+                                let mut bit = bits;
+                                while bit > 0 {
+                                    bit -= 1;
+                                    if ((v >> bit) & 1) == sign {
+                                        cnt += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                cnt
+                            }
+                            4 => {
+                                // VCLZ
+                                if v == 0 { bits } else { v.leading_zeros() - (32 - bits) }
+                            }
+                            5 => (sx.abs()) as u32 & emask,
+                            6 => (sx.wrapping_neg()) as u32 & emask,
+                            7 => {
+                                if v == (1u32 << (bits - 1)) {
+                                    qc = true;
+                                    emask >> 1
+                                } else {
+                                    sx.abs() as u32 & emask
+                                }
+                            }
+                            8 => {
+                                if v == (1u32 << (bits - 1)) {
+                                    qc = true;
+                                    emask >> 1
+                                } else {
+                                    (sx.wrapping_neg()) as u32 & emask
+                                }
+                            }
+                            _ => !v & emask, // VMVN
+                        };
+                        crate::cpu::regs::q_set_elem(&mut out, esize, e, r & emask);
+                    }
+                }
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+    }
+    adv(cpu, pc, 4);
+    true
+}
+
 pub fn exec32(
     cpu: &mut Cpu,
     sys: &WasmSystem,
@@ -3443,6 +4404,46 @@ pub fn exec32(
         if cpu.v8m {
             let rn = (o1 & 0xF) as usize;
             let dt = ((o1 >> 4) & 0x3) as usize;
+            // VCTP.<sz> Rn (DDI0553): o2 == 0xE801, size = o1[5:4],
+            // Rn = o1[3:0] (probes p1.s: F022 E801 = vctp.32 r2).
+            // P0 := (masklen bits) & elem_mask, then AdvanceVPT.
+            // masklen = Rn <= VLMAX ? Rn<<sz : 16.
+            if o2 == 0xE801 && (o1 & 0xFFC0) == 0xF000 {
+                if dt == 3 || rn == 13 || rn == 15 {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+                }
+                if let Some(r) = mve_gate(cpu, sys, mem, pc, op1, op2) {
+                    return r;
+                }
+                if fp_lazy_complete(cpu, sys, mem, pc, op1, op2) {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+                }
+                cpu.regs.control |= 4;
+                let cnt = rr(cpu, rn, pc);
+                let vlmax = 1u32 << (4 - dt as u32);
+                let masklen = if cnt <= vlmax { cnt << dt } else { 16 };
+                let newmask: u16 = if masklen >= 16 {
+                    0xFFFF
+                } else if masklen == 0 {
+                    0
+                } else {
+                    ((1u32 << masklen) - 1) as u16
+                };
+                let em = mve_elem_mask(cpu);
+                cpu.regs.vpr = (cpu.regs.vpr & !0xFFFF) | ((newmask & em) as u32);
+                mve_advance_vpt(cpu);
+                adv(cpu, pc, 4);
+                return true;
+            }
+            // LCTP (F00F FE01): clear tail-predication datatype.
+            if o1 == 0xF00F && o2 == 0xFE01 {
+                if let Some(r) = mve_gate(cpu, sys, mem, pc, op1, op2) {
+                    return r;
+                }
+                cpu.tail_dt = None;
+                adv(cpu, pc, 4);
+                return true;
+            }
             if o2 == 0xE001
                 && (o1 & 0xFFC0 == 0xF000 || o1 & 0xFFF0 == 0xF040)
                 && rn != 15
@@ -3476,6 +4477,10 @@ pub fn exec32(
                     if (cpu.regs.r[14] as i32) > 0 {
                         return branch(cpu, sys, mem, back | 1, pc, op1, op2, 4);
                     }
+                    // Loop exit clears the tail datatype (LTPSIZE := 4
+                    // in the manual's terms) so MVE element masks
+                    // stop tail-masking after the loop.
+                    cpu.tail_dt = None;
                     adv(cpu, pc, 4);
                     return true;
                 }
@@ -5495,6 +6500,11 @@ pub fn exec32(
             return true;
         }
         return fault(cpu, sys, mem, pc, op1, op2, 4);
+    } else if cpu.v8m && mve_decode(((o1 as u32) << 16) | o2 as u32).is_some() {
+        // ---- ARMv8.1-M Helium integer core (S7b): exact-shape claim
+        // ahead of the FPU arm (shared coprocessor space). v8m off:
+        // never claimed, FPU/fault fates bit-identical. ----
+        return exec_mve(cpu, sys, mem, pc, op1, op2);
     } else if (o1 & 0xF000) == 0xE000 || (o1 & 0xFF00) == 0xFE00 {
         // ---- EC/ED/EE/EF + FE rounding-VCVT: FPU (VFPv4-SP, coproc 10/11) ----
         // Bitfield ground truth: docs/encodings/fpu*.s (see README there).
@@ -5577,42 +6587,9 @@ pub fn exec32(
             cpu.raise_sync(sys, mem, target);
             return cpu.fault.is_none();
         }
-        // Lazy-stacking completion: a pending lazy FP context (LSPACT set
-        // by exception entry) stacks S0-S15 into the FPCAR frame on the
-        // FIRST FPU instruction executed in handler mode, then clears
-        // LSPACT. Thread mode never takes this path (its FP state is live).
-        // Keys off LSPACT alone: a reserve implies ASPEN+LSPEN held then.
-        if cpu.ipsr != 0 {
-            let fpccr = sys.p.read(sys, 0xE000EF34, 4);
-            if fpccr & 1 != 0 {
-                let fpcar = sys.p.read(sys, 0xE000EF38, 4);
-                // S5c VLSTM: the reserving entry's frame size (168 =
-                // TS frame) adds S16-S31 after FPSCR (FPCAR+0x48) and
-                // clears the live file after the push (rsemu
-                // preserve_fp_tz).
-                let vlstm = cpu.exc_stack.last().map_or(false, |e| e.fp_size == 168);
-                // Pre-validate like exception frames (MLSPERR + loud halt
-                // on violation — same unrecoverable rule).
-                if crate::system::is_mpu_enabled()
-                    && sys.p.mpu_check(fpcar, if vlstm { 128 } else { 64 }, true, false).is_some()
-                {
-                    crate::system::latch_memmanage_fault(sys, 1 << 5, None);
-                    return fault(cpu, sys, mem, pc, op1, op2, 4);
-                }
-                for i in 0..16 {
-                    mem.write32(fpcar.wrapping_add(4 * i as u32), cpu.regs.s[i]);
-                }
-                if vlstm {
-                    for i in 16..32 {
-                        mem.write32(fpcar.wrapping_add(0x48 + 4 * (i as u32 - 16)), cpu.regs.s[i]);
-                    }
-                    for i in 0..32 {
-                        cpu.regs.s[i] = 0;
-                    }
-                    cpu.regs.fpscr = 0;
-                }
-                sys.p.write(sys, 0xE000EF34, 4, fpccr & !1);
-            }
+        // Lazy-stacking completion (shared with MVE; see the helper).
+        if fp_lazy_complete(cpu, sys, mem, pc, op1, op2) {
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
         }
         // ---- (b) moves + MF/VMSR + VLDR/VSTR/VLDM/VSTM ----
         // S-numbering (probe-verified): Sd=(Vd<<1)|D, Sn=(Vn<<1)|N,

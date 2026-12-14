@@ -7854,12 +7854,12 @@ vector bodies fault loudly at first q-reg insn by design).
 11 pins incl. memset shapes, count corners, LETP-without-DLSTP
 UsageFault, encoding gates, off-path loud fault (verified
 locally in the 11-test filter).
-
 AE3 probe: image loads exact @0x80020000, SystemInit + .data/.bss
 + memset + DLS/LE loops execute in situ (~600k inst), then spins
 in MHU_send_message — HP↔HE handshake, no M55 cpu2 profile.
 Dual-core wall is next; REPL not reached. Versions v191.
 Nothing committed.
+
 
 ## 116. S5c residuals closed + S6 oracle candidates fixed (2026-12-14)
 
@@ -7896,6 +7896,24 @@ garbage, 2000 INVPC §70 signature, 500 alternating) — §70/§71
 family confirmed on a third airframe; no timing tuning per §71.
 PX4 images stay probe-only (not bundle material).
 Versions v193. Nothing committed.
+
+## 120. Full battery verdict: matrix/wasm/versions green, 2 failures (2026-12-14)
+
+First full battery since §65 (v141): **TB=1 board matrix 487/487
+PASS, test:wasm PASS (DOOM save/load), versions PASS (v195)**.
+Cargo 874 pass / 1 fail; mock-consumer 370 ok / 1 fail (kills the
+npm test chain at the mock step — ~45 later suites not run).
+Tree-motion caveat: lanes never quiesced during the run; counts
+provisional. Failures:
+1. `qspi_mmap_live is not a function` — **proven regression**:
+   `#[wasm_bindgen]` lost from qspi_mmap_live() in lib.rs during
+   uncommitted edits (HEAD has it). One-line restore routed to
+   the WB0 lane (owns lib.rs now).
+2. `m0_tests::f0x2_map_claims` RefCell double-borrow @ mod.rs:1002
+   (the §119 concurrent-lane failure) — routed to WB0 lane.
+Re-run full battery after both fixes, on a quiet tree.
+Verdict record: `.pw-scratch/battery_final.verdict`.
+Nothing committed (this section precedes the commit push).
 
 ## 118. H745 dual-core console presets wired (2026-12-14)
 
@@ -7953,3 +7971,202 @@ STM32N6 HP↔HE↔SE interconnect modeled; both M55 cores boot past the
   test_versions PASS (vendor v194/__doomVer 210), test_mpu +
   test:wasm PASS. Both wasm targets rebuilt, 36 SVDs restored.
   Nothing committed.
+
+## 121. ArduPilot secondary wall isolated: ITSTATE-restore defect fixed; ready-walk spin = cadence race (2026-12-14)
+
+Hunt on fmuv3 stable (asset re-downloaded to ~/arduhunt/; APJ origin
+0x08004000 + CCM extra_ram required or malloc_init BusFaults at 114k).
+Full record `.pw-scratch/arduhunt2/REPORT.md`.
+
+- **Model defect (fixed+pinned)**: exception return restored ITSTATE
+  from a shadow it_stack instead of the stacked xPSR. ChibiOS epilogue
+  returns through a CRAFTED frame (xPSR=0x01000000, ITSTATE=0 by
+  design); silicon restores ITSTATE=0 there so the exit-from-isr
+  `svc 0` executes unpredicated, then the SVC handler discards the
+  crafted frame and returns through the real frame. Ours restored the
+  interrupted thread's mid-IT state (idx=1, slot2=HI) against the
+  crafted zeroed flags → svc predicated OFF → spin at trampoline `b .`
+  with BASEPRI=0x30 locked (SysTick masked) = total starvation
+  (guest snapshot: n=3 idx=1 cond=9 flags=0 taken=0; onset 91.17M
+  chunk2000 no-host). Fix: ITSTATE encoded in live EPSR bits
+  [15:10]/[26:25] synced on IT-arm/it_ok, cleared in handler after
+  stacking writes, decoded from stacked xPSR at unstack (post
+  security-switch; early read latches AUVIOL — tz_callee caught it).
+  Pins svc_exit_from_isr_mid_it_block{,_basepri,_fp_psp} +
+  _crafted_epilogue_frame (fail-pre counter=0). Permanent diag
+  exports get_it_state/get_svc_tramp_diag.
+- **Downstream ready-list spin = cadence race (§70 family)**: post-fix
+  guest reaches __sch_ready_behind looping rcout→rcin→storage(self)
+  on __sch_wakeup(storage) from VT tick (poster chain SPI2-DMA IRQ →
+  ResumeI intact; storage progresses between spins). Formation traced:
+  ready_ahead insertion stores (idx 602180) self-link storage.next via
+  its stale node; no mis-executed instruction identified. Thresholds:
+  chunk2000 onset 91.6M no-host (≤20M my USB pacing; §72's 307M with
+  theirs), chunk20000 CLEAN to 400M with EP1 console to runtime
+  (Free RAM/EEPROM erase/IOMCU CRC handled), chunk500 pop-pc halt
+  13.5M (§72 class, not re-litigated). Do not tune timing (§71).
+- Gates: cargo 874/1 (f0x2 concurrent, untouched), test_usb PASS,
+  versions PASS. Both wasm targets rebuilt with fix. Nothing committed.
+
+## 122. STM32WB0 wired (WB09KE + WB05KZ) + §120 battery fixes (2026-12-14)
+
+Closes the §112 WB0 blocker. No NUCLEO_WB05/WB06 FQBN exists in
+core 2.12.0 boards.txt; the Nucleo WB0 board is NUCLEO_WB09KE
+(512K/64K, LED PB1) — primary record `stm32wb09ke`, plus generic
+`stm32wb05kz` (192K/24K, no LED_BUILTIN). Both Cortex-M0+
+`strict_cm0`, app flash @0x10040000 via `flash_base` +
+`vector_table` plumbing (boards.js `flash_base` → app.js cfg →
+emu-worker → createEmulator; stm32f4.js CHIPS `flashBase`).
+SVDs STM32WB09/WB05 (ST 1.20.0) in site/vendor (38 total, backup
++ cmp-verified restore across both wasm rebuilds).
+
+Boot blockers found by probe, each pinned:
+- **PWRC unclaimed** (benign-0 hole): SystemInit polls SR2
+  SMPSRDY@2 forever. `pwr.rs` gains wb0_layout (PWRC claim,
+  CR1-SR2 seats, SMPSRDY composed, ENGTRIM tail store).
+- **RCC CR seats**: F4-layout compose puts HSIRDY@1; WB0 HAL
+  reads bit10 → ClockConfig HAL_ERROR. RCC takes the WB flip via
+  RFSWHSECR discriminator (only WB05/09 SVDs carry it) + wb0
+  refinement: HSIPLLON@13 → HSIPLLRDY@14 compose (RC64MPLL ready
+  poll timed out at HAL_TIMEOUT=3 pre-fix).
+- **FLASH_CTRL unclaimed**: ClockConfig wait-state RMW readback
+  at CONFIG[5:4] failed. New `flash_ctrl.rs` verbatim stores
+  (programming not executed, documented).
+- **ROM window**: SystemInit reads validity tag @0x10001EF8 —
+  BusFault against the hole. `mem.rs` WB0 ROM data window
+  [0x10000000,0x10040000) erased-0xFF, gated on
+  flash_base==0x10040000 (F407 CCM at same address untouched).
+- Census claims added: plain "DMA" (F1 flip, 8ch), plain
+  "USART" IRQ8 + wb layout, "TRNG" (WB09), SYSTEM_CTRL identity
+  (DIE_ID 0x120 SVD reset all parts; JTAG_ID reseat WB06/07 via
+  SPI1 presence), I2C flip tolerates I2C_-prefixed regs.
+
+§120 battery fixes (routed to this lane):
+1. **`qspi_mmap_live` export restored**: `#[wasm_bindgen]` +
+   doc line restored exactly as introduced in 07318da (attribute
+   lost in a later commit; HEAD also lacked it). Verified in
+   both rebuilt glues (pkg 3 refs incl. d.ts, vendor 2+2).
+2. **f0x2_map_claims double-borrow**: discriminated — the test's
+   USART4 probe `borrow_mut` guard has no enclosing block and
+   lives to fn end; with_usb_wb's full-map scan visited that
+   slot (0x40004C00) before USB (0x40005C00) and panicked at
+   mod.rs:1002. Fix restructures ALL unkeyed harness scanners
+   (with_dac/ltdc/qspi/mhu/sdio/rtc/fsmc/flash/tim/usb_wb) to a
+   two-phase scan: `slot_index_where` (try_borrow_mut position
+   scan, borrowed slots skipped) → borrow_mut only the found
+   slot (true re-entry still loud). Test untouched; new pin
+   `usbwb_scan_skips_borrowed_slots`.
+
+Gates: cargo **884/0** single-threaded (LTO=off), mock-consumer
+**390 PASS** (gap10 qspi green), test_usb PASS, facade API PASS,
+versions PASS (v196/__doomVer 212), test_arduino_boards PASS
+(wb09ke toggles=5, wb05kz ok), browser CDP PASS both WB0 presets
+(worker path, flashBase plumbing, 0 page errors). Both wasm
+targets rebuilt; 38 SVDs cmp-verified. Docs: stm32wb09ke board
+page + FEATURES rows + boards.md table/index + sync x3 (49 docs
+each). Honest residuals in the board doc: RCC ENR seats
+storage-only, FLASH_CTRL programming unexecuted, ADC F4-map
+storage, family-default IRQ seats (WB0 SVDs carry none), BLE
+radio windows unmodeled. Nothing committed (by this lane).
+
+## 123. AE3 walls cleared: UTIMER modeled, HE GC was routing shadowing (2026-12-14)
+
+- **UTIMER** (new utimer.rs): N6 timer @0x48000000 census-modelled
+  (global + 12 channel pages, live delta-partitioned counting at
+  1 tick/inst = AE3's 400 MHz; IRQ numbers >160 range-guarded
+  no-ops, SR exact). HP boots through MHU + tick init into
+  ospi_flash_init.
+- **HE GC divergence root-caused**: two stacked map defects, not
+  guest code — (1) periph_routed() covered the whole FSMC window
+  and was checked before extra_idx(), so GC heap @0x63200000
+  routed to the FSMC model (alloc read 0); (2) load() dropped
+  bytes at peripheral addresses without creating regions, so
+  extra_ram in the FSMC window never existed. Fixes:
+  periph_routed excludes extra-covered addrs (untapped banks
+  inert-0 kept), load honors existing extra regions, new
+  map_extra_ram export. Pin
+  `extra_ram_in_fsmc_window_wins_over_mmio_routing` (verified
+  locally in filtered run). HE: mp_init completes, reaches
+  uma_init.
+- Both cores now stop at first Helium insns (vstrw.32 in
+  ospi_flash_init, vdup.32 in UMA) — loud by design. S7b phase 1
+  (predication + data movement + integer core, trace-driven)
+  spawned. Cargo 884/0 at lane close. Nothing committed.
+
+## 124. F0 USB census closed: PMA window, IRQ31, harness routing (2026-12-14)
+
+F0 USB FS is the F1-style CNTR/ISTR/BTABLE/PMA core (same family
+as WB55/G474 UsbWb), not DWC2 — from_svd claimed it correctly as
+UsbWb but with three silicon mismatches, all fixed+pinned
+(verified locally): PMA is a separate 512B block @0x40006000
+(pma_off field, span 0x600); single IRQ31 (override extended to
+plain "USB" names); usbwb_* harness exports now type-based (any
+UsbWb slot, was hardcoded 0x40006800 → silent no-ops on F0).
+Live proof: PMA@0x40006000 round-trips, RESET lapses ISTR,
+EP0 SETUP toggles EPR0 correctly.
+
+Enumeration unproven for want of a bootable asset: NUCLEO_F072RB
+DFU is 404 upstream; F091RC substitute is UART-only (zero USB
+code) and loops SysReset pre-USB (SysTick vector installed late
+in RAM; WFI fast-forward fires it first — hunt spawned, §51
+ff-sequencing); Zephyr f072rb build parks in elapsed timer poll
+under ff (VAL phase-locked). Nothing committed.
+## 125. TF-M e2e probe: BL2 deep, S fault-free, NS not entered; 6 defects (2026-12-14)
+
+Real TF-M sysbuild (U585, BL2+S+NS) on our U585 record: Arm A
+(BL2 boot) reaches OSPI external-flash init failure @75.6M →
+Error_Handler; Arm S (direct) runs ≥300M inst fault-free in
+platform/SPM init, NS never sampled (prime suspect:
+gtzc_config_sram polling an uncomposed GTZC status). NS entry
+not reached either arm; continuation spawned (GTZC poll
+single-step + OCTOSPI minimal model).
+
+Six model defects fixed+pinned en route (cargo 885/885 at lane
+close; two spot-verified locally): SEC_* window mirror in
+dispatch; U5 PWR VOSRDY/BOOSTRDY settle; U5 RCC CFGR1@0x1C +
+BDCR/CSR seats; ICache claim case + CACHEINV lifecycle; SysTick
+pend gated on TICKINT (banked mirror); U5 FLASH OPTR/SECWM
+storage + KEYR LOCK. Loader divergences documented (VTOR poke,
+OB presets — both silicon-bootloader-faithful). Lane rebuilt
+wasm without bump; parent bumped vendor v196→v197 +
+__doomVer 213→214 at integration (verified PASS).
+Nothing committed.
+
+## 126. WFI hunt: F091RC faithful; Zephyr NVIC period latch defect fixed (2026-12-14)
+
+F091RC reset loop is faithful guest behavior, ff innocent:
+SysTick vector points to RAM handler at 0x20000118 that the DFU
+image never installs (copy range excludes it; bytes absent from
+image) — silicon sleeps to the same fire and takes the same
+zeros vector. Zephyr f072rb park was a real defect: NVIC period
+latched only at CSR writes, so tickless LOAD+VAL rewrites (no
+CTRL rewrite) left NVIC firing at the stale period while VAL
+composed against new LOAD — phase-locked elapsed(). Fix: RVR
+write while ENABLE=1 updates systick_period + re-bases stamp
+preserving live VAL. Pin
+`rvr_write_while_enabled_updates_period_and_preserves_val`.
+Parent addendum: pin was full-suite-order-dependent (global
+clock >75); val_at + rebase switched saturating→wrapping_sub
+(identical for monotonic time, correct at process start) —
+systick filter 10/10 standalone verified. F091RC loop unchanged
+by design; eth_feat regression green at lane close.
+Nothing committed.
+
+## 127. Helium phase 1: predication + movement + integer core (2026-12-14)
+
+MVE phase 1 landed (v8m-gated, exact-shape claims ahead of FPU):
+VPR state (P0/MASK01/MASK23 + P1–P7), VPST/VCTP/VPNOT/VPSEL,
+VMRS/VMSR P0+VPR, VCMP vector+scalar; VLDR/VSTR non-widening +
+widening/narrowing, VDUP, VMOV imm/two-lane; integer core (logic,
+VADD/VSUB/VMUL, VMAX/MIN/ABD, halving, saturating incl. FPSCR.QC,
+shifts, scalar arith incl. QDMLAH family, Misc1). 14 pins (verified
+locally 14/14), encodings clang-verified, DDI0553 cited.
+Deferred loud-fault surface ≈40% of HP vector sites (imm/narrowing
+shifts incl. vqshrunb×264, VMOV reg/lane, FP-vector, long arith,
+gather/scatter/reductions) — none reached in 100M inst of boot.
+
+AE3: both cores pass ospi_flash_init + UMA init into the
+MicroPython main loop, 100M inst fault-free. Next wall is
+harness (SPI sensor peer + USB host), not MVE — REPL agent
+spawned. Cargo 917/0 at lane close; versions v200. Nothing committed.
+

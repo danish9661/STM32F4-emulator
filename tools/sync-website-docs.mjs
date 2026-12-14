@@ -39,6 +39,7 @@ const DOCS = [
     ['docs/boards/stm32f042.md', 'boards/stm32f042.md', ['title: Board STM32F042 (CANtact)']],
     ['docs/boards/stm32f072.md', 'boards/stm32f072.md', ['title: Board STM32F072RB']],
     ['docs/boards/stm32g071.md', 'boards/stm32g071.md', ['title: Board STM32G071RB']],
+    ['docs/boards/stm32wb09ke.md', 'boards/stm32wb09ke.md', ['title: Board STM32WB09KE']],
     ['docs/boards/stm32f030.md', 'boards/stm32f030.md', ['title: Board STM32F030R8']],
     ['docs/boards/stm32f405rg.md', 'boards/stm32f405rg.md', ['title: Board STM32F405RG']],
     ['docs/boards/stm32f413zh.md', 'boards/stm32f413zh.md', ['title: Board STM32F413ZH']],

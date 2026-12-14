@@ -56,6 +56,22 @@ fn qspi_mmap_byte(addr: u32) -> u8 {
     ((w >> ((addr & 3) * 8)) & 0xFF) as u8
 }
 
+/// OCTOSPI memory-mapped windows (OCTOSPI1 @0x70000000, OCTOSPI2
+/// @0x90000000): live while the owning instance's CR.FMODE==3.
+/// Range-gated like QSPI (one compare for normal firmware fetches).
+pub(crate) fn is_octospi_mmap(addr: u32) -> bool {
+    ((addr >= 0x70000000 && addr < 0x80000000)
+        || (addr >= 0x90000000 && addr < 0xA0000000))
+        && crate::sys().p.octospi_mmap_offset(addr).is_some()
+}
+
+fn octospi_mmap_byte(addr: u32) -> u8 {
+    let base = if addr < 0x80000000 { 0x70000000 } else { 0x90000000 };
+    let off = (addr.wrapping_sub(base) & !3) as u32;
+    let w = crate::sys().p.octospi_mmap_read(addr, off);
+    ((w >> ((addr & 3) * 8)) & 0xFF) as u8
+}
+
 // ================= Functional I/D caches (Cortex-M7 class, opt-in) =================
 //
 // Geometry — STM32F746 (RM0385, Cortex-M7 cache section: 32 KiB I-cache +
@@ -509,13 +525,24 @@ impl FlatMemory {
     /// untapped FSMC banks keep the inert-0 model route. Disjoint
     /// from `is_periph` at the default base, so the default path is
     /// byte-identical.
+    ///
+    /// Driver-mapped extra RAM also wins over MMIO routing: an
+    /// `extra_ram` region the JS driver deliberately placed inside a
+    /// peripheral-numbered range (STM32N6 AXI SRAM / GC heap at
+    /// 0x62000000-0x63400000, inside the FSMC window) is real guest
+    /// RAM — routing it to the FSMC model made every store vanish
+    /// and every read return inert-0 (HE MicroPython: GC heap writes
+    /// lost, `alloc` read back 0, memset marched to a BusFault).
+    /// Untapped addresses keep the model route byte-identically.
     #[inline]
     fn periph_routed(&self, addr: u32) -> bool {
-        is_periph(addr) && !self.in_flash(addr)
+        is_periph(addr) && !self.in_flash(addr) && self.extra_idx(addr).is_none()
     }
     #[inline]
     fn periph_routed_fetch(&self, addr: u32) -> bool {
-        is_periph(addr) && self.flash_range_fetch(addr, 1).is_none()
+        is_periph(addr)
+            && self.flash_range_fetch(addr, 1).is_none()
+            && self.extra_idx(addr).is_none()
     }
 
     /// Region table for shared-memory translation: flat triples
@@ -1308,11 +1335,14 @@ impl FlatMemory {
                 self.flash[o] = b;
             } else if self.in_ram(a) {
                 self.ram[(a - self.ram_base) as usize] = b;
-            } else if is_periph(a) {
-                // never load firmware into MMIO
             } else if let Some(idx) = self.extra_idx(a) {
+                // Driver-mapped RAM wins even inside a peripheral-
+                // numbered range (N6 AXI SRAM in the FSMC window);
+                // uncovered MMIO below still drops the byte.
                 let r = &mut self.extra[idx];
                 r.data[(a - r.base) as usize] = b;
+            } else if is_periph(a) {
+                // never load firmware into MMIO
             } else {
                 // extend backwards into a touching region, else create one
                 let mut done = false;
@@ -1446,7 +1476,7 @@ impl FlatMemory {
     /// return earlier; anything else falls to the bus-fault bad-arms.
     #[inline]
     fn mapped(&self, addr: u32) -> bool {
-        is_qspi_mmap(addr) || is_periph(addr) || is_otp(addr) || self.is_wb0_rom(addr) || self.in_flash(addr) || self.in_ram(addr) || self.extra_idx(addr).is_some()
+        is_qspi_mmap(addr) || is_octospi_mmap(addr) || is_periph(addr) || is_otp(addr) || self.is_wb0_rom(addr) || self.in_flash(addr) || self.in_ram(addr) || self.extra_idx(addr).is_some()
     }
 
     /// CCR.UNALIGN_TRP gate for multi-byte normal-memory accesses. Skipped
@@ -1569,6 +1599,12 @@ impl Memory for FlatMemory {
                 return 0;
             }
             return qspi_mmap_byte(addr);
+        }
+        if is_octospi_mmap(addr) {
+            if self.mpu_deny(addr, 1, false) {
+                return 0;
+            }
+            return octospi_mmap_byte(addr);
         }
         if self.periph_routed(addr) {
             // MPU first: a faulting access must not reach model side
@@ -1697,6 +1733,14 @@ impl Memory for FlatMemory {
             // games — the window is Normal-mapped flash image memory).
             let lo = qspi_mmap_byte(addr) as u16;
             let hi = qspi_mmap_byte(addr.wrapping_add(1)) as u16;
+            return lo | (hi << 8);
+        }
+        if is_octospi_mmap(addr) {
+            if self.mpu_deny(addr, 2, false) {
+                return 0;
+            }
+            let lo = octospi_mmap_byte(addr) as u16;
+            let hi = octospi_mmap_byte(addr.wrapping_add(1)) as u16;
             return lo | (hi << 8);
         }
         if self.periph_routed(addr) {
@@ -2095,6 +2139,36 @@ mod tests {
         assert!(!m.periph_routed(0x0800_0000));
         assert!(m.periph_routed(0x4001_1000), "USART1 window must stay MMIO");
         assert!(!m.periph_routed(0x2000_0000), "SRAM never routes");
+    }
+
+    /// Driver-mapped extra RAM inside the FSMC window (STM32N6 AXI
+    /// SRAM / MicroPython GC heap at 0x63200000) must behave as RAM:
+    /// stores land, reads return them, fetch works, and image loads
+    /// write through — while untapped FSMC banks keep the inert-0
+    /// MMIO route. Pre-fix, periph_routed() shadowed the region:
+    /// HE's GC heap stores vanished, `alloc` read back 0, and
+    /// mp_obj_list_append's grow memset marched dst=4 to a BusFault.
+    #[test]
+    fn extra_ram_in_fsmc_window_wins_over_mmio_routing() {
+        let sys = crate::system::WasmSystem::new_svd(include_str!(
+            "../../../site/vendor/stm32f407.svd"
+        ));
+        crate::init_svd_for_test(sys);
+        let mut m = FlatMemory::new(0x1000, 0x2000);
+        m.map_extra(0x6320_0000, 0x20_0000); // HE .gc.block0 shape
+        m.write32(0x6320_0100, 0xDEAD_BEEF);
+        assert_eq!(m.read32(0x6320_0100), 0xDEAD_BEEF, "store vanished into FSMC route");
+        assert_eq!(m.read8(0x6320_0100), 0xEF);
+        assert_eq!(m.read16(0x6320_0102), 0xDEAD);
+        m.write16(0x6320_0200, 0x1234);
+        assert_eq!(m.read16(0x6320_0200), 0x1234);
+        m.load(&[0x78, 0x56, 0x34, 0x12], 0x6320_0300);
+        assert_eq!(m.read32(0x6320_0300), 0x1234_5678, "load dropped into MMIO");
+        assert_eq!(m.fetch16(0x6320_0300), 0x5678, "fetch routed to model");
+        assert!(!m.periph_routed(0x6320_0100), "extra RAM must not route to MMIO");
+        assert!(!m.periph_routed_fetch(0x6320_0300));
+        assert!(m.periph_routed(0x9000_0000), "untapped FSMC bank stays MMIO");
+        assert!(m.periph_routed(0x6000_0000), "untapped openamp window stays MMIO");
     }
 
     /// Boot-alias DATA exclusion bound: with alias_data_low=false

@@ -54,6 +54,9 @@ const CASES = [
     { label: 'arduino_g071rb', fw: 'arduino_nucleo_g071rb', markers: ['Arduino done'], timeoutMs: 120000 },
     { label: 'arduino_f030r8', fw: 'arduino_nucleo_f030r8', markers: ['Arduino done'], timeoutMs: 120000 },
     { label: 'arduino_cantact_f042f6', fw: 'arduino_cantact_f042f6', markers: ['Arduino done'], timeoutMs: 120000 },
+    // STM32WB0 (M0+ BLE, flash @0x10040000): Nucleo WB09KE boots the
+    // full Arduino stack in-page through the worker path.
+    { label: 'arduino_wb09ke', fw: 'arduino_nucleo_wb09ke', markers: ['Arduino done'], timeoutMs: 120000 },
     { label: 'adc_f413', fw: 'adc_demo_f413', markers: ['=== ADC Demo: done ==='], timeoutMs: 60000 },
     { label: 'eth_f405', fw: 'eth_http_f405', markers: ['TCP connected'], timeoutMs: 120000 },
     { label: 'flash_test',     fw: 'flash_test',     markers: ['FLASH TEST DONE'],              timeoutMs: 60000 },

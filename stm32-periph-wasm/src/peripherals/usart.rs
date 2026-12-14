@@ -982,6 +982,18 @@ mod tests {
             flag_at(include_str!("../../../site/vendor/stm32f746.svd"), 0x4001_1000),
             "F746 USART1 (ISR+TDR via USART6-derived block) flips to WB layout"
         );
+        // U575/U585 spell USART1's ISR as ISR_enabled/ISR_disabled
+        // (unprefixed, unlike H5's USART_ISR_*): TF-M's HAL polls
+        // ISR@0x1C TXE during UART init and timed out forever
+        // (Arm S stall in UART_WaitOnFlagUntilTimeout, TF-M e2e2).
+        assert!(
+            flag_at(include_str!("../../../site/vendor/stm32u585.svd"), 0x4001_3800),
+            "U585 USART1 (ISR_enabled+TDR) flips to WB layout"
+        );
+        assert!(
+            flag_at(include_str!("../../../site/vendor/stm32u575.svd"), 0x4001_3800),
+            "U575 USART1 (ISR_enabled+TDR) flips to WB layout"
+        );
     }
 
     // LPUART1 claim (WB55 @0x40008000, derivedFrom USART1): the slot

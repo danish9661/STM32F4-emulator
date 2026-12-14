@@ -488,6 +488,20 @@ export class WasmCpu {
         wasm.wasmcpu_load_firmware2(this.__wbg_ptr, ptr0, len0, base);
     }
     /**
+     * Explicitly map a zero-filled RAM region (the JS driver's
+     * `extra_ram`): unlike load(), this creates the region even
+     * inside a peripheral-numbered range (STM32N6 AXI SRAM at
+     * 0x62000000..0x63400000 sits in the FSMC window, where load()'s
+     * new-region creation is blocked by the never-load-into-MMIO
+     * guard). Driver intent is explicit here, so mapped RAM wins
+     * over MMIO routing for exactly this span (periph_routed).
+     * @param {number} base
+     * @param {number} size
+     */
+    map_extra_ram(base, size) {
+        wasm.wasmcpu_map_extra_ram(this.__wbg_ptr, base, size);
+    }
+    /**
      * Last unmapped-memory access address, or 0xFFFF_FFFF when none.
      * @returns {number}
      */
@@ -2766,6 +2780,22 @@ export function mhu_stats() {
 }
 
 /**
+ * Register an external OCTOSPI flash image for the named OCTOSPI1/
+ * OCTOSPI2 peripheral. Must be called before init() (same binding
+ * rule as QSPI above); indirect read/write/erase and the
+ * memory-mapped window are serviced from `data`.
+ * @param {string} name
+ * @param {Uint8Array} data
+ */
+export function octospi_register_flash(name, data) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(data, wasm.__wbindgen_export2);
+    const len1 = WASM_VECTOR_LEN;
+    wasm.octospi_register_flash(ptr0, len0, ptr1, len1);
+}
+
+/**
  * @param {number} addr
  * @param {number} width
  * @returns {number}
@@ -2808,6 +2838,15 @@ export function pwr_wakeup() {
  */
 export function pwr_wakeup_standby() {
     wasm.pwr_wakeup_standby();
+}
+
+/**
+ * QSPI memory-mapped window live (scope probe: FMODE=11 switch settled).
+ * @returns {boolean}
+ */
+export function qspi_mmap_live() {
+    const ret = wasm.qspi_mmap_live();
+    return ret !== 0;
 }
 
 /**

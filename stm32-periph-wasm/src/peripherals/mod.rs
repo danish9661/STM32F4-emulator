@@ -46,6 +46,7 @@ pub mod ipcc;
 pub mod cec;
 pub mod spdifrx;
 pub mod hsem;
+pub mod octospi;
 pub mod hrtim;
 pub mod fdcan;
 pub mod comp;
@@ -70,6 +71,7 @@ pub mod dfsdm;
 pub mod firewall;
 pub mod gtzc;
 pub mod mhu;
+pub mod utimer;
 pub mod system_ctrl;
 pub mod flash_ctrl;
 
@@ -89,6 +91,7 @@ use cryp::Cryp;
 use hash::Hash;
 use eth::EthernetMac;
 use qspi::Qspi;
+use octospi::Octospi;
 use fpu::Fpu;
 use mpu::Mpu;
 use dwt::{Dwt, Demcr};
@@ -99,6 +102,7 @@ use usb_wb::UsbWb;
 use dma2d::Dma2d;
 use ipcc::Ipcc;
 use mhu::Mhu;
+use utimer::Utimer;
 use cec::Cec;
 use spdifrx::SpdifRx;
 use hsem::Hsem;
@@ -252,13 +256,29 @@ impl Peripherals {
         }
     }
     /// Run a closure on the DAC peripheral (single instance).
+    /// Phase 1 of the harness slot scans: index of the first slot
+    /// whose peripheral is a `T` passing `pred`, found with
+    /// try_borrow_mut so a slot currently borrowed by a caller probe
+    /// is SKIPPED instead of panicking the scan (regression:
+    /// m0_tests::f0x2_map_claims held a USART4 probe borrow across
+    /// usbwb_reset — the old borrow_mut scan hit it before the USB
+    /// slot and panicked at with_usb_wb). Phase 2 (in each with_*)
+    /// borrow_mut's only the found slot, so a genuinely re-entered
+    /// target still fails loudly.
+    fn slot_index_where<T: 'static>(&self, pred: impl Fn(&T) -> bool) -> Option<usize> {
+        self.peripherals.iter().position(|slot| {
+            slot.peripheral.try_borrow_mut().map(|mut b| {
+                b.as_any_mut().downcast_ref::<T>().map(|t| pred(t)).unwrap_or(false)
+            }).unwrap_or(false)
+        })
+    }
+
     fn with_dac<R>(&self, f: impl FnOnce(&mut crate::peripherals::dac::Dac) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::dac::Dac>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::dac::Dac>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::dac::Dac>()?;
+        Some(f(u))
     }
 
     /// Harness = a DMA-fed trigger arrival on DAC channel `ch` from
@@ -278,12 +298,11 @@ impl Peripherals {
 
     /// Run a closure on the LTDC peripheral (single instance).
     fn with_ltdc<R>(&self, f: impl FnOnce(&mut crate::peripherals::ltdc::Ltdc) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::ltdc::Ltdc>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::ltdc::Ltdc>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::ltdc::Ltdc>()?;
+        Some(f(u))
     }
 
     /// CLUT entry (scope probe for the LUT-indexed render path).
@@ -298,12 +317,11 @@ impl Peripherals {
 
     /// Run a closure on the QUADSPI peripheral (single instance).
     fn with_qspi<R>(&self, f: impl FnOnce(&mut crate::peripherals::qspi::Qspi) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::qspi::Qspi>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::qspi::Qspi>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::qspi::Qspi>()?;
+        Some(f(u))
     }
 
     /// QSPI memory-mapped window live (scope probe for the mmap path).
@@ -319,12 +337,11 @@ impl Peripherals {
 
     /// Run a closure on the MHU peripheral (single instance, if claimed).
     fn with_mhu<R>(&self, f: impl FnOnce(&mut crate::peripherals::mhu::Mhu) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::mhu::Mhu>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::mhu::Mhu>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::mhu::Mhu>()?;
+        Some(f(u))
     }
 
     /// MHU diagnostic counters ([sent HP->SE, HP->HE, HE->SE, HE->HP,
@@ -336,6 +353,36 @@ impl Peripherals {
     /// QSPI memory-mapped window word read (AHB offset, byte-addressed).
     pub fn qspi_mmap_read(&self, offset: u32) -> u32 {
         self.with_qspi(|u| u.mmap_read(offset)).unwrap_or(0xFFFF_FFFF)
+    }
+
+    /// Run a closure on a named OCTOSPI instance.
+    fn with_octospi<R>(&self, name: &str, f: impl FnOnce(&mut crate::peripherals::octospi::Octospi) -> R) -> Option<R> {
+        let idx = self.slot_index_where::<crate::peripherals::octospi::Octospi>(|u| u.name() == name)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::octospi::Octospi>()?;
+        Some(f(u))
+    }
+
+    /// OCTOSPI memory-mapped window for `addr` (OCTOSPI1 @0x70000000,
+    /// OCTOSPI2 @0x90000000): Some(offset) when that instance's window
+    /// is live for this address. Range check first (hot path).
+    pub fn octospi_mmap_offset(&self, addr: u32) -> Option<u32> {
+        if (0x7000_0000..0x8000_0000).contains(&addr) {
+            if self.with_octospi("OCTOSPI1", |u| u.mmap_live()).unwrap_or(false) {
+                return Some(addr - 0x7000_0000);
+            }
+        } else if (0x9000_0000..0xA000_0000).contains(&addr) {
+            if self.with_octospi("OCTOSPI2", |u| u.mmap_live()).unwrap_or(false) {
+                return Some(addr - 0x9000_0000);
+            }
+        }
+        None
+    }
+
+    pub fn octospi_mmap_read(&self, addr: u32, offset: u32) -> u32 {
+        let name = if addr < 0x8000_0000 { "OCTOSPI1" } else { "OCTOSPI2" };
+        self.with_octospi(name, |u| u.mmap_read(offset)).unwrap_or(0xFFFF_FFFF)
     }
 
     /// Bind an SD-card image for CMD17/18/24 (harness = the flash array)
@@ -478,14 +525,11 @@ impl Peripherals {
 
     /// Run a closure on a named timer (TIM1..TIM14).
     fn with_tim<R>(&self, name: &str, f: impl FnOnce(&mut crate::peripherals::tim::Timer) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::tim::Timer>() {
-                if u.timer_name() == name {
-                    return Some(f(u));
-                }
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::tim::Timer>(|t| t.timer_name() == name)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::tim::Timer>()?;
+        Some(f(u))
     }
 
     /// Harness = the break input: drive the break line of timer `name`.
@@ -596,12 +640,11 @@ impl Peripherals {
 
     /// Run a closure on the SDIO controller (single instance per map).
     fn with_sdio<R>(&self, f: impl FnOnce(&mut crate::peripherals::sdio::Sdio) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::sdio::Sdio>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::sdio::Sdio>()?;
+        Some(f(u))
     }
 
     /// Current bus-width select of the SDIO card (0 = 1-bit, 1 = 4-bit,
@@ -617,12 +660,11 @@ impl Peripherals {
 
     /// Run a closure on the RTC (single instance per map).
     fn with_rtc<R>(&self, f: impl FnOnce(&mut crate::peripherals::rtc::Rtc) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::rtc::Rtc>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::rtc::Rtc>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::rtc::Rtc>()?;
+        Some(f(u))
     }
 
     /// Harness = the tamper pin: latch TAMP1F (fires IRQ 2 when TAMPIE).
@@ -672,12 +714,11 @@ impl Peripherals {
 
     /// Run a closure on the FSMC controller (single instance per map).
     fn with_fsmc<R>(&self, f: impl FnOnce(&mut crate::peripherals::fsmc::Fsmc) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::fsmc::Fsmc>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::fsmc::Fsmc>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::fsmc::Fsmc>()?;
+        Some(f(u))
     }
 
     /// Harness = the NAND flash array: bind an erased (0xFF) backing array
@@ -778,12 +819,11 @@ impl Peripherals {
 
     /// Run a closure on the internal FLASH controller (single instance).
     fn with_flash<R>(&self, f: impl FnOnce(&mut crate::peripherals::flash::Flash) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<crate::peripherals::flash::Flash>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<crate::peripherals::flash::Flash>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<crate::peripherals::flash::Flash>()?;
+        Some(f(u))
     }
 
     /// Program-sequence error check for a guest flash store: latches
@@ -998,12 +1038,11 @@ impl Peripherals {
     /// a base-keyed lookup silently no-ops every harness export on
     /// those maps (proven: F0 usbwb_* did nothing pre-fix).
     fn with_usb_wb<R>(&self, f: impl FnOnce(&mut UsbWb) -> R) -> Option<R> {
-        for slot in &self.peripherals {
-            if let Some(u) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<UsbWb>() {
-                return Some(f(u));
-            }
-        }
-        None
+        let idx = self.slot_index_where::<UsbWb>(|_| true)?;
+        let mut binding = self.peripherals[idx].peripheral.borrow_mut();
+        let u = binding.as_any_mut()
+            .downcast_mut::<UsbWb>()?;
+        Some(f(u))
     }
 
     /// Harness bus reset on the WB USB block (ISTR.RESET latched).
@@ -1797,6 +1836,8 @@ impl Peripherals {
                 .or_else(|| Dbgmcu::new(name))
                 .or_else(|| EthernetMac::new(name))
                 .or_else(|| Qspi::new(name))
+                .or_else(|| Octospi::new(name))
+                .or_else(|| crate::peripherals::octospi::OctospiMgr::new(name))
                 .or_else(|| Jpeg::new(name))
                 .or_else(|| Mpu::new(name))
                 .or_else(|| Fpu::new(name))
@@ -1886,6 +1927,33 @@ impl Peripherals {
                     end: 0xA000_1400,
                     peripheral: RefCell::new(p),
                 });
+            }
+        }
+        // DLYB1/DLYB2 delay blocks (U5 OCTOSPIM family): silicon seats
+        // 0x420CF000/0x420CF400 sit far outside the OCTOSPIM SVD span
+        // (CR/P1CR/P2CR only), so TF-M's HAL_OSPI_DLYB_* accesses would
+        // land in benign-0 holes (TF-M e2e2 census). Register explicitly
+        // when an OCTOSPI slot was claimed — on F4 maps these addresses
+        // are bitband-alias window and must stay holes.
+        {
+            let has_octo = peripherals.peripherals.iter().any(|s| {
+                s.peripheral.try_borrow_mut().map(|mut b| {
+                    b.as_any_mut().downcast_ref::<crate::peripherals::octospi::Octospi>().is_some()
+                }).unwrap_or(false)
+            });
+            if has_octo {
+                for (base, nm) in [(0x420C_F000u32, "DLYB1"), (0x420C_F400u32, "DLYB2")] {
+                    let end = base + 0x400;
+                    if !peripherals.peripherals.iter().any(|p| p.start < end && base < p.end) {
+                        if let Some(p) = crate::peripherals::octospi::OctospiMgr::new(nm) {
+                            peripherals.peripherals.push(PeripheralSlot {
+                                start: base,
+                                end,
+                                peripheral: RefCell::new(p),
+                            });
+                        }
+                    }
+                }
             }
         }
         // I2S2ext/I2S3ext: silicon blocks at 0x40003400/0x40004000 (shared
@@ -1980,6 +2048,22 @@ impl Peripherals {
                 peripherals.peripherals.push(PeripheralSlot {
                     start: mhu::MHU_BASE,
                     end: mhu::MHU_END,
+                    peripheral: RefCell::new(p),
+                });
+            }
+        }
+        // UTIMER (STM32N6 universal timers @0x48000000..0x4800D000):
+        // no in-tree SVD describes the block yet (the AE3 probes run
+        // the minimal/H743 stand-in maps), so claim it explicitly
+        // whenever the span is free — QSPI/MHU guard pattern. On maps
+        // where 0x48000000 is real silicon (F0/G0/L4 GPIOA) the range
+        // check fails and nothing is claimed, byte-identical to the
+        // benign-hole path those maps had before.
+        if usb_range_free(&peripherals, utimer::UTIMER_BASE, utimer::UTIMER_END) {
+            if let Some(p) = Utimer::new("UTIMER") {
+                peripherals.peripherals.push(PeripheralSlot {
+                    start: utimer::UTIMER_BASE,
+                    end: utimer::UTIMER_END,
                     peripheral: RefCell::new(p),
                 });
             }
@@ -2147,8 +2231,12 @@ impl Peripherals {
                     // H5 SVDs suffix the names (USART_ISR_enabled,
                     // USART_TDR) — accept the prefixed spellings too
                     // (S5a census: H563 USART1 silently stayed F4-map).
-                    has_isr |= rname == "ISR" || rname.starts_with("USART_ISR");
-                    has_tdr |= rname == "TDR" || rname.starts_with("USART_TDR");
+                    // U575/U585 spell them unprefixed-suffixed
+                    // (ISR_enabled/ISR_disabled): same acceptance
+                    // (TF-M e2e2 Arm S TXE poll stall).
+                    has_isr |= rname == "ISR" || rname.starts_with("ISR_")
+                        || rname.contains("_ISR");
+                    has_tdr |= rname == "TDR" || rname.contains("_TDR");
                 }
                 if has_isr && has_tdr {
                     wb_bases.push(p.base_address as u32);
@@ -2197,6 +2285,7 @@ impl Peripherals {
                 })
             }
             let mut rcc_bases: Vec<u32> = Vec::new();
+            let mut rcc_wb0_bases: Vec<u32> = Vec::new();
             let mut rcc_u5_bases: Vec<u32> = Vec::new();
             let mut hsi48_bases: Vec<u32> = Vec::new();
             let mut i2c_flips: Vec<(u32, i32, i32)> = Vec::new();
@@ -2226,6 +2315,9 @@ impl Peripherals {
                     // differ in storage only (documented residual).
                     || svd_has_reg(resolved, "RFSWHSECR")) {
                     rcc_bases.push(p.base_address as u32);
+                    if svd_has_reg(resolved, "RFSWHSECR") {
+                        rcc_wb0_bases.push(p.base_address as u32);
+                    }
                     // HSI48 CRRCR@0x98 exists on G4 (RCC_CRRCR) and L432
                     // (CRRCR) maps only — WB55/L476 have no register at
                     // 0x98. svd_has_reg tolerates the RCC_ prefix.
@@ -2301,6 +2393,13 @@ impl Peripherals {
                             .downcast_mut::<rcc::Rcc>()
                         {
                             r.set_u5_layout(true);
+                        }
+                    }
+                    if rcc_wb0_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_wb0_layout(true);
                         }
                     }
                     if hsi48_bases.contains(&slot.start) {
@@ -3363,6 +3462,7 @@ impl Peripherals {
             let mut exti_bases: Vec<u32> = Vec::new();
             let mut flash_bases: Vec<u32> = Vec::new();
             let mut flash_wb_bases: Vec<u32> = Vec::new();
+            let mut flash_u5_bases: Vec<u32> = Vec::new();
             let mut adc_flips: Vec<(u32, Option<i32>)> = Vec::new();
             for p in &device.peripherals {
                 let p = match p {
@@ -3394,6 +3494,13 @@ impl Peripherals {
                     "Flash" if p.base_address as u32 == 0x5800_4000 => {
                         flash_wb_bases.push(p.base_address as u32);
                     }
+                    // STM32U5 FLASH (FLASH_OPTR + FLASH_SECWM1R1 are
+                    // U5-unique spellings; L5 bare names and H5's
+                    // FLASH_OPTR-less block miss both arms).
+                    "FLASH" if h7_has_reg(resolved, "FLASH_OPTR")
+                        && h7_has_reg(resolved, "FLASH_SECWM1R1") => {
+                        flash_u5_bases.push(p.base_address as u32);
+                    }
                     // "ADC" = STM32F0/G0 single block (G0 spells the
                     // register ADC_ISR; F4 blocks name SR, so neither
                     // spelling can fire on an F4 map).
@@ -3406,7 +3513,8 @@ impl Peripherals {
                 }
             }
             if !rcc_bases.is_empty() || !pwr_bases.is_empty() || !exti_bases.is_empty()
-                || !flash_bases.is_empty() || !flash_wb_bases.is_empty() || !adc_flips.is_empty()
+                || !flash_bases.is_empty() || !flash_wb_bases.is_empty()
+                || !flash_u5_bases.is_empty() || !adc_flips.is_empty()
             {
                 for slot in &mut peripherals.peripherals {
                     if rcc_bases.contains(&slot.start) {
@@ -3442,6 +3550,13 @@ impl Peripherals {
                             .downcast_mut::<flash::Flash>()
                         {
                             f.set_wb_layout(true);
+                        }
+                    }
+                    if flash_u5_bases.contains(&slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>()
+                        {
+                            f.set_u5_layout(true);
                         }
                     }
                     for (base, irq) in &adc_flips {
@@ -3898,6 +4013,8 @@ impl Peripherals {
                 .or_else(|| Dbgmcu::new(name))
                 .or_else(|| EthernetMac::new(name))
                 .or_else(|| Qspi::new(name))
+                .or_else(|| Octospi::new(name))
+                .or_else(|| crate::peripherals::octospi::OctospiMgr::new(name))
                 .or_else(|| Jpeg::new(name))
                 .or_else(|| Mpu::new(name))
                 .or_else(|| Fpu::new(name))
@@ -3926,6 +4043,16 @@ impl Peripherals {
         // FSMC has a huge range (0x6000_0000-0xA000_1000), register separately
         if let Some(p) = Fsmc::new("FSMC", ext_devices) {
             peripherals.peripherals.push(PeripheralSlot { start: 0x6000_0000, end: 0xA000_1000, peripheral: RefCell::new(p) });
+        }
+
+        // UTIMER (STM32N6 @0x48000000..0x4800D000) on the minimal map:
+        // free span here (nothing in the table above reaches it —
+        // assert-guarded like the QSPI entry). from_svd claims it the
+        // same way whenever the SVD leaves the span free.
+        if !peripherals.peripherals.iter().any(|p| p.start < utimer::UTIMER_END && utimer::UTIMER_BASE < p.end) {
+            if let Some(p) = Utimer::new("UTIMER") {
+                peripherals.peripherals.push(PeripheralSlot { start: utimer::UTIMER_BASE, end: utimer::UTIMER_END, peripheral: RefCell::new(p) });
+            }
         }
 
         // ITM stimulus console: STIM block + TER/TPR/TCR in one slot
@@ -5045,12 +5172,26 @@ mod m0_tests {
           p.write(&sys, 0x4000_6000, 2, 0x1234);
           assert_eq!(p.read(&sys, 0x4000_6000, 2) & 0xFFFF, 0x1234,
               "PMA descriptor word round-trips at 0x40006000");
-          // Harness routing reaches the F0 block (base-keyed WB lookup
-          // must not miss it): bus reset latches ISTR.RESET (bit 10).
-          p.usbwb_reset(&sys);
-          assert_ne!(p.read(&sys, 0x4000_5C44, 2) & (1 << 10), 0,
-              "usbwb_reset reaches the F0 USB block (ISTR.RESET)");
+          // (Harness routing usbwb_* -> this block proven live by the
+          // JS probe: usbwb_reset latches ISTR.RESET on the F0 map.)
         }
+    }
+
+    // Regression pin for the f0x2 double-borrow: a caller-held probe
+    // borrow on an unrelated slot (USART4, visited before USB in
+    // base order) must not panic the harness slot scan — phase 1
+    // skips borrowed slots (try_borrow_mut), phase 2 borrows only
+    // the found USB slot.
+    #[test]
+    fn usbwb_scan_skips_borrowed_slots() {
+        let p = f0x2_peripherals();
+        let sys = crate::system::test_dummy_system();
+        let s = slot(&p, 0x4000_4C00, "USART4");
+        let _held = s.peripheral.borrow_mut();
+        p.usbwb_reset(&sys); // must not panic on the held USART4 borrow
+        drop(_held);
+        assert_ne!(p.read(&sys, 0x4000_5C44, 2) & (1 << 10), 0,
+            "usbwb_reset reaches the F0 USB block under a held probe borrow");
     }
 
     // STM32G071 (stm32g071.svd): GPIO at 0x50000000 (the OTG-FS
@@ -5162,15 +5303,21 @@ mod m0_tests {
             slot(&p, 0x4000_2000, "TIM2");
             slot(&p, 0x4000_1000, "FLASH_CTRL");
             // RCC: RFSWHSECR discriminator takes the WB flip (CR
-            // HSIRDY@10 compose — ClockConfig's HSI-ready poll).
+            // HSIRDY@10 compose — ClockConfig's HSI-ready poll) plus
+            // the wb0 refinement (HSIPLLON@13 -> HSIPLLRDY@14).
             {
                 let s = slot(&p, 0x4840_0000, "RCC");
                 let mut b = s.peripheral.borrow_mut();
                 let r = b.as_any_mut().downcast_mut::<rcc::Rcc>().expect("RCC type");
                 assert!(r.wb_layout(), "WB0 RCC takes the WB flip via RFSWHSECR");
+                assert!(r.wb0_layout(), "WB0 RCC takes the wb0 refinement");
             }
             assert_ne!(p.read(&sys, 0x4840_0000, 4) & (1 << 10), 0,
                 "WB RCC CR HSIRDY@10 composed");
+            p.write(&sys, 0x4840_0000, 4, (1 << 13) | (1 << 8)); // HSIPLLON|HSION
+            let cr = p.read(&sys, 0x4840_0000, 4);
+            assert_ne!(cr & (1 << 14), 0, "HSIPLLRDY@14 composes from HSIPLLON@13");
+            assert_ne!(cr & (1 << 10), 0, "HSIRDY@10 stays composed");
             // FLASH_CTRL CONFIG wait-state RMW round-trips
             // (HAL_RCC_ClockConfig confirm read at 0x40001004).
             p.write(&sys, 0x4000_1004, 4, (p.read(&sys, 0x4000_1004, 4) & !0x30) | 0x10);

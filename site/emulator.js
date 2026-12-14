@@ -288,7 +288,7 @@ export async function createEmulator(opts) {
         periph_read, periph_write, tick, tick_n, tick_peripherals, get_uart_output,
         dma_get_pending_count, dma_get_pending, dma_set_completed, dma_peek_pending, uart_rx_available,
         dma_periph_read, dma_periph_write,
-        is_watchdog_reset_requested, add_spi_flash, add_i2c_eeprom, qspi_register_flash, sdio_bind_card, init_svd, init_svd_chip,
+        is_watchdog_reset_requested, add_spi_flash, add_i2c_eeprom, qspi_register_flash, octospi_register_flash, sdio_bind_card, init_svd, init_svd_chip,
         eth_is_tx_poll, eth_get_tx_desc_addr, eth_clear_tx_poll,
         eth_is_rx_poll, eth_get_rx_desc_addr, eth_clear_rx_poll, eth_tx_done, eth_rx_done,
         eth_mac_accept, eth_rx_csum_status, eth_check_wol, eth_tx_wire_busy,
@@ -665,6 +665,11 @@ export async function createEmulator(opts) {
     // QSPI_FLASH), so the backend must be registered first.
     for (const cfg of (ext_devices.qspi || [])) {
         qspi_register_flash(cfg.peripheral || 'QUADSPI', new Uint8Array(cfg.data || new Uint8Array(cfg.size || 256)));
+    }
+    // OCTOSPI external flash (same pre-init binding rule as QSPI).
+    for (const cfg of (ext_devices.octospi || [])) {
+        if (typeof octospi_register_flash === 'function')
+            octospi_register_flash(cfg.peripheral || 'OCTOSPI2', new Uint8Array(cfg.data || new Uint8Array(cfg.size || 0x1000000)));
     }
     // SD card image backend. Unbound, the SDIO model is silicon
     // SLOT-EMPTY (card_blocks()==0): commands get no response (CTIMEOUT
@@ -1276,7 +1281,14 @@ export async function createEmulator(opts) {
         const pokeVtor = () => { try { if (vector_table !== 0x08000000) periph_write(0xE000ED08, 4, vector_table >>> 0); } catch {} };
         cpu.load_firmware(firmware, vector_table);
         pokeVtor();
-        for (const r of extra_ram) cpu.load_firmware(new Uint8Array(r.size), r.addr);
+        for (const r of extra_ram) {
+            // Explicit RAM mapping (creates the region even inside a
+            // peripheral-numbered range like the FSMC window, where
+            // load()'s region creation is blocked); older bundles fall
+            // back to the zero-fill load.
+            if (typeof cpu.map_extra_ram === 'function') cpu.map_extra_ram(r.addr >>> 0, r.size >>> 0);
+            else cpu.load_firmware(new Uint8Array(r.size), r.addr);
+        }
         for (const seg of extra_mem) cpu.load_firmware(seg.data, seg.addr);
         // Dual-core phase 1: M0+ image + CPU2 reset vector (see opts doc).
         // Older wasm bundles without cpu2_step stay silently single-core

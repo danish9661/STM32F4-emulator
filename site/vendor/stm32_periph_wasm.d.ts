@@ -162,6 +162,16 @@ export class WasmCpu {
      */
     load_firmware2(data: Uint8Array, base: number): void;
     /**
+     * Explicitly map a zero-filled RAM region (the JS driver's
+     * `extra_ram`): unlike load(), this creates the region even
+     * inside a peripheral-numbered range (STM32N6 AXI SRAM at
+     * 0x62000000..0x63400000 sits in the FSMC window, where load()'s
+     * new-region creation is blocked by the never-load-into-MMIO
+     * guard). Driver intent is explicit here, so mapped RAM wins
+     * over MMIO routing for exactly this span (periph_routed).
+     */
+    map_extra_ram(base: number, size: number): void;
+    /**
      * Last unmapped-memory access address, or 0xFFFF_FFFF when none.
      */
     mem_fault(): number;
@@ -1243,6 +1253,14 @@ export function mdma_trigger_source(channel: number, tsel: number): boolean;
  */
 export function mhu_stats(): Uint32Array;
 
+/**
+ * Register an external OCTOSPI flash image for the named OCTOSPI1/
+ * OCTOSPI2 peripheral. Must be called before init() (same binding
+ * rule as QSPI above); indirect read/write/erase and the
+ * memory-mapped window are serviced from `data`.
+ */
+export function octospi_register_flash(name: string, data: Uint8Array): void;
+
 export function periph_read(addr: number, width: number): number;
 
 export function periph_write(addr: number, width: number, value: number): void;
@@ -1266,6 +1284,11 @@ export function pwr_wakeup(): void;
  * clears it via CR CSBF.
  */
 export function pwr_wakeup_standby(): void;
+
+/**
+ * QSPI memory-mapped window live (scope probe: FMODE=11 switch settled).
+ */
+export function qspi_mmap_live(): boolean;
 
 /**
  * QSPI memory-mapped window word read (AHB byte offset into the image).
@@ -1989,7 +2012,6 @@ export interface InitOutput {
     readonly flash_rdp_level: () => number;
     readonly flash_set_rdp: (a: number) => void;
     readonly flash_take_erase: (a: number) => void;
-    readonly fsmc_nand_erase: (a: number, b: number, c: number) => void;
     readonly fsmc_push_data: (a: number, b: number, c: number) => void;
     readonly fsmc_take_events: (a: number, b: number) => void;
     readonly fsmc_tap: (a: number) => void;
@@ -2033,8 +2055,10 @@ export interface InitOutput {
     readonly mdma_trigger: (a: number) => number;
     readonly mdma_trigger_source: (a: number, b: number) => number;
     readonly mhu_stats: (a: number) => void;
+    readonly octospi_register_flash: (a: number, b: number, c: number, d: number) => void;
     readonly pwr_wakeup: () => void;
     readonly pwr_wakeup_standby: () => void;
+    readonly qspi_mmap_live: () => number;
     readonly qspi_register_flash: (a: number, b: number, c: number, d: number) => void;
     readonly rcc_inject_failure: (a: number, b: number) => void;
     readonly reset_state: () => void;
@@ -2118,7 +2142,6 @@ export interface InitOutput {
     readonly usb_take_in: (a: number, b: number) => void;
     readonly usb_uframe: () => number;
     readonly usb_ulpi_rate: () => number;
-    readonly usbwb_enumerated: () => void;
     readonly usbwb_in_status: (a: number) => number;
     readonly usbwb_inject_out: (a: number, b: number, c: number) => void;
     readonly usbwb_inject_setup: (a: number, b: number) => void;
@@ -2163,6 +2186,7 @@ export interface InitOutput {
     readonly wasmcpu_layout_version: (a: number) => number;
     readonly wasmcpu_load_firmware: (a: number, b: number, c: number, d: number) => void;
     readonly wasmcpu_load_firmware2: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmcpu_map_extra_ram: (a: number, b: number, c: number) => void;
     readonly wasmcpu_mem_fault: (a: number) => number;
     readonly wasmcpu_mem_read: (a: number, b: number, c: number, d: number) => void;
     readonly wasmcpu_mem_write: (a: number, b: number, c: number, d: number) => void;
@@ -2222,10 +2246,12 @@ export interface InitOutput {
     readonly qspi_mmap_read: (a: number) => number;
     readonly sdio_bind_card: (a: number) => void;
     readonly dma2d_job_done: () => void;
+    readonly sdio_fault_data_crc: () => void;
     readonly usb_enumerated: () => void;
     readonly usb_hs_enumerated: () => void;
     readonly usb_hs_reset: () => void;
     readonly usb_reset: () => void;
+    readonly usbwb_enumerated: () => void;
     readonly usbwb_reset: () => void;
     readonly dcmi_clear: () => void;
     readonly clear_watchdog_reset_flags: () => void;
@@ -2235,7 +2261,6 @@ export interface InitOutput {
     readonly spdifrx_feed_bits: (a: bigint, b: number) => void;
     readonly periph_read: (a: number, b: number) => number;
     readonly periph_write: (a: number, b: number, c: number) => void;
-    readonly sdio_fault_data_crc: () => void;
     readonly i2c_arm_arb_loss: (a: number) => void;
     readonly spi_fault_modf: (a: number) => void;
     readonly uart_break_tx: (a: number) => void;
@@ -2246,6 +2271,7 @@ export interface InitOutput {
     readonly eth_rx_wire_busy: (a: number) => void;
     readonly eth_tx_wire_busy: (a: number) => void;
     readonly init: () => void;
+    readonly fsmc_nand_erase: (a: number, b: number, c: number) => void;
     readonly rtc_tamper: () => void;
     readonly rtc_timestamp: () => void;
     readonly eth_signal_rx_poll: (a: number) => void;

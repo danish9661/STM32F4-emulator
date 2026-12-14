@@ -95,6 +95,11 @@
   "blurb": "Nucleo-64 Cortex-M0+, G0 RCC/DMA flips"
  },
  {
+  "file": "boards/stm32wb09ke.md",
+  "title": "Board: STM32WB09KE",
+  "blurb": "Nucleo-64 Cortex-M0+ BLE, PWRC/RCC flips, flash @0x10040000"
+ },
+ {
   "file": "boards/stm32f030.md",
   "title": "Board: STM32F030R8",
   "blurb": "Nucleo-64 Cortex-M0, F0x0 map"

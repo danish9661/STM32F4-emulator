@@ -298,6 +298,33 @@ const CHIPS = {
         sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
         rng: false, fsmc: false, dma2d: false, qspi: false,
     },
+    // STM32WB09KE (Nucleo-64): Cortex-M0+ BLE, 512K/64K @64MHz.
+    // App flash at 0x10040000 (flashBase); PWRC wb0 flip, plain
+    // "USART" (IRQ8, facade slot 1), DMA F1-channel flip, RCC WB
+    // flip via RFSWHSECR, TRNG claimed as rng. Presence off
+    // STM32WB09.svd (GPIO A/B only; TIM2/16/17; SPI3; I2C1).
+    stm32wb09ke: {
+        svd: 'stm32wb09.svd', flash_size: 0x80000, ram_size: 0x10000,
+        maxClockMHz: 64, label: 'STM32WB09KE Nucleo (512K/64K)', idcode: 0x120,
+        strictCm0: true, flashBase: 0x10040000,
+        usarts: [1], timers: [2, 16, 17],
+        can: [], dac: false, ltdc: false, gpioBanks: 2, // A-B (SVD census)
+        spi: [3], i2c: [1], uart78: [], i2s: [], sai: [],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: true, fsmc: false, dma2d: false, qspi: false,
+    },
+    // STM32WB05KZVx (generic): Cortex-M0+, 192K/24K @64MHz. Same
+    // WB0 map family (RNG spelling, TIM2/16/17, SPI3, I2C1).
+    stm32wb05kz: {
+        svd: 'stm32wb05.svd', flash_size: 0x30000, ram_size: 0x6000,
+        maxClockMHz: 64, label: 'STM32WB05KZ (192K/24K)', idcode: 0x120,
+        strictCm0: true, flashBase: 0x10040000,
+        usarts: [1], timers: [2, 16, 17],
+        can: [], dac: false, ltdc: false, gpioBanks: 2, // A-B (SVD census)
+        spi: [3], i2c: [1], uart78: [], i2s: [], sai: [],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: true, fsmc: false, dma2d: false, qspi: false,
+    },
     // STM32F030R8 (Nucleo-64): Cortex-M0, 64K/8K @48MHz. Presence
     // off STM32F0x0.svd (no CAN/DAC/CEC/TIM2 silicon).
     stm32f030: {
@@ -1228,6 +1255,7 @@ export class STM32F4 {
             ...(chip.v8m ? { v8m: true } : {}),
             ...(chip.tz ? { tz: true } : {}),
             ...(chip.strictCm0 ? { strictCm0: true } : {}),
+            ...(chip.flashBase ? { flash_base: chip.flashBase, vector_table: chip.flashBase } : {}),
             ...(chipSvdXml ? { svdXml: chipSvdXml } : {}),
             ...opts, firmware, ext_devices,
         });

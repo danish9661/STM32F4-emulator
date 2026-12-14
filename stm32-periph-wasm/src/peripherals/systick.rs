@@ -34,7 +34,7 @@ fn val_at(rvr: u32, last_reload: u64, now: u64) -> u32 {
     if rvr == 0 {
         return 0;
     }
-    let elapsed = now.saturating_sub(last_reload);
+    let elapsed = now.wrapping_sub(last_reload);
     let phase = elapsed % (rvr as u64 + 1);
     rvr - phase as u32
 }
@@ -93,7 +93,7 @@ impl Peripheral for SysTick {
                     (n.systick_countflag, n.last_systick_trigger, n.systick_cf_cleared_at)
                 };
                 let phase_hit = if self.csr & 1 != 0 && self.rvr != 0 {
-                    let elapsed = now.saturating_sub(last);
+                    let elapsed = now.wrapping_sub(last);
                     elapsed % (self.rvr as u64 + 1) == self.rvr as u64
                 } else {
                     false
@@ -132,6 +132,7 @@ impl Peripheral for SysTick {
                 }
                 self.csr = value & 0x7;
                 let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
+                nvic.systick_tickint = value & (1 << 1) != 0;
                 if enabled && self.rvr != 0 {
                     nvic.systick_period = Some(self.rvr);
                     if !was_enabled {
@@ -145,7 +146,34 @@ impl Peripheral for SysTick {
                     nvic.systick_period = None;
                 }
             }
-            0x04 => self.rvr = value & 0x00FF_FFFF,
+            0x04 => {
+                let old_rvr = self.rvr;
+                self.rvr = value & 0x00FF_FFFF;
+                if self.csr & 1 != 0 {
+                    // Silicon LOAD is live: the fire period is the LOAD
+                    // field itself, so a rewrite while enabled changes
+                    // the period at the next reload (Zephyr tickless
+                    // writes LOAD+VAL with no CTRL rewrite; latching the
+                    // period only at CSR writes left NVIC firing at the
+                    // stale period while VAL composed against the new
+                    // LOAD — phase-locked elapsed() in the f072rb idle
+                    // poll). Re-base the stamp so the running counter
+                    // value survives: VAL_live under the old LOAD becomes
+                    // the phase under the new one. VAL_live > new LOAD
+                    // (shrink corner) snaps to the new LOAD — a stamp
+                    // model cannot represent VAL > LOAD; silicon counts
+                    // down from VAL_live without reloading first.
+                    let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
+                    nvic.systick_period = if self.rvr != 0 { Some(self.rvr) } else { None };
+                    let now = Self::now();
+                    let val_live = val_at(old_rvr, nvic.last_systick_trigger, now);
+                    nvic.last_systick_trigger = if val_live <= self.rvr {
+                        now.wrapping_sub((self.rvr - val_live) as u64)
+                    } else {
+                        now
+                    };
+                }
+            }
             0x08 => {
                 // Any write reloads the counter (VAL reads LOAD next)
                 // and clears COUNTFLAG.
@@ -223,6 +251,59 @@ mod tests {
         assert_eq!(csr & 0x10000, 0x10000, "COUNTFLAG set at zero");
         let csr2 = sys.p.read(&sys, 0xE000_E010, 4);
         assert_eq!(csr2 & 0x10000, 0, "COUNTFLAG read-to-clear");
+    }
+
+    // Silicon: with TICKINT=0 the counter wraps and COUNTFLAG sets,
+    // but the exception never pends (TF-M BL2 polls VAL with
+    // TICKINT clear and hung in its weak SysTick stub when the model
+    // pended unconditionally). Found by the TF-M probe, 2026-12-14.
+    #[test]
+    fn tickint_zero_wraps_without_pending() {
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0xE000_E014, 4, 99); // RVR
+        sys.p.write(&sys, 0xE000_E010, 4, 0x5); // CSR: ENABLE|CLKSOURCE, TICKINT=0
+        advance(250); // 2.5 periods
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        {
+            let n = sys.p.nvic.borrow();
+            assert!(!n.irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+                "no pend with TICKINT=0");
+            assert!(n.systick_countflag, "COUNTFLAG still sets on wrap");
+        }
+        // TICKINT on: the next wrap pends.
+        sys.p.write(&sys, 0xE000_E010, 4, 0x7);
+        advance(100);
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(sys.p.nvic.borrow()
+            .irq_pending(crate::peripherals::nvic::irq::SYSTICK), "pends once TICKINT=1");
+    }
+
+    /// Silicon LOAD is live: rewriting RVR while ENABLE=1 (Zephyr's
+    /// tickless `sys_clock_set_period` shape: read VAL, write LOAD,
+    /// write VAL — no CTRL rewrite) changes the fire period at the next
+    /// reload and does NOT snap the running counter. The NVIC period
+    /// latch must follow RVR, and the stamp must be re-based so the
+    /// live VAL survives the rewrite. Pre-fix the period stayed at the
+    /// CSR-write value (4799 in the f072rb trace while RVR read
+    /// 0xffe87f), VAL phase-locked under WFI fast-forward, and Zephyr's
+    /// elapsed() never advanced.
+    #[test]
+    fn rvr_write_while_enabled_updates_period_and_preserves_val() {
+        let sys = setup(49);
+        sys.p.write(&sys, 0xE000_E018, 4, 0); // VAL write: restamp
+        advance(25);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 24, "VAL=24 at LOAD=49 phase 25");
+        sys.p.write(&sys, 0xE000_E014, 4, 99); // LOAD rewrite while enabled
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 24,
+            "LOAD rewrite preserves live VAL (counter continuity)");
+        advance(24);
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 0, "counter reaches 0 under new LOAD");
+        advance(1); // wrap at the new period boundary
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(sys.p.nvic.borrow()
+            .irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "fires at the NEW period (100 cycles), not the old 50");
+        assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 99, "reloaded from new LOAD");
     }
 
     #[test]

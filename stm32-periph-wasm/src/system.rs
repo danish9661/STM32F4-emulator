@@ -1969,6 +1969,7 @@ pub fn reset_globals() {
     if let Some(m) = ADC_OVERRIDES.get() { m.lock().unwrap().clear(); }
     crate::peripherals::rng::rng_clear_entropy();
     crate::peripherals::qspi::qspi_clear_flash();
+    crate::peripherals::octospi::octospi_clear_flash();
     // Trace harness: stop tracing AND drain the buffer. A test that
     // enables tracing must not leak PCs (or a live TRACE_ON) into the
     // next instance — an always-on trace grows TRACE_BUF unboundedly

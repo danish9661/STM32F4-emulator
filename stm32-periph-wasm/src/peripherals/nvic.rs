@@ -72,6 +72,12 @@ pub struct Nvic {
     /// the live fields on every transition (rsemu swaps CSR/RVR/CVR;
     /// the register file itself banks in systick.rs).
     systick_period_ns: Option<u32>,
+    /// TICKINT mirrors (CSR bit1) for the live + banked SysTick:
+    /// silicon pends the exception only when TICKINT=1 (a polled
+    /// SysTick — TF-M BL2's HAL_GetTick VAL polling with TICKINT=0 —
+    /// must never take the exception; found by the TF-M probe).
+    pub systick_tickint: bool,
+    systick_tickint_ns: bool,
     last_systick_trigger_ns: u64,
     systick_countflag_ns: bool,
     systick_cf_cleared_at_ns: u64,
@@ -96,6 +102,8 @@ impl Default for Nvic {
             sys_active: 0,
             ns_priority: [0; 16],
             systick_period_ns: None,
+            systick_tickint: false,
+            systick_tickint_ns: false,
             last_systick_trigger_ns: 0,
             systick_countflag_ns: false,
             systick_cf_cleared_at_ns: u64::MAX,
@@ -364,6 +372,7 @@ impl Nvic {
     /// S4: exchange the live SysTick fire state with the banked copy.
     pub fn tz_swap_systick(&mut self) {
         std::mem::swap(&mut self.systick_period, &mut self.systick_period_ns);
+        std::mem::swap(&mut self.systick_tickint, &mut self.systick_tickint_ns);
         std::mem::swap(&mut self.last_systick_trigger, &mut self.last_systick_trigger_ns);
         std::mem::swap(&mut self.systick_countflag, &mut self.systick_countflag_ns);
         std::mem::swap(&mut self.systick_cf_cleared_at, &mut self.systick_cf_cleared_at_ns);
@@ -585,7 +594,11 @@ impl Nvic {
                 self.last_systick_trigger =
                     self.last_systick_trigger.saturating_add(periods * cycle);
                 self.systick_countflag = true;
-                self.set_intr_pending(irq::SYSTICK);
+                // Silicon: the exception pends only with TICKINT=1
+                // (COUNTFLAG sets on wrap either way).
+                if self.systick_tickint {
+                    self.set_intr_pending(irq::SYSTICK);
+                }
             }
         }
         // S5c other-state SysTick (rsemu `tick_other_systick`, MIT): the
@@ -604,7 +617,9 @@ impl Nvic {
                     self.last_systick_trigger_ns =
                         self.last_systick_trigger_ns.saturating_add(periods * cycle);
                     self.systick_countflag_ns = true;
-                    self.pend_inst(irq::SYSTICK, true, true);
+                    if self.systick_tickint_ns {
+                        self.pend_inst(irq::SYSTICK, true, true);
+                    }
                 }
             }
         }
@@ -796,6 +811,7 @@ mod tests {
         let n0 = INSTRUCTION_COUNT.load(Ordering::Relaxed);
         let mut nvic = Nvic::default();
         nvic.systick_period = Some(period);
+        nvic.systick_tickint = true;
         nvic.last_systick_trigger = n0;
         (nvic, n0)
     }

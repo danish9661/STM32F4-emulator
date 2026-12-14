@@ -205,6 +205,43 @@ export const BOARDS = {
         idcode: 0x460,
         strict_cm0: true,
     },
+    // STM32WB09KE (Nucleo-64): Cortex-M0+ BLE part, 512K flash /
+    // 64K SRAM @64 MHz. Sizes from boards.txt NUCLEO_WB09KE
+    // (524288/65536; _estack 0x20010000 on the built ELF agree).
+    // Flash app window at 0x10040000 (ROM trim window below it at
+    // 0x10000000 — flash_base plumbing, model ROM window gated on
+    // the same base). SVD STM32WB09.svd (ST 1.20.0): GPIO @0x48000000
+    // (A/B only), PWRC @0x48500000 (wb0 flip), plain "USART" IRQ8,
+    // DMA F1-channel flip, RCC WB flip via RFSWHSECR. No NUCLEO_WB05/
+    // WB06 FQBN exists in core 2.12.0 boards.txt — WB09KE is the
+    // Nucleo WB0 board. DEV_ID = SVD DIE_ID reset 0x120 (all four
+    // WB0 SVDs; PRODUCT=1/VERSION=2/REV=0, sourced, no numeric
+    // DEV_ID in any local header — see system_ctrl.rs).
+    stm32wb09ke: {
+        svd: 'stm32wb09.svd',
+        flash_size: 0x80000,
+        ram_size: 0x10000,
+        maxClockMHz: 64,
+        label: 'STM32WB09KE Nucleo (512K/64K)',
+        idcode: 0x120,
+        strict_cm0: true,
+        flash_base: 0x10040000,
+    },
+    // STM32WB05KZVx (generic module): Cortex-M0+, 192K flash / 24K
+    // SRAM. Sizes from boards.txt GenWB0 GENERIC_WB05KZVX
+    // (196608/24576; _estack 0x20006000 on the built ELF agrees).
+    // Same WB0 map family as WB09 (TIM2/16/17, SPI3 only, RNG
+    // spelling); generic variant defines no LED_BUILTIN.
+    stm32wb05kz: {
+        svd: 'stm32wb05.svd',
+        flash_size: 0x30000,
+        ram_size: 0x6000,
+        maxClockMHz: 64,
+        label: 'STM32WB05KZ (192K/24K)',
+        idcode: 0x120,
+        strict_cm0: true,
+        flash_base: 0x10040000,
+    },
     // STM32F030R8 (Nucleo-64): Cortex-M0, 64K flash / 8K SRAM,
     // 48 MHz. Sizes from boards.txt NUCLEO_F030R8 (65536/8192).
     // SVD STM32F0x0.svd (no CAN/DAC/CEC silicon on F030). The
@@ -558,6 +595,8 @@ export const BOARD_OF_FIRMWARE = {
     arduino_nucleo_g071rb: 'stm32g071',
     arduino_nucleo_f030r8: 'stm32f030',
     arduino_cantact_f042f6: 'stm32f042',
+    arduino_nucleo_wb09ke: 'stm32wb09ke',
+    arduino_generic_wb05kz: 'stm32wb05kz',
     blinky_g474: 'stm32g474re',
     blinky_h743: 'stm32h743zi',
     h745_dual_test: 'stm32h745zi',
@@ -613,6 +652,8 @@ export const BOARD_LED = {
     stm32f103cb: { bank: 2, pin: 13, label: 'PC13' },
     stm32f072: { bank: 0, pin: 5, label: 'PA5' },
     stm32g071: { bank: 0, pin: 5, label: 'PA5' },
+    // Nucleo WB09KE LED_BLUE = PB1 (variant_NUCLEO_WB09KE.h).
+    stm32wb09ke: { bank: 1, pin: 1, label: 'PB1' },
     stm32u575zi: { bank: 0, pin: 5, label: 'PA5' },
     stm32u585ai: { bank: 0, pin: 5, label: 'PA5' },
     stm32h563zi: { bank: 0, pin: 5, label: 'PA5' },
@@ -708,6 +749,8 @@ export const BOARDS_OF_FIRMWARE = {
     arduino_nucleo_g071rb: ['stm32g071'],
     arduino_nucleo_f030r8: ['stm32f030'],
     arduino_cantact_f042f6: ['stm32f042'],
+    arduino_nucleo_wb09ke: ['stm32wb09ke'],
+    arduino_generic_wb05kz: ['stm32wb05kz'],
     arduino_bp_f412ce: ['stm32f412ce'],
     arduino_generic_f417ig: ['stm32f417ig'],
     arduino_nucleo_f767zi: ['stm32f767zi'],

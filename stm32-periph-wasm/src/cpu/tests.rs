@@ -222,6 +222,34 @@ fn exception_svc_roundtrip() {
 }
 
 #[test]
+fn svc_stacked_pc_is_even() {
+    let _g = lock_boot();
+    // Silicon stacks PC with bit0 CLEAR (the architectural PC is even;
+    // the Thumb state lives in xPSR.T). TF-M's SPM SVC integrity check
+    // reads byte[stackedPC-2] (the SVC imm8) and panics when bit0 is
+    // set (it lands on the 0xDF opcode byte instead). Handler here
+    // stores the stacked PC to RAM; it must be svc_addr+2, even.
+    let mut img = vec![0u8; 0x200];
+    img[0..4].copy_from_slice(&0x20002000u32.to_le_bytes());
+    img[4..8].copy_from_slice(&0x08000100u32.to_le_bytes());
+    img[11 * 4..11 * 4 + 4].copy_from_slice(&0x08000111u32.to_le_bytes());
+    img[0x100] = 0x00;
+    img[0x101] = 0xDF; // svc #0 at 0x08000100
+    img[0x102] = 0xFE;
+    img[0x103] = 0xE7; // b.n self
+    // handler: ldr r2,[pc,#8] (0x11C); ldr r0,[sp,#24]; str r0,[r2]; bx lr
+    let h: [u8; 16] = [0x02, 0x4A, 0x06, 0x98, 0x10, 0x60, 0x70, 0x47, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0x10, 0x00, 0x20];
+    img[0x110..0x120].copy_from_slice(&h);
+    let (mut cpu, mut mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    assert!(cpu.fault.is_none(), "fault: {:?}", cpu.fault);
+    assert_eq!(mem.read32(0x20001000), 0x0800_0102,
+        "stacked PC must be even svc+2 (silicon bit0=0)");
+}
+
+#[test]
 fn svc_via_zero_vtor_alias() {
     let _g = lock_boot();
     // Same synthetic image as exception_svc_roundtrip, but VTOR is
@@ -3349,9 +3377,10 @@ fn tail_chain_handler_sp_at_frame_base() {
     assert_eq!(mem.read32(0x20001000), 1, "A ran once");
     assert_eq!(mem.read32(0x20001004), 1, "B ran once (tail-chained)");
     assert_eq!(mem.read32(0x20001010), 0x20001FE0, "B entered with SP AT A's frame base");
-    assert_eq!(mem.read32(0x20001014), 0x08000101, "frame pc word intact at B entry");
+    // Stacked PC is EVEN (r15 & !1 at take; concurrent TF-M lane spelling).
+    assert_eq!(mem.read32(0x20001014), 0x08000100, "frame pc word intact at B entry");
     assert_eq!(mem.read32(0x20001018), 1, "B saw cntA=1: ran after A, via chain");
-    assert_eq!(mem.read32(0x20001FE0 + 24), 0x08000101, "frame pc word survives B's push/pop");
+    assert_eq!(mem.read32(0x20001FE0 + 24), 0x08000100, "frame pc word survives B's push/pop");
     assert_eq!(cpu.ipsr, 0, "back in thread mode");
     assert_eq!(cpu.regs.r[13], 0x20002000, "thread SP restored");
     assert_eq!(cpu.regs.r[15] & !1, 0x08000100, "thread resumed at main spin");
@@ -7047,14 +7076,16 @@ fn v8m_dlstp_letp_tail_counts() {
     no_fault(&cpu, &mem);
     assert_eq!(cpu.regs.r[14], 0xFFFF_FFFE, "LETP VLMAX(.32) decrement wrong");
     assert_eq!(cpu.regs.r[15] & !1, 0x0800_010C, "LETP did not exit the loop");
-    assert_eq!(cpu.tail_dt, Some(2), "DLSTP did not record datatype .32");
+    // S7b: LETP exit resets LTPSIZE (tail_dt=None), silicon law;
+    // the datatype is observable mid-loop only.
+    assert_eq!(cpu.tail_dt, None, "LETP exit must reset the tail datatype");
     // dlstp.8 (VLMAX=16): 10 -> -6 (1 iteration)
     let main8: [u16; 7] = [0x220A, 0xF002, 0xE001, 0xBF00, 0xF01F, 0xC803, 0xE7FE];
     let (mut cpu, mut mem) = v8_boot(&main8, true);
     cpu.run(sys, &mut mem, 40);
     no_fault(&cpu, &mem);
     assert_eq!(cpu.regs.r[14], 0xFFFF_FFFA, "LETP VLMAX(.8) decrement wrong");
-    assert_eq!(cpu.tail_dt, Some(0));
+    assert_eq!(cpu.tail_dt, None, "LETP exit must reset the tail datatype");
     // exact multiple: 8 -> 4 -> 0 (2 iterations, LR lands on 0)
     let mainm: [u16; 7] = [0x2208, 0xF022, 0xE001, 0xBF00, 0xF01F, 0xC803, 0xE7FE];
     let (mut cpu, mut mem) = v8_boot(&mainm, true);
@@ -7102,7 +7133,7 @@ fn v8m_wlstp_zero_skip_and_tail() {
     no_fault(&cpu, &mem);
     assert_eq!(cpu.regs.r[0], 2, "WLSTP tail loop iteration count wrong");
     assert_eq!(cpu.regs.r[14], 0xFFFF_FFF4, "WLSTP/LETP LR end-state wrong");
-    assert_eq!(cpu.tail_dt, Some(0));
+    assert_eq!(cpu.tail_dt, None, "LETP exit must reset the tail datatype");
 }
 
 #[test]
@@ -7809,4 +7840,620 @@ fn tz_ns_unmapped_access_is_auviol_not_busfault() {
     assert_eq!(mem.read32(M0_HF_CTR), 0, "unmapped NS load escalated to HardFault/BusFault instead");
     assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0x48, "SFSR != AUVIOL|SFARVALID");
     assert_eq!(sys.p.read(sys, 0xE000_EDE8, 4), 0x3000_0000, "SFAR wrong");
+}
+
+// ---------------------------------------------------------------------------
+// S5c-4: cross-state tail-chaining (rsemu `taken(tail_chain)`, MIT).
+// A handler-to-handler return reuses the frame across security states:
+// the callee-saved shield is pushed below the frame when the chain
+// crosses Secure->NS with none present, kept when one is already there,
+// and DCRS is re-derived so the eventual PopStack finds it exactly once.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tz_tail_chain_s_to_ns_pushes_shield_and_reuses_frame() {
+    // Case C: Secure handler (IRQ0) over a Secure thread frame returns
+    // with an NS-targeted IRQ1 pending. The chain must push the callee
+    // shield (current R4-R11) below the reused frame, zero R0-R12,
+    // switch to NS, and the NS handler's return must restore the
+    // shielded values into the resumed Secure thread.
+    let _g = lock_boot();
+    use super::decode_exc_return_tz;
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes()); // IRQ0: Secure @0x340
+    img[17 * 4..17 * 4 + 4].copy_from_slice(&0x0800_0381u32.to_le_bytes()); // IRQ1: NS @0x380
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    img[0x380..0x390].copy_from_slice(&m0_bump_handler(M0_USG_CTR, true));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 1, 0x0800_0380, 0x0800_03FF, false); // NS handler window
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false); // NS counters + NS stack
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 2); // ITNS1: IRQ1 -> NS
+    sys.p.write(sys, 0xE000_E100, 4, 3); // ISER0: IRQ0+IRQ1
+    cpu.other.msp = 0x2000_1800; // NS bank MSP
+    for i in 0..4u32 {
+        cpu.regs.r[i as usize] = 0xA0A0_0000 + i;
+    }
+    cpu.take_exception(sys, &mut mem, 0);
+    assert!(cpu.secure && cpu.ipsr == 16, "Secure IRQ0 not taken");
+    let lr_s = cpu.regs.r[14];
+    assert_eq!(decode_exc_return_tz(lr_s), Some((false, false, false, true, true, true)));
+    // The Secure handler clobbers the callee-saved file (its own values
+    // are what the shield must capture at the chain instant).
+    for i in 0..8u32 {
+        cpu.regs.r[4 + i as usize] = 0xD000_0000 + i;
+    }
+    cpu.regs.r[0] = 0xDEAD_0000;
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(1);
+    assert!(cpu.exception_return(sys, &mut mem, lr_s, 0x0800_0340));
+    no_fault(&cpu, &mem);
+    assert!(!cpu.secure, "chain did not switch to Non-secure");
+    assert_eq!(cpu.ipsr, 17, "did not tail-chain into IRQ1");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0380, "not at the NS handler");
+    assert_eq!(cpu.exc_stack.len(), 1, "frame not reused (one live entry expected)");
+    assert!(!cpu.exc_stack[0].to_secure, "chained entry targets the wrong state");
+    let lr_n = cpu.regs.r[14];
+    assert_eq!(lr_n, 0xFFFF_FFF8, "chained LR != rsemu S|DCRS|Thread value");
+    assert_eq!(decode_exc_return_tz(lr_n), Some((false, false, false, true, false, true)));
+    // Shield below the reused frame (frame at 0x20001FE0 from SP 0x20002000).
+    let shield = 0x2000_1FB8u32;
+    assert_eq!(mem.read32(shield), 0xFEFA_125B, "integrity signature not pushed at chain");
+    assert_eq!(mem.read32(shield + 8), 0xD000_0000, "R4 not shielded at chain");
+    assert_eq!(mem.read32(shield + 8 + 28), 0xD000_0007, "R11 not shielded at chain");
+    assert_eq!(cpu.other.msp, shield, "Secure MSP bank does not point at the shield");
+    assert_eq!(cpu.regs.msp, 0x2000_1800, "live MSP is not the NS bank");
+    assert_eq!(cpu.regs.r[13], 0x2000_1800, "handler SP is not the NS MSP");
+    assert_eq!(cpu.regs.r[0], 0, "Secure R0 leaked into the NS handler");
+    assert_eq!(cpu.regs.r[4], 0, "shielded R4 leaked into the NS handler");
+    assert_eq!(mem.read32(0x2000_1FE0 + 24) & !1, 0x0800_0100, "reused frame PC word damaged");
+    cpu.run(sys, &mut mem, 60);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_SVC_CTR), 0, "direct-driven Secure handler body must not have executed");
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "chained NS handler did not run");
+    assert!(cpu.secure && cpu.ipsr == 0, "did not resume the Secure thread");
+    assert_eq!(cpu.regs.r[0], 0xA0A0_0000, "frame R0 not restored");
+    for i in 0..8u32 {
+        assert_eq!(cpu.regs.r[4 + i as usize], 0xD000_0000 + i, "R{} not restored from the chain shield", 4 + i);
+    }
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "Secure thread SP not restored");
+}
+
+#[test]
+fn tz_tail_chain_ns_to_s_rederives_dcrs_and_keeps_shield() {
+    // Case D: NS handler (IRQ0) over a Secure thread frame (shield
+    // already pushed at its take) returns with a Secure-targeted IRQ1
+    // pending. The chain must switch to Secure, clear DCRS in the new
+    // handler's LR, push NO second shield, and the Secure handler's
+    // return must restore the original shielded R4-R11.
+    let _g = lock_boot();
+    use super::decode_exc_return_tz;
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes()); // IRQ0: NS @0x340
+    img[17 * 4..17 * 4 + 4].copy_from_slice(&0x0800_0381u32.to_le_bytes()); // IRQ1: Secure @0x380
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    img[0x380..0x390].copy_from_slice(&m0_bump_handler(M0_BF_CTR, true));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 1, 0x0800_0200, 0x0800_037F, false); // NS IRQ0 handler window
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 1); // ITNS0: IRQ0 -> NS
+    sys.p.write(sys, 0xE000_E100, 4, 3);
+    cpu.other.msp = 0x2000_1800;
+    for i in 0..8u32 {
+        cpu.regs.r[4 + i as usize] = 0xC000_0000 + i;
+    }
+    cpu.take_exception(sys, &mut mem, 0);
+    assert!(!cpu.secure && cpu.ipsr == 16, "NS IRQ0 not taken");
+    let lr_n = cpu.regs.r[14];
+    assert_eq!(decode_exc_return_tz(lr_n), Some((false, false, false, true, false, true)));
+    let shield = cpu.other.msp;
+    assert_eq!(shield, 0x2000_1FB8, "take did not push the shield below the frame");
+    assert_eq!(mem.read32(shield), 0xFEFA_125B, "take shield signature missing");
+    // The NS handler owns R4-R11 now; the shield must not be rewritten.
+    for i in 0..8u32 {
+        cpu.regs.r[4 + i as usize] = 0xE000_0000 + i;
+    }
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(1);
+    assert!(cpu.exception_return(sys, &mut mem, lr_n, 0x0800_0340));
+    no_fault(&cpu, &mem);
+    assert!(cpu.secure, "chain did not switch back to Secure");
+    assert_eq!(cpu.ipsr, 17, "did not tail-chain into IRQ1");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0380, "not at the Secure handler");
+    assert_eq!(cpu.exc_stack.len(), 1, "frame not reused");
+    assert!(cpu.exc_stack[0].to_secure, "chained entry targets the wrong state");
+    let lr_s = cpu.regs.r[14];
+    assert_eq!(
+        decode_exc_return_tz(lr_s),
+        Some((false, false, false, true, true, false)),
+        "DCRS not re-derived for the Secure chain target"
+    );
+    assert_eq!(mem.read32(shield), 0xFEFA_125B, "shield signature damaged by the chain");
+    assert_eq!(mem.read32(shield + 8), 0xC000_0000, "shield rewritten by the chain");
+    assert_eq!(cpu.regs.msp, shield, "live Secure MSP does not point at the shield");
+    assert_eq!(cpu.regs.r[13], shield, "Secure handler SP is not its MSP bank");
+    assert_eq!(cpu.other.msp, 0x2000_1800, "NS MSP bank not preserved");
+    assert_eq!(cpu.regs.r[4], 0xE000_0000, "NS handler R4 wrongly zeroed/restored at chain entry");
+    cpu.run(sys, &mut mem, 60);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_SVC_CTR), 0, "direct-driven NS handler body must not have executed");
+    assert_eq!(mem.read32(M0_BF_CTR), 1, "chained Secure handler did not run");
+    assert!(cpu.secure && cpu.ipsr == 0, "did not resume the Secure thread");
+    for i in 0..8u32 {
+        assert_eq!(cpu.regs.r[4 + i as usize], 0xC000_0000 + i, "R{} not restored from the original shield", 4 + i);
+    }
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "Secure thread SP not restored");
+}
+
+#[test]
+fn tz_tail_chain_ns_frame_to_ns_handler_from_secure() {
+    // Case B: Secure handler (IRQ0) over a Non-secure thread frame
+    // returns with an NS-targeted IRQ1 pending. The chain reuses the
+    // NS frame with no shield anywhere: DCRS passes through, R4-R11
+    // (never shielded, never zeroed) reach the NS handler intact.
+    let _g = lock_boot();
+    use super::decode_exc_return_tz;
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes()); // IRQ0: Secure @0x340
+    img[17 * 4..17 * 4 + 4].copy_from_slice(&0x0800_0381u32.to_le_bytes()); // IRQ1: NS @0x380
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    img[0x380..0x390].copy_from_slice(&m0_bump_handler(M0_USG_CTR, true));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x0800_0100, 0x0800_017F, false); // NS thread window
+    sau_region(sys, 1, 0x0800_0380, 0x0800_03FF, false); // NS IRQ1 handler
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false); // NS counters + stack
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 2); // ITNS1: IRQ1 -> NS
+    sys.p.write(sys, 0xE000_E100, 4, 3);
+    cpu.other.msp = 0x2000_1800;
+    cpu.switch_security(sys);
+    assert!(!cpu.secure, "setup did not enter Non-secure state");
+    cpu.regs.r[0] = 0xB0B0_0000;
+    for i in 0..8u32 {
+        cpu.regs.r[4 + i as usize] = 0xF000_0000 + i;
+    }
+    cpu.take_exception(sys, &mut mem, 0);
+    assert!(cpu.secure && cpu.ipsr == 16, "Secure IRQ0 not taken from NS thread");
+    let lr_s = cpu.regs.r[14];
+    assert_eq!(decode_exc_return_tz(lr_s), Some((false, false, false, false, true, true)));
+    let frame = cpu.other.msp;
+    assert_eq!(frame, 0x2000_17E0, "frame not on the NS MSP");
+    cpu.regs.r[0] = 0xDEAD_0000; // Secure handler clobber (frame restores it)
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(1);
+    assert!(cpu.exception_return(sys, &mut mem, lr_s, 0x0800_0340));
+    no_fault(&cpu, &mem);
+    assert!(!cpu.secure, "chain did not switch back to Non-secure");
+    assert_eq!(cpu.ipsr, 17, "did not tail-chain into IRQ1");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0380, "not at the NS handler");
+    assert_eq!(cpu.exc_stack.len(), 1, "frame not reused");
+    assert!(!cpu.exc_stack[0].to_secure, "chained entry targets the wrong state");
+    let lr_n = cpu.regs.r[14];
+    assert_eq!(lr_n, 0xFFFF_FFB8, "chained LR != rsemu NS Thread value");
+    assert_eq!(decode_exc_return_tz(lr_n), Some((false, false, false, false, false, true)));
+    assert_ne!(mem.read32(frame.wrapping_sub(0x28)), 0xFEFA_125Bu32, "phantom shield pushed for an NS frame");
+    assert_eq!(cpu.other.msp, 0x2000_2000, "Secure MSP bank not preserved");
+    assert_eq!(cpu.regs.msp, frame, "live MSP is not the reused NS frame base");
+    assert_eq!(cpu.regs.r[13], frame, "NS handler SP is not at the frame base");
+    assert_eq!(cpu.regs.r[4], 0xF000_0000, "NS thread R4 wrongly zeroed at chain entry");
+    cpu.run(sys, &mut mem, 60);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_SVC_CTR), 0, "direct-driven Secure handler body must not have executed");
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "chained NS handler did not run");
+    assert!(!cpu.secure && cpu.ipsr == 0, "did not resume the NS thread");
+    assert_eq!(cpu.regs.r[0], 0xB0B0_0000, "frame R0 not restored");
+    for i in 0..8u32 {
+        assert_eq!(cpu.regs.r[4 + i as usize], 0xF000_0000 + i, "NS thread R{} clobbered across the chains", 4 + i);
+    }
+    assert_eq!(cpu.regs.r[13], 0x2000_1800, "NS thread SP not restored");
+}
+
+#[test]
+fn tz_tail_chain_declines_on_fp_frame_size_mismatch() {
+    // Decline path stays exact: an extended FP frame (104B) whose
+    // return-time reservation decision no longer matches (FPCA clear)
+    // must unstack normally; the pending NS handler is then delivered
+    // by the run loop with a fresh shield.
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes());
+    img[17 * 4..17 * 4 + 4].copy_from_slice(&0x0800_0381u32.to_le_bytes());
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    img[0x380..0x390].copy_from_slice(&m0_bump_handler(M0_USG_CTR, true));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 1, 0x0800_0380, 0x0800_03FF, false);
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 2);
+    sys.p.write(sys, 0xE000_E100, 4, 3);
+    cpu.other.msp = 0x2000_1800;
+    mem.write32(0xE000EF34, 1 << 31); // FPCCR.ASPEN (eager)
+    cpu.regs.control |= 4; // CONTROL.FPCA: thread uses the FPU
+    for i in 0..8u32 {
+        cpu.regs.r[4 + i as usize] = 0xC000_0000 + i;
+    }
+    cpu.take_exception(sys, &mut mem, 0);
+    assert!(cpu.secure && cpu.ipsr == 16, "Secure IRQ0 not taken");
+    assert_eq!(cpu.exc_stack[0].fp_size, 104, "extended frame not reserved");
+    let lr_s = cpu.regs.r[14];
+    cpu.regs.control &= !4; // handler cleared FPCA: reservation now 0 != 104
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(1);
+    assert!(cpu.exception_return(sys, &mut mem, lr_s, 0x0800_0340));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "mismatched chain was taken instead of declined");
+    assert!(cpu.secure, "decline left the wrong security state live");
+    assert!(cpu.exc_stack.is_empty(), "decline left a live entry");
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "thread SP not restored by the decline");
+    cpu.run(sys, &mut mem, 120);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "declined-to NS handler never delivered");
+    assert!(cpu.secure && cpu.ipsr == 0, "did not resume the Secure thread");
+    for i in 0..8u32 {
+        assert_eq!(cpu.regs.r[4 + i as usize], 0xC000_0000 + i, "R{} lost across decline+fresh take", 4 + i);
+    }
+}
+
+#[test]
+fn tz_tail_chain_declines_when_shield_would_cross_msplim() {
+    // Decline path stays exact: a Secure->NS chain whose new shield
+    // would cross MSPLIM declines to unstack + fresh take (which owns
+    // the STKOF entry semantics) instead of pushing a clamped shield.
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes());
+    img[17 * 4..17 * 4 + 4].copy_from_slice(&0x0800_0381u32.to_le_bytes());
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    img[0x380..0x390].copy_from_slice(&m0_bump_handler(M0_USG_CTR, true));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 1, 0x0800_0380, 0x0800_03FF, false);
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 2);
+    sys.p.write(sys, 0xE000_E100, 4, 3);
+    cpu.other.msp = 0x2000_1800;
+    cpu.take_exception(sys, &mut mem, 0);
+    assert!(cpu.secure && cpu.ipsr == 16, "Secure IRQ0 not taken");
+    let lr_s = cpu.regs.r[14];
+    // Frame at 0x20001FE0; the shield would land at 0x20001FB8. Put the
+    // limit between them so the push crosses it.
+    cpu.regs.msplim = 0x2000_1FD0;
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(1);
+    assert!(cpu.exception_return(sys, &mut mem, lr_s, 0x0800_0340));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "limit-crossing chain was taken instead of declined");
+    assert!(cpu.secure, "decline left the wrong security state live");
+    assert!(cpu.exc_stack.is_empty(), "decline left a live entry");
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "thread SP not restored by the decline");
+    assert_ne!(mem.read32(0x2000_1FB8), 0xFEFA_125Bu32, "clamped shield was pushed anyway");
+}
+
+// ---- ARMv8.1-M Helium integer core (S7b phase 1) ----
+//
+// Encodings clang-verified (-mcpu=cortex-m55, probes in
+// .pw-scratch/helium_s7b/probes p1-p5.s). Semantics per DDI0553
+// MVE chapter (element mask incl. VPST/VCTP/tail predication,
+// AdvanceVPT, saturating ops). All pins fail pre-S7b (loud
+// UNDEFINSTR at the first MVE insn).
+
+fn mve_boot(main: &[u16]) -> (Cpu, FlatMemory) {
+    let (cpu, mut mem) = v8_boot(main, true);
+    mem.write32(0xE000ED88, 0x00F0_0000); // CPACR CP10+CP11 full access
+    crate::system::set_v8m_active(true);
+    (cpu, mem)
+}
+
+fn mve_q(cpu: &Cpu, q: usize) -> [u32; 4] {
+    cpu.regs.q_read(q)
+}
+
+#[test]
+fn mve_vdup32_and_vstrw_postindex() {
+    let _g = lock_boot();
+    // HE UMA control_construct shape: vdup.32 q3,r4; vstrw.32 q3,[r3],#16.
+    // vdup.32 q3,r4 = EEA6 4B10; vstrw.32 q3,[r3],#16 = ECA3 7F04;
+    // vstrw.32 q3,[r0],#-12 = EC20 7F03; b.n .
+    let main: [u16; 7] = [0xEEA6, 0x4B10, 0xECA3, 0x7F04, 0xEC20, 0x7F03, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[4] = 0x1122_3344;
+    cpu.regs.r[3] = 0x2000_8000;
+    cpu.regs.r[0] = 0x2000_8010;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(mve_q(&cpu, 3), [0x1122_3344; 4], "VDUP.32 did not broadcast");
+    assert_eq!(mem.read32(0x2000_8000), 0x1122_3344);
+    assert_eq!(mem.read32(0x2000_800C), 0x1122_3344);
+    assert_eq!(cpu.regs.r[3], 0x2000_8010, "post-index writeback +16 missing");
+    assert_eq!(cpu.regs.r[0], 0x2000_8004, "post-index writeback -12 missing");
+    // HP alias proof: Q3 low/high 64 = D6/D7 = S12..S15 (ospi shape).
+    assert_eq!(cpu.regs.s[12], 0x1122_3344);
+    assert_eq!(cpu.regs.s[15], 0x1122_3344);
+}
+
+#[test]
+fn mve_vldrw_and_widening_loads() {
+    let _g = lock_boot();
+    // vldrw.u32 q1,[r1,#8] = ED91 3F02; vldrb.s32 q3,[r4] = ED94 6F00;
+    // vldrb.u16 q1,[r2] = FD92 2E80; b.n .
+    let main: [u16; 7] = [0xED91, 0x3F02, 0xED94, 0x6F00, 0xFD92, 0x2E80, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[1] = 0x2000_8000;
+    cpu.regs.r[4] = 0x2000_8100;
+    cpu.regs.r[2] = 0x2000_8200;
+    for i in 0..4u32 {
+        mem.write32(0x2000_8008 + 4 * i, 0xA0B0_C0D0 + i);
+        mem.write8(0x2000_8100 + i, [0x80u8, 0x7F, 0xFF, 0x01][i as usize]);
+        mem.write8(0x2000_8200 + 2 * i, (0x10 + i) as u8);
+        mem.write8(0x2000_8200 + 2 * i + 1, 0);
+    }
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(mve_q(&cpu, 3), [0xFFFF_FF80, 0x7F, 0xFFFF_FFFF, 0x01], "VLDRB.S32 sign-extension wrong");
+    // q1 last written by VLDRB.U16 widening:
+    assert_eq!(mve_q(&cpu, 1), [0x10, 0x11, 0x12, 0x13], "VLDRB.U16 widening wrong");
+}
+
+#[test]
+fn mve_vctp_vpst_predicated_narrow_store() {
+    let _g = lock_boot();
+    // vctp.32 r2 = F022 E801; vpst = FE71 0F4D;
+    // vstrbt.32 q3,[r1] = ED81 6F00; b.n .
+    let main: [u16; 7] = [0xF022, 0xE801, 0xFE71, 0x0F4D, 0xED81, 0x6F00, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[2] = 2;
+    cpu.regs.r[1] = 0x2000_8000;
+    cpu.regs.q_write(3, [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00]);
+    for i in 0..4u32 {
+        mem.write32(0x2000_8000 + i * 4, 0xEEEE_EEEE);
+    }
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    // Narrowing store writes 1 byte per lane at stride msize=1:
+    // lane0 -> base+0 (0x44), lane1 -> base+1 (0x88); lanes 2,3
+    // predicated off leave 0xEE.
+    assert_eq!(mem.read32(0x2000_8000), 0xEEEE_8844, "predicated narrow store bytes wrong");
+    assert_eq!(mem.read32(0x2000_8004), 0xEEEE_EEEE, "byte past the 4 lanes was stored");
+    assert_eq!(cpu.regs.vpr, 0x00FF, "VCTP.32 x2 must leave P0=0x00FF (2 elems x 4 bits) with masks cleared");
+}
+
+#[test]
+fn mve_arith_logic_and_shifts() {
+    let _g = lock_boot();
+    // vadd.i32 q3,q3,q7 = EF26 684E; vmul.i32 q3,q3,q7 = EF26 695E;
+    // vand q0,q1,q2 = EF02 0154; veor q3,q4,q5 = FF08 615A;
+    // vshl.s32 q3,q3,q1 = EF22 6446; b.n .
+    let main: [u16; 11] = [0xEF26, 0x684E, 0xEF26, 0x695E, 0xEF02, 0x0154, 0xFF08, 0x615A, 0xEF22, 0x6446, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.q_write(3, [10, 20, 30, 40]);
+    cpu.regs.q_write(7, [1, 2, 3, 4]);
+    cpu.regs.q_write(1, [0xFF00FF00, 0x0F0F0F0F, 0, 0xFFFF_FFFF]);
+    cpu.regs.q_write(2, [0x00FF00FF, 0x3333_3333, 5, 0x0F0F_F0F0]);
+    cpu.regs.q_write(4, [0xAAAA_AAAA; 4]);
+    cpu.regs.q_write(5, [0x5555_5555; 4]);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 30);
+    no_fault(&cpu, &mem);
+    // q0 = q1 AND q2 (lane0: FF00FF00 & 00FF00FF = 0):
+    assert_eq!(mve_q(&cpu, 0)[0], 0x0000_0000);
+    assert_eq!(mve_q(&cpu, 0)[1], 0x0303_0303);
+    assert_eq!(mve_q(&cpu, 0)[3], 0x0F0F_F0F0);
+    // q3 stages: (q3+q7)*q7 lane-wise, then VEOR q3,q4,q5 REPLACES
+    // q3 with 0xAAAAAAAA^0x55555555 = 0xFFFFFFFF, then VSHL.S32 by
+    // q1 elements as signed amounts: [-16.7M, +252M, 0, -1] ->
+    // [sign-fill -1, 0 (amt>=32), -1 (amt=0), -1>>1 = -1].
+    assert_eq!(mve_q(&cpu, 3), [0xFFFF_FFFF, 0, 0xFFFF_FFFF, 0xFFFF_FFFF], "VADD/VMUL/VEOR/VSHL chain wrong");
+}
+
+#[test]
+fn mve_saturating_ops_set_qc() {
+    let _g = lock_boot();
+    // vqadd.s16 q1,q2,q3 = EF14 2056; vqrdmulh.s32 q3,q3,q6 = FF26 6B4C; b.n .
+    let main: [u16; 5] = [0xEF14, 0x2056, 0xFF26, 0x6B4C, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.q_write(2, [0x7FFF, 0x8000, 100, 0xFFFF]);
+    cpu.regs.q_write(3, [0x7FFF, 0x8001, 0xFF00, 1]);
+    cpu.regs.q_write(6, [0x4000_0000, 0xFFFF_FFFF, 2, 0]);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    // lane0: 32767+32767 saturates 32767; lane1: -32768 + -32767 saturates -32768.
+    assert_eq!(mve_q(&cpu, 1)[0] & 0xFFFF, 0x7FFF);
+    assert_eq!(mve_q(&cpu, 1)[1] & 0xFFFF, 0x8000);
+    assert!(cpu.regs.fpscr & (1 << 27) != 0, "FPSCR.QC not set by VQADD saturation");
+}
+
+#[test]
+fn mve_vcmp_vpsel_vpnot_vmrs() {
+    let _g = lock_boot();
+    // vcmp.u32 eq,q1,q2 = FE23 0F04; vmrs r1,p0 = EEFD 1A10;
+    // vpnot = FE31 0F4D; vmrs r3,p0 = EEFD 3A10;
+    // vpsel q0,q2,q4 = FE35 0F09; b.n .
+    let main: [u16; 9] = [0xFE23, 0x0F04, 0xEEFD, 0x1A10, 0xFE31, 0x0F4D, 0xEEFD, 0x3A10, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.q_write(1, [5, 6, 7, 8]);
+    cpu.regs.q_write(2, [5, 9, 7, 0]);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[1], 0x0F0F, "VCMP EQ P0 wrong (lanes 0,2 set -> bits 0-3,8-11)");
+    assert_eq!(cpu.regs.r[3], (!0x0F0Fu32) & 0xFFFF, "VPNOT did not invert P0 under full mask");
+}
+
+#[test]
+fn mve_scalar_arith_and_qdmlah() {
+    let _g = lock_boot();
+    // vadd.i32 q3,q3,r2 = EE27 6F42; vmla.i32 q3,q4,r5 = EE29 6E45;
+    // vqdmlah.s32 q3,q4,r5 = EE28 6E65; b.n .
+    let main: [u16; 7] = [0xEE27, 0x6F42, 0xEE29, 0x6E45, 0xEE28, 0x6E65, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[2] = 100;
+    cpu.regs.r[5] = 3;
+    cpu.regs.q_write(3, [1, 2, 3, 4]);
+    cpu.regs.q_write(4, [10, 20, 30, 40]);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    // stage1: q3 += 100 -> [101,102,103,104]
+    // stage2: q3 = q3 + q4*3 -> [131,162,193,224]
+    // stage3 (VQDMLAH): q3 = sat(q4*3*2 >> 32 scaled + q3) per element:
+    //   t = 2*10*3 + (101<<32) + 0 -> >>32 = 101 + (60>>32=0) = 101... compute exactly below.
+    let qd0 = [131i128, 162, 193, 224];
+    let qn0 = [10i128, 20, 30, 40];
+    let exp: [u32; 4] = (0..4usize)
+        .map(|e| {
+            let d = qd0[e];
+            let n = qn0[e];
+            let scaled = n * 3 * 2 + (d << 32);
+            (scaled >> 32) as u32
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(mve_q(&cpu, 3), exp, "scalar VADD/VMLA/VQDMLAH chain wrong");
+}
+
+#[test]
+fn mve_vmov_imm_expansions() {
+    let _g = lock_boot();
+    // vmov.i32 q1,#1 = EF80 2051; vmov.i16 q2,#0x12 = EF81 4852;
+    // vmov.i8 q3,#0x34 = EF83 6E54; vmov.i32 q2,#0x7f = EF87 405F; b.n .
+    let main: [u16; 9] = [0xEF80, 0x2051, 0xEF81, 0x4852, 0xEF83, 0x6E54, 0xEF87, 0x405F, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(mve_q(&cpu, 1), [1; 4]);
+    assert_eq!(mve_q(&cpu, 3), [0x3434_3434; 4]);
+    assert_eq!(mve_q(&cpu, 2), [0x7F; 4], "last VMOV.i32 #0x7f must win");
+}
+
+#[test]
+fn mve_dlstp_tail_predication() {
+    let _g = lock_boot();
+    // dlstp.32 lr,r2 = F022 E001; L: vstrw.32 q0,[r0],#16 = ECA0 1F04;
+    // letp lr,L = F01F C005; b.n .
+    let main: [u16; 7] = [0xF022, 0xE001, 0xECA0, 0x1F04, 0xF01F, 0xC005, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[2] = 6;
+    cpu.regs.r[0] = 0x2000_8000;
+    cpu.regs.q_write(0, [0xAABB_CCDD; 4]);
+    for i in 0..8u32 {
+        mem.write32(0x2000_8000 + i * 4, 0xEEEE_EEEE);
+    }
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 60);
+    no_fault(&cpu, &mem);
+    // iter1 (LR=6>VLMAX4): all 4 lanes. iter2 (LR=2): lanes 0,1 only.
+    // Writeback still strides 16 each iteration.
+    assert_eq!(mem.read32(0x2000_8000), 0xAABB_CCDD);
+    assert_eq!(mem.read32(0x2000_800C), 0xAABB_CCDD);
+    assert_eq!(mem.read32(0x2000_8010), 0xAABB_CCDD, "tail iter lane0 missing");
+    assert_eq!(mem.read32(0x2000_8014), 0xAABB_CCDD, "tail iter lane1 missing");
+    assert_eq!(mem.read32(0x2000_8018), 0xEEEE_EEEE, "tail-undicated lane2 was stored");
+    assert_eq!(mem.read32(0x2000_801C), 0xEEEE_EEEE, "tail-undicated lane3 was stored");
+    assert_eq!(cpu.regs.r[0], 0x2000_8020, "writeback must stride full 16B/iter");
+    assert_eq!(cpu.tail_dt, None, "LETP exit must clear tail datatype");
+}
+
+#[test]
+fn mve_vpst_inside_dls_loop() {
+    let _g = lock_boot();
+    // dls lr,lr = F04E E001 (LR preset 2); L: vctp.32 r2 = F022 E801;
+    // vpst = FE71 0F4D; vstrwt.32 q0,[r0],#16 = ECA0 1F04; le lr,L = F00F C007; b.n .
+    let main: [u16; 11] = [0xF04E, 0xE001, 0xF022, 0xE801, 0xFE71, 0x0F4D, 0xECA0, 0x1F04, 0xF00F, 0xC007, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[14] = 2;
+    cpu.regs.r[2] = 1;
+    cpu.regs.r[0] = 0x2000_8000;
+    cpu.regs.q_write(0, [0x1122_3344; 4]);
+    for i in 0..8u32 {
+        mem.write32(0x2000_8000 + i * 4, 0xEEEE_EEEE);
+    }
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 60);
+    no_fault(&cpu, &mem);
+    // Each iter: VCTP.32 x1 -> lane0 only (bits0-3 of P0).
+    assert_eq!(mem.read32(0x2000_8000), 0x1122_3344);
+    assert_eq!(mem.read32(0x2000_8004), 0xEEEE_EEEE, "lane1 stored under VCTP x1");
+    assert_eq!(mem.read32(0x2000_8010), 0x1122_3344, "second DLS iter lane0 missing");
+    assert_eq!(mem.read32(0x2000_8014), 0xEEEE_EEEE);
+    assert_eq!(cpu.regs.r[14], 0);
+}
+
+#[test]
+fn mve_predicated_off_load_no_fault() {
+    let _g = lock_boot();
+    // vctp.32 r2 (r2=0 -> P0=0); vpst; vldrw.u32 q0,[r1] with r1 unmapped; b.n .
+    // vldrw.u32 q1,[r1,#8] shape with q0: ED81 3F02? use probed ED91 3F02 (q1,[r1,#8]).
+    let main: [u16; 7] = [0xF022, 0xE801, 0xFE71, 0x0F4D, 0xED91, 0x3F02, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[2] = 0;
+    cpu.regs.r[1] = 0x3000_0000;
+    cpu.regs.q_write(1, [9, 9, 9, 9]);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(mve_q(&cpu, 1), [0; 4], "predicated-off VLDR lanes must zero, not fault");
+}
+
+#[test]
+fn mve_off_v8m_loud_fault() {
+    let _g = lock_boot();
+    // vdup.32 q3,r4 with v8m OFF: pre-S7b fate (loud halt).
+    let main: [u16; 3] = [0xEEA6, 0x4B10, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    mem.write32(0xE000ED88, 0x00F0_0000);
+    cpu.v8m = false;
+    crate::system::set_v8m_active(false);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    assert!(cpu.fault.is_some(), "MVE insn executed with v8m off (gate missing)");
+}
+
+#[test]
+fn mve_vmrs_vmsr_p0_vpr() {
+    let _g = lock_boot();
+    // vmsr p0,r3 = EEED 3A10; vmrs r1,p0 = EEFD 1A10;
+    // vmsr vpr,r4 = EEEC 4A10; vmrs r0,vpr = EEFC 0A10; b.n .
+    let main: [u16; 9] = [0xEEED, 0x3A10, 0xEEFD, 0x1A10, 0xEEEC, 0x4A10, 0xEEFC, 0x0A10, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.r[3] = 0xDEAD_BEEF;
+    cpu.regs.r[4] = 0xFFAB_CDEF;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[1], 0xBEEF, "VMRS P0 wrong");
+    assert_eq!(cpu.regs.r[0], 0x00AB_CDEF, "VMRS VPR must mask reserved bits[31:24]");
+}
+
+#[test]
+fn mve_misc1_vrev_vcls_vabs_vmvn() {
+    let _g = lock_boot();
+    // vrev32.16 q0,q1 = FFB4 00C2; vcls.s32 q2,q3 = FFB8 4446;
+    // vabs.s16 q2,q3 = FFB5 4346 (overwrites q2); vmvn q0,q1 = FFB0 05C2; b.n .
+    let main: [u16; 9] = [0xFFB4, 0x00C2, 0xFFB8, 0x4446, 0xFFB5, 0x4346, 0xFFB0, 0x05C2, 0xE7FE];
+    let (mut cpu, mut mem) = mve_boot(&main);
+    cpu.regs.q_write(1, [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00]);
+    // q3 for vcls test lanes; then vabs overwrites q2 from q3 again (memcntdn-free: same source).
+    cpu.regs.q_write(3, [0x0000_0000, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF]);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 3); // vrev, vcls, vabs -> check q2 from vabs
+    no_fault(&cpu, &mem);
+    // vabs.s16: per 16-bit lane |sx| wrapping: q3 words =
+    // [0000|0000, FFFF|FFFF, 8000|0000, 7FFF|FFFF] -> [0, 0x00010001, 0x80000000, 0x7FFF0001].
+    assert_eq!(mve_q(&cpu, 2), [0x0000_0000, 0x0001_0001, 0x8000_0000, 0x7FFF_0001], "VABS.S16 wrong");
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    // vmvn q0 = ~q1:
+    assert_eq!(mve_q(&cpu, 0), [0xEEDD_CCBB, 0xAA99_8877, 0x6655_4433, 0x2211_00FF], "VMVN wrong");
 }

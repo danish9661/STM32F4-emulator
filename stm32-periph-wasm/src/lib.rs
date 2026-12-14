@@ -726,6 +726,8 @@ pub fn tb_mem_kind(addr: u32) -> u32 {
 /// se_replies HP, se_replies HE]); zeros when unclaimed.
 pub fn mhu_stats() -> Vec<u32> { sys().p.mhu_stats().to_vec() }
 
+/// QSPI memory-mapped window live (scope probe: FMODE=11 switch settled).
+#[wasm_bindgen]
 pub fn qspi_mmap_live() -> bool {
     let sys = crate::sys();
     sys.p.qspi_mmap_live()
@@ -2361,6 +2363,15 @@ pub fn qspi_register_flash(name: &str, data: &[u8]) {
     crate::peripherals::qspi::qspi_register_flash(name, data);
 }
 
+/// Register an external OCTOSPI flash image for the named OCTOSPI1/
+/// OCTOSPI2 peripheral. Must be called before init() (same binding
+/// rule as QSPI above); indirect read/write/erase and the
+/// memory-mapped window are serviced from `data`.
+#[wasm_bindgen]
+pub fn octospi_register_flash(name: &str, data: &[u8]) {
+    crate::peripherals::octospi::octospi_register_flash(name, data);
+}
+
 // ── FSMC bank taps (JS memory-mapped device) ───────────────────────────────
 
 /// Register a protocol-agnostic tap on an FSMC memory bank (0 = BANK1, the
@@ -2531,6 +2542,15 @@ impl WasmCpu {
     pub fn new(sp: u32, pc: u32, flash_size: u32, ram_size: u32) -> Self { Self { cpu: Cpu::new(sp, pc), cpu2: None, cpu2_m0_strict: true, cpu2_fp_dp: false, cpu2_v8m: false, cpu2_private_mem: false, mem2: None, mem: FlatMemory::new(flash_size as usize, ram_size as usize) } }
     /// Load firmware bytes (writes through flash protection).
     pub fn load_firmware(&mut self, data: &[u8], base: u32) { self.mem.load(data, base); }
+
+    /// Explicitly map a zero-filled RAM region (the JS driver's
+    /// `extra_ram`): unlike load(), this creates the region even
+    /// inside a peripheral-numbered range (STM32N6 AXI SRAM at
+    /// 0x62000000..0x63400000 sits in the FSMC window, where load()'s
+    /// new-region creation is blocked by the never-load-into-MMIO
+    /// guard). Driver intent is explicit here, so mapped RAM wins
+    /// over MMIO routing for exactly this span (periph_routed).
+    pub fn map_extra_ram(&mut self, base: u32, size: u32) { self.mem.map_extra(base, size as usize); }
 
     /// Boot-alias DATA window below 0x10000 (see FlatMemory::alias_data_low):
     /// true (default) on F4/WB, false on H7 (ITCM). The JS driver sets it

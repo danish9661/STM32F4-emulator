@@ -67,6 +67,15 @@ pub struct Rcc {
     /// TF-M SystemInit CFGR1 write into read-only CIFR and the SWS
     /// poll never exits). Off = every other map, byte-identical.
     u5_layout: bool,
+    /// STM32WB0 reseating refinement (RFSWHSECR present; set from SVD
+    /// content by `from_svd`, implies wb_layout). WB0 has no PLL —
+    /// its RC64MPLL is HSIPLLON@13/HSIPLLRDY@14 in CR, bits the WB55
+    /// CR compose drops (bit13 is MSI-group territory there). With
+    /// this flag, wb_write_cr stores bit13 in wb_cr_hi and
+    /// wb_read_cr composes HSIPLLRDY@14 from it (HAL_RCC_ClockConfig
+    /// polls it with a 2-tick timeout — against a hole it returns
+    /// HAL_TIMEOUT and the Arduino error loop hangs boot).
+    wb0_layout: bool,
     wb_store: std::collections::HashMap<u32, u32>,
     /// HSI48 (CRRCR@0x98) present on this wb_layout map (G4/L432 SVDs
     /// define RCC_CRRCR/CRRCR at 0x98; WB55/L476 define no register
@@ -222,6 +231,7 @@ impl Default for Rcc {
             h7_cr_extra: 0,
             h7_cfgr_extra: 0,
             wb_store: std::collections::HashMap::new(),
+            wb0_layout: false,
             // Silicon CR reset on WB/L4/G4: MSION=1 + MSIRANGE=6 (4 MHz).
             wb_cr_hi: 0x61, wb_cfgr_extra: 0,
             wb_cier_extra: 0, wb_cifr_extra: 0, wb_bdcr_hi: 0,
@@ -242,6 +252,14 @@ impl Rcc {
     /// ICSCR1 present). See the field doc for the seat map.
     pub fn set_u5_layout(&mut self, v: bool) { self.u5_layout = v; }
     pub fn u5_layout(&self) -> bool { self.u5_layout }
+
+    /// STM32WB0 flip (SVD-content detection: RFSWHSECR present).
+    /// Implies wb_layout; adds the HSIPLLON@13/HSIPLLRDY@14 compose.
+    pub fn set_wb0_layout(&mut self, v: bool) {
+        self.wb0_layout = v;
+        if v { self.wb_layout = true; }
+    }
+    pub fn wb0_layout(&self) -> bool { self.wb0_layout }
 
     /// CRRCR@0x98 HSI48 presence flip (SVD-content detection alongside
     /// the wb/L4 flips; WB55/L476 maps have no register at 0x98).
@@ -647,11 +665,20 @@ impl Rcc {
         if c & (1 << 24) != 0 { v |= 1 << 24; }                     // PLLON
         if c & (1 << 25) != 0 { v |= 1 << 25; }                     // PLLRDY
         if c & (1 << 26) != 0 { v |= (1 << 26) | (1 << 27); }       // PLLSAI1ON/RDY
+        // WB0 RC64MPLL: HSIPLLRDY@14 follows HSIPLLON@13 stored in
+        // wb_cr_hi by wb_write_cr (WB55 flag-off path unchanged).
+        if self.wb0_layout && self.wb_cr_hi & (1 << 13) != 0 {
+            v |= (1 << 13) | (1 << 14);
+        }
         v
     }
 
     fn wb_write_cr(&mut self, v: u32) {
         self.wb_cr_hi = v & ((1 << 0) | (1 << 2) | (1 << 3) | (0xF << 4) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 20));
+        // WB0: keep HSIPLLON@13 (RC64MPLL enable) for the RDY compose.
+        if self.wb0_layout && v & (1 << 13) != 0 {
+            self.wb_cr_hi |= 1 << 13;
+        }
         let mut canon = self.cr & 0x0000_FFF8; // preserve HSITRIM/HSICAL (no WB seat)
         if v & (1 << 8) != 0 { canon |= 1 << 0; }                   // HSION
         if v & (1 << 16) != 0 { canon |= 1 << 16; }                 // HSEON
@@ -1123,6 +1150,32 @@ impl Rcc {
             0x00 => self.wb_read_cr(),
             0x1C => self.wb_read_cfgr(),
             0x28 => self.pllcfgr,
+            // BDCR@0xF0 (RM0454): canonical low bits via build_bdcr
+            // (LSERDY@1 live), U5 hi bits in wb_bdcr_hi (LSEDRV/LSECSS/
+            // LSESYSEN/LSCO/LSION@26/LSIPREDIV@28), LSIRDY@27 composed
+            // from the LSI settle stamp (LSI lives in BDCR on U5, not
+            // CSR), LSESYSRDY@11 follows LSERDY. HAL OscConfig polls
+            // LSERDY/LSIRDY here and timed out into Error_Handler
+            // against verbatim storage (TF-M probe, 2026-12-14).
+            0xF0 => {
+                let mut v = self.build_bdcr() | self.wb_bdcr_hi;
+                let lsi_rdy = self.wb_bdcr_hi & (1 << 26) != 0
+                    && self.lsi_on_inst != u64::MAX
+                    && self.now().wrapping_sub(self.lsi_on_inst) > 200;
+                if lsi_rdy { v |= 1 << 27; } else { v &= !(1 << 27); }
+                if self.lse_rdy() { v |= 1 << 11; } else { v &= !(1 << 11); }
+                v
+            }
+            // CSR@0xF4: SFTRSTF@28 + watchdog flags @29/30 (csr_with_lsi
+            // composition minus its CSR-resident LSI bits), MSIKSRANGE/
+            // MSISSRANGE mirror the CR MSIRANGE select (wb precedent).
+            0xF4 => {
+                let msirange = (self.wb_cr_hi >> 4) & 0xF;
+                (self.csr_with_lsi(self.csr) & !0x3 & !(0xFu32 << 8) & !((3u32) << 29))
+                    | (msirange << 8) | (msirange << 12)
+                    | ((crate::system::iwdg_reset_flag() as u32) << 29)
+                    | ((crate::system::wwdg_reset_flag() as u32) << 30)
+            }
             _ => self.wb_store_get(offset),
         }
     }
@@ -1132,6 +1185,18 @@ impl Rcc {
             0x00 => self.wb_write_cr(value),
             0x1C => self.wb_write_cfgr(value),
             0x28 => { self.pllcfgr = value & 0x7F7F_FFFF; self.publish_mco(); }
+            0xF0 => {
+                self.bdcr = value & 0x0001_8305;
+                self.wb_bdcr_hi = value & ((0x3 << 3) | (1 << 5) | (1 << 6) | (1 << 7)
+                    | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 28));
+                self.stamp_lse(value & 1 != 0);
+                self.stamp_lsi(value & (1 << 26) != 0);
+            }
+            // CSR: RMVF@23 clears the reset-cause flags (silicon w1c);
+            // every other CSR bit is read-only status on U5.
+            0xF4 => {
+                if value & (1 << 23) != 0 { crate::system::clear_watchdog_reset_flags(); }
+            }
             _ => { self.wb_store.insert(offset, value); }
         }
     }
@@ -1718,6 +1783,20 @@ mod tests {
         assert_eq!(rd(&sys, RCCB + 0x28), 0x0101_02FF, "PLL1CFGR stored");
         wr(&sys, RCCB + 0x08, 0x0000_00AB);
         assert_eq!(rd(&sys, RCCB + 0x08), 0x0000_00AB, "ICSCR1 verbatim store");
+        // BDCR@0xF0: LSEON -> LSERDY after settle; LSION@26 (BDCR-
+        // resident on U5) -> LSIRDY@27 after its settle. HAL
+        // OscConfig (LSE|LSI) polls both — verbatim storage timed
+        // out into TF-M BL2's Error_Handler (probe, 2026-12-14).
+        wr(&sys, RCCB + 0xF0, 0x0400_0001); // LSION@26 + LSEON@0
+        assert_eq!(rd(&sys, RCCB + 0xF0) & (1 << 1), 0, "LSERDY 0 while settling");
+        assert_eq!(rd(&sys, RCCB + 0xF0) & (1 << 27), 0, "LSIRDY 0 while settling");
+        crate::system::INSTRUCTION_COUNT.fetch_add(1_000, Ordering::Relaxed);
+        let bdcr = rd(&sys, RCCB + 0xF0);
+        assert_ne!(bdcr & (1 << 1), 0, "LSERDY after settle");
+        assert_ne!(bdcr & (1 << 27), 0, "LSIRDY after settle");
+        assert_ne!(bdcr & (1 << 11), 0, "LSESYSRDY follows LSERDY");
+        // CSR@0xF4: RMVF@23 write is accepted (flags clear path).
+        wr(&sys, RCCB + 0xF4, 1 << 23);
     }
 
     // WB55 reseating (SVD @0x58000000): AHB2ENR@0x4C bit1 (GPIOB) lands

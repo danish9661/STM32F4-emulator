@@ -57,6 +57,12 @@ const BOARDS = [
     ['nucleo_g071rb', 'stm32g071', 0x20000, 0x8000, 0x40008000, 0x50000014, 0x20, 'Nucleo-G071RB', true],
     ['nucleo_f030r8', 'stm32f0x0', 0x10000, 0x2000, 0x40004400, 0x48000014, 0x20, 'Nucleo-F030R8', true],
     ['cantact_f042f6', 'stm32f0x2', 0x8000, 0x1800, 0x40004400, 0x48000014, 0, 'CANtact F042F6', true],
+    // STM32WB0 rows (2026-12-14): app flash @0x10040000 (flashBase
+    // tail object), Serial = plain USART @0x41004000, LED_BLUE=PB1
+    // on the Nucleo (generic WB05KZ variant has no LED_BUILTIN ->
+    // mask 0). Sizes boards.txt + _estack-verified.
+    ['nucleo_wb09ke', 'stm32wb09', 0x80000, 0x10000, 0x41004000, 0x48100014, 0x2, 'Nucleo-WB09KE', { strictCm0: true, flashBase: 0x10040000 }],
+    ['generic_wb05kz', 'stm32wb05', 0x30000, 0x6000, 0x41004000, 0x48100014, 0, 'Generic WB05KZ', { strictCm0: true, flashBase: 0x10040000 }],
 ];
 
 const wasmBytes = new Uint8Array(readFileSync(new URL('./vendor/stm32_periph_wasm_bg.wasm', import.meta.url)));
@@ -66,7 +72,8 @@ const svdFor = (f) => svdCache[f] || (svdCache[f] = readFileSync(new URL('./vend
 let failures = 0;
 for (const [key, svd, flashSize, ramSize, uartAddr, odrAddr, odrMask, label, tail] of BOARDS) {
     const extraRam = Array.isArray(tail) ? tail : null;
-    const strictCm0 = tail === true;
+    const strictCm0 = tail === true || !!(tail && tail.strictCm0);
+    const flashBase = (tail && typeof tail === 'object' && !Array.isArray(tail) && tail.flashBase) || null;
     const fwPath = new URL(`../firmware/arduino_board/build-${key}/arduino_board.ino.bin`, import.meta.url);
     let fwBytes;
     try {
@@ -80,6 +87,7 @@ for (const [key, svd, flashSize, ramSize, uartAddr, odrAddr, odrMask, label, tai
         flash_size: flashSize, ram_size: ramSize, uart_addr: uartAddr, enable_irqs: true,
         ...(extraRam ? { extra_ram: extraRam } : {}),
         ...(strictCm0 ? { strictCm0: true } : {}),
+        ...(flashBase ? { flash_base: flashBase, vector_table: flashBase } : {}),
     });
     let uart = '', toggles = 0, prev = -1;
     // Arduino delay(100) needs ~100 SysTick IRQs each; walk generously.

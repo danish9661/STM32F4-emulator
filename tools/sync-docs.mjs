@@ -31,6 +31,7 @@ const DOCS = [
     ['docs/boards/stm32f042.md', 'boards/stm32f042.md', 'Board: STM32F042 (CANtact)', 'Cortex-M0 strict, bxCAN loopback proof'],
     ['docs/boards/stm32f072.md', 'boards/stm32f072.md', 'Board: STM32F072RB', 'Nucleo-64 Cortex-M0, F0x2 map'],
     ['docs/boards/stm32g071.md', 'boards/stm32g071.md', 'Board: STM32G071RB', 'Nucleo-64 Cortex-M0+, G0 RCC/DMA flips'],
+    ['docs/boards/stm32wb09ke.md', 'boards/stm32wb09ke.md', 'Board: STM32WB09KE', 'Nucleo-64 Cortex-M0+ BLE, PWRC/RCC flips, flash @0x10040000'],
     ['docs/boards/stm32f030.md', 'boards/stm32f030.md', 'Board: STM32F030R8', 'Nucleo-64 Cortex-M0, F0x0 map'],
     ['docs/boards/stm32f405rg.md', 'boards/stm32f405rg.md', 'Board: STM32F405RG', 'Generic Betaflight chip, F407 minus LTDC/SAI'],
     ['docs/boards/stm32f413zh.md', 'boards/stm32f413zh.md', 'Board: STM32F413ZH', 'Nucleo-144, DFSDM1/2, no Ethernet'],

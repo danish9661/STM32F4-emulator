@@ -77,16 +77,18 @@ pub const FNC_RETURN: u32 = 0xFEFF_FFFF;
 /// the frame's FType on an FPU part (rsemu `INTEGRITY_SIGNATURE`).
 pub const INTEGRITY_SIGNATURE: u32 = 0xFEFA_125B;
 
-/// Encode a TrustZone EXC_RETURN (S4): v8 bases with DCRS(bit5)=1
-/// always (the tail-chain DCRS=0 shape is declined — see the chain
-/// guard in `exception_return`), S(bit6)=from-secure, ES(bit0)=
-/// to-secure. Transcribed from rsemu-cpu-arm `exec/tz.rs` (MIT).
-pub const fn encode_exc_return_tz(
+/// Encode a TrustZone EXC_RETURN (S4): v8 bases with DCRS(bit5)
+/// explicit, S(bit6)=from-secure, ES(bit0)=to-secure. Transcribed
+/// from rsemu-cpu-arm `exec/tz.rs` (MIT). Fresh takes always carry
+/// DCRS=1 (`encode_exc_return_tz`); a tail-chain into Secure state
+/// over a shielded frame clears it (S5c-4, rsemu `taken(tail_chain)`).
+pub const fn encode_exc_return_tz_d(
     from_handler: bool,
     from_psp: bool,
     fp_frame: bool,
     from_secure: bool,
     to_secure: bool,
+    dcrs: bool,
 ) -> u32 {
     let base = if from_handler {
         EXC_RETURN_V8_HANDLER
@@ -95,7 +97,12 @@ pub const fn encode_exc_return_tz(
     } else {
         EXC_RETURN_V8_THREAD_MSP
     };
-    let mut v = base | (1 << 5);
+    let mut v = base;
+    if dcrs {
+        v |= 1 << 5;
+    } else {
+        v &= !(1 << 5);
+    }
     if from_secure {
         v |= 1 << 6;
     }
@@ -107,6 +114,19 @@ pub const fn encode_exc_return_tz(
     } else {
         v
     }
+}
+
+/// Fresh-take encoding: DCRS is always set (no callee-shield frame is
+/// claimed by a directly taken handler; `taken` may push one below
+/// the frame for a Non-secure target, which PopStack finds via ES).
+pub const fn encode_exc_return_tz(
+    from_handler: bool,
+    from_psp: bool,
+    fp_frame: bool,
+    from_secure: bool,
+    to_secure: bool,
+) -> u32 {
+    encode_exc_return_tz_d(from_handler, from_psp, fp_frame, from_secure, to_secure, true)
 }
 
 /// Decode a TrustZone EXC_RETURN to (to_handler, use_psp, fp_frame,
@@ -201,6 +221,10 @@ struct SavedIt {
 struct SavedFp {
     lspact: bool,
     fpcar: u32,
+    /// VPR at entry (MVE predication state; silicon stacks it in
+    /// the extended frame's reserved word — core-side save here,
+    /// guest-visible frame layout unchanged).
+    vpr: u32,
 }
 
 /// One entered exception: the IRQ (for IPSR restore on nested returns and
@@ -334,9 +358,10 @@ pub struct Cpu {
     /// first vector instruction, so the recorded datatype is the
     /// only observable piece today). None at reset; LETP with no
     /// recorded datatype faults (UNDEFINED ladder under v8m) rather
-    /// than guessing a decrement. VCTP inside a body can also set
-    /// the silicon datatype, but VCTP itself faults loudly here, so
-    /// that divergence is unreachable until MVE lands.
+    /// than guessing a decrement. S7b: the datatype also drives
+    /// MVE tail masking (`mve_elem_mask` in thumb.rs) and LETP
+    /// exit clears it (LTPSIZE := 4); VCTP sets P0 directly and
+    /// does not touch this field, like the manual.
     pub tail_dt: Option<u8>,
     /// Core identity for dual-core phase 2 (WB55): 0 = CPU1 (CM4),
     /// 1 = CPU2 (CM0+). Set by lib.rs at CPU2 creation (`core_id = 1`);
@@ -1233,6 +1258,7 @@ impl Cpu {
         self.fp_stack.push(SavedFp {
             lspact: prev_fpccr & 1 != 0,
             fpcar: sys.p.read(sys, 0xE000EF38, 4),
+            vpr: self.regs.vpr,
         });
         // Stack-limit clamped writes: with an STKOF floor, words below
         // the limit are not written at all (see stkof_floor above).
@@ -1256,7 +1282,11 @@ impl Cpu {
         wr(mem, basic.wrapping_add(12), self.regs.r[3]);
         wr(mem, basic.wrapping_add(16), self.regs.r[12]);
         wr(mem, basic.wrapping_add(20), self.regs.r[14]);
-        wr(mem, basic.wrapping_add(24), self.regs.r[15]);
+        // Stacked PC is EVEN on silicon (bit0=0; Thumb state is xPSR.T).
+        // Our r15 keeps the internal |1 convention — mask it here or
+        // guests reading stackedPC-2 (TF-M SPM SVC integrity check)
+        // see the opcode byte instead of the SVC imm8.
+        wr(mem, basic.wrapping_add(24), self.regs.r[15] & !1);
         // xPSR with the T-bit set (R0 landed lowest, xPSR highest), plus
         // the ALIGN pad flag (bit 9) when STKALIGN padded above.
         let xpsr = self.regs.xpsr | 0x01000000 | if pad != 0 { 0x200 } else { 0 };
@@ -1558,6 +1588,7 @@ impl Cpu {
             let restored = if saved.lspact { cur | 1 } else { cur & !1 };
             sys.p.write(sys, 0xE000EF34, 4, restored);
             sys.p.write(sys, 0xE000EF38, 4, saved.fpcar);
+            self.regs.vpr = saved.vpr;
         }
         let returned = self.exc_stack.pop().unwrap();
         self.exc_log(3, returned.irq);
@@ -1588,13 +1619,71 @@ impl Cpu {
                 } else {
                     0
                 };
-                // S4: a cross-state chain would need the callee shield
-                // re-derived mid-return (rsemu taken(tail_chain) DCRS
-                // dance) — decline it: the normal unstack below plus a
-                // fresh take by the run loop is exact, just one cycle.
-                // S5c: judged on the SELECTED instance's target state.
-                let chain_state_ok = !tz_on || self.exc_target_secure_inst(sys, irq, ns_inst) == from_sec;
-                if need_size == returned.fp_size && chain_state_ok {
+                // S5c-4: cross-state chains re-derive the callee shield
+                // mid-return exactly like rsemu `taken(tail_chain)`
+                // (MIT). `from_sec` is the reused frame's origin state
+                // (EXC_RETURN.S), `es_sec` the returning handler's
+                // state (ES on the returning LR), `target_secure` the
+                // selected instance's target state. Shield present
+                // below the frame iff from_sec && (!es_sec || !dcrs)
+                // (the PopStack callee_case above):
+                // - to Secure: no push; DCRS clears iff the returning
+                //   handler was Non-secure (shield present via that
+                //   entry), else DCRS passes through (an earlier
+                //   shield survives a Secure->Secure chain).
+                // - to Non-secure: push a shield iff none is present
+                //   (dcrs && es_sec); DCRS always set on the new LR.
+                // - NS frame origin: DCRS passes through, never a shield.
+                let target_secure = if tz_on {
+                    self.exc_target_secure_inst(sys, irq, ns_inst)
+                } else {
+                    from_sec
+                };
+                let (new_dcrs, shield_push) = if !tz_on {
+                    (true, false)
+                } else if !from_sec {
+                    (dcrs, false)
+                } else if target_secure {
+                    (if es_sec { dcrs } else { false }, false)
+                } else {
+                    (true, dcrs && es_sec)
+                };
+                // Shield-push declines (the unstack + fresh take below
+                // owns these exactly): the Secure stack cannot be
+                // written from a Non-secure live state (crafted ES),
+                // a limit-crossing push (take_exception owns the
+                // STKOF clamp law), or an MPU-denied shield window
+                // (fresh entry loud-halts MSTKERR there).
+                let mut shield_base: Option<u32> = None;
+                let mut shield_ok = true;
+                if shield_push {
+                    if !self.secure {
+                        shield_ok = false;
+                    } else {
+                        let frame_base = if to_psp && !to_handler {
+                            self.regs.psp
+                        } else if self.ipsr != 0 {
+                            self.regs.r[13]
+                        } else {
+                            self.regs.msp
+                        };
+                        let cand = frame_base.wrapping_sub(0x28);
+                        let limit = if to_psp && !to_handler {
+                            self.regs.psplim
+                        } else {
+                            self.regs.msplim
+                        };
+                        if cand < limit
+                            || (crate::system::is_mpu_enabled()
+                                && sys.p.mpu_check(cand, 0x28, true, false).is_some())
+                        {
+                            shield_ok = false;
+                        } else {
+                            shield_base = Some(cand);
+                        }
+                    }
+                }
+                if need_size == returned.fp_size && shield_ok {
                     // The chained handler reuses the FRAME BEING RETURNED
                     // THROUGH, so its EXC_RETURN must name that frame's
                     // stack and size (the crafted EXC_RETURN's SPSEL/FType,
@@ -1614,7 +1703,10 @@ impl Cpu {
                     if (returned.fp_size != 0) != extended {
                         self.dbg_tail_fp_mismatch = self.dbg_tail_fp_mismatch.saturating_add(1);
                     }
-                    self.enter_chained(sys, mem, irq, ns_inst, to_psp, need_size);
+                    self.enter_chained(
+                        sys, mem, irq, ns_inst, to_psp, need_size,
+                        from_sec, target_secure, new_dcrs, shield_base, exc,
+                    );
                     return self.fault.is_none();
                 }
             }
@@ -2105,6 +2197,14 @@ impl Cpu {
     /// stacking, no unstacking): push fresh nesting state, point at the new
     /// handler, and set LR for the frame's eventual owner (outer handler
     /// via F1, else the thread stack the frame came from).
+    /// S5c-4 cross-state form (rsemu `taken(tail_chain)`, MIT):
+    /// `from_sec` is the reused frame's origin state, `target_secure`
+    /// the incoming handler's, `new_dcrs` re-derived at the chain
+    /// decision, and `shield_base` (when a Secure->Non-secure chain
+    /// needs a fresh callee shield) the Secure-stack address below
+    /// the frame to push it at. Off-TZ the four collapse to the old
+    /// same-state behavior (`from == target == live`, DCRS=1, no shield).
+    #[allow(clippy::too_many_arguments)]
     fn enter_chained(
         &mut self,
         sys: &WasmSystem,
@@ -2113,8 +2213,34 @@ impl Cpu {
         ns_inst: bool,
         to_psp: bool,
         fp_size: u8,
+        from_sec: bool,
+        target_secure: bool,
+        new_dcrs: bool,
+        shield_base: Option<u32>,
+        exc_magic: u32,
     ) {
         let fp_ext = fp_size != 0;
+        // PushCalleeStack mid-return (rsemu, MIT): before any zeroing
+        // or bank switch, capture the live R4-R11 below the reused
+        // Secure frame. The signature's bit 0 is the returning frame's
+        // FType (EXC_RETURN bit 4 of the magic being returned through).
+        if let Some(base) = shield_base {
+            let sig = (INTEGRITY_SIGNATURE & !1) | ((exc_magic >> 4) & 1);
+            mem.write32(base, sig);
+            for k in 0..8u32 {
+                mem.write32(base.wrapping_add(8 + 4 * k), self.regs.r[4 + k as usize]);
+            }
+            // Publish the shield foot in the Secure stack bank so the
+            // eventual PopStack finds the signature there. The bank
+            // switch below stashes handler-mode MSP from r13, so the
+            // MSP case moves r13 too; a PSP frame publishes directly.
+            if to_psp {
+                self.regs.psp = base;
+            } else {
+                self.regs.msp = base;
+                self.regs.r[13] = base;
+            }
+        }
         self.nvic_cell(sys).borrow_mut().take_pending_inst(irq, ns_inst);
         self.it_stack.push(SavedIt {
             cond: self.it_cond,
@@ -2129,8 +2255,9 @@ impl Cpu {
         self.fp_stack.push(SavedFp {
             lspact: prev_fpccr & 1 != 0,
             fpcar: sys.p.read(sys, 0xE000EF38, 4),
+            vpr: self.regs.vpr,
         });
-        self.exc_stack.push(ExcEntry { irq, to_psp, fp_size, to_secure: self.secure });
+        self.exc_stack.push(ExcEntry { irq, to_psp, fp_size, to_secure: target_secure });
         self.exc_log(2, irq);
         // The chained handler needs no FP reserve of its own here: the
         // reused frame already spans it (sizes matched), and a lazy reserve
@@ -2140,9 +2267,12 @@ impl Cpu {
         // the eventual return goes back to handler mode via F1.
         let nested = self.exc_stack.len() > 1;
         self.regs.r[14] = if self.tz && self.v8m {
-            // Same-state chain only (the return-side guard declines
-            // cross-state chains), so from==to==current.
-            encode_exc_return_tz(nested, to_psp, fp_ext, self.secure, self.secure)
+            // S = reused frame's origin state, ES = this handler's
+            // target state, DCRS re-derived for the shield actually
+            // below the frame (S5c-4). SPSEL names the frame stack
+            // (this tree's take_exception convention; the dormant
+            // bank's CONTROL.SPSEL carries the same fact for PopStack).
+            encode_exc_return_tz_d(nested, to_psp, fp_ext, from_sec, target_secure, new_dcrs)
         } else if self.v8m {
             encode_exc_return_v8(nested, to_psp, fp_ext, self.secure_only)
         } else if nested {
@@ -2172,6 +2302,25 @@ impl Cpu {
             sys.p.write(sys, 0xE000ED04, 4, 1 << 25); // SYSTICKCLR
         }
         sys.p.dwt_count_exc(sys);
+        // S5c-4 ExceptionTaken cross-state finish (rsemu, MIT): an NS
+        // handler entered over a Secure frame sees zeroed R0-R12
+        // (the shield above already captured R4-R11); then switch
+        // banks when the target differs from the live state so the
+        // handler runs on the target MSP and the VTOR fetch below
+        // reads the target bank. Mirrors take_exception's finish.
+        if self.tz && self.v8m {
+            if !target_secure && from_sec {
+                for r in 0..13 {
+                    self.regs.r[r] = 0;
+                }
+                self.regs.xpsr &= 0x0100_01FF;
+            }
+            if target_secure != self.secure {
+                self.switch_security(sys);
+                self.regs.control &= !(2 | 4 | 8); // SPSEL|FPCA|SFPA
+                self.regs.r[13] = self.regs.msp;
+            }
+        }
         crate::system::set_cpu_context(true, irq == -13 || irq == -14);
         self.nvic_cell(sys).borrow_mut().set_in_interrupt(true);
         let vtor = sys.p.read(sys, 0xE000ED08, 4);

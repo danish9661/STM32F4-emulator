@@ -40,6 +40,8 @@ Timing stays instruction-budget based on every chip.
 | Nucleo STM32F303RE | `stm32f303` | 512K/64K+16K CCM | 72 MHz | mixed-signal: COMP/OPAMP modeled; LED PA5; DEV_ID 0x446 (xE; xC = 0x422) |
 | Nucleo-144 STM32F746ZI | `stm32f746` | 1M/320K | 216 MHz (M7) | shared decoder (no cache ops modeled); ETH/CAN/USB FS+HS/QSPI/LTDC+DMA2D; LED PB0; DEV_ID 0x449 |
 | Nucleo STM32WB55RG (CM4) | `stm32wb55` | 512K/256K | 64 MHz | dual-core: CM4F + M0+ radio core (second interpreter); LED PB5; DEV_ID 0x495 |
+| Nucleo STM32WB09KE | `stm32wb09ke` | 512K/64K | 64 MHz (M0+) | BLE part: app flash @0x10040000; PWRC wb0 flip, plain USART IRQ8, DMA F1 flip; LED PB1, `Serial` = USART @0x41004000; DIE_ID 0x120 (SVD) |
+| Generic STM32WB05KZ | `stm32wb05kz` | 192K/24K | 64 MHz (M0+) | WB09 sibling die (TIM2/16/17, SPI3, RNG); no LED_BUILTIN; DIE_ID 0x120 (SVD) |
 | Nucleo-64 STM32G474RE | `stm32g474re` | 512K/128K | 170 MHz | HRTIM/CORDIC/FMAC/UCPD modeled; LED PA5, `Serial` = USART2; DEV_ID 0x466 assumed |
 | Nucleo-64 STM32L476RG | `stm32l476` | 1M/128K | 80 MHz | L4 seats by SVD content; LED PA5; DEV_ID 0x461 assumed |
 | Nucleo-144 STM32H743ZI | `stm32h743zi` | 2M/128K DTCM + 512K AXI | 480 MHz (M7) | DP-FPU on (`fp_dp`); LED PB0, `Serial` = USART3; DEV_ID 0x450 |
@@ -56,7 +58,9 @@ map: F401 0x423, F411 0x431, F405/407/417 0x413, F429 0x419, F413ZH
 0x463 + F767ZI 0x451 sourced from ST ll_system.h notes, F446RE 0x423,
 F412CE 0x422, F103CB 0x410 sourced (`stm32f1xx_ll_system.h`
 medium-density), L432KC 0x435, G431KB 0x468, G474RE 0x466 and
-L476RG 0x461 assumed — see `lib.rs`).
+L476RG 0x461 assumed — see `lib.rs`). WB0 has no DBGMCU block:
+its identity is SYSTEM_CTRL DIE_ID (0x120 on all four WB0 SVDs,
+SVD-sourced).
 
 ## Per-chip notes (audited)
 
@@ -87,6 +91,7 @@ one page per chip:
 - [STM32F303](boards/stm32f303.md) — Nucleo mixed-signal; COMP/OPAMP modeled
 - [STM32F746](boards/stm32f746.md) — Nucleo-144 M7; ETH/LTDC/QSPI matrix entries
 - [STM32WB55](boards/stm32wb55.md) — dual-core CM4+M0+ (stub)
+- [STM32WB09KE](boards/stm32wb09ke.md) — Nucleo M0+ BLE; PWRC wb0 flip, flash @0x10040000; WB05KZ sibling noted inside
 - [STM32G474RE](boards/stm32g474re.md) — Nucleo-64; HRTIM/CORDIC/FMAC (stub)
 - [STM32L476](boards/stm32l476.md) — Nucleo-64 L4 (stub)
 - [STM32H743ZI](boards/stm32h743zi.md) — Nucleo-144 M7, DP-FPU (stub)
