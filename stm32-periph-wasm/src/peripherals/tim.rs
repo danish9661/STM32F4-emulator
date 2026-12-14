@@ -5,9 +5,9 @@ fn tim_irq(name: &str) -> Option<i32> {
     match name {
         "TIM1" => Some(24), "TIM2" => Some(28), "TIM3" => Some(29),
         "TIM4" => Some(30), "TIM5" => Some(50), "TIM6" => Some(54),
-        "TIM7" => Some(55), "TIM8" => Some(70), "TIM9" => Some(20),
+        "TIM7" => Some(55), "TIM8" => Some(44), "TIM9" => Some(24),
         "TIM10" => Some(25), "TIM11" => Some(26), "TIM12" => Some(43),
-        "TIM13" => Some(54), "TIM14" => Some(51),
+        "TIM13" => Some(44), "TIM14" => Some(45),
         // WB55 (SVD interrupt list): TIM17 shares TIM1_TRG_COM_TIM17
         // (26, named in the SVD); TIM16 shares the TIM1_UP vector (25)
         // — the WB SVD names that line TIM1_UP without the TIM16
@@ -72,6 +72,23 @@ pub struct Timer {
     /// remaining before the next update event).
     rep_count: u32,
     pwm_duty: [u32; 4],
+    /// OCxREF state for the stateful compare modes (frozen / active-on-
+    /// match / inactive-on-match / toggle): flipped by the advance()
+    /// match arm, read by the pin-level publisher. PWM/force modes
+    /// derive their level combinationally from CNT instead.
+    oc_ref: [bool; 4],
+    /// Dead-time edge stamps for the stateful/force OC modes: elapsed
+    /// counter ticks (tick_total domain, tDTS/prescaler) of the last
+    /// OCxREF rise/fall, plus the last published ref level. PWM modes
+    /// derive the same distance analytically from CNT (post_dt_refs);
+    /// these stamps cover the modes with no CNT-anchored edge.
+    dt_rise_tick: [u64; 4],
+    dt_fall_tick: [u64; 4],
+    prev_ref: [bool; 4],
+    /// Total elapsed counter ticks since construction (accumulated in
+    /// advance() even with CEN=0 — the dead-time generator runs on
+    /// the timer input clock, not the counter enable).
+    tick_total: u64,
     last_tick: u64,
     irq_num: i32,
     name: String,
@@ -88,7 +105,9 @@ impl Timer {
                 arr: counter_mask(name),
                 ccr: [0; 4], rcr: 0, dcr: 0, dmar: 0, or_: 0,
                 ccmr3: 0, ccr5: 0, ccr6: 0, bdtr: 0, rcr_shadow: 0,
-                rep_count: 0, pwm_duty: [0; 4],
+                rep_count: 0, pwm_duty: [0; 4], oc_ref: [false; 4],
+                dt_rise_tick: [0; 4], dt_fall_tick: [0; 4], prev_ref: [false; 4],
+                tick_total: 0,
                 last_tick: instruction_count(),
                 irq_num: irq,
                 name: name.to_string(),
@@ -181,7 +200,7 @@ impl Timer {
                     t.cnt = 0;
                     t.sr |= 1;
                     if t.dier & 1 != 0 {
-                        sys.p.nvic.borrow_mut().set_intr_pending(t.irq_num);
+                        t.pend(sys, 0);
                     }
                 }
                 5 => {
@@ -230,6 +249,7 @@ impl Timer {
         let ticks = self.elapsed_ticks();
         if ticks == 0 { return; }
         self.last_tick = instruction_count();
+        self.tick_total += ticks;
 
         let enabled = self.cr1 & 1;
         if enabled == 0 { return; }
@@ -257,7 +277,7 @@ impl Timer {
         let dir = (self.cr1 >> 4) & 1;
         let cms = (self.cr1 >> 5) & 0x3;
 
-        for _ in 0..ticks.min(100) {
+        for ti in 0..ticks.min(100) {
             match (cms, dir) {
                 (0, 0) => { // Up-counting
                     // Counts 0..=ARR then reloads, so the period is ARR+1
@@ -298,14 +318,45 @@ impl Timer {
             // set flags or fire — silicon holds the outputs idle.
             let oc_gated = self.is_advanced() && self.bdtr & (1 << 15) == 0;
             for ch in 0..4 {
-                if !oc_gated && self.ccs(ch) == 0 && self.ccer & (1 << (ch * 4)) != 0 { // CCxE
+                // RM0090: CCxIF sets on CNT==CCRx regardless of CCxE —
+                // CCxE only routes OCx to the pin. (ChibiOS's STM32F4
+                // systimer alarm programs CCR1+DIER and never CCER.)
+                if !oc_gated && self.ccs(ch) == 0 {
                     let ccr_val = self.ccr[ch];
                     if self.cnt == ccr_val {
+                        // OCxREF state for the stateful compare modes
+                        // (frozen mode 0 keeps its level). Stamp the
+                        // dead-time edge at its exact tick (this
+                        // iteration's absolute tick) + publish-sync
+                        // prev_ref so publish_pins doesn't restamp.
+                        let stamp = self.tick_total - ticks + ti as u64 + 1;
+                        match self.oc_mode(ch) {
+                            1 => {
+                                self.oc_ref[ch] = true;
+                                self.dt_rise_tick[ch] = stamp;
+                                self.prev_ref[ch] = true;
+                            }
+                            2 => {
+                                self.oc_ref[ch] = false;
+                                self.dt_fall_tick[ch] = stamp;
+                                self.prev_ref[ch] = false;
+                            }
+                            3 => {
+                                self.oc_ref[ch] = !self.oc_ref[ch];
+                                if self.oc_ref[ch] {
+                                    self.dt_rise_tick[ch] = stamp;
+                                } else {
+                                    self.dt_fall_tick[ch] = stamp;
+                                }
+                                self.prev_ref[ch] = self.oc_ref[ch];
+                            }
+                            _ => {}
+                        }
                         // Capture/Compare match
                         self.sr |= 1 << (1 + ch); // CC1IF-CC4IF
                         let cc_irq_enable = (self.dier >> (1 + ch)) & 1;
                         if cc_irq_enable != 0 {
-                            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+                            self.pend(sys, 3);
                         }
                     }
                 }
@@ -329,6 +380,7 @@ impl Timer {
                 self.pwm_duty[ch] = ((eff_ccr * 100) / ((self.arr as u64) + 1)) as u32;
             }
         }
+        self.publish_pins();
     }
 
     /// Output-compare mode of channel `ch` (OCxM 3-bit field from
@@ -383,6 +435,132 @@ impl Timer {
     /// below the tapped-waveform resolution anyway.
     fn dead_counter_ticks(&self) -> u64 {
         self.dead_time_ticks() / self.prescaler()
+    }
+
+    /// CCxP (CCER bit 4·ch+1): OCx polarity (1 = inverted at the pad).
+    fn ccxp(&self, ch: usize) -> bool {
+        self.ccer & (1 << (ch * 4 + 1)) != 0
+    }
+
+    /// CCxNP (CCER bit 4·ch+3): OCxN polarity (1 = inverted at the pad).
+    fn ccxnp(&self, ch: usize) -> bool {
+        self.ccer & (1 << (ch * 4 + 3)) != 0
+    }
+
+    /// OCxREF (pre-dead-time, pre-polarity) for the PWM1 segment:
+    /// upcounting (incl. the center-aligned modes this model's counter
+    /// treats as upcounting) active while CNT < CCR; downcounting
+    /// active while CNT <= CCR (RM0090 OC1M text).
+    fn pwm1_ref(&self, ch: usize) -> bool {
+        let down = (self.cr1 >> 4) & 1 != 0 && (self.cr1 >> 5) & 0x3 == 0;
+        if down {
+            self.cnt <= self.ccr[ch]
+        } else {
+            self.cnt < self.ccr[ch]
+        }
+    }
+
+    /// OCxREF level in the reference domain (before polarity/MOE).
+    fn oc_ref_level(&self, ch: usize) -> bool {
+        match self.oc_mode(ch) {
+            6 => self.pwm1_ref(ch),
+            7 => !self.pwm1_ref(ch),
+            4 => false, // force inactive
+            5 => true,  // force active
+            _ => self.oc_ref[ch], // frozen / active / inactive / toggle
+        }
+    }
+
+    /// Post-dead-time (OCx, OCxN) reference-domain levels. Dead time
+    /// delays each output's rising edge by DT after its reference
+    /// rises (falling immediate), leaving a both-off gap of DT around
+    /// every reference transition, in EVERY OC mode (RM0090 dead-time
+    /// generator sits behind OCxREF regardless of mode). PWM1/PWM2
+    /// compute the distance since the segment rise analytically from
+    /// CNT (edges are CNT-anchored every period); the stateful modes
+    /// (active/inactive/toggle-on-match) and force modes use the
+    /// exact edge stamps (match arm / publish_pins prev_ref tracking)
+    /// in tick_total ticks. DT is in counter ticks (tDTS/PSC+1),
+    /// matching dead_counter_ticks(). Combined-channel OCREF
+    /// combining itself is not modeled (pre-existing, DT-independent);
+    /// the shaping keys off whatever ref edges exist, so it applies
+    /// unchanged if combining ever lands.
+    fn post_dt_refs(&self, ch: usize) -> (bool, bool) {
+        let r = self.oc_ref_level(ch);
+        let mode = self.oc_mode(ch);
+        if !self.dead_time_applies(ch) {
+            return (r, !r);
+        }
+        if mode != 6 && mode != 7 {
+            let dt = self.dead_counter_ticks();
+            return (
+                r && self.tick_total.saturating_sub(self.dt_rise_tick[ch]) >= dt,
+                !r && self.tick_total.saturating_sub(self.dt_fall_tick[ch]) >= dt,
+            );
+        }
+        let dt = self.dead_counter_ticks();
+        let cnt = self.cnt as u64;
+        let ccr = self.ccr[ch] as u64;
+        let arr = self.arr as u64;
+        let down = (self.cr1 >> 4) & 1 != 0 && (self.cr1 >> 5) & 0x3 == 0;
+        // Distance since the OCx / OCxN segments last rose, along the
+        // direction of travel. Up PWM1: OCx rises at wrap (cnt=0),
+        // OCxN rises at CCR. Down PWM1: OCx rises when CNT decrements
+        // to CCR, OCxN rises at the reload to ARR. PWM2 swaps them.
+        let (since_oc, since_ocn) = if !down {
+            if mode == 6 { (cnt, cnt.saturating_sub(ccr)) } else { (cnt.saturating_sub(ccr), cnt) }
+        } else if mode == 6 {
+            (ccr.saturating_sub(cnt), arr.saturating_sub(cnt))
+        } else {
+            (arr.saturating_sub(cnt), ccr.saturating_sub(cnt))
+        };
+        (r && since_oc >= dt, !r && since_ocn >= dt)
+    }
+
+    /// Publish the packed pin-level word for this timer (system.rs
+    /// TIM_PIN_WORDS): pad levels + driven flags per channel, polarity
+    /// and MOE/OSSI/OSSR idle applied. Called at the end of advance(),
+    /// write(), encoder_step(), break_input() and sw_event() so the
+    /// GPIO IDR resolution (atomics only) always sees the last
+    /// computed waveform state. No-op for timer numbers outside the
+    /// mirror table (TIM16/17/20 have no F4 AF pin entries).
+    fn publish_pins(&mut self) {
+        let Some(n) = self.name.strip_prefix("TIM")
+            .and_then(|s| s.parse::<u32>().ok())
+        else { return };
+        let adv = self.is_advanced();
+        let moe = self.moe();
+        let ossi = self.bdtr & (1 << 10) != 0;
+        let ossr = self.bdtr & (1 << 11) != 0;
+        let mut word: u32 = 0;
+        for ch in 0..4 {
+            if self.ccs(ch) != 0 {
+                continue; // input-capture channel: pin is an input
+            }
+            // Stamp combinational ref edges the match arm did not
+            // (force modes, mode/register switches): prev_ref holds
+            // the last published level, the match arm pre-syncs it.
+            let r_now = self.oc_ref_level(ch);
+            if r_now && !self.prev_ref[ch] {
+                self.dt_rise_tick[ch] = self.tick_total;
+            }
+            if !r_now && self.prev_ref[ch] {
+                self.dt_fall_tick[ch] = self.tick_total;
+            }
+            self.prev_ref[ch] = r_now;
+            let (post, post_n) = self.post_dt_refs(ch);
+            if self.ccer & (1 << (ch * 4)) != 0 { // CCxE
+                word |= 1 << (8 + ch);
+                let lvl = if adv && !moe { ossi ^ self.ccxp(ch) } else { post ^ self.ccxp(ch) };
+                if lvl { word |= 1 << ch; }
+            }
+            if adv && self.ccxne(ch) {
+                word |= 1 << (12 + ch);
+                let lvl = if !moe { ossr ^ self.ccxnp(ch) } else { post_n ^ self.ccxnp(ch) };
+                if lvl { word |= 1 << (4 + ch); }
+            }
+        }
+        crate::system::tim_pin_publish(n, word);
     }
 
     /// Live PWM pulse width in microseconds for channel `ch` at a
@@ -485,6 +663,23 @@ impl Timer {
         self.irq_num
     }
 
+    /// Per-event IRQ seat. TIM1/TIM8 have four vectors each on F4
+    /// (BRK/UP/TRG_COM/CC = 24/25/26/27 and 43/44/45/46 — the shared
+    /// seats TIM9/TIM10/TIM11 and TIM12/TIM13/TIM14 ride); every other
+    /// timer has one global vector (irq_num). Kinds: 0=update,
+    /// 1=break, 2=trigger/commutation, 3=capture/compare.
+    fn irq_for(&self, kind: u8) -> i32 {
+        match (self.name.as_str(), kind) {
+            ("TIM1", 0) => 25, ("TIM1", 1) => 24, ("TIM1", 2) => 26, ("TIM1", 3) => 27,
+            ("TIM8", 0) => 44, ("TIM8", 1) => 43, ("TIM8", 2) => 45, ("TIM8", 3) => 46,
+            _ => self.irq_num,
+        }
+    }
+
+    fn pend(&self, sys: &System, kind: u8) {
+        sys.p.nvic.borrow_mut().set_intr_pending(self.irq_for(kind));
+    }
+
     /// One counter overflow/underflow: the repetition gate, then the
     /// update event. On TIM1/TIM8 with RCR programmed, the first RCR
     /// overflows only reload the repetition down-counter — UIF, the UIE
@@ -512,7 +707,7 @@ impl Timer {
             self.bdtr |= 1 << 15;
         }
         if self.dier & 1 != 0 { // UIE
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+            self.pend(sys, 0);
         }
         if self.dier & (1 << 8) != 0 { //UDE - DMA request
             // would trigger DMA
@@ -539,9 +734,10 @@ impl Timer {
         if asserted {
             self.sr |= 1 << 7; // BIF
             if self.dier & (1 << 7) != 0 {
-                sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+                self.pend(sys, 1);
             }
         }
+        self.publish_pins();
     }
 
     /// MOE (BDTR bit 15) scope probe: are the advanced outputs enabled?
@@ -564,13 +760,13 @@ impl Timer {
         if value & (1 << 6) != 0 {
             self.sr |= 1 << 6; // TIF
             if self.dier & (1 << 6) != 0 {
-                sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+                self.pend(sys, 2);
             }
         }
         if value & (1 << 5) != 0 {
             self.sr |= 1 << 5; // COMIF
             if self.dier & (1 << 5) != 0 {
-                sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+                self.pend(sys, 2);
             }
         }
         if value & (1 << 7) != 0 {
@@ -580,10 +776,11 @@ impl Timer {
             if value & (1 << (1 + ch)) != 0 {
                 self.sr |= 1 << (1 + ch); // CCxIF
                 if (self.dier >> (1 + ch)) & 1 != 0 {
-                    sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+                    self.pend(sys, 3);
                 }
             }
         }
+        self.publish_pins();
     }
 
     fn generate_update(&mut self, sys: &System) {
@@ -626,7 +823,7 @@ impl Timer {
         self.ccr[ch] = self.cnt & counter_mask(&self.name);
         self.sr |= 1 << (1 + ch); // CCxIF
         if (self.dier >> (1 + ch)) & 1 != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
+            self.pend(sys, 3);
         }
     }
 
@@ -679,6 +876,7 @@ impl Timer {
             self.cnt = self.arr;
             self.sr |= 1;
         }
+        self.publish_pins();
     }
 }
 
@@ -844,6 +1042,7 @@ impl Peripheral for Timer {
             0x5C => self.ccr6 = value & 0xFFFF,
             _ => {}
         }
+        self.publish_pins();
     }
 }
 
@@ -917,6 +1116,30 @@ mod tests {
         t.capture_trigger(0, &sys);
         assert_eq!(t.ccr[0], 0, "output channel is not captured");
         assert!(t.sr & (1 << 1) == 0, "no CC1IF for output channel");
+    }
+
+    // Compare-match flags are NOT gated by CCxE (RM0090: CC1IF sets when
+    // CNT reaches CCR1; CC1E only routes OC1 to the pin). ChibiOS's
+    // STM32F4 systimer alarm (st_lld) is the canonical consumer: it
+    // programs TIM5 CCR1 + DIER CC1IE and never touches CCER, so a CC1E
+    // gate freezes every ChibiOS timed sleep (ArduPilot boots to the
+    // idle thread and never wakes). Anti-vacuous: CCER=0 throughout.
+    #[test]
+    fn compare_match_sets_ccif_without_ccxe() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Timer::new("TIM5").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x18, 0x00); // CCMR1: CC1S=0 (output compare)
+        t.write(&sys, 0x20, 0x00); // CCER: CC1E=0 (pin not driven: the alarm pattern)
+        t.write(&sys, 0x34, 5);    // CCR1 = 5
+        t.write(&sys, 0x2C, 1000); // ARR
+        t.write(&sys, 0x0C, 1 << 1); // DIER: CC1IE
+        t.write(&sys, 0x00, 1);    // CR1: CEN
+        crate::system::INSTRUCTION_COUNT.fetch_add(10, Ordering::Relaxed);
+        t.tick(&sys);
+        assert_ne!(t.read(&sys, 0x10) & (1 << 1), 0, "CC1IF sets on CNT==CCR1 with CC1E=0");
+        assert!(sys.p.nvic.borrow().irq_pending(50), "CC1IE pends TIM5 IRQ50");
     }
 
     // Master/slave trigger routing: TIM2 update (MMS=010) resets TIM3
@@ -1377,9 +1600,214 @@ mod deadtime_tests {
         assert!(sys.p.nvic.borrow().irq_pending(25), "F103 TIM1 update pends IRQ25");
         assert!(!sys.p.nvic.borrow().irq_pending(24), "F103 TIM1 update must not pend BRK seat 24");
     }
-    // TIM8 IRQ seat: the name default in tim_irq is 70 (no chip's
-    // quad), so from_svd overrides it from the SVD's first TIM8
+    // Shared-vector timers + TIM1/TIM8 per-event seats (F4 silicon):
+    // TIM9 rides TIM1_BRK (24), TIM13 rides TIM8_UP (44), TIM14 rides
+    // TIM8_TRG_COM (45) — the old name table had 20/54/51 (dead seats,
+    // ODrive's TIM14 HAL tick never arrived). TIM1/TIM8 pend per event:
+    // UP/BRK/TRG_COM/CC = 25/24/26/27 and 44/43/45/46.
+    #[test]
+    fn tim_shared_and_per_event_irqs() {
+        for (name, irq) in [("TIM9", 24), ("TIM13", 44), ("TIM14", 45)] {
+            let sys = crate::system::test_dummy_system();
+            let mut boxed = Timer::new(name).unwrap();
+            let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+            assert_eq!(t.irq_num, irq, "{name} IRQ number");
+            t.write(&sys, 0x0C, 1); // DIER: UIE
+            t.write(&sys, 0x14, 1); // EGR: UG -> update event
+            assert!(sys.p.nvic.borrow().irq_pending(irq), "{name} update pends IRQ{irq}");
+        }
+        // TIM1 per-event: update->25, break->24, CC->27.
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Timer::new("TIM1").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x0C, 1); // UIE
+        t.write(&sys, 0x14, 1); // UG update
+        assert!(sys.p.nvic.borrow().irq_pending(25), "TIM1 update pends UP(25)");
+        assert!(!sys.p.nvic.borrow().irq_pending(24), "TIM1 update must not pend BRK(24)");
+        // TIM8 per-event: update->44.
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Timer::new("TIM8").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x0C, 1);
+        t.write(&sys, 0x14, 1);
+        assert!(sys.p.nvic.borrow().irq_pending(44), "TIM8 update pends UP(44)");
+        assert!(!sys.p.nvic.borrow().irq_pending(70), "TIM8 update must not pend legacy 70");
+    }
+
+    // TIM8 IRQ seat: the name default in tim_irq is the UP seat (44);
+    // from_svd overrides the stored default from the SVD's first TIM8
     // interrupt (TIM8_BRK=43 on both F3 and F4 maps — pre-existing
-    // all-maps fix, LPTIM pattern). TIM15's H7 divergence (its own
+    // all-maps fix, LPTIM pattern). Per-event pends (irq_for) ignore
+    // the stored default for TIM8. TIM15's H7 divergence (its own
     // 123 seat vs the shared 24) is NOT touched by this override.
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    // OCx/OCxN pin levels observable in GPIO IDR (AF-muxed): dead-time
+    // narrowing (both-off gaps at both transitions), DTG=0 complementary
+    // square, MOE=0 idle levels (OSSI/OSSR), CCxNP polarity, and the
+    // not-muxed / not-driven fallbacks. CNT is positioned by direct
+    // writes (each write re-publishes), so the assertions are exact
+    // regardless of the shared instruction clock. One test fn: the
+    // pin words are process-global atomics, so phases run sequentially
+    // (the suite's --test-threads=1 gate covers cross-test races).
+    #[test]
+    fn tim1_ocxn_pin_levels_in_idr() {
+        let sys = crate::system::test_dummy_system();
+        let w = |addr: u32, v: u32| sys.p.write(&sys, addr, 4, v);
+        let r = |addr: u32| sys.p.read(&sys, addr, 4);
+        let tim1 = 0x4001_0000u32;
+        let gpioa = 0x4002_0000u32;
+        let gpiob = 0x4002_0400u32;
+        let pa8 = |sys: &crate::system::System| (sys.p.read(&sys, gpioa + 0x10, 4) >> 8) & 1;
+        let pb13 = |sys: &crate::system::System| (sys.p.read(&sys, gpiob + 0x10, 4) >> 13) & 1;
+
+        // PA8 = TIM1_CH1 (AF1), PB13 = TIM1_CH1N (AF1).
+        w(gpioa + 0x00, 2 << 16);            // PA8 AF mode
+        w(gpioa + 0x24, 1);                  // PA8 AF1 (AFRH nibble 0)
+        w(gpiob + 0x00, 2 << 26);            // PB13 AF mode
+        w(gpiob + 0x24, 1 << 20);            // PB13 AF1 (AFRH nibble 5)
+
+        // TIM1 PWM1 CH1: PSC=0, ARR=999, CCR1=250, CC1E|CC1NE, MOE|DTG=100.
+        w(tim1 + 0x28, 0);                   // PSC
+        w(tim1 + 0x2C, 999);                 // ARR
+        w(tim1 + 0x18, 6 << 4);              // OC1M = PWM1
+        w(tim1 + 0x34, 250);                 // CCR1
+        w(tim1 + 0x20, 0x01 | 0x04);         // CC1E|CC1NE
+        w(tim1 + 0x44, (1 << 15) | 100);     // BDTR: MOE + DTG=100
+        w(tim1 + 0x00, 0);                   // CEN=0: CNT-positioned sampling
+
+        let at = |cnt: u32| {
+            w(tim1 + 0x24, cnt);
+            (pa8(&sys), pb13(&sys))
+        };
+        // Dead-time gaps: both off within DT after each transition.
+        assert_eq!(at(50), (0, 0), "CNT<DT=100 after OCx rise: both off");
+        assert_eq!(at(150), (1, 0), "inside narrowed OCx pulse");
+        assert_eq!(at(300), (0, 0), "within DT after OCx fall: both off");
+        assert_eq!(at(400), (0, 1), "inside narrowed OCxN pulse");
+
+        // DTG=0: exact complementary square, no gaps.
+        w(tim1 + 0x44, 1 << 15);
+        assert_eq!(at(50), (1, 0), "DTG=0 OCx active");
+        assert_eq!(at(300), (0, 1), "DTG=0 OCxN active");
+
+        // MOE=0: both outputs idle LOW (OSSI=OSSR=0), any CNT.
+        w(tim1 + 0x44, 0);
+        assert_eq!(at(150), (0, 0), "MOE=0 idle low (OCx)");
+        assert_eq!(at(400), (0, 0), "MOE=0 idle low (OCxN)");
+
+        // OSSI|OSSR=1: idle levels drive both pins HIGH (pre-polarity).
+        w(tim1 + 0x44, (1 << 10) | (1 << 11));
+        assert_eq!(at(150), (1, 1), "MOE=0 + OSSI/OSSR=1 idle high");
+
+        // CC1NP polarity: with MOE back on and DTG=0 the N pin inverts.
+        w(tim1 + 0x44, 1 << 15);
+        w(tim1 + 0x20, 0x01 | 0x04 | 0x08);  // CC1E|CC1NE|CC1NP
+        assert_eq!(at(50), (1, 1), "CC1NP=1: OCxN inverted high in OCx segment");
+        assert_eq!(at(400), (0, 0), "CC1NP=1: OCxN low in its segment");
+        w(tim1 + 0x20, 0x01 | 0x04);         // polarity back off
+
+        // Not driven: CC1E=0 leaves PA8 to its normal (input/pull) path.
+        w(tim1 + 0x20, 0x04);                // CC1NE only
+        assert_eq!(at(150).0, 0, "CC1E=0: PA8 not driven by TIM1");
+        w(tim1 + 0x20, 0x01 | 0x04);
+
+        // Not muxed: PA8 back to input mode ignores the timer level.
+        w(gpioa + 0x00, 0);
+        assert_eq!(at(150).0, 0, "MODER=input: TIM level not on PA8");
+        w(gpioa + 0x00, 2 << 16);
+        assert_eq!(at(150).0, 1, "AF1 restored: TIM level back on PA8");
+
+        // Cleanup: undrive everything so the global words go quiet.
+        w(tim1 + 0x20, 0);
+        w(tim1 + 0x44, 0);
+        w(tim1 + 0x00, 0);
+        w(gpioa + 0x00, 0);
+        w(gpiob + 0x00, 0);
+        assert_eq!(r(tim1 + 0x20), 0, "cleanup: CCER clear");
+    }
+
+    // General-purpose channel (TIM2 PA0 AF1): no MOE/BDTR on TIM2, so
+    // the pin follows OC1M directly; PWM2 inverts the segment.
+    #[test]
+    fn tim2_oc_pin_level_in_idr() {
+        let sys = crate::system::test_dummy_system();
+        let w = |addr: u32, v: u32| sys.p.write(&sys, addr, 4, v);
+        let tim2 = 0x4000_0000u32;
+        let gpioa = 0x4002_0000u32;
+        let pa0 = (sys.p.read(&sys, gpioa + 0x10, 4) >> 0) & 1;
+        assert_eq!(pa0, sys.p.read(&sys, gpioa + 0x10, 4) & 1, "baseline readable");
+        w(gpioa + 0x00, 2);                  // PA0 AF mode
+        w(gpioa + 0x20, 1);                  // PA0 AF1 (TIM2_CH1)
+        w(tim2 + 0x28, 0);
+        w(tim2 + 0x2C, 999);
+        w(tim2 + 0x18, 6 << 4);              // OC1M = PWM1
+        w(tim2 + 0x34, 250);
+        w(tim2 + 0x20, 0x01);                // CC1E
+        w(tim2 + 0x00, 0);
+        let at = |cnt: u32| {
+            w(tim2 + 0x24, cnt);
+            (sys.p.read(&sys, gpioa + 0x10, 4) >> 0) & 1
+        };
+        assert_eq!(at(100), 1, "TIM2 PWM1 active segment on PA0");
+        assert_eq!(at(400), 0, "TIM2 PWM1 inactive segment on PA0");
+        w(tim2 + 0x18, 7 << 4);              // OC1M = PWM2
+        assert_eq!(at(100), 0, "TIM2 PWM2 inverts the segment");
+        assert_eq!(at(400), 1, "TIM2 PWM2 active in upper segment");
+        // Cleanup.
+        w(tim2 + 0x20, 0);
+        w(tim2 + 0x00, 0);
+        w(gpioa + 0x00, 0);
+    }
+
+    // Dead-time shaping is NOT PWM-only (RM0090 dead-time generator:
+    // OCxREF edges feed the generator in every OC mode; rising edges
+    // delayed DT, falling immediate, pulse swallowed if shorter).
+    // Toggle-on-match + force-active through the same law, exact
+    // stamps: advances are 100-inst draws (the advance loop caps at
+    // 100 ticks/call), CCR=250, DTG=100, PSC=0.
+    #[test]
+    fn tim1_toggle_force_dt_pin_levels() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Timer::new("TIM1").unwrap();
+        let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+        t.write(&sys, 0x28, 0);            // PSC=0
+        t.write(&sys, 0x2C, 999);          // ARR
+        t.write(&sys, 0x18, 3 << 4);       // OC1M = toggle on match
+        t.write(&sys, 0x34, 250);          // CCR1
+        t.write(&sys, 0x20, 0x01 | 0x04);  // CC1E|CC1NE
+        t.write(&sys, 0x44, (1 << 15) | 100); // MOE + DTG=100
+        t.write(&sys, 0x00, 1);            // CEN
+        t.tick(&sys);                      // anchor the timebase
+        // 13 draws of 100: CNT 100..900,0(wrap),100,200,300. Match at
+        // CNT=250 in draw 3 rises OCxREF (stamp 250); match in draw 13
+        // falls it (stamp 1250).
+        let step = |t: &mut Timer| {
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            t.tick(&sys);
+            t.post_dt_refs(0)
+        };
+        assert_eq!(step(t), (false, true), "draw1 pre-match: OCxN on (rise at enable long past)");
+        assert_eq!(step(t), (false, true), "draw2 pre-match");
+        assert_eq!(step(t), (false, false), "draw3: rose 50 ticks ago (<DT) both off");
+        assert_eq!(step(t), (true, false), "draw4: 150 ticks since rise, OCx on");
+        for _ in 0..8 { step(t); }         // draws 5..12 (wrap + 100/200)
+        assert_eq!(step(t), (false, false), "draw13: fell 50 ticks ago (<DT) both off");
+        assert_eq!(step(t), (false, true), "draw14: 150 ticks since fall, OCxN on");
+
+        // Force-active: OCxREF rises at the mode write; DT delays OCx.
+        t.write(&sys, 0x18, 5 << 4);
+        assert_eq!(t.post_dt_refs(0), (false, false), "force-active rise held off by DT");
+        assert_eq!(step(t), (true, false), "force-active on after DT elapsed");
+
+        // Cleanup: undrive so the global pin word goes quiet.
+        t.write(&sys, 0x20, 0);
+        t.write(&sys, 0x44, 0);
+        t.write(&sys, 0x00, 0);
+    }
 }

@@ -15,6 +15,11 @@ pub const SDMMC2_IRQ: i32 = 124;
 /// growth inside one tick-timed window.
 const TX_STAGE_CAP: usize = 1 << 16;
 
+/// Card programming settle after a write data window (virtual
+/// instructions, ~3 ms at 168 MHz): DAT0 stays low (busy) this long
+/// past the wire window before the D0 mirror releases high.
+const SDIO_WRITE_SETTLE: u64 = 500_000;
+
 #[derive(Clone, Copy, PartialEq)]
 enum SdState { Idle, Ready, Ident, Stby, Tran }
 
@@ -83,6 +88,16 @@ pub struct Sdio {
     /// stay readable — firmware drains AFTER polling DATAEND — so the
     /// offset must survive completion (reset only by the next CMD arm).
     fifo_done: u32,
+    /// Data transfer paused before/at start: a data CMD was issued but
+    /// DTEN went (back) to 0, or has not risen yet. A DTEN 0->1 edge
+    /// restarts the window (PX4/NuttX writes DCTRL with DTEN=0 after
+    /// CMD24, then sets DTEN to start the DPSM — arming at CMD and
+    /// aborting on that write wedged mkfatfs writes forever).
+    xfer_pending: bool,
+    /// ACMD51 SCR transfer latch: FIFO reads serve the canned SCR
+    /// words instead of the card image. Cleared at every CMD issue,
+    /// set only by a prefixed ACMD51 arm.
+    scr_xfer: bool,
     /// Vector number this instance pends on (49 default; 124 for SDMMC2).
     irq: i32,
     /// Slot-empty command timeout (unbound card only): clock at which a
@@ -99,7 +114,9 @@ impl Sdio {
         // SDMMC1; F4 SVDs call it SDIO. H7 SDMMC2 is derived-identical
         // in the SVD (derivedFrom SDMMC1, @0x48022400) and claims the
         // same model with its own vector (123..124 class: SDMMC2=124).
-        if name == "SDIO" || name == "SDMMC1" || name == "SDMMC2" {
+        // "SDMMC" = the STM32L432 ST-tool SVD spelling (@0x40012800,
+        // SDMMC1_IRQn 49 in its SVD — same IRQ default as SDMMC1).
+        if name == "SDIO" || name == "SDMMC1" || name == "SDMMC2" || name == "SDMMC" {
             let irq = if name == "SDMMC2" { SDMMC2_IRQ } else { SDIO_IRQ };
             Some(Box::new(Sdio { sta: 0x7E48_0000, irq, ..Default::default() }))
         } else { None }
@@ -120,6 +137,27 @@ impl Sdio {
             sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
         }
     }
+
+    /// SD R1 status word for the current card state: bits 12:9 current
+    /// state (0 idle, 1 ready, 2 ident, 3 stby, 4 tran), bit 8 ready for
+    /// data (set once out of idle), bit 5 APP_CMD (CMD55 only). Every
+    /// other error bit is 0 — a healthy card. (The previous canned
+    /// 0x001D0000 — really CMD3's R6 RCA pattern — trips NuttX's
+    /// MMCSD_R1_ERRORMASK 0xfdffe088 on bits 20,22,23,24, so
+    /// mmcsd_recv_r1(CMD55) failed forever and ACMD41 was never sent:
+    /// PX4/NuttX identify looped on CMD55 indefinitely.)
+    fn r1(&self, app_cmd: bool) -> u32 {
+        let state = match self.sd_state {
+            SdState::Idle => 0,
+            SdState::Ready => 1,
+            SdState::Ident => 2,
+            SdState::Stby => 3,
+            SdState::Tran => 4,
+        };
+        (state << 9)
+            | if self.sd_state == SdState::Idle { 0 } else { 1 << 8 }
+            | if app_cmd { 1 << 5 } else { 0 }
+    }
 }
 
 impl Default for Sdio {
@@ -133,7 +171,8 @@ impl Default for Sdio {
             app_pending: false,
             wide_bus: 0, sdio_it: false,
             data_start: 0, data_done_at: 0, xfer_len: 0,
-            data_crc_fault: false, xfer_is_write: false, fifo_done: 0,
+            data_crc_fault: false, xfer_is_write: false, fifo_done: 0, scr_xfer: false,
+            xfer_pending: false,
             irq: SDIO_IRQ,
             cmd_to_at: 0, cmd_no_card_pending: false,
         }
@@ -250,7 +289,10 @@ impl Sdio {
         if elapsed_clocks > self.dtimer as u64 {
             self.sta |= 1 << 3; // DTIMEOUT
             self.data_xfer_active = false;
+            crate::system::set_sdio_data_active(false);
+            self.xfer_pending = false;
             self.fifocnt = 0;
+            self.sta &= !(1 << 11); // CMDACT clears (CPSM idle again)
             if self.card.is_none() {
                 // Slot-empty transfer: staged words went nowhere (no
                 // card exists to commit them to) — drop them so a later
@@ -265,9 +307,17 @@ impl Sdio {
         }
         // Window elapsed: complete (or CRC-fail when armed).
         self.data_xfer_active = false;
+        crate::system::set_sdio_data_active(false);
+        self.xfer_pending = false;
         self.dcount = 0;
         self.fifocnt = 0;
-        self.sta &= !((1 << 12) | (1 << 13)); // TXACT/RXACT clear
+        // TXACT/RXACT + CMDACT clear: silicon drops CMDACT when the
+        // response completes; leaving it set wedges drivers whose
+        // DATAEND handler gates the event post on the CPSM being
+        // idle (PX4/NuttX stm32_sdmmc never posted its completion
+        // semaphore with CMDACT stuck — mount timed out 512 B reads
+        // that had in fact completed in the model).
+        self.sta &= !((1 << 11) | (1 << 12) | (1 << 13));
         if self.data_crc_fault {
             self.data_crc_fault = false;
             self.sta |= 1 << 1; // DCRCFAIL
@@ -319,14 +369,13 @@ impl Sdio {
     ///   can never latch — the transfer is armed only to end in
     ///   DTIMEOUT after DTIMER clocks (existing poll_data_done path),
     ///   with data_done_at pinned at u64::MAX.
-    fn cmd_slot_empty(&mut self, sys: &System, value: u32) {
+    fn cmd_slot_empty(&mut self, sys: &System, value: u32, waitresp: u32) {
         use crate::system::instruction_count;
         let cmd_index = value as u8 & 0x3F;
         self.respcmd = cmd_index as u32;
         self.resp = [0; 4];
         self.app_pending = false;
         self.cmd_no_card_pending = false;
-        let waitresp = (value >> 6) & 3;
         if waitresp == 0 {
             self.sta |= 1 << 7; // CMDSENT (no response required)
             self.sta &= !(1 << 11); // CMDACT
@@ -345,6 +394,11 @@ impl Sdio {
             self.data_start = now;
             self.data_done_at = u64::MAX; // DATAEND never latches slot-empty
             self.data_xfer_active = true;
+            crate::system::set_sdio_data_active(true);
+            if self.xfer_is_write {
+                crate::system::set_sdio_d0_busy_until(
+                    now.wrapping_add(self.data_cost(self.dlen)).wrapping_add(SDIO_WRITE_SETTLE));
+            }
             self.dcount = self.dlen;
             self.sta |= 1 << 11; // CMDACT
             self.sta |= (1 << 12) | (1 << 13); // TXACT+RXACT (armed, doomed)
@@ -431,16 +485,28 @@ impl Peripheral for Sdio {
                     let done = self.fifo_done as usize;
                     let block = self.arg;
 
-                    let w = match &self.card {
-                        Some(c) => {
-                            let o = block as usize * 512 + done;
-                            let mut b = [0xFFu8; 4];
-                            for i in 0..4 {
-                                b[i] = *c.get(o + i).unwrap_or(&0xFF);
-                            }
-                            u32::from_le_bytes(b)
+                    // ACMD51 SCR: canned words, laid out for the STM32
+                    // FIFO word order NuttX decodes (LE: SD_VERSION in
+                    // scr[0] bits 3:0 = 2, SD_BUS_WIDTHS at bits 11:8 =
+                    // 0b0101 (1-bit + 4-bit), CMD23 support at bit 25).
+                    let w = if self.scr_xfer {
+                        match done {
+                            0 => 0x0200_0502,
+                            4 => 0,
+                            _ => 0xFFFF_FFFF,
                         }
-                        None => 0xFFFF_FFFF,
+                    } else {
+                        match &self.card {
+                            Some(c) => {
+                                let o = block as usize * 512 + done;
+                                let mut b = [0xFFu8; 4];
+                                for i in 0..4 {
+                                    b[i] = *c.get(o + i).unwrap_or(&0xFF);
+                                }
+                                u32::from_le_bytes(b)
+                            }
+                            None => 0xFFFF_FFFF,
+                        }
                     };
                     if self.data_xfer_active && self.dcount > 0 {
                         self.dcount = self.dcount.saturating_sub(4);
@@ -462,21 +528,36 @@ impl Peripheral for Sdio {
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
         match offset {
-            0x00 => self.power = value & 3,
+            0x00 => {
+                self.power = value & 3;
+                crate::system::set_sdio_d0_powered(self.power != 0);
+            }
             0x04 => self.clkcr = value & 0x3FFF,
             0x08 => self.arg = value,
             0x0C => {
                 self.cmd = value & 0xFFFF;
-                // Slot-empty gate: with no card bound, a command issue
-                // (legacy trigger bit 0x40, or real CPSMEN bit 10 from
-                // HAL-style drivers) gets no response at all — see
-                // cmd_slot_empty. The bound path below is untouched.
-                if self.card.is_none() && (value & 0x40 != 0 || value & 0x400 != 0) {
-                    self.cmd_slot_empty(sys, value);
-                } else if value & 0x40 != 0 {
+                // Command issue trigger (silicon: CPSMEN enables the CPSM;
+                // legacy drivers also pulse CMDTRANS 0x40). CPSMEN sits at
+                // bit 11 on F4/F7 SDIO and bit 12 on H7 SDMMC — NuttX H7
+                // sendcmd sets ONLY CPSMEN|WAITRESP for non-data commands
+                // (no CMDTRANS), so a 0x40-only gate dropped every PX4
+                // FMUv6x SDMMC2 command and stm32_waitresponse spun in its
+                // LONGTIMEOUT poll forever (PX4 v1.18 uses SDMMC2, slot 0).
+                // WAITRESP decode follows the same layout split: H7
+                // writes (CPSMEN12) carry it at bits [9:8]; F4/F7 writes
+                // keep the legacy (>>6)&3 decode (CMDTRANS-only test
+                // writes still arm the response-timeout path).
+                let issued = value & 0x40 != 0 || value & 0x400 != 0 || value & 0x1800 != 0;
+                let waitresp = if value & 0x1000 != 0 { (value >> 8) & 3 } else { (value >> 6) & 3 };
+                // Slot-empty gate: with no card bound, an issued command
+                // gets no response at all — see cmd_slot_empty.
+                if issued && self.card.is_none() {
+                    self.cmd_slot_empty(sys, value, waitresp);
+                } else if issued {
                     let cmd_index = value as u8 & 0x3F;
                     self.respcmd = cmd_index as u32;
                     self.resp = [0; 4];
+                    self.scr_xfer = false;
                     // ACMD prefix: this command arrived under APP_CMD.
                     let acmd = self.app_pending;
                     // The prefix is consumed by whatever comes next
@@ -487,40 +568,48 @@ impl Peripheral for Sdio {
                         (SdState::Idle, 0)  => { self.resp[0] = 0x00FF_FF80; }
                         (SdState::Idle, 2)  => { self.resp[0] = 0x00FF_FF80; self.sd_state = SdState::Ident; }
                         (SdState::Idle, 5)  => { self.resp[0] = 0x20_FF80; }
-                        (SdState::Idle, 55) => { self.resp[0] = 0x1D0_0000; }
+                        (SdState::Idle, 55) => { self.resp[0] = self.r1(true); }
                         (SdState::Idle, _)  if cmd_index >= 41 && cmd_index <= 52 =>
                             { self.resp[0] = 0x50_FF80; self.sd_state = SdState::Ready; }
                         (SdState::Ready, 41) => { self.resp[0] = 0x50_FF80; }
-                        (SdState::Ready, 55) => { self.resp[0] = 0x1D0_0000; }
+                        (SdState::Ready, 55) => { self.resp[0] = self.r1(true); }
                         (SdState::Ready, 5)  => { self.resp[0] = 0x20_FF80; }
                         (SdState::Ready, 2)  => { self.resp[0] = 0x00FF_FF80; self.sd_state = SdState::Ident; }
                         (SdState::Ident, 2)  => { self.resp[0] = 0x00FF_FF80; }
                         (SdState::Ident, 3)  => { self.rca = 0x01D0; self.resp[0] = 0x01D0_0000; self.sd_state = SdState::Stby; }
                         (SdState::Ident, 9)  => { self.resp[0] = 0x10_FFFF; self.resp[1] = 0x7F_FF80_9A; }
                         (SdState::Ident, 10) => { self.resp[0] = 0x10_FFFF; self.resp[1] = 0x7F_FF80_9A; }
-                        (SdState::Stby, 7)  => { if (self.arg >> 16) as u16 == self.rca { self.resp[0] = 0x1D0_0000; self.sd_state = SdState::Tran; } }
-                        (SdState::Stby, 3)  => { self.resp[0] = 0x1D0_0000; }
-                        (SdState::Tran, 7)  => { self.resp[0] = 0x1D0_0000; }
-                        (SdState::Tran, 13) => { self.resp[0] = 0x100; }
-                        (SdState::Tran, 16) => { self.resp[0] = 0x200; }
-                        (SdState::Tran, 17) => { self.resp[0] = 0x1D0_0000; }
-                        (SdState::Tran, 18) => { self.resp[0] = 0x1D0_0000; }
+                        // R1 carries the state at RECEIPT (silicon): CMD7's
+                        // response still reads STBY even though the card
+                        // transitions to Tran completing it.
+                        (SdState::Stby, 7)  => { if (self.arg >> 16) as u16 == self.rca { self.resp[0] = self.r1(false); self.sd_state = SdState::Tran; } }
+                        (SdState::Stby, 3)  => { self.resp[0] = self.r1(false); }
+                        (SdState::Stby, 9)  => { self.resp[0] = 0x10_FFFF; self.resp[1] = 0x7F_FF80_9A; }
+                        (SdState::Stby, 10) => { self.resp[0] = 0x10_FFFF; self.resp[1] = 0x7F_FF80_9A; }
+                        // CMD13 (SEND_STATUS) in STBY: mmcsd_verifystate
+                        // polls exactly this after CMD3 (NuttX SD init).
+                        (SdState::Stby, 13) => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 7)  => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 13) => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 16) => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 17) => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 18) => { self.resp[0] = self.r1(false); }
                         // CMD24 WRITE_BLOCK: single-block host-to-card
                         // write. R1 response like a read; the data path
                         // arms below (shared with 17/18) with DTDIR=write
                         // semantics (DCTRL bit 1 set by firmware selects
                         // card-programming direction; TX words stream via
                         // the FIFO port and commit at completion).
-                        (SdState::Tran, 24) => { self.resp[0] = 0x1D0_0000; }
+                        (SdState::Tran, 24) => { self.resp[0] = self.r1(false); }
                         // CMD25 WRITE_MULTIPLE_BLOCK: R1 like CMD24; the
                         // data arm below shares the write path and the
                         // commit spans every staged block (DLEN bytes
                         // past ARG, image is contiguous). CMD12
                         // STOP_TRANSMISSION terminates CMD18/25 streams
                         // (real drivers always send it) — R1b here.
-                        (SdState::Tran, 25) => { self.resp[0] = 0x1D0_0000; }
-                        (SdState::Tran, 12) => { self.resp[0] = 0x1D0_0000; }
-                        (SdState::Tran, 55) => { self.resp[0] = 0x1D0_0000; }
+                        (SdState::Tran, 25) => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 12) => { self.resp[0] = self.r1(false); }
+                        (SdState::Tran, 55) => { self.resp[0] = self.r1(true); }
                         (_, 8) => { self.resp[0] = 0x1AA; }
                         _ => {}
                     }
@@ -537,15 +626,39 @@ impl Peripheral for Sdio {
                     // - ACMD51 (SEND_SCR): configuration register, canned.
                     if acmd {
                         match cmd_index {
-                            41 => { self.resp[0] = 0x80FF_8000; }
+                            // OCR: busy (bit31) | HCS (bit30 — NuttX uses
+                            // it to pick block addressing) | window 2.7-3.6V.
+                            41 => { self.resp[0] = 0xC0FF_8000; }
                             6 => {
                                 self.wide_bus = (self.arg & 3) as u8;
                                 self.clkcr = (self.clkcr & !(3 << 11))
                                     | (((self.arg & 3) as u32) << 11);
-                                self.resp[0] = 0x100;
+                                self.resp[0] = self.r1(false);
                             }
-                            13 => { self.resp[0] = 0x100; }
-                            51 => { self.resp[0] = 0x100; }
+                            13 => { self.resp[0] = self.r1(false); }
+                            42 => { self.resp[0] = self.r1(false); }
+                            // ACMD51 SEND_SCR: 8-byte data transfer like
+                            // CMD17 (NuttX mmcsd_get_scr waits DATAEND and
+                            // drains the FIFO); canned SCR words are
+                            // served by the FIFO read arm (scr_xfer).
+                            51 => {
+                                self.resp[0] = self.r1(false);
+                                self.scr_xfer = true;
+                                self.xfer_is_write = false;
+                                self.fifo_done = 0;
+                                use crate::system::instruction_count;
+                                let now = instruction_count();
+                                self.xfer_len = if self.dlen > 0 { self.dlen } else { 8 };
+                                self.data_start = now;
+                                self.data_done_at = now.wrapping_add(self.data_cost(self.xfer_len));
+                                self.data_xfer_active = true;
+                                crate::system::set_sdio_data_active(true);
+                                self.xfer_pending = false;
+                                self.dcount = self.xfer_len;
+                                self.sta |= 1 << 11;
+                                self.sta |= (1 << 12) | (1 << 13);
+                                self.fifocnt = self.xfer_len.min(512);
+                            }
                             _ => {}
                         }
                     } else if cmd_index == 41 || cmd_index == 51 {
@@ -565,6 +678,13 @@ impl Peripheral for Sdio {
                         self.app_pending = true;
                     }
 
+                    // No-response commands (WAITRESP==0, e.g. CMD0) latch
+                    // CMDSENT (bit 7) — NuttX H7 waitresponse polls exactly
+                    // that bit for MMCSD_NO_RESPONSE; response commands
+                    // latch CMDREND (bit 6) below.
+                    if waitresp == 0 {
+                        self.sta |= 1 << 7; // CMDSENT
+                    }
                     // CMDREND latches at CMD time (the response path is
                     // immediate in the model). DBCKEND/DATAEND latch ONLY
                     // at data-block completion (poll_data_done) — never
@@ -594,6 +714,12 @@ impl Peripheral for Sdio {
                         self.data_start = now;
                         self.data_done_at = now.wrapping_add(cost);
                         self.data_xfer_active = true;
+                        crate::system::set_sdio_data_active(true);
+                        if self.xfer_is_write {
+                            crate::system::set_sdio_d0_busy_until(
+                                self.data_done_at.wrapping_add(SDIO_WRITE_SETTLE));
+                        }
+                        self.xfer_pending = false;
                         self.dcount = self.dlen;
                         // CMDACT + TXACT/RXACT reflect an ARMED transfer at
                         // once (firmware polls these before DATAEND);
@@ -625,20 +751,40 @@ impl Peripheral for Sdio {
             0x24 => self.dtimer = value,
             0x28 => { self.dlen = value & 0x1FF_FFFF; self.dcount = value & 0x1FF_FFFF; }
             0x2C => {
+                let old_dten = self.dctrl & 1;
                 self.dctrl = value & 0x1F3F;
-                // DTEN clear while a transfer is in flight aborts it
-                // (silicon: the data path stops, TXACT/RXACT drop). A
-                // clean halt latches no error flags — only ICR clears
-                // flags, and only the completion/timeout/fault paths set
-                // them (an earlier revision treated DTEN *set* as the
-                // abort and latched DTIMEOUT + RXOVERR, so every normal
-                // pre-CMD DCTRL configuration poisoned STA with errors).
-                // DTEN set is the normal pre-CMD enable; the transfer
-                // itself arms at CMD time.
-                if value & 1 == 0 && self.data_xfer_active {
+                // DTEN clear while a transfer is in flight pauses it to
+                // pending (silicon: the data path stops, TXACT/RXACT
+                // drop; a later DTEN set restarts the DPSM — PX4/NuttX
+                // stm32_sdmmc writes DTEN=0 after CMD24 then sets DTEN
+                // to start the write, and aborting permanently there
+                // wedged mkfatfs forever). A clean halt latches no
+                // error flags — only ICR clears flags, and only the
+                // completion/timeout/fault paths set them (an earlier
+                // revision treated DTEN *set* as the abort and latched
+                // DTIMEOUT + RXOVERR, so every normal pre-CMD DCTRL
+                // configuration poisoned STA with errors).
+                if self.dctrl & 1 == 0 && self.data_xfer_active {
                     self.data_xfer_active = false;
+                    crate::system::set_sdio_data_active(false);
+                    self.xfer_pending = true;
                     self.sta &= !((1 << 12) | (1 << 13));
                     self.fifocnt = 0;
+                } else if old_dten == 0 && self.dctrl & 1 == 1 && self.xfer_pending && !self.data_xfer_active {
+                    // DTEN rising edge: (re)start the data window.
+                    use crate::system::instruction_count;
+                    let now = instruction_count();
+                    self.xfer_len = self.dlen;
+                    self.data_start = now;
+                    self.data_done_at = now.wrapping_add(self.data_cost(self.dlen));
+                    self.data_xfer_active = true;
+                    crate::system::set_sdio_data_active(true);
+                    self.xfer_pending = false;
+                    self.dcount = self.dlen;
+                    self.fifocnt = self.dlen.min(512);
+                    self.sta |= 1 << 11; // CMDACT
+                    self.sta |= (1 << 12) | (1 << 13); // TXACT+RXACT
+                    self.poll_data_done(sys);
                 }
             }
             0x38 => {
@@ -665,14 +811,17 @@ impl Peripheral for Sdio {
                 //   drained): DCOUNT/FIFOCNT still follow down (silicon
                 //   TXFIFO level), and the staged words commit into the
                 //   card image at completion (see poll_data_done).
+                // Stage write words even while paused (pending): the JS
+                // DMA driver may drain the whole transfer at a step
+                // boundary that lands before the guest's DTEN rising
+                // edge — those words must still commit at completion.
+                if self.xfer_is_write && (self.data_xfer_active || self.xfer_pending)
+                    && self.tx_stage.len() < TX_STAGE_CAP {
+                    self.tx_stage.push(value);
+                }
                 if self.data_xfer_active && self.dcount > 0 {
                     self.dcount = self.dcount.saturating_sub(4);
                     self.fifocnt = self.dcount.min(512);
-                    if self.xfer_is_write && self.tx_stage.len() < TX_STAGE_CAP {
-                        self.tx_stage.push(value);
-                    }
-                } else if self.xfer_is_write && self.data_xfer_active && self.tx_stage.len() < TX_STAGE_CAP {
-                    self.tx_stage.push(value);
                 }
                 self.fifo = value;
             }
@@ -756,7 +905,7 @@ mod gap10_tests {
         s.write(&sys, 0x28, 1024);
         s.write(&sys, 0x2C, 0);
         cmd(&sys, &mut s, 25, 1);
-        assert_eq!(s.read(&sys, 0x14), 0x1D0_0000, "CMD25 R1 response");
+        assert_eq!(s.read(&sys, 0x14), 0x900, "CMD25 R1 response (Tran|ready)");
         let pat = |i: u32| 0xC0FF_EE00u32.wrapping_add(i);
         for i in 0..256u32 {
             s.write(&sys, 0x80, pat(i));
@@ -778,7 +927,88 @@ mod gap10_tests {
             assert_eq!(w2, pat(128 + i), "block2 word {i}");
         }
         cmd(&sys, &mut s, 12, 0);
-        assert_eq!(s.read(&sys, 0x14), 0x1D0_0000, "CMD12 R1 response");
+        assert_eq!(s.read(&sys, 0x14), 0x900, "CMD12 R1 response (Tran|ready)");
+    }
+
+    // PX4/NuttX write order: CMD24 issued, DCTRL written with DTEN=0,
+    // then DTEN set to start the DPSM. The DTEN=0 write must PAUSE the
+    // armed transfer (TXACT drops, no DATAEND), staged FIFO words must
+    // survive the pause, and the DTEN rising edge must restart the
+    // window to a normal DATAEND commit.
+    #[test]
+    fn cmd24_dten_pause_and_restart() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio();
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        s.write(&sys, 0x08, 0x01D0_0000);
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, 512);
+        s.write(&sys, 0x2C, 0); // DTEN=0 config
+        cmd(&sys, &mut s, 24, 1);
+        s.write(&sys, 0x2C, 0); // DTEN=0 after CMD: pause, not death
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 8), 0, "no DATAEND while paused, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 12), 0, "TXACT dropped on pause, sta={:#x}", sta);
+        // FIFO words staged while paused (early DMA drain shape).
+        for w in [0xAAAA_0001u32, 0xBBBB_0002, 0xCCCC_0003, 0xDDDD_0004] {
+            s.write(&sys, 0x80, w);
+        }
+        s.write(&sys, 0x2C, 1); // DTEN rising edge restarts the window
+        INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 8), 0, "DATAEND after DTEN restart, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 11), 0, "CMDACT cleared at completion, sta={:#x}", sta);
+        let d = s.as_any_mut().downcast_mut::<Sdio>().unwrap();
+        let b = d.read_block(1);
+        let w0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        let w3 = u32::from_le_bytes(b[12..16].try_into().unwrap());
+        assert_eq!((w0, w3), (0xAAAA_0001, 0xDDDD_0004), "paused-stage words committed");
+    }
+
+    // DPSM mirror publication (PX4 SDIO-DMA gate): a data CMD arm sets
+    // SDIO_DATA_ACTIVE (the DMA queue releases only then); the DTIMEOUT
+    // completion clears it again.
+    #[test]
+    fn cmd17_arm_publishes_dpsm_mirror() {
+        use crate::system::{set_sdio_data_active, sdio_data_active, INSTRUCTION_COUNT};
+        use std::sync::atomic::Ordering;
+        set_sdio_data_active(false);
+        let (sys, mut s) = sdio_unbound();
+        s.write(&sys, 0x24, 10_000); // DTIMER
+        s.write(&sys, 0x28, 512); // DLEN
+        cmd(&sys, &mut s, 17, 0);
+        assert!(sdio_data_active(), "CMD17 arm publishes DPSM active");
+        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        let _ = s.read(&sys, 0x34); // STA poll: DTIMEOUT completion
+        assert!(!sdio_data_active(), "DTIMEOUT completion clears the mirror");
+    }
+
+    // DAT0 busy-line mirror: a write CMD holds D0 low through the data
+    // window + programming settle, releases high after; the GPIO PC8
+    // IDR mirror follows (powered-gated). PX4/NuttX WRCOMPLETE waits
+    // on this line — without it mkfatfs never leaves the first write.
+    #[test]
+    fn d0_busy_mirror_write_window() {
+        use crate::system::{sdio_d0_busy, set_sdio_d0_powered, INSTRUCTION_COUNT};
+        use std::sync::atomic::Ordering;
+        set_sdio_d0_powered(false);
+        crate::system::set_sdio_d0_busy_until(0);
+        let (sys, mut s) = sdio_unbound();
+        s.write(&sys, 0x28, 512); // DLEN
+        cmd(&sys, &mut s, 24, 0); // write arm publishes busy_until (unpowered)
+        assert!(!sdio_d0_busy(), "unpowered: D0 mirror inert");
+        s.write(&sys, 0x00, 3); // POWER on
+        assert!(sdio_d0_busy(), "write window: card busy, D0 low");
+        let idr_busy = sys.p.gpio.borrow_mut().read_port(&sys, 2);
+        assert_eq!(idr_busy & (1 << 8), 0, "PC8 IDR low while busy: {:#x}", idr_busy);
+        INSTRUCTION_COUNT.fetch_add(2_000_000, Ordering::Relaxed);
+        assert!(!sdio_d0_busy(), "settle elapsed: card ready, D0 high");
+        let idr_ready = sys.p.gpio.borrow_mut().read_port(&sys, 2);
+        assert_ne!(idr_ready & (1 << 8), 0, "PC8 IDR high when ready: {:#x}", idr_ready);
     }
 
     // Slot-empty instance (no bind_card): silicon with no card in the
@@ -851,6 +1081,53 @@ mod gap10_tests {
         assert_eq!(d.card_blocks(), 0, "still unbound");
     }
 
+    // H7 SDMMC2 CPSMEN trigger (PX4 FMUv6x spin): NuttX stm32_sendcmd
+    // issues non-data commands with CPSMEN(bit12)|WAITRESP[9:8] only —
+    // no CMDTRANS. Pre-fix the 0x40-only gate dropped the write, so
+    // CMDREND never latched and stm32_waitresponse (mask 0x45, timeout
+    // SDMMC_LONGTIMEOUT) spun forever.
+    #[test]
+    fn h7_sdmmc2_cpsmen_trigger_bound_cmdrend() {
+        let sys = crate::system::test_dummy_system();
+        let mut s = Sdio::new("SDMMC2").unwrap();
+        s.as_any_mut().downcast_mut::<Sdio>().unwrap().bind_card(4);
+        s.write(&sys, 0x08, 0);
+        s.write(&sys, 0x0C, 0x1000 | 0x100 | 55); // CPSMEN | SHORT resp | CMD55
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 6), 0, "CMDREND latched on CPSMEN issue, sta={:#x}", sta);
+        assert_eq!(s.read(&sys, 0x14), 0x20, "CMD55 idle R1 = APP_CMD only");
+    }
+
+    // Same H7 issue encoding on an UNBOUND SDMMC2 (the pre-bind-fix
+    // harness shape): CTIMEOUT must latch after the response window,
+    // which is what lets a cardless waitresponse exit at all.
+    #[test]
+    fn h7_sdmmc2_cpsmen_trigger_unbound_ctimeout() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut s = Sdio::new("SDMMC2").unwrap();
+        s.write(&sys, 0x08, 0);
+        s.write(&sys, 0x0C, 0x1000 | 0x100 | 0); // CPSMEN | SHORT resp | CMD0
+        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 6), 0, "no CMDREND slot-empty, sta={:#x}", sta);
+        assert_ne!(sta & (1 << 2), 0, "CTIMEOUT latched after response window, sta={:#x}", sta);
+    }
+
+    // Bound NO_RESPONSE command (H7 CMD0 encoding) latches CMDSENT
+    // (bit 7) — the bit NuttX H7 waitresponse polls for CMD0.
+    #[test]
+    fn h7_bound_cmd0_latches_cmdsent() {
+        let sys = crate::system::test_dummy_system();
+        let mut s = Sdio::new("SDMMC2").unwrap();
+        s.as_any_mut().downcast_mut::<Sdio>().unwrap().bind_card(4);
+        s.write(&sys, 0x08, 0);
+        s.write(&sys, 0x0C, 0x1000 | 0); // CPSMEN | NO_RESPONSE | CMD0
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 7), 0, "CMDSENT latched for CMD0, sta={:#x}", sta);
+    }
+
     // Retention cap (round-6 audit): guest FIFO spam inside one CMD24
     // window stages at most TX_STAGE_CAP words.
     #[test]
@@ -869,5 +1146,76 @@ mod gap10_tests {
         }
         let d = s.as_any_mut().downcast_mut::<Sdio>().unwrap();
         assert_eq!(d.tx_stage.len(), super::TX_STAGE_CAP, "tx_stage capped");
+    }
+
+    // PX4/NuttX identify walk (mmcsd_cardidentify + sdinitialize):
+    // CMD0 -> CMD55 (R1 clean, APP_CMD set) -> ACMD41 (OCR busy|HCS) ->
+    // CMD2 -> CMD3 (R6) -> CMD13 in STBY (verifystate) -> CMD9 ->
+    // CMD7 (R1 still STBY) -> CMD16 -> CMD55+ACMD51 (SCR data, DATAEND)
+    // -> CMD55+ACMD6. Every R1 must have zero bits under NuttX's
+    // MMCSD_R1_ERRORMASK (0xfdffe088) — the canned 0x001D0000 looped
+    // PX4 on CMD55 forever.
+    #[test]
+    fn nuttx_identify_sequence_r1_clean_and_scr_arms() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        const R1_ERR: u32 = 0xfdff_e088;
+        let (sys, mut s) = sdio();
+        let r1 = s.read(&sys, 0x14);
+        assert_eq!(r1 & R1_ERR, 0);
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 55, 0);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x20, "CMD55 idle R1 = APP_CMD only: {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0, "CMD55 R1 error bits: {resp:#x}");
+        cmd(&sys, &mut s, 41, 0x51FF_8000);
+        let ocr = s.read(&sys, 0x14);
+        assert_eq!(ocr, 0xC0FF_8000, "ACMD41 OCR busy|HCS|window: {ocr:#x}");
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        assert_eq!(s.read(&sys, 0x14), 0x01D0_0000, "CMD3 R6 RCA");
+        cmd(&sys, &mut s, 13, 0x01D0_0000);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x700, "CMD13 STBY R1: {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0);
+        cmd(&sys, &mut s, 9, 0x01D0_0000);
+        assert_eq!(s.read(&sys, 0x14), 0x10_FFFF, "CMD9 CSD word0 in STBY");
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x700, "CMD7 R1 = state at receipt (STBY): {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0);
+        // SCR read: CMD16(8) then CMD55+ACMD51 with DLEN=8 armed.
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, 8);
+        cmd(&sys, &mut s, 16, 8);
+        assert_eq!(s.read(&sys, 0x14), 0x900, "CMD16 Tran R1");
+        cmd(&sys, &mut s, 55, 0x01D0_0000);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x920, "CMD55 Tran R1 = Tran|ready|APP_CMD: {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0);
+        cmd(&sys, &mut s, 51, 0);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x900, "ACMD51 R1: {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0);
+        let w0 = s.read(&sys, 0x80);
+        assert_eq!(w0 & 0xF, 2, "SCR SD_VERSION=2: {w0:#x}");
+        assert_eq!((w0 >> 8) & 0xF, 0b0101, "SCR bus widths 1+4bit: {w0:#x}");
+        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 8), 0, "DATAEND after ACMD51 SCR, sta={sta:#x}");
+        assert_eq!(sta & (1 << 11), 0, "CMDACT cleared at completion, sta={sta:#x}");
+        // Wide-bus: CMD55+ACMD42, CMD55+ACMD6, CMD24 all clean R1.
+        cmd(&sys, &mut s, 55, 0x01D0_0000);
+        cmd(&sys, &mut s, 42, 0);
+        assert_eq!(s.read(&sys, 0x14), 0x900, "ACMD42 Tran R1");
+        cmd(&sys, &mut s, 55, 0x01D0_0000);
+        cmd(&sys, &mut s, 6, 2);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x900, "ACMD6 Tran R1: {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0);
+        cmd(&sys, &mut s, 24, 0);
+        let resp = s.read(&sys, 0x14);
+        assert_eq!(resp, 0x900, "CMD24 Tran R1: {resp:#x}");
+        assert_eq!(resp & R1_ERR, 0);
     }
 }

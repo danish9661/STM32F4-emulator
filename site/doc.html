@@ -12,15 +12,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="STM32F4 emulator documentation, rendered live from the repo sources.">
 <meta property="og:type" content="article">
-<meta property="og:site_name" content="STM32F4 Emulator">
-<meta property="og:title" content="Docs — STM32F4 Emulator">
+<meta property="og:site_name" content="STM32-Emu">
+<meta property="og:title" content="Docs — STM32-Emu">
 <meta property="og:description" content="Emulator documentation rendered live from the repo sources: usage, boards, networking, peripherals, architecture.">
-<meta property="og:url" content="https://danish9661.github.io/STM32F4-emulator/docs.html">
-<meta property="og:image" content="https://danish9661.github.io/STM32F4-emulator/img/shot-docs.png" />
+<meta property="og:url" content="https://danish9661.github.io/stm32-emu/docs.html">
+<meta property="og:image" content="https://danish9661.github.io/stm32-emu/img/shot-docs.png" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:image" content="https://danish9661.github.io/STM32F4-emulator/img/shot-docs.png" />
-<link rel="canonical" href="https://danish9661.github.io/STM32F4-emulator/docs.html">
-<title>Docs — STM32F4 Emulator</title>
+<meta name="twitter:image" content="https://danish9661.github.io/stm32-emu/img/shot-docs.png" />
+<link rel="canonical" href="https://danish9661.github.io/stm32-emu/docs.html">
+<title>Docs — STM32-Emu</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 :root {
@@ -104,7 +104,7 @@ footer a { color: var(--dim); }
 </head>
 <body>
 <header>
-    <h1>STM32F4 Emulator</h1>
+    <h1>STM32-Emu</h1>
     <span class="sub" id="crumb">Docs</span>
     <span class="spacer"></span>
     <a class="nav" href="index.html">Home</a>
@@ -112,7 +112,7 @@ footer a { color: var(--dim); }
     <a class="nav" href="doom.html">DOOM</a>
     <a class="nav" href="docs.html" aria-current="page">Docs</a>
     <a class="nav" href="about.html">About</a>
-    <a class="nav" href="https://github.com/danish9661/STM32F4-emulator" target="_blank" rel="noopener">GitHub</a>
+    <a class="nav" href="https://github.com/danish9661/stm32-emu" target="_blank" rel="noopener">GitHub</a>
 </header>
 <main>
 <h1 id="doc-title">Docs</h1>
@@ -120,8 +120,8 @@ footer a { color: var(--dim); }
 <div class="doc" id="doc-body"><p>Loading…</p></div>
 </main>
 <footer>
-    STM32F4 Emulator &middot; <a href="docs.html">Docs</a> &middot; <a href="console.html">Live Console</a> &middot;
-    <a href="https://github.com/danish9661/STM32F4-emulator" target="_blank" rel="noopener">Source</a>
+    STM32-Emu &middot; <a href="docs.html">Docs</a> &middot; <a href="console.html">Live Console</a> &middot;
+    <a href="https://github.com/danish9661/stm32-emu" target="_blank" rel="noopener">Source</a>
 </footer>
 <script type="module">
 // Repo source path for a served doc file: boards/* live under docs/boards/,
@@ -248,10 +248,10 @@ try {
     const title = m1 ? m1[1].replace(/`/g, '') : file;
     // The markdown H1 becomes the page title — drop it from the body.
     const bodyHtml = html.replace(/^<h1 id="[^"]+">.*?<\/h1>/, '');
-    document.title = title + ' — STM32F4 Emulator Docs';
+    document.title = title + ' — STM32-Emu Docs';
     // Per-doc discovery tags (Google executes JS): canonical + OG +
     // TechArticle schema so each ?f= doc is indexed on its own URL.
-    const pageUrl = 'https://danish9661.github.io/STM32F4-emulator/doc.html?f=' + file;
+    const pageUrl = 'https://danish9661.github.io/stm32-emu/doc.html?f=' + file;
     const setMeta = (attr, key, val) => {
         let el = document.head.querySelector(`meta[${attr}="${key}"]`);
         if (!el) { el = document.createElement('meta'); el.setAttribute(attr, key); document.head.appendChild(el); }
@@ -260,19 +260,19 @@ try {
     let canon = document.head.querySelector('link[rel="canonical"]');
     if (!canon) { canon = document.createElement('link'); canon.setAttribute('rel', 'canonical'); document.head.appendChild(canon); }
     canon.setAttribute('href', pageUrl);
-    setMeta('property', 'og:title', title + ' — STM32F4 Emulator Docs');
+    setMeta('property', 'og:title', title + ' — STM32-Emu Docs');
     setMeta('property', 'og:url', pageUrl);
     setMeta('property', 'og:description', 'Rendered live from ' + file + ': ' + title);
     let ld = document.getElementById('doc-jsonld');
     if (!ld) { ld = document.createElement('script'); ld.id = 'doc-jsonld'; ld.type = 'application/ld+json'; document.head.appendChild(ld); }
     ld.textContent = JSON.stringify({
         '@context': 'https://schema.org', '@type': 'TechArticle',
-        headline: title, url: pageUrl, isPartOf: { '@type': 'WebSite', name: 'STM32F4 Emulator' },
+        headline: title, url: pageUrl, isPartOf: { '@type': 'WebSite', name: 'STM32-Emu' },
     });
     document.getElementById('doc-title').textContent = title;
     document.getElementById('crumb').textContent = 'Docs · ' + title;
     document.getElementById('doc-src').innerHTML =
-        `Rendered live from <a href="https://github.com/danish9661/STM32F4-emulator/blob/master/${srcPath(file)}">${file}</a>`;
+        `Rendered live from <a href="https://github.com/danish9661/stm32-emu/blob/master/${srcPath(file)}">${file}</a>`;
     body.innerHTML = (tocs.length >= 3
         ? `<div class="toc"><b>On this page</b><ul>${tocs.map(([id, t]) => `<li><a href="#${id}">${inline(t)}</a></li>`).join('')}</ul></div>`
         : '') + bodyHtml;

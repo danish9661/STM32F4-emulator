@@ -84,7 +84,7 @@ builds in the board matrix (176/176) and the browser smoke.
   Verified: `node site/test_doom_wasm.mjs` (boot → menu → E1M1 → `SAVE ok
   slot=0`) and a headless-Chrome CDP smoke (save → reload-less F9
   quick-load → `LOAD ok`, audio continuous).
-- `stm32f4-emulator` npm package (packed, not published) with a clean
+- `stm32-emulator` npm package (packed, not published) with a clean
   `createSTM32F407({firmware})` API.
 - CI runs the Node test suite on every push; Pages deploys the demo.
 
@@ -289,7 +289,7 @@ builds in the board matrix (176/176) and the browser smoke.
       invocations, `new URL(..., import.meta.url)` paths, no
       `child_process`/native addons, prebuilt WASM needs no Rust
       toolchain).
-- [ ] Publish `stm32f4-emulator` to npm (README documents `npm pack` flow
+- [ ] Publish `stm32-emulator` to npm (README documents `npm pack` flow
       already; a `npm publish` + consumer verification remains).
 - [ ] GitHub Pages: serve the demo over https (gateway mode currently
       needs http:// for plain `ws://`; document a WSS gateway or a
@@ -336,7 +336,7 @@ builds in the board matrix (176/176) and the browser smoke.
  - [x] USB CDC echo (`usb_cdc_test` + `test_usb.mjs` + browser `usbhost.js`).
 
 ### Delivered 2026-08-22 (CLI / DX pass)
- - [x] **`stm32f4-emu` headless CLI** (`cli.mjs`, registered as the `stm32f4-emu`
+ - [x] **`stm32-emu` headless CLI** (`cli.mjs`, registered as the `stm32-emu`
        `bin`): loads `.bin`/`.elf`/`.hex`, boots it, streams guest UART to
        stdout; flags `--inst`, `--format`, `--verbose`, `--help`, `--version`.
  - [x] **`--verbose` register trace** in `site/emulator.js` (`opts.verbose`),
@@ -375,7 +375,7 @@ builds in the board matrix (176/176) and the browser smoke.
 
 ### Product items (not emulator gaps — tracked here so they stop being
 re-filed as model work)
-- [ ] Publish `stm32f4-emu` to npm (README documents `npm pack` flow
+- [ ] Publish `stm32-emu` to npm (README documents `npm pack` flow
       already; a `npm publish` + consumer verification remains). Packaging
       decision, not emulation: the tarball path (`npm pack` → 1.2 MB,
       consumer-tested per AGENTS.md §11) already proves the contents.

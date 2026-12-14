@@ -23,6 +23,117 @@ pub const EXC_RETURN_PSP_FP: u32 = 0xFFFFFFED;
 /// resumes the outer handler. FP variant for an FP-extended frame.
 pub const EXC_RETURN_HANDLER_FP: u32 = 0xFFFFFFE1;
 
+/// ARMv8-M EXC_RETURN bases (DDI 0553): prefix 0xFF, S(bit6)=0, DCRS(bit5)=1,
+/// FType(bit4)=1 (basic frame), ES(bit0)=0 — the no-Security-Extension tier
+/// this slice models. FP frames clear bit 4. Transcribed from
+/// rsemu-cpu-arm `sys::exc_return` (MIT, Karpeles Lab 2026).
+pub const EXC_RETURN_V8_HANDLER: u32 = 0xFFFFFFB0;
+pub const EXC_RETURN_V8_THREAD_MSP: u32 = 0xFFFFFFB8;
+pub const EXC_RETURN_V8_THREAD_PSP: u32 = 0xFFFFFFBC;
+
+/// Encode the ARMv8-M EXC_RETURN for an entry. Handler mode always uses
+/// MSP here (Mode clear + SPSEL set does not exist). `secure` is the
+/// SecureOnly tier (S3): every exception is taken from and to Secure
+/// state, so S(bit6) and ES(bit0) are set — numerically the ARMv7-M
+/// values 0xFFFFFFF1/F9/FD from the v8 bases. Transcribed from
+/// rsemu-cpu-arm `v8m::encode_exc_return` (MIT).
+pub const fn encode_exc_return_v8(from_handler: bool, from_psp: bool, fp_frame: bool, secure: bool) -> u32 {
+    let base = if from_handler {
+        EXC_RETURN_V8_HANDLER
+    } else if from_psp {
+        EXC_RETURN_V8_THREAD_PSP
+    } else {
+        EXC_RETURN_V8_THREAD_MSP
+    };
+    let base = if secure { base | (1 << 6) | 1 } else { base };
+    if fp_frame { base & !(1 << 4) } else { base }
+}
+
+/// Decode an ARMv8-M EXC_RETURN to (to_handler, use_psp, fp_frame), or
+/// None for INVPC. Bits [31:7]=0xFF..FF, DCRS(bit5)=1, reserved bit1=0;
+/// handler-on-PSP is illegal. S/ES must both be clear on the no-SE tier
+/// and both set on a SecureOnly part (`secure`) — mixed values are
+/// illegal in either tier. Transcribed from rsemu-cpu-arm
+/// `v8m::decode_exc_return` (MIT).
+pub const fn decode_exc_return_v8(value: u32, secure: bool) -> Option<(bool, bool, bool)> {
+    const FIXED_MASK: u32 = 0xFFFF_FF80 | (1 << 6) | (1 << 5) | (1 << 1) | 1;
+    let fixed = 0xFFFF_FF80 | (1 << 5) | if secure { (1 << 6) | 1 } else { 0 };
+    if value & FIXED_MASK != fixed {
+        return None;
+    }
+    let to_handler = value & (1 << 3) == 0;
+    let use_psp = value & (1 << 2) != 0;
+    if to_handler && use_psp {
+        return None;
+    }
+    Some((to_handler, use_psp, value & (1 << 4) == 0))
+}
+
+/// `FNC_RETURN` (DDI 0553): what `BLXNS` leaves in LR and what a branch
+/// to it (Thumb bit either way) returns from NS code to the Secure
+/// caller. Transcribed from rsemu-cpu-arm `exec/tz.rs` (MIT).
+pub const FNC_RETURN: u32 = 0xFEFF_FFFF;
+/// Integrity signature at the foot of a callee-saved frame; bit 0 is
+/// the frame's FType on an FPU part (rsemu `INTEGRITY_SIGNATURE`).
+pub const INTEGRITY_SIGNATURE: u32 = 0xFEFA_125B;
+
+/// Encode a TrustZone EXC_RETURN (S4): v8 bases with DCRS(bit5)=1
+/// always (the tail-chain DCRS=0 shape is declined — see the chain
+/// guard in `exception_return`), S(bit6)=from-secure, ES(bit0)=
+/// to-secure. Transcribed from rsemu-cpu-arm `exec/tz.rs` (MIT).
+pub const fn encode_exc_return_tz(
+    from_handler: bool,
+    from_psp: bool,
+    fp_frame: bool,
+    from_secure: bool,
+    to_secure: bool,
+) -> u32 {
+    let base = if from_handler {
+        EXC_RETURN_V8_HANDLER
+    } else if from_psp {
+        EXC_RETURN_V8_THREAD_PSP
+    } else {
+        EXC_RETURN_V8_THREAD_MSP
+    };
+    let mut v = base | (1 << 5);
+    if from_secure {
+        v |= 1 << 6;
+    }
+    if to_secure {
+        v |= 1;
+    }
+    if fp_frame {
+        v & !(1 << 4)
+    } else {
+        v
+    }
+}
+
+/// Decode a TrustZone EXC_RETURN to (to_handler, use_psp, fp_frame,
+/// from_secure(S), to_secure(ES), dcrs). Prefix bits [31:7] must be
+/// all-ones and bit 1 RES0; handler-on-PSP is illegal (rsemu
+/// `decode_exc_return` shape, MIT).
+pub const fn decode_exc_return_tz(
+    value: u32,
+) -> Option<(bool, bool, bool, bool, bool, bool)> {
+    if value & 0xFFFF_FF80 != 0xFFFF_FF80 || value & (1 << 1) != 0 {
+        return None;
+    }
+    let to_handler = value & (1 << 3) == 0;
+    let use_psp = value & (1 << 2) != 0;
+    if to_handler && use_psp {
+        return None;
+    }
+    Some((
+        to_handler,
+        use_psp,
+        value & (1 << 4) == 0,
+        value & (1 << 6) != 0,
+        value & 1 != 0,
+        value & (1 << 5) != 0,
+    ))
+}
+
 /// PC trace for execution debugging: when
 /// enabled, every executed instruction appends its PC. Bounded by the
 /// harness (enable late, drain early); a runaway buffer just costs memory.
@@ -99,7 +210,30 @@ struct SavedFp {
 struct ExcEntry {
     irq: i32,
     to_psp: bool,
-    fp_ext: bool,
+    /// FP frame size in bytes: 0 = basic (32), 104 = extended,
+    /// 168 = VLSTM under TZ+TS (S5c). EXC_RETURN.FType only
+    /// distinguishes basic vs extended; the return path re-derives
+    /// VLSTM from FPCCR.TS (rsemu PopStack).
+    fp_size: u8,
+    /// S4: security state the handler was taken TO (false off-TZ).
+    to_secure: bool,
+}
+
+/// S4 core-side banked register copy (the OTHER security state's):
+/// MSP/PSP + limits, CONTROL.nPRIV/SPSEL, PRIMASK/BASEPRI/FAULTMASK —
+/// rsemu-cpu-arm `Banked` (MIT). FPCA/SFPA are live-only (FPCA sticky
+/// in CONTROL bit 2; SFPA is CONTROL bit 3, Secure-writable).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CoreBank {
+    pub msp: u32,
+    pub psp: u32,
+    pub msplim: u32,
+    pub psplim: u32,
+    /// CONTROL bits 0..1 (nPRIV, SPSEL) only.
+    pub control: u32,
+    pub primask: bool,
+    pub basepri: u8,
+    pub faultmask: bool,
 }
 
 pub struct Cpu {
@@ -144,6 +278,66 @@ pub struct Cpu {
     /// `set_m0_strict` wasm export; survives `reset()` like
     /// `deliver_irqs` (a mode, not per-boot state).
     pub m0_strict: bool,
+    /// Cortex-M3 (ARMv7-M base profile) strict mode: the M4-only
+    /// surfaces fault as undefined — the whole VFP coprocessor space
+    /// (EC00-EFFF + FE rounding forms), TBB/TBH, and the DSP-extension
+    /// multiply families (FB ops 1-4, SMLALD sub-form, SMLSLD form).
+    /// Everything else M4-shaped stays legal (MOVW/MOVT, SDIV/UDIV,
+    /// SMLAL/SMMLA/USADA8, barriers, exclusives — all ARMv7-M/ARMv6T2).
+    /// Decoder faults route through the UsageFault ladder
+    /// (`usage_target`, SHCSR.USGFAULTENA) instead of the loud halt,
+    /// silicon-M3 style; fusions stay ON (every fused shape is a valid
+    /// M3 encoding). Default false: the M4F decoder runs bit-identical.
+    /// Set via the `set_m3_strict` wasm export; survives `reset()`
+    /// like `m0_strict`. CCR trap defaults (UNALIGN_TRP/DIV_0_TRP reset
+    /// 0) already match M3 silicon, so no CCR gate rides along.
+    pub m3_strict: bool,
+    /// Cortex-M33 (ARMv8-M Mainline, NS subset) mode: SG/TT/TTT, the
+    /// LDAx/STLx/LDAEXx/STLEXx acquire-release family, MSPLIM/PSPLIM +
+    /// STKOF, and the v8-M EXC_RETURN format (Absent tier: no Security
+    /// Extension — SG is a NOP, BXNS/BLXNS/TTA* are UNDEFINED, EXC_RETURN
+    /// S/ES must be 0). Adapted from rsemu-cpu-arm v8m (MIT, Karpeles
+    /// Lab 2026; audit in .pw-scratch/rsemu_audit/REPORT.md). Default
+    /// false: the ARMv7-M decoder/exception format runs bit-identically.
+    /// Set via the `set_v8m` wasm export; survives `reset()` like
+    /// `m3_strict` (a mode, not per-boot state; the stack limits in
+    /// `Regs` do reset). TB translation and the interpreter fusions
+    /// stand down under it (their shapes are M4-profile).
+    pub v8m: bool,
+    /// TrustZone present (S4 plumbing only this slice: stored, never
+    /// consulted — the v8m paths above model the no-SE tier). Set via
+    /// the `set_tz` wasm export; survives `reset()`.
+    pub tz: bool,
+    /// SecureOnly tier (S3, rsemu `Security::SecureOnly`): the Security
+    /// Extension is present and the PE resets Secure and never leaves
+    /// it. Observable effects, all storage/reporting only — EXC_RETURN
+    /// gains S/ES set at entry and requires them on return, the SAU is
+    /// storage feeding `TT`'s security half, and nothing is enforced
+    /// (no SecureFault; that is the full-TrustZone tier, S4). Only
+    /// consulted inside the v8m paths. Set via the `set_secure_only`
+    /// wasm export; survives `reset()` like `tz`.
+    pub secure_only: bool,
+    /// S4 current security state (true = Secure; the PE resets Secure).
+    /// Only consulted when `tz` is set; `reset()` restores true. The
+    /// process-global mirror is `system::CURRENT_SECURE`.
+    pub secure: bool,
+    /// S4 banked core copy of the other security state (see CoreBank).
+    pub(crate) other: CoreBank,
+    /// Local exclusive monitor address (v8-M LDAEX/STLEX; the v7-M
+    /// LDREX/STREX arms keep their always-succeed behaviour). None at
+    /// reset and after any STLEX*.
+    pub excl_addr: Option<u32>,
+    /// ARMv8.1-M tail-predication datatype recorded by DLSTP/WLSTP
+    /// (0=.8, 1=.16, 2=.32, 3=.64) for LETP's VLMAX decrement. This
+    /// is the LR/PC half of the MVE tail-loop state only: full VPR
+    /// predication is S7b scope (a real MVE body faults loudly at its
+    /// first vector instruction, so the recorded datatype is the
+    /// only observable piece today). None at reset; LETP with no
+    /// recorded datatype faults (UNDEFINED ladder under v8m) rather
+    /// than guessing a decrement. VCTP inside a body can also set
+    /// the silicon datatype, but VCTP itself faults loudly here, so
+    /// that divergence is unreachable until MVE lands.
+    pub tail_dt: Option<u8>,
     /// Core identity for dual-core phase 2 (WB55): 0 = CPU1 (CM4),
     /// 1 = CPU2 (CM0+). Set by lib.rs at CPU2 creation (`core_id = 1`);
     /// CPU1 objects keep the `new()` default 0. Exception selection
@@ -183,6 +377,32 @@ pub struct Cpu {
     pub art_next: u32,
     pub art_stall_cycles: u64,
     pub ppm_carry: i64,
+    /// Diagnostics (permanent, like `exc_depth`): the last INVPC path
+    /// taken in `exception_return` (1 = empty at entry, 2 = nested
+    /// thread return, 4 = handler return with no outer), the exc depth
+    /// after the pop at that fault, and the outer irq (offset by +16,
+    /// 0xFF = none) — packed by `invpc_diag()`.
+    pub dbg_invpc_path: u32,
+    pub dbg_invpc_depth: u32,
+    pub dbg_invpc_outer: u32,
+    /// Tail-chain returns whose crafted EXC_RETURN named a different
+    /// stack (or FP frame size) than the recorded entry — the chained
+    /// handler's LR must follow the FRAME, not the recorded take.
+    pub dbg_tail_stack_mismatch: u32,
+    pub dbg_tail_fp_mismatch: u32,
+    /// Diagnostic ring of the last exception take/chain/return events
+    /// (packed kind<<16 | (irq+16)<<8 | depth-after, capped at 64):
+    /// 1 = take, 2 = tail-chain enter, 3 = return pop. Lets a probe
+    /// replay the exact nesting sequence around a fault (PX4 fmuv3:
+    /// PendSV taken inside the SysTick common handler).
+    pub dbg_exc_log: Vec<u32>,
+    /// Diagnostic: snapshot at the ArduPilot fmuv3 exit-from-isr svc
+    /// trampoline (0x08005466), taken at the exec16 head BEFORE it_ok:
+    /// [it_n, it_idx, it_cond, it_mask, basepri, xpsr>>28, ipsr,
+    /// taken, faulted, svc_prio_byte]. taken/faulted fill in the SVC
+    /// arm (0 if predication skipped the arm). Lets a probe read the
+    /// exact gate/IT state at the wedging svc without cadence change.
+    pub dbg_svc_tramp: [u32; 10],
 }
 
 /// Sentinel for "no buffered/prefetched ART line".
@@ -201,11 +421,16 @@ impl Cpu {
         // Native tests share one process: a previous test's MPU state must
         // not leak into this instance (the fresh SYS has CTRL=0 regions).
         crate::system::set_mpu_enabled(false);
+        crate::system::set_v8m_active(false);
+        crate::system::set_secure_only_active(false);
+        crate::system::set_tz_active(false);
+        crate::system::set_current_secure(true);
         crate::system::set_mpu_force_unpriv(false);
         crate::system::set_unalign_trp(false);
         let _ = crate::system::take_mpu_fault();
         let _ = crate::system::take_align_fault();
         let _ = crate::system::take_bus_fault();
+        let _ = crate::system::take_secure_fault();
         Self {
             regs: Regs::new(sp, pc),
             cycles: 0,
@@ -221,6 +446,14 @@ impl Cpu {
             fp_stack: Vec::new(),
             deliver_irqs: false,
             m0_strict: false,
+            m3_strict: false,
+            v8m: false,
+            tz: false,
+            secure_only: false,
+            secure: true,
+            other: CoreBank::default(),
+            excl_addr: None,
+            tail_dt: None,
             fp_dp: false,
             core_id: 0,
             sleeping: false,
@@ -229,10 +462,22 @@ impl Cpu {
             art_next: ART_INVALID,
             art_stall_cycles: 0,
             ppm_carry: 0,
+            dbg_invpc_path: 0,
+            dbg_invpc_depth: 0,
+            dbg_invpc_outer: 0xFF,
+            dbg_tail_stack_mismatch: 0,
+            dbg_tail_fp_mismatch: 0,
+            dbg_exc_log: Vec::new(),
+            dbg_svc_tramp: [0; 10],
         }
     }
     pub fn reset(&mut self, sp: u32, pc: u32) {
         self.regs = Regs::new(sp, pc);
+        // S4: a reboot resets into Secure state (the PE reset state).
+        self.secure = true;
+        self.other = CoreBank::default();
+        crate::system::set_current_secure(true);
+        let _ = crate::system::take_secure_fault();
         self.fault = None;
         self.it_cond = 0;
         self.it_mask = 0;
@@ -242,12 +487,21 @@ impl Cpu {
         self.exc_stack.clear();
         self.it_stack.clear();
         self.fp_stack.clear();
+        self.excl_addr = None;
+        self.tail_dt = None;
         self.sleeping = false;
         self.event_register = false;
         self.art_line = ART_INVALID;
         self.art_next = ART_INVALID;
         self.art_stall_cycles = 0;
         self.ppm_carry = 0;
+        self.dbg_invpc_path = 0;
+        self.dbg_invpc_depth = 0;
+        self.dbg_invpc_outer = 0xFF;
+        self.dbg_tail_stack_mismatch = 0;
+        self.dbg_tail_fp_mismatch = 0;
+        self.dbg_exc_log.clear();
+        self.dbg_svc_tramp = [0; 10];
         crate::system::set_cpu_context(true, false);
         crate::system::set_current_ipsr(0);
         // A reboot must not inherit a deferred fault from the old run.
@@ -296,6 +550,231 @@ impl Cpu {
         }
     }
 
+    /// S4: change security state — exchange every banked register with
+    /// the other state's copy (core bank here, SCB/MPU/SysTick via
+    /// `Peripherals::tz_swap_banks`). Transcribed from rsemu-cpu-arm
+    /// `State::switch_security` + `Sys::swap_bank` (MIT). No-op off-TZ.
+    /// The outgoing SP is stashed into its bank first (handler mode
+    /// r13==MSP; thread mode follows SPSEL) so the other state's stack
+    /// pointers — and nested cross-state returns — stay exact.
+    pub(crate) fn switch_security(&mut self, sys: &WasmSystem) {
+        if !self.tz {
+            return;
+        }
+        if self.ipsr != 0 || self.regs.control & 2 == 0 {
+            self.regs.msp = self.regs.r[13];
+        } else if self.regs.r[13] == self.regs.psp {
+            // Thread-on-PSP live SP (the take_exception-prepared state
+            // has r13==MSP with the frame on PSP — never stash over it).
+            self.regs.psp = self.regs.r[13];
+        }
+        let live = CoreBank {
+            msp: self.regs.msp,
+            psp: self.regs.psp,
+            msplim: self.regs.msplim,
+            psplim: self.regs.psplim,
+            control: self.regs.control & 3,
+            primask: self.regs.primask != 0,
+            basepri: self.regs.basepri,
+            faultmask: self.regs.faultmask,
+        };
+        let other = std::mem::replace(&mut self.other, live);
+        self.regs.msp = other.msp;
+        self.regs.psp = other.psp;
+        self.regs.msplim = other.msplim;
+        self.regs.psplim = other.psplim;
+        self.regs.control = (self.regs.control & !3) | other.control;
+        self.regs.primask = other.primask as u32;
+        self.regs.basepri = other.basepri;
+        self.regs.faultmask = other.faultmask;
+        sys.p.tz_swap_banks(sys);
+        self.secure = !self.secure;
+        crate::system::set_current_secure(self.secure);
+        // Sync r13 to the now-live stack (rsemu `sync_stack`).
+        self.regs.r[13] = if self.ipsr == 0 && self.regs.control & 2 != 0 {
+            self.regs.psp
+        } else {
+            self.regs.msp
+        };
+    }
+
+    /// S4: the security state an exception targets (rsemu
+    /// `ExceptionTargetsSecure`). Banked exceptions (HardFault,
+    /// MemManage, UsageFault, SVCall, PendSV, SysTick) target the state
+    /// they were pended in — modeled as the CURRENT state (their S/NS
+    /// pendings are not split in this tree; documented v1 limit).
+    /// BusFault/NMI follow AIRCR.BFHFNMINS; SecureFault always Secure;
+    /// external IRQs follow NVIC_ITNS.
+    /// S5c: whether `irq`'s current-state instance is the Non-secure
+    /// one (banked exceptions pend per state; everything else is
+    /// absolute, so the flag reads false).
+    pub(crate) fn inst_ns_of(&self, irq: i32) -> bool {
+        self.tz
+            && crate::peripherals::nvic::Nvic::is_banked_exc(irq)
+            && !self.secure
+    }
+
+    /// S5c: target state of one specific instance (rsemu
+    /// `targets_secure(e, secure)` for the instance's state): banked
+    /// instances target their own state; BusFault/NMI follow
+    /// BFHFNMINS (HardFault's Secure instance is the one exception
+    /// with no BFHFNMINS re-route — rsemu `3 => !bfhfnmins || secure`);
+    /// SecureFault always Secure; external IRQs follow NVIC_ITNS.
+    pub(crate) fn exc_target_secure_inst(&self, sys: &WasmSystem, irq: i32, ns_inst: bool) -> bool {
+        if !self.tz {
+            return true;
+        }
+        match irq {
+            -9 => true, // SecureFault
+            -11 | -14 => !sys.p.tz_aircr_bit(sys, 13), // BFHFNMINS
+            -13 => !ns_inst || !sys.p.tz_aircr_bit(sys, 13),
+            -12 | -10 | -5 | -2 | -1 => !ns_inst,
+            _ => !self.nvic_cell(sys).borrow().targets_ns(irq),
+        }
+    }
+
+    /// S4 `SG`: in Secure/NSC memory, enter Secure state (from NS the
+    /// return address loses its Thumb bit so the return transitions
+    /// back, rsemu `secure_gateway`). In NS memory a NOP. ITSTATE is
+    /// cleared on entry (silicon).
+    pub(crate) fn secure_gateway(&mut self, sys: &WasmSystem, pc: u32) {
+        let Some(attr) = sys.p.tz_attribution(pc) else {
+            return;
+        };
+        if attr.ns {
+            return;
+        }
+        if !self.secure {
+            self.regs.r[14] &= !1;
+            self.regs.control &= !8; // CONTROL.SFPA
+            self.switch_security(sys);
+        }
+        self.it_n = 0;
+        self.it_idx = 0;
+    }
+
+    /// S4 `BranchToNS` (rsemu): a Secure branch leaving the state when
+    /// the target's Thumb bit is clear.
+    fn branch_to_ns(&mut self, sys: &WasmSystem, target: u32) {
+        self.regs.xpsr |= 0x0100_0000; // T bit
+        if target & 1 == 0 {
+            self.regs.control &= !8; // CONTROL.SFPA
+            self.switch_security(sys);
+        }
+        self.regs.r[15] = target & !1;
+    }
+
+    /// S4 `BXNS`/`BLXNS` (rsemu `bxns`, MIT). Caller (thumb.rs) has
+    /// established Secure state; returns false on the loud-halt shape
+    /// (none today — kept for the NS-undefined gate in the decoder).
+    pub(crate) fn bxns(
+        &mut self,
+        sys: &WasmSystem,
+        mem: &mut FlatMemory,
+        link: bool,
+        target: u32,
+        pc: u32,
+    ) -> bool {
+        if !link {
+            if target | 1 == FNC_RETURN {
+                return self.function_return(sys, mem, pc);
+            }
+            if self.ipsr != 0 && target >> 24 == 0xFF {
+                return self.exception_return(sys, mem, target, pc);
+            }
+            self.branch_to_ns(sys, target);
+            return true;
+        }
+        let next = (pc.wrapping_add(2)) | 1;
+        if target & 1 == 0 {
+            // Call out of Secure state: return address + the exception
+            // number (and SFPA) on the Secure stack; FNC_RETURN in LR.
+            let sp = self.regs.r[13].wrapping_sub(8);
+            if self.sp_violates(sys, sp) {
+                // rsemu check_sp_writeback derives STKOF; the shared
+                // pend path keeps the fault exact (S1 shape).
+                self.pend_stkof(sys, false);
+                return self.fault.is_none();
+            }
+            let privileged = self.ipsr != 0 || self.regs.control & 1 == 0;
+            let saved = (self.regs.xpsr & 0x1FF) | if self.regs.control & 8 != 0 { 1 << 20 } else { 0 };
+            if privileged || true {
+                // The push is a Secure-stack write; the caller runs in
+                // Secure state here, so attribution always presents
+                // Secure and the mem path answers normally.
+                mem.write32(sp, next);
+                mem.write32(sp.wrapping_add(4), saved);
+            }
+            self.regs.r[13] = sp;
+            if self.ipsr == 0 && self.regs.control & 2 != 0 {
+                self.regs.psp = sp;
+            } else {
+                self.regs.msp = sp;
+            }
+            self.regs.r[14] = FNC_RETURN;
+            if self.ipsr != 0 {
+                self.regs.xpsr = (self.regs.xpsr & !0x1FF) | 1;
+            }
+        } else {
+            self.regs.r[14] = next;
+        }
+        self.branch_to_ns(sys, target);
+        true
+    }
+
+    /// S4 `FunctionReturn` (rsemu): a branch to `FNC_RETURN` pops the
+    /// pair `BLXNS` pushed off the Secure stack and re-enters Secure.
+    pub(crate) fn function_return(
+        &mut self,
+        sys: &WasmSystem,
+        mem: &mut FlatMemory,
+        pc: u32,
+    ) -> bool {
+        if self.secure {
+            Self::latch_invpc(sys);
+            self.raise_sync(sys, mem, Self::usage_target(sys));
+            return self.fault.is_none();
+        }
+        let psp = self.ipsr == 0 && self.other.control & 2 != 0;
+        let frame = if psp { self.other.psp } else { self.other.msp };
+        // Read as Secure (rsemu `in_state(true)`): the pair sits on the
+        // Secure stack, which the NS-presented bus would refuse.
+        let priv_save = crate::system::current_secure();
+        crate::system::set_current_secure(true);
+        let retpc = mem.read32(frame);
+        let psr = mem.read32(frame.wrapping_add(4));
+        crate::system::set_current_secure(priv_save);
+        let ipsr_now = self.regs.xpsr & 0x1FF;
+        let stacked = psr & 0x1FF;
+        if !((ipsr_now == 0 && stacked == 0) || (ipsr_now == 1 && stacked != 0)) {
+            Self::latch_invpc(sys);
+            let _ = pc;
+            self.switch_security(sys);
+            self.raise_sync(sys, mem, Self::usage_target(sys));
+            return self.fault.is_none();
+        }
+        self.switch_security(sys);
+        // Live bank is now Secure: advance its SP past the consumed pair.
+        let newsp = frame.wrapping_add(8);
+        if psp {
+            self.regs.psp = newsp;
+        } else {
+            self.regs.msp = newsp;
+        }
+        if self.ipsr == 0 {
+            self.regs.r[13] = if self.regs.control & 2 != 0 { self.regs.psp } else { self.regs.msp };
+        }
+        self.it_n = 0;
+        self.it_idx = 0;
+        self.regs.xpsr = (self.regs.xpsr & !(0x1FF | 0x0700_FC00 | 0x0100_0000))
+            | stacked
+            | if retpc & 1 != 0 { 0x0100_0000 } else { 0 };
+        self.regs.control = (self.regs.control & !8) | if psr & (1 << 20) != 0 { 8 } else { 0 };
+        self.regs.r[15] = retpc & !1;
+        let _ = pc;
+        true
+    }
+
     /// This core's NVIC cell (phase 2): CPU1 -> `nvic`, CPU2 -> `nvic2`.
     /// Every delivery-path NVIC touch in this file (and the one
     /// SEVONPEND probe in thumb.rs) goes through here so selection is
@@ -309,20 +788,34 @@ impl Cpu {
     /// NVIC IPR bytes for external IRQs. Raw bytes throughout: firmware
     /// writes its shifted values to both IPR and BASEPRI, so raw compare
     /// orders identically to silicon's top-bits compare.
-    fn exc_priority(&self, sys: &WasmSystem, irq: i32) -> i32 {
-        match irq {
+    /// S5c: priority of one instance (rsemu `priority_for(e, secure)`):
+    /// banked exceptions read their instance's SHPR byte (Secure from
+    /// the SCB words, Non-secure from the NVIC cell's `ns_priority`),
+    /// BusFault/DebugMon read the shared byte, and AIRCR.PRIS applies
+    /// to Non-secure-targeted programmable priorities. Fixed negatives
+    /// pass through, except HardFault under BFHFNMINS: the Secure
+    /// instance sits at -3, the Non-secure at -1 (rsemu).
+    fn exc_priority_inst(&self, sys: &WasmSystem, irq: i32, ns_inst: bool) -> i32 {
+        let raw = match irq {
             -14 => -2, // NMI
-            -13 => -1, // HardFault
-            -12 | -11 | -10 => {
-                let shpr1 = sys.p.read(sys, 0xE000ED18, 4);
-                ((shpr1 >> (8 * (irq + 12) as u32)) & 0xFF) as i32
+            -13 => {
+                // HardFault: Secure -1 (or -3 with BFHFNMINS), NS -1.
+                if !ns_inst && self.tz && sys.p.tz_aircr_bit(sys, 13) { -3 } else { -1 }
             }
-            -5 => ((sys.p.read(sys, 0xE000ED1C, 4) >> 24) & 0xFF) as i32, // SVCall
-            -4 => ((sys.p.read(sys, 0xE000ED20, 4)) & 0xFF) as i32,       // DebugMon
-            -2 => ((sys.p.read(sys, 0xE000ED20, 4) >> 16) & 0xFF) as i32, // PendSV
-            -1 => ((sys.p.read(sys, 0xE000ED20, 4) >> 24) & 0xFF) as i32, // SysTick
+            -9 => -1,  // S4: SecureFault — fixed just under HardFault (v1; see §101)
+            -12 | -11 | -10 | -5 | -4 | -2 | -1 => {
+                sys.p.sys_priority_byte(sys, (irq + 16) as u32, ns_inst) as i32
+            }
             _ if irq >= 0 => self.nvic_cell(sys).borrow().ext_priority(irq) as i32,
-            _ => 0, // reserved system slots (-3,-6..-9): never generated
+            _ => 0, // reserved system slots (-3,-6..-8): never generated
+        };
+        // S4 AIRCR.PRIS (rsemu `ExceptionPriority`): a Non-secure-targeted
+        // programmable priority p becomes (p >> 1) + 0x80. Fixed negatives
+        // (and SecureFault's) pass through.
+        if self.tz && raw >= 0 && !self.exc_target_secure_inst(sys, irq, ns_inst) && sys.p.tz_aircr_bit(sys, 14) {
+            ((raw as u32) >> 1) as i32 + 0x80
+        } else {
+            raw
         }
     }
 
@@ -340,7 +833,11 @@ impl Cpu {
     /// rule); the subpriority only tie-breaks simultaneously-pending
     /// exceptions of the same group.
     fn exc_group(&self, sys: &WasmSystem, irq: i32) -> i32 {
-        let raw = self.exc_priority(sys, irq);
+        self.exc_group_inst(sys, irq, self.inst_ns_of(irq))
+    }
+
+    fn exc_group_inst(&self, sys: &WasmSystem, irq: i32, ns_inst: bool) -> i32 {
+        let raw = self.exc_priority_inst(sys, irq, ns_inst);
         if raw < 0 {
             raw
         } else {
@@ -349,8 +846,8 @@ impl Cpu {
     }
 
     /// Subpriority (tie-break within a group): the low PRIGROUP+1 bits.
-    fn exc_sub(&self, sys: &WasmSystem, irq: i32) -> u32 {
-        let raw = self.exc_priority(sys, irq);
+    fn exc_sub_inst(&self, sys: &WasmSystem, irq: i32, ns_inst: bool) -> u32 {
+        let raw = self.exc_priority_inst(sys, irq, ns_inst);
         if raw < 0 {
             return 0;
         }
@@ -373,7 +870,11 @@ impl Cpu {
     /// (idle, lower than any programmable 0..255) in thread mode.
     fn execution_priority(&self, sys: &WasmSystem) -> i32 {
         match self.exc_stack.last() {
-            Some(e) => self.exc_group(sys, e.irq),
+            // S5c: the active handler's own instance priority (a Secure
+            // SysTick handler preempted by an NS PendSV compares the NS
+            // instance's group, not the live state's).
+            Some(e) => self.exc_group_inst(sys, e.irq,
+                self.tz && crate::peripherals::nvic::Nvic::is_banked_exc(e.irq) && !e.to_secure),
             None => 256,
         }
     }
@@ -381,6 +882,10 @@ impl Cpu {
     /// Whether an exception is masked right now (PRIMASK/FAULTMASK/BASEPRI).
     /// NMI is never masked; HardFault (-1) is only stopped by FAULTMASK.
     fn exception_masked(&self, sys: &WasmSystem, irq: i32) -> bool {
+        self.exception_masked_inst(sys, irq, self.inst_ns_of(irq))
+    }
+
+    fn exception_masked_inst(&self, sys: &WasmSystem, irq: i32, ns_inst: bool) -> bool {
         if irq == -14 {
             return false;
         }
@@ -389,12 +894,12 @@ impl Cpu {
         // -1/-2 handlers keep the v7 grouping below (HardFault is not
         // PRIMASK-maskable).
         if self.m0_strict {
-            return self.exc_group(sys, irq) >= 0 && self.regs.primask != 0;
+            return self.exc_group_inst(sys, irq, ns_inst) >= 0 && self.regs.primask != 0;
         }
         if self.regs.faultmask {
             return true;
         }
-        let group = self.exc_group(sys, irq);
+        let group = self.exc_group_inst(sys, irq, ns_inst);
         if group < 0 {
             return false;
         }
@@ -414,43 +919,70 @@ impl Cpu {
     /// urgent pending exception always wins before any handler's first
     /// instruction.
     fn select_pending(&self, sys: &WasmSystem) -> Option<i32> {
+        self.select_pending_inst(sys).map(|(irq, _)| irq)
+    }
+
+    /// S5c: instance-aware selection (rsemu `candidate`, MIT): every
+    /// pending instance — Secure instances + external IRQs from the
+    /// absolute bitmap, Non-secure banked instances from `ns_pending`
+    /// — competes by (group, sub, exception number, Secure first).
+    /// Returns (irq, ns_instance). Enabled gate per rsemu
+    /// `enabled_for`: the NS HardFault exists only under BFHFNMINS,
+    /// MemManage/UsageFault need their instance's SHCSR enable.
+    fn select_pending_inst(&self, sys: &WasmSystem) -> Option<(i32, bool)> {
         let exec_prio = self.execution_priority(sys);
-        let bits = self.nvic_cell(sys).borrow().pending_bits();
-        let mut best: Option<(i32, u32, i32)> = None; // (group, sub, irq)
-        for half in 0..2 {
-        let mut b = bits[half];
-        while b != 0 {
-            let bit = half as i32 * 128 + b.trailing_zeros() as i32;
-            b &= !(1u128 << b.trailing_zeros());
-            let irq = bit - 16;
-            // Enabled gate (external IRQs need ISER; system always on).
-            let enabled = if irq < 0 {
-                true
-            } else {
+        let mut best: Option<(i32, u32, i32, bool)> = None; // (group, sub, irq, ns)
+        let consider = |irq: i32, ns_inst: bool, best: &mut Option<(i32, u32, i32, bool)>| {
+            // Enabled gate.
+            let enabled = if irq >= 0 {
                 self.nvic_cell(sys).borrow().is_enabled(irq)
+            } else if self.tz {
+                match irq {
+                    -13 if ns_inst => sys.p.tz_aircr_bit(sys, 13), // BFHFNMINS
+                    -12 => sys.p.shcsr_enable_inst(16, ns_inst),
+                    -10 => sys.p.shcsr_enable_inst(18, ns_inst),
+                    _ => true,
+                }
+            } else {
+                true
             };
             if !enabled {
-                continue;
+                return;
             }
-            // Mask gates (PRIMASK/FAULTMASK/BASEPRI) + preemption gate.
-            if self.exception_masked(sys, irq) {
-                continue;
+            if self.exception_masked_inst(sys, irq, ns_inst) {
+                return;
             }
-            let group = self.exc_group(sys, irq);
+            let group = self.exc_group_inst(sys, irq, ns_inst);
             if group >= exec_prio {
-                continue;
+                return;
             }
-            let sub = self.exc_sub(sys, irq);
-            let better = match best {
+            let sub = self.exc_sub_inst(sys, irq, ns_inst);
+            let better = match *best {
                 None => true,
-                Some((bg, bs, bi)) => (group, sub, irq) < (bg, bs, bi),
+                Some((bg, bs, bi, bn)) => (group, sub, irq, ns_inst) < (bg, bs, bi, bn),
             };
             if better {
-                best = Some((group, sub, irq));
+                *best = Some((group, sub, irq, ns_inst));
+            }
+        };
+        let bits = self.nvic_cell(sys).borrow().pending_bits();
+        for half in 0..2 {
+            let mut b = bits[half];
+            while b != 0 {
+                let bit = half as i32 * 128 + b.trailing_zeros() as i32;
+                b &= !(1u128 << b.trailing_zeros());
+                consider(bit - 16, false, &mut best);
             }
         }
+        if self.tz {
+            let mut nsb = self.nvic_cell(sys).borrow().ns_pending_bits();
+            while nsb != 0 {
+                let exc = nsb.trailing_zeros() as i32;
+                nsb &= !(1u32 << exc);
+                consider(exc - 16, true, &mut best);
+            }
         }
-        best.map(|(_, _, irq)| irq)
+        best.map(|(_, _, irq, ns)| (irq, ns))
     }
 
     /// Non-consuming delivery predicate: an exception is enabled, unmasked
@@ -460,6 +992,41 @@ impl Cpu {
     /// exact delivery with translated blocks enabled. Raw NVIC pending is
     /// NOT the right test: a disabled or masked IRQ would make a naive
     /// driver loop step one instruction per submission.
+    /// Diagnostic: live exception nesting depth (exc_stack len).
+    pub fn exc_depth(&self) -> usize { self.exc_stack.len() }
+    /// Diagnostic: current IPSR exception number (0 = thread).
+    pub fn ipsr_val(&self) -> u32 { self.ipsr }
+    /// Diagnostic: packed last-INVPC record (path | depth<<8 | outer<<16,
+    /// outer = irq+16, 0xFF = none). See the `dbg_invpc_*` fields.
+    pub fn invpc_diag(&self) -> u32 {
+        self.dbg_invpc_path | (self.dbg_invpc_depth << 8) | (self.dbg_invpc_outer << 16)
+    }
+    /// Diagnostic: live IT-block state (n/idx/cond/mask).
+    pub fn it_n(&self) -> u8 { self.it_n }
+    pub fn it_idx(&self) -> u8 { self.it_idx }
+    pub fn it_cond(&self) -> u8 { self.it_cond }
+    pub fn it_mask(&self) -> u8 { self.it_mask }
+    /// Diagnostic: tail-chain frame mismatches (stack low 16, FP high 16).
+    pub fn tail_diag(&self) -> u32 {
+        (self.dbg_tail_stack_mismatch.min(0xFFFF))
+            | (self.dbg_tail_fp_mismatch.min(0xFFFF) << 16)
+    }
+    fn exc_log(&mut self, kind: u32, irq: i32) {
+        let e = (kind << 16) | (((irq + 16) as u32 & 0xFF) << 8) | (self.exc_stack.len() as u32 & 0xFF);
+        self.exc_log_raw(e);
+    }
+    fn exc_log_raw(&mut self, e: u32) {
+        self.dbg_exc_log.push(e);
+        if self.dbg_exc_log.len() > 64 {
+            self.dbg_exc_log.remove(0);
+        }
+    }
+    fn note_invpc(&mut self, path: u32, depth: u32, outer: Option<i32>) {
+        self.dbg_invpc_path = path;
+        self.dbg_invpc_depth = depth;
+        self.dbg_invpc_outer = outer.map(|i| (i + 16) as u32).unwrap_or(0xFF);
+    }
+
     pub fn pending_ready(&self, sys: &WasmSystem) -> bool {
         self.select_pending(sys).is_some()
     }
@@ -481,8 +1048,13 @@ impl Cpu {
             self.nvic_cell(sys).borrow_mut().set_intr_pending(irq);
             return;
         }
+        // S5c: a synchronous raise belongs to the CURRENT state's
+        // instance (the faulting/SVC context); SecureFault's
+        // escalation switches to Secure before re-raising, so this
+        // stays exact there too.
+        let ns_inst = self.inst_ns_of(irq);
         let blocked =
-            self.exception_masked(sys, irq) || self.exc_group(sys, irq) >= self.execution_priority(sys);
+            self.exception_masked_inst(sys, irq, ns_inst) || self.exc_group_inst(sys, irq, ns_inst) >= self.execution_priority(sys);
         if blocked {
             if irq == -13 || irq == -14 {
                 // Even HardFault is blocked (FAULTMASK): silicon lockup.
@@ -492,8 +1064,46 @@ impl Cpu {
             self.raise_sync(sys, mem, -13);
             return;
         }
-        self.nvic_cell(sys).borrow_mut().take_pending_irq(irq);
-        self.take_exception(sys, mem, irq);
+        self.nvic_cell(sys).borrow_mut().take_pending_inst(irq, ns_inst);
+        self.take_exception_inst(sys, mem, irq, ns_inst);
+    }
+
+    /// S4: raise a SecureFault (exception 7, irq -9; rsemu
+    /// `secure_fault`): latch SFSR/SFAR, then take it to Secure state
+    /// when SHCSR.SECUREFAULTENA (bit 19) permits, else escalate to the
+    /// Secure HardFault. With delivery off this is a loud halt, like
+    /// raise_sync. `pub(crate)` for the decoder's SG/BXNS/fetch arms.
+    pub(crate) fn raise_secure(
+        &mut self,
+        sys: &WasmSystem,
+        mem: &mut FlatMemory,
+        bits: u32,
+        addr: Option<u32>,
+    ) {
+        let _ = crate::system::take_secure_fault();
+        let latched = bits | if addr.is_some() { 1 << 6 } else { 0 };
+        sys.p.latch_secure_status(latched, addr);
+        if !self.deliver_irqs {
+            self.fault = Some(CpuFault { pc: self.regs.r[15] & !1, op1: 0xDEAD, op2: 0, len: 2 });
+            return;
+        }
+        // S5c: SECUREFAULTENA lives in the Secure SHCSR word — an MMIO
+        // read from NS state would consult the NS instance word (the
+        // per-instance view), so read the Secure instance directly.
+        let enabled = sys.p.shcsr_enable_inst(19, false);
+        let blocked = self.exception_masked(sys, -9)
+            || self.exc_group(sys, -9) >= self.execution_priority(sys);
+        if enabled && !blocked {
+            self.nvic_cell(sys).borrow_mut().take_pending_irq(-9);
+            self.take_exception(sys, mem, -9);
+            return;
+        }
+        // Escalation: the Secure HardFault (rsemu: a disabled/blocked
+        // SecureFault escalates to Secure state).
+        if !self.secure {
+            self.switch_security(sys);
+        }
+        self.raise_sync(sys, mem, -13);
     }
 
     /// WFI/WFE sleep-entry rule for the thumb decoder (`pub(crate)`): sleep
@@ -510,7 +1120,27 @@ impl Cpu {
     /// (negative irq) and external IRQs, thread or nested (an IRQ taken in
     /// handler mode runs on MSP and returns via F1 to the outer handler).
     pub fn take_exception(&mut self, sys: &WasmSystem, mem: &mut FlatMemory, irq: i32) {
+        let ns_inst = self.inst_ns_of(irq);
+        self.take_exception_inst(sys, mem, irq, ns_inst);
+    }
+
+    /// S5c: take one specific instance (selection/raise_sync resolved
+    /// it; banked instances target their own state).
+    pub fn take_exception_inst(&mut self, sys: &WasmSystem, mem: &mut FlatMemory, irq: i32, ns_inst: bool) {
+        // Diag: interrupted PC high byte (kind5) + outer IPSR (kind6), so a
+        // probe can tell exactly where a nested take landed (PX4 fmuv3:
+        // SDIO preempting SysTick's common handler in its save window).
+        self.exc_log(5, ((self.regs.r[15] >> 8) & 0xFF) as i32 - 16);
+        self.exc_log_raw((6 << 16) | (((self.ipsr & 0xFF) as u32) << 8) | (self.exc_stack.len() as u32 & 0xFF));
         let vector = (16 + irq) as u32;
+        // S4: target security state + callee-saved shield. The frame
+        // stacks in the CURRENT state; a cross-state take switches after
+        // stacking (rsemu PushStack -> taken). A Secure context taken
+        // to a Non-secure handler gets the callee frame below it.
+        let tz_on = self.tz && self.v8m;
+        let from_secure = self.secure;
+        let to_secure = if tz_on { self.exc_target_secure_inst(sys, irq, ns_inst) } else { from_secure };
+        let callee_push = tz_on && from_secure && !to_secure;
         // Bank the thread stack, then run the handler on MSP. The frame
         // goes onto the CURRENT stack (PSP if thread+PSP, else MSP) — this
         // is what makes FreeRTOS task stacks work.
@@ -526,9 +1156,14 @@ impl Cpu {
         // 26-word extended frame; otherwise the classic 8-word frame.
         let fpccr0 = sys.p.read(sys, 0xE000EF34, 4);
         let fp_ext = self.regs.control & 4 != 0 && fpccr0 & (1 << 31) != 0;
+        // S5c VLSTM (rsemu tz_entry, MIT): in Secure state with
+        // FPCCR.TS set, the extended frame grows by S16-S31 (168
+        // bytes total: S16-S31 at +104, FPSCR stays at +96).
+        let fp_ts = fp_ext && tz_on && from_secure && fpccr0 & (1 << 26) != 0;
+        let fp_size: u32 = if !fp_ext { 0 } else if fp_ts { 168 } else { 104 };
         // ARM frame layout (low->high): R0-R3, R12, LR, PC, xPSR (+0..28),
         // then (extended only) S0-S15 (+32..92), FPSCR (+96), RESERVED.
-        sp = sp.wrapping_sub(if fp_ext { 104 } else { 32 });
+        sp = sp.wrapping_sub(if fp_ext { fp_size } else { 32 });
         // STKALIGN (CCR bit 9, silicon reset 1): 8-byte-align the frame,
         // padding one word below it and flagging xPSR bit 9 (the return
         // path skips the pad from the stacked xPSR).
@@ -537,6 +1172,23 @@ impl Cpu {
             sp = sp.wrapping_sub(4);
             pad = 4;
         }
+        // S4 callee-saved block sits below the basic frame (its base is
+        // the SP every bank sync below must publish for the return).
+        if callee_push {
+            sp = sp.wrapping_sub(0x28);
+        }
+        let basic = if callee_push { sp.wrapping_add(0x28) } else { sp };
+        // ARMv8-M stack-limit entry rule (DDI 0553 PushStack): a frame
+        // crossing the current stack's limit is written only down to the
+        // limit, SP stops at the limit, and STKOF pends as a derived
+        // exception after entry completes (rsemu v8m model). The limit
+        // consulted is the stack the frame goes onto (PSP for a
+        // thread-on-PSP entry, else MSP).
+        let stkof_floor: Option<u32> = if self.v8m && self.sp_violates(sys, sp) {
+            Some(if was_psp { self.regs.psplim } else { self.regs.msplim })
+        } else {
+            None
+        };
         // Stacking is privileged even when the thread is unprivileged
         // (silicon rule), so publish handler context BEFORE the
         // pre-validation: the frame check must use handler privilege.
@@ -546,8 +1198,10 @@ impl Cpu {
         // loudly BEFORE anything is pushed or written (delivery is
         // impossible — the stack needed to take an exception is itself
         // broken, unrecoverable by construction).
+        let frame_total = (if fp_ext { fp_size } else { 32 }) + pad + if callee_push { 0x28 } else { 0 };
+        let check_addr = stkof_floor.unwrap_or(sp);
         if crate::system::is_mpu_enabled()
-            && sys.p.mpu_check(sp, (if fp_ext { 104 } else { 32 }) + pad, true, false).is_some()
+            && sys.p.mpu_check(check_addr, sp.wrapping_add(frame_total).wrapping_sub(check_addr), true, false).is_some()
         {
             crate::system::latch_memmanage_fault(sys, 1 << 4, None);
             self.fault = Some(CpuFault { pc: self.regs.r[15] & !1, op1: 0xDEAD, op2: 0, len: 2 });
@@ -556,7 +1210,9 @@ impl Cpu {
         // Frame base sits above the pad word (all store offsets below are
         // from here; r13/MSP keep the post-pad SP so the return advance
         // covers frame+pad together).
-        // Save IT state; the handler starts with a clean ITSTATE.
+        // Save IT state; the handler starts with a clean ITSTATE. (The
+        // stacked xPSR also carries ITSTATE bits — sync keeps live xPSR
+        // encoded; the return restores from the FRAME, silicon-style.)
         self.it_stack.push(SavedIt {
             cond: self.it_cond,
             mask: self.it_mask,
@@ -565,8 +1221,12 @@ impl Cpu {
         });
         self.it_n = 0;
         self.it_idx = 0;
+        // NOTE: live xPSR IT bits are cleared by sync AFTER the stacking
+        // writes below (the stacked xPSR must carry the interrupted
+        // ITSTATE, read from regs.xpsr at the wr() for basic+28).
         let nested = self.ipsr != 0;
-        self.exc_stack.push(ExcEntry { irq, to_psp: was_psp, fp_ext });
+        self.exc_stack.push(ExcEntry { irq, to_psp: was_psp, fp_size: fp_size as u8, to_secure });
+        self.exc_log(1, irq);
         // Save the lazy-FP state for nesting (an inner reserve clobbers the
         // model's LSPACT/FPCAR; the pop on return restores the outer frame).
         let prev_fpccr = sys.p.read(sys, 0xE000EF34, 4);
@@ -574,31 +1234,54 @@ impl Cpu {
             lspact: prev_fpccr & 1 != 0,
             fpcar: sys.p.read(sys, 0xE000EF38, 4),
         });
-        mem.write32(sp, self.regs.r[0]);
-        mem.write32(sp.wrapping_add(4), self.regs.r[1]);
-        mem.write32(sp.wrapping_add(8), self.regs.r[2]);
-        mem.write32(sp.wrapping_add(12), self.regs.r[3]);
-        mem.write32(sp.wrapping_add(16), self.regs.r[12]);
-        mem.write32(sp.wrapping_add(20), self.regs.r[14]);
-        mem.write32(sp.wrapping_add(24), self.regs.r[15]);
+        // Stack-limit clamped writes: with an STKOF floor, words below
+        // the limit are not written at all (see stkof_floor above).
+        let wr = |mem: &mut FlatMemory, at: u32, v: u32| {
+            if stkof_floor.map_or(true, |f| at >= f) {
+                mem.write32(at, v);
+            }
+        };
+        if callee_push {
+            // PushCalleeStack (rsemu, MIT): signature + R4-R11 below the
+            // basic frame. Bit 0 = EXC_RETURN.FType (our FPU part).
+            let sig = (INTEGRITY_SIGNATURE & !1) | if fp_ext { 0 } else { 1 };
+            wr(mem, sp, sig);
+            for k in 0..8u32 {
+                wr(mem, sp.wrapping_add(8 + 4 * k), self.regs.r[4 + k as usize]);
+            }
+        }
+        wr(mem, basic, self.regs.r[0]);
+        wr(mem, basic.wrapping_add(4), self.regs.r[1]);
+        wr(mem, basic.wrapping_add(8), self.regs.r[2]);
+        wr(mem, basic.wrapping_add(12), self.regs.r[3]);
+        wr(mem, basic.wrapping_add(16), self.regs.r[12]);
+        wr(mem, basic.wrapping_add(20), self.regs.r[14]);
+        wr(mem, basic.wrapping_add(24), self.regs.r[15]);
         // xPSR with the T-bit set (R0 landed lowest, xPSR highest), plus
         // the ALIGN pad flag (bit 9) when STKALIGN padded above.
         let xpsr = self.regs.xpsr | 0x01000000 | if pad != 0 { 0x200 } else { 0 };
-        mem.write32(sp.wrapping_add(28), xpsr);
-        // Handler mode always runs on MSP (r13 already is the live MSP;
-        // no bank reload here — reloading from the MSP bank would clobber a
-        // live outer-handler SP on a nested take, cpu_bug #11).
+        wr(mem, basic.wrapping_add(28), xpsr);
+        thumb::sync_it_xpsr(self); // handler starts with ITSTATE=0 in live xPSR
+        // Handler mode always runs on MSP: see the SP selection at the
+        // bank assignment below (PSP-thread entries reload r13 from the
+        // MSP bank; nested/MSP entries continue on the MSP frame).
         // LR = EXC_RETURN for where this handler returns to: a nested take
         // (preemption) returns via F1 to the outer handler; a thread take
         // selects the thread stack it came from. FType bit follows the
         // reserved frame size.
-        self.regs.r[14] = match (nested, was_psp, fp_ext) {
-            (true, _, false) => EXC_RETURN_HANDLER,
-            (true, _, true) => EXC_RETURN_HANDLER_FP,
-            (false, false, false) => EXC_RETURN_MSP,
-            (false, true, false) => EXC_RETURN_PSP,
-            (false, false, true) => EXC_RETURN_MSP_FP,
-            (false, true, true) => EXC_RETURN_PSP_FP,
+        self.regs.r[14] = if tz_on {
+            encode_exc_return_tz(nested, was_psp, fp_ext, from_secure, to_secure)
+        } else if self.v8m {
+            encode_exc_return_v8(nested, was_psp, fp_ext, self.secure_only)
+        } else {
+            match (nested, was_psp, fp_ext) {
+                (true, _, false) => EXC_RETURN_HANDLER,
+                (true, _, true) => EXC_RETURN_HANDLER_FP,
+                (false, false, false) => EXC_RETURN_MSP,
+                (false, true, false) => EXC_RETURN_PSP,
+                (false, false, true) => EXC_RETURN_MSP_FP,
+                (false, true, true) => EXC_RETURN_PSP_FP,
+            }
         };
         // FAULTMASK clears on every exception entry except NMI (silicon:
         // a fault handler must be able to fault again, or nothing would
@@ -606,15 +1289,26 @@ impl Cpu {
         if irq != -14 {
             self.regs.faultmask = false;
         }
-        // r13/msp both advance past the pushed frame (post-push SP). The
-        // THREAD bank advances too when coming from thread+PSP, so a later
-        // `mrs psp` (PendSV save) points BELOW the entry frame.
-        self.regs.r[13] = sp;
-        self.regs.msp = sp;
-        // (Without the PSP advance the entry frame is clobbered and the
-        // switch-back unstacks garbage — the FreeRTOS slide.)
+        // Handler SP selection (silicon): the frame went onto the CURRENT
+        // stack, but the handler itself always runs on MSP. A thread-on-PSP
+        // entry frames on PSP (PSP bank = frame base, so a later `mrs psp`
+        // PendSV/epilogue save points at the frame) while r13 becomes the
+        // MSP BANK (main stack, unchanged) — not the frame address. Any
+        // other entry (thread-on-MSP, nested) frames on MSP and the
+        // handler continues below the frame there. Running a PSP-entry
+        // handler on the PSP frame stack merges handler pushes into the
+        // thread stack below the frame, exactly where ChibiOS's epilogue
+        // crafts its fake frame (frame-104..frame): the epilogue's
+        // push{r4,lr} slot at frame-8 is then overwritten by the crafted
+        // FPSCR store at [crafted+96], corrupting the saved r4 across
+        // the switch (ArduPilot lane: delayEt `ldr r3,[r4,#0]` with
+        // r4=0 BusFault; chunk200 variant: wild SP into __port_switch).
         if was_psp {
-            self.regs.psp = sp;
+            self.regs.psp = stkof_floor.unwrap_or(sp);
+            self.regs.r[13] = self.regs.msp;
+        } else {
+            self.regs.r[13] = stkof_floor.unwrap_or(sp);
+            self.regs.msp = stkof_floor.unwrap_or(sp);
         }
         // Lazy FP stacking (VFPv4-SP): with CONTROL.FPCA (thread uses the
         // FPU) and FPCCR.ASPEN, reserve the 26-word extended frame now.
@@ -628,22 +1322,49 @@ impl Cpu {
         // fp_stack nesting push both cover it as-is.)
         if fp_ext {
             if fpccr0 & (1 << 30) != 0 {
-                mem.write32(sp.wrapping_add(96), self.regs.fpscr);
-                sys.p.write(sys, 0xE000EF38, 4, sp.wrapping_add(32));
+                wr(mem, basic.wrapping_add(96), self.regs.fpscr);
+                sys.p.write(sys, 0xE000EF38, 4, basic.wrapping_add(32));
                 sys.p.write(sys, 0xE000EF34, 4, fpccr0 | 1);
             } else {
                 for i in 0..16 {
-                    mem.write32(sp.wrapping_add(32 + 4 * i as u32), self.regs.s[i]);
+                    wr(mem, basic.wrapping_add(32 + 4 * i as u32), self.regs.s[i]);
                 }
-                mem.write32(sp.wrapping_add(96), self.regs.fpscr);
+                wr(mem, basic.wrapping_add(96), self.regs.fpscr);
+                if fp_ts {
+                    // S5c VLSTM eager half (rsemu push_fp): S16-S31 at
+                    // +104, then the live FP file clears (Secure state
+                    // does not outlive the push).
+                    for i in 16..32 {
+                        wr(mem, basic.wrapping_add(104 + 4 * (i as u32 - 16)), self.regs.s[i]);
+                    }
+                    for i in 0..32 {
+                        self.regs.s[i] = 0;
+                    }
+                    self.regs.fpscr = 0;
+                }
             }
+        }
+        // S4 taken() cross-state finish: shield the Secure context from
+        // an NS handler (zeroed registers), swap banks, and run the
+        // handler on the TARGET state's MSP (VTOR load below then reads
+        // the target bank — the swap makes it live).
+        if tz_on && to_secure != from_secure {
+            if !to_secure && from_secure {
+                for r in 0..13 {
+                    self.regs.r[r] = 0;
+                }
+                self.regs.xpsr &= 0x0100_01FF;
+            }
+            self.switch_security(sys);
+            self.regs.control &= !(2 | 4 | 8); // SPSEL|FPCA|SFPA
+            self.regs.r[13] = self.regs.msp;
         }
         self.ipsr = vector;
         // Exception entry sets the local event register (a WFE after this
         // ISR must observe the event and skip sleep).
         self.event_register = true;
         crate::system::set_current_ipsr(vector);
-        Self::set_shcsr_active(sys, irq);
+        Self::set_shcsr_active_inst(sys, irq, ns_inst);
         // Activation clears a stored ICSR SET-pending bit (the model
         // pending bit cleared at take time; without this ICSR reads stale).
         if irq == -2 {
@@ -656,9 +1377,18 @@ impl Cpu {
         self.nvic_cell(sys).borrow_mut().set_in_interrupt(true);
         // Load handler PC through VTOR (model SCB, default 0x08000000).
         let vtor = sys.p.read(sys, 0xE000ED08, 4);
-        let handler = mem.read32(vtor.wrapping_add(vector * 4));
+        let handler = mem.fetch32(vtor.wrapping_add(vector * 4));
         self.regs.r[15] = handler | 1;
         sys.p.dwt_count_exc(sys);
+        // Entry STKOF pends only once entry is complete; ordinary
+        // priority arbitration then decides whether it preempts the
+        // handler just entered (DDI 0553 PushStack).
+        if stkof_floor.is_some() {
+            // S5c: the derived fault belongs to the interrupted
+            // context's instance (the state live now may be the
+            // cross-state target's).
+            self.pend_stkof(sys, tz_on && !from_secure);
+        }
     }
 
     /// Perform an exception return for an EXC_RETURN value in `exc`.
@@ -674,17 +1404,93 @@ impl Cpu {
         exc: u32,
         pc: u32,
     ) -> bool {
-        // EXC_RETURN bit 4 (FType): 0 = FP-extended 26-word frame.
-        let extended = exc & 0x10 == 0;
-        let to_handler = exc == EXC_RETURN_HANDLER || exc == EXC_RETURN_HANDLER_FP;
-        if exc != EXC_RETURN_MSP
-            && exc != EXC_RETURN_PSP
-            && exc != EXC_RETURN_MSP_FP
-            && exc != EXC_RETURN_PSP_FP
-            && !to_handler
-        {
-            self.fault = Some(CpuFault { pc, op1: 0x4770, op2: 0, len: 2 });
-            return false;
+        self.exc_log(4, (exc & 0xFF) as i32 - 16);
+        // EXC_RETURN decode: ARMv7-M exact values below, or the ARMv8-M
+        // bitfield when v8m is on (rsemu decode_exc_return shape). An
+        // illegal v8-M value is INVPC through the UsageFault ladder with
+        // the frame untouched — including v7-M-format values, whose
+        // S/ES bits an S-less core never produces.
+        // S4 decode: (to_handler, to_psp, extended, from_secure S,
+        // to_secure ES, dcrs). Non-TZ paths fill S/ES with the current
+        // state and DCRS=1 so every guard below is inert.
+        let tz_on = self.tz && self.v8m;
+        let (to_handler, to_psp, extended, from_sec, es_sec, dcrs) = if tz_on {
+            match decode_exc_return_tz(exc) {
+                Some((h, p, f, fs, es, d)) => (h, p, f, fs, es, d),
+                None => {
+                    self.note_invpc(1, self.exc_stack.len() as u32, self.exc_stack.last().map(|e| e.irq));
+                    Self::latch_invpc(sys);
+                    self.raise_sync(sys, mem, Self::usage_target(sys));
+                    return self.fault.is_none();
+                }
+            }
+        } else if self.v8m {
+            match decode_exc_return_v8(exc, self.secure_only) {
+                Some((h, p, f)) => (h, p, f, self.secure, self.secure, true),
+                None => {
+                    self.note_invpc(1, self.exc_stack.len() as u32, self.exc_stack.last().map(|e| e.irq));
+                    Self::latch_invpc(sys);
+                    self.raise_sync(sys, mem, Self::usage_target(sys));
+                    return self.fault.is_none();
+                }
+            }
+        } else {
+            // EXC_RETURN bit 4 (FType): 0 = FP-extended 26-word frame.
+            let extended = exc & 0x10 == 0;
+            let to_handler = exc == EXC_RETURN_HANDLER || exc == EXC_RETURN_HANDLER_FP;
+            if exc != EXC_RETURN_MSP
+                && exc != EXC_RETURN_PSP
+                && exc != EXC_RETURN_MSP_FP
+                && exc != EXC_RETURN_PSP_FP
+                && !to_handler
+            {
+                self.fault = Some(CpuFault { pc, op1: 0x4770, op2: 0, len: 2 });
+                return false;
+            }
+            let to_psp = exc == EXC_RETURN_PSP || exc == EXC_RETURN_PSP_FP;
+            (to_handler, to_psp, extended, self.secure, self.secure, true)
+        };
+        // S4 ValidateExceptionReturn (rsemu, MIT): a Non-secure handler
+        // may neither retire a Secure exception (ES set from NS) nor
+        // claim a callee-saved frame (DCRS clear from NS). INVER goes
+        // through the SecureFault latch with the frame untouched (no
+        // stack has been popped yet at this point).
+        if tz_on {
+            let cur = self.secure;
+            if (!cur || !es_sec) && (!dcrs || es_sec) {
+                sys.p.latch_secure_status(1 << 2, None); // SFSR.INVER
+                self.raise_secure(sys, mem, 1 << 2, None);
+                return self.fault.is_none();
+            }
+            // S4 callee integrity pre-check (before any pops): a return
+            // to Secure through a callee frame must find the signature
+            // at the frame foot (rsemu PopStack; a mismatch is INVIS).
+            let callee_case = from_sec && (!es_sec || !dcrs);
+            if callee_case {
+                let base = if from_sec == self.secure {
+                    if to_psp && !to_handler {
+                        self.regs.psp
+                    } else if self.ipsr != 0 {
+                        self.regs.r[13]
+                    } else {
+                        self.regs.msp
+                    }
+                } else if to_psp && !to_handler {
+                    self.other.psp
+                } else {
+                    self.other.msp
+                };
+                let expected = (INTEGRITY_SIGNATURE & !1) | ((exc >> 4) & 1);
+                let save_sec = crate::system::current_secure();
+                crate::system::set_current_secure(true);
+                let sig = mem.read32(base);
+                crate::system::set_current_secure(save_sec);
+                if sig != expected {
+                    sys.p.latch_secure_status(1 << 1, None); // SFSR.INVIS
+                    self.raise_secure(sys, mem, 1 << 1, None);
+                    return self.fault.is_none();
+                }
+            }
         }
         // A return needs a live entry. The frame SIZE, however, follows
         // the EXC_RETURN's own FType bit — not the size recorded for the
@@ -699,6 +1505,7 @@ impl Cpu {
         // INVPC here at the handler's `bx lr`.) The recorded fp_ext
         // still drives tail-chain frame reuse below.
         if self.exc_stack.last().is_none() {
+            self.note_invpc(1, 0, None);
             Self::latch_invpc(sys);
             self.raise_sync(sys, mem, Self::usage_target(sys));
             return self.fault.is_none();
@@ -715,18 +1522,37 @@ impl Cpu {
         // which is why the comment above calls out CURRENT values.
         // The FP variants (ED/E9) select the same bank as their FType=1
         // twins; F1/E1 always unstack from MSP (handler mode runs on MSP).
-        let to_psp = exc == EXC_RETURN_PSP || exc == EXC_RETURN_PSP_FP;
         let mut sp = if to_psp { self.regs.psp } else { self.regs.r[13] };
         // Pop the returning entry's saved state first (its IT/FP context is
         // done; the outer frame owns the model FP state again). The FP pop
         // is unconditional: every take pushes exactly one save, so every
         // return pops one — 8-word returns used to leak these.
+        // ITSTATE restores from the STACKED xPSR (silicon: EPSR.IT rides
+        // the frame; there is no side stack). The it_stack pop only keeps
+        // the push/pop bookkeeping balanced — its values are NOT used:
+        // guest-crafted frames (ChibiOS epilogue xPSR=0x01000000) carry
+        // ITSTATE=0 by design, and restoring the interrupted thread's
+        // mid-block IT instead predicated the exit-from-isr svc OFF
+        // (ArduPilot fmuv3 wedge at 91M inst: svc slot2 HI against the
+        // crafted frame's zeroed flags). Callee-shield frames (S4) sit
+        // 0x28 below the basic frame, hence the offset.
         if let Some(saved) = self.it_stack.pop() {
             self.it_cond = saved.cond;
             self.it_mask = saved.mask;
             self.it_n = saved.n;
             self.it_idx = saved.idx;
         }
+        // The RETURNING frame's lazy state must be captured BEFORE the
+        // pop restores the outer frame's LSPACT/FPCAR into the model:
+        // LSPACT still set here means this frame's S0-S15 were never
+        // stacked (lazy reserve only), so the unstack below restores
+        // FPSCR only. Reading the model after the pop decides on the
+        // OUTER frame's state instead — a plain lazy return (outer
+        // saved=0) then full-restores S0-S15 from never-written reserved
+        // slots, and a nested return (outer saved=1) skips the restore
+        // and leaks the inner handler's FP clobbers into the outer
+        // handler/thread (ArduPilot/ChibiOS lane pins).
+        let ret_lazy = sys.p.read(sys, 0xE000EF34, 4) & 1 != 0;
         if let Some(saved) = self.fp_stack.pop() {
             let cur = sys.p.read(sys, 0xE000EF34, 4);
             let restored = if saved.lspact { cur | 1 } else { cur & !1 };
@@ -734,8 +1560,14 @@ impl Cpu {
             sys.p.write(sys, 0xE000EF38, 4, saved.fpcar);
         }
         let returned = self.exc_stack.pop().unwrap();
-        self.nvic_cell(sys).borrow_mut().clear_active(returned.irq);
-        Self::clear_shcsr_active(sys, returned.irq);
+        self.exc_log(3, returned.irq);
+        // S5c: clear the RETURNING entry's own instance (its recorded
+        // target state), whichever state is live right now.
+        let returned_ns = self.tz
+            && crate::peripherals::nvic::Nvic::is_banked_exc(returned.irq)
+            && !returned.to_secure;
+        self.nvic_cell(sys).borrow_mut().clear_active_inst(returned.irq, returned_ns);
+        Self::clear_shcsr_active_inst(sys, returned.irq, returned_ns);
         // Tail-chain: a ready exception reuses this frame instead of paying
         // unstack + re-stack (silicon skips both). Only when the incoming
         // handler needs the same frame size the returnee reserved; an FP
@@ -746,11 +1578,43 @@ impl Cpu {
         // firmware still pays it on every SVC-less handler return.
         let tail_pend = self.deliver_irqs && self.nvic_cell(sys).borrow().any_pending();
         if tail_pend {
-            if let Some(irq) = self.select_pending(sys) {
+            if let Some((irq, ns_inst)) = self.select_pending_inst(sys) {
                 let fpccr = sys.p.read(sys, 0xE000EF34, 4);
-                let need_fp = self.regs.control & 4 != 0 && fpccr & (1 << 31) != 0;
-                if need_fp == returned.fp_ext {
-                    self.enter_chained(sys, mem, irq, returned.to_psp, returned.fp_ext);
+                // S5c: chain only on an exact frame-size match (VLSTM
+                // frames included — the reused frame must span the
+                // incoming handler's reservation).
+                let need_size: u8 = if self.regs.control & 4 != 0 && fpccr & (1 << 31) != 0 {
+                    if tz_on && from_sec && fpccr & (1 << 26) != 0 { 168 } else { 104 }
+                } else {
+                    0
+                };
+                // S4: a cross-state chain would need the callee shield
+                // re-derived mid-return (rsemu taken(tail_chain) DCRS
+                // dance) — decline it: the normal unstack below plus a
+                // fresh take by the run loop is exact, just one cycle.
+                // S5c: judged on the SELECTED instance's target state.
+                let chain_state_ok = !tz_on || self.exc_target_secure_inst(sys, irq, ns_inst) == from_sec;
+                if need_size == returned.fp_size && chain_state_ok {
+                    // The chained handler reuses the FRAME BEING RETURNED
+                    // THROUGH, so its EXC_RETURN must name that frame's
+                    // stack and size (the crafted EXC_RETURN's SPSEL/FType,
+                    // `to_psp`/`extended` above) — not the returning
+                    // entry's recorded take stack/size. A software context
+                    // switch (NuttX PendSV restore) legitimately returns
+                    // through the NEXT task's frame on a different stack
+                    // than the take that interrupted the outgoing task;
+                    // naming the recorded take stack makes the chained
+                    // handler save/restore against the wrong task's stack
+                    // (PX4 fmuv3 mkfatfs: INVPC at the PendSV-restore
+                    // `bx lr` after a PSP->MSP switch with a pending-ready
+                    // exception at the return).
+                    if returned.to_psp != to_psp {
+                        self.dbg_tail_stack_mismatch = self.dbg_tail_stack_mismatch.saturating_add(1);
+                    }
+                    if (returned.fp_size != 0) != extended {
+                        self.dbg_tail_fp_mismatch = self.dbg_tail_fp_mismatch.saturating_add(1);
+                    }
+                    self.enter_chained(sys, mem, irq, ns_inst, to_psp, need_size);
                     return self.fault.is_none();
                 }
             }
@@ -761,26 +1625,77 @@ impl Cpu {
         // NONBASETHRDENA (CCR bit 0) likewise faults a return to Thread
         // while boosted (PRIMASK/FAULTMASK/BASEPRI): Thread may only be
         // entered at base priority with the bit set.
+        // Thread return while another exception is still active: the
+        // ARM pseudocode (ExceptionReturn) faults INVPC only when
+        // NestedActivation != 1 AND CCR.NONBASETHRDENA == 0 ("Thread
+        // state can only be entered at the Base level"). With the bit
+        // set, thread mode may be entered from any level by the
+        // controlled return value — the outer handler frames are
+        // abandoned with the stack switch that crafted this return, so
+        // drop their bookkeeping (stacks + active bits) and proceed.
+        // The old code faulted this case unconditionally, and
+        // additionally faulted BASEPRI/PRIMASK-boosted thread returns
+        // when the bit was SET: both polarities wrong vs the
+        // pseudocode, which has no boost condition at all.
         if !to_handler && !self.exc_stack.is_empty() {
-            Self::latch_invpc(sys);
-            self.abandon_return(sys);
-            self.raise_sync(sys, mem, Self::usage_target(sys));
-            return self.fault.is_none();
+            // ARMv8-M made NONBASETHRDENA RES1 (the CCR read composes it
+            // under v8m too; the flag check keeps this correct even if
+            // the atomic and the field ever disagree).
+            if !self.v8m && sys.p.read(sys, 0xE000ED14, 4) & 1 == 0 {
+                self.note_invpc(
+                    2,
+                    self.exc_stack.len() as u32,
+                    self.exc_stack.last().map(|e| e.irq),
+                );
+                Self::latch_invpc(sys);
+                self.abandon_return(sys);
+                self.raise_sync(sys, mem, Self::usage_target(sys));
+                return self.fault.is_none();
+            }
+            let dropped: Vec<ExcEntry> = self.exc_stack.drain(..).collect();
+            for e in dropped {
+                let ns = self.tz
+                    && crate::peripherals::nvic::Nvic::is_banked_exc(e.irq)
+                    && !e.to_secure;
+                self.nvic_cell(sys).borrow_mut().clear_active_inst(e.irq, ns);
+                Self::clear_shcsr_active_inst(sys, e.irq, ns);
+            }
+            self.it_stack.clear();
+            self.fp_stack.clear();
         }
-        if !to_handler
-            && sys.p.read(sys, 0xE000ED14, 4) & 1 != 0
-            && (self.regs.primask != 0 || self.regs.faultmask || self.regs.basepri != 0)
-        {
-            Self::latch_invpc(sys);
-            self.abandon_return(sys);
-            self.raise_sync(sys, mem, Self::usage_target(sys));
-            return self.fault.is_none();
+        // S4 PopStack entry: enter the state being returned TO before
+        // touching the frame (rsemu `set_ns(!to_secure)`), then re-derive
+        // the unstack base from the now-live banks. Same-state returns
+        // skip both (sp above already names the live frame).
+        let callee_case = tz_on && from_sec && (!es_sec || !dcrs);
+        if tz_on && from_sec != self.secure {
+            self.switch_security(sys);
+            sp = if to_psp { self.regs.psp } else { self.regs.r[13] };
+            if callee_case {
+                for k in 0..8u32 {
+                    let v = mem.read32(sp.wrapping_add(8 + 4 * k));
+                    self.regs.r[4 + k as usize] = v;
+                }
+                sp = sp.wrapping_add(0x28);
+            }
+        } else if callee_case {
+            for k in 0..8u32 {
+                let v = mem.read32(sp.wrapping_add(8 + 4 * k));
+                self.regs.r[4 + k as usize] = v;
+            }
+            sp = sp.wrapping_add(0x28);
         }
+        // S5c VLSTM pop sizing (rsemu PopStack): returning to Secure
+        // with FPCCR.TS set (live bank is the to-state's here) means
+        // the frame carries S16-S31 too — 168 bytes, FPSCR still +96.
+        let fp_ts = extended && tz_on && es_sec
+            && sys.p.read(sys, 0xE000EF34, 4) & (1 << 26) != 0;
+        let frame_bytes: u32 = if extended { if fp_ts { 168 } else { 104 } } else { 32 };
         // Pre-validate the whole frame when the MPU is on (same
         // unrecoverable-halt rule as entry: MUNSTKERR, no MMFAR). Unstack
         // READS the frame, so this is a read check.
         if crate::system::is_mpu_enabled()
-            && sys.p.mpu_check(sp, if extended { 104 } else { 32 }, false, false).is_some()
+            && sys.p.mpu_check(sp, frame_bytes, false, false).is_some()
         {
             crate::system::latch_memmanage_fault(sys, 1 << 3, None);
             self.fault = Some(CpuFault { pc, op1: 0xDEAD, op2: 0, len: 2 });
@@ -798,24 +1713,46 @@ impl Cpu {
         let lr = mem.read32(sp.wrapping_add(20));
         let retpc = mem.read32(sp.wrapping_add(24));
         let xpsr = mem.read32(sp.wrapping_add(28));
+        // ITSTATE restores from the STACKED xPSR (silicon: EPSR.IT rides
+        // the frame; there is no side stack). The it_stack pop above only
+        // feeds the tail-chain push bookkeeping — guest-crafted frames
+        // (ChibiOS epilogue xPSR=0x01000000) carry ITSTATE=0 by design,
+        // and restoring the interrupted thread's mid-block IT instead
+        // predicated the exit-from-isr svc OFF (ArduPilot fmuv3 wedge:
+        // svc slot2 HI against the crafted frame's zeroed flags).
+        // Decoding here (not at the pop above) keeps the read in the
+        // to-state after any security switch — an early read in the
+        // wrong state latches AUVIOL on Secure frames.
+        {
+            let (cond0, mask0, n0) = thumb::it_fields_from_xpsr(xpsr);
+            self.it_cond = cond0;
+            self.it_mask = mask0;
+            self.it_n = n0;
+            self.it_idx = 0;
+        }
         // STKALIGN pad word below the frame, flagged by stacked xPSR bit 9
         // (set on entry when the pre-push SP was only 4-aligned).
         sp = sp.wrapping_add(32 + if xpsr & 0x200 != 0 { 4 } else { 0 });
         if extended {
             // FP-extended frame: S0-S15 at sp+0..60, FPSCR at sp+64 (sp
             // already advanced past the integer 8 words). Lazy-never-
-            // stacked (LSPACT set): FPSCR only; else the full S file.
-            // Either way the frame is 104 bytes total.
-            let fpccr = sys.p.read(sys, 0xE000EF34, 4);
-            if fpccr & 1 != 0 {
+            // stacked (ret_lazy, captured before the fp_stack pop above):
+            // FPSCR only; else the full S file. Either way the frame is
+            // 104 bytes total.
+            if ret_lazy {
                 self.regs.fpscr = mem.read32(sp.wrapping_add(64));
             } else {
                 for i in 0..16 {
                     self.regs.s[i] = mem.read32(sp.wrapping_add(4 * i as u32));
                 }
                 self.regs.fpscr = mem.read32(sp.wrapping_add(64));
+                if fp_ts {
+                    for i in 16..32 {
+                        self.regs.s[i] = mem.read32(sp.wrapping_add(72 + 4 * (i as u32 - 16)));
+                    }
+                }
             }
-            sp = sp.wrapping_add(72);
+            sp = sp.wrapping_add(72 + if fp_ts { 64 } else { 0 });
         }
         self.regs.r[0] = r0;
         self.regs.r[1] = r1;
@@ -824,7 +1761,15 @@ impl Cpu {
         self.regs.r[12] = r12;
         self.regs.r[14] = lr;
         // Restore flags (APSR) + IT/ICI bits live in xPSR; T-bit stays set.
-        self.regs.xpsr = (xpsr & 0xF8000000) | 0x01000000;
+        // GE[19:16] is part of APSR and MUST come back from the stacked
+        // xPSR: parallel-add consumers (UADD8 -> SEL in word-wise strlen)
+        // hold live GE across the take, and the handler's own arithmetic
+        // destroys it (Crazyflie cf2: IRQ between uadd8 and sel made
+        // strlen return -6). Same mask as MRS APSR (NZCVQ + GE).
+        self.regs.xpsr = (xpsr & 0xF80F0000) | 0x01000000;
+        // The mask above strips ITSTATE bits [15:10]/[25]; re-encode the
+        // decoded live IT fields (from the stacked xPSR, above) back in.
+        thumb::sync_it_xpsr(self);
         self.regs.r[13] = sp;
         // Write the advanced SP back to its bank (both paths: the F1 branch
         // below returns before the thread-only CONTROL update, but the MSP
@@ -846,6 +1791,7 @@ impl Cpu {
                 }
                 None => {
                     // F1 with nothing active: forged LR, fault loudly.
+                    self.note_invpc(4, 0, None);
                     Self::latch_invpc(sys);
                     self.abandon_return(sys);
                     self.raise_sync(sys, mem, Self::usage_target(sys));
@@ -869,6 +1815,15 @@ impl Cpu {
             self.regs.control |= 2;
         } else {
             self.regs.control &= !2;
+        }
+        // S4: SFPA (CONTROL bit 3) re-enters from the stacked PSR on a
+        // return to Secure (rsemu PopStack RETPSR.SFPA).
+        if tz_on && from_sec {
+            if xpsr & (1 << 20) != 0 {
+                self.regs.control |= 8;
+            } else {
+                self.regs.control &= !8;
+            }
         }
         self.ipsr = 0;
         crate::system::set_current_ipsr(0);
@@ -912,6 +1867,176 @@ impl Cpu {
         sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 18));
     }
 
+    /// Whether moving the CURRENT stack pointer to `value` violates its
+    /// ARMv8-M limit (MSPLIM in handler/MSP thread, PSPLIM in thread+PSP).
+    /// Never off-v8m, and not while execution priority is negative with
+    /// CCR.STKOFHFNMIGN set (DDI 0553 ViolatesSPLim; rsemu sp_violates).
+    pub(crate) fn sp_violates(&self, sys: &WasmSystem, value: u32) -> bool {
+        if !self.v8m {
+            return false;
+        }
+        let on_psp = self.ipsr == 0 && self.regs.control & 2 != 0;
+        let limit = if on_psp { self.regs.psplim } else { self.regs.msplim };
+        if value >= limit {
+            return false;
+        }
+        !(sys.p.read(sys, 0xE000ED14, 4) & (1 << 10) != 0 && self.execution_priority(sys) < 0)
+    }
+
+    /// Record a stack-limit violation on exception entry and pend the
+    /// fault it derives (rsemu pend_stkof): UsageFault when enabled,
+    /// else HardFault with HFSR.FORCED.
+    fn pend_stkof(&self, sys: &WasmSystem, ns_inst: bool) {
+        let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+        sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 20));
+        if sys.p.shcsr_enable_inst(18, ns_inst) {
+            self.nvic_cell(sys).borrow_mut().pend_inst(-10, ns_inst, true);
+        } else {
+            let hfsr = sys.p.read(sys, 0xE000ED2C, 4);
+            sys.p.write(sys, 0xE000ED2C, 4, hfsr | (1 << 30));
+            self.nvic_cell(sys).borrow_mut().pend_inst(-13, ns_inst, true);
+        }
+    }
+
+    /// `TT`/`TTT` response word (DDI 0553 TT_RESP). Under v8m (S2/S3):
+    /// PMSAv8 permits + MREGION, and on a SecureOnly part the security
+    /// half from the SAU/IDAU attribution — transcribed from rsemu-cpu-arm
+    /// `Sys::tt_response` (MIT). The PMSAv7 bridge below is unreachable
+    /// under v8m (the thumb TT arm gates on `cpu.v8m`) and remains only
+    /// as the defensive non-v8m path.
+    pub(crate) fn tt_response(&self, sys: &WasmSystem, addr: u32, unpriv: bool, alt: bool) -> u32 {
+        let mut resp = 0u32;
+        let running_priv = self.ipsr != 0 || self.regs.control & 1 == 0;
+        let as_priv = running_priv && !unpriv;
+        if self.tz && self.v8m {
+            // S4 tt_response_tz (rsemu, MIT): security half from the
+            // CURRENT state's view (Secure only — NS execution reports
+            // no S/NSR fields); MPU half from the current state's MPU,
+            // or with `alt` (TTA) the OTHER state's banked MPU at the
+            // other state's privilege (privileged_for).
+            let secure = self.secure;
+            if let Some(attr) = sys.p.tz_attribution(addr) {
+                if let Some(n) = attr.sregion {
+                    resp |= (n as u32) << 8 | (1 << 17);
+                }
+                if let Some(n) = attr.iregion {
+                    resp |= (n as u32) << 24 | (1 << 23);
+                }
+                if secure && !attr.ns {
+                    resp |= 1 << 22; // S
+                }
+            }
+            if running_priv || alt {
+                let neg_prio = self.ipsr != 0;
+                let mpu_priv = if alt {
+                    // privileged_for(other): handler, or its nPRIV clear.
+                    self.ipsr != 0 || self.other.control & 1 == 0
+                } else {
+                    as_priv
+                };
+                let (r, w, hit) = if alt {
+                    (
+                        sys.p.mpu_permits_v8_banked(addr, false, false, mpu_priv, neg_prio),
+                        sys.p.mpu_permits_v8_banked(addr, true, false, mpu_priv, neg_prio),
+                        if crate::system::is_mpu_enabled() {
+                            sys.p.mpu_tt_region_banked(addr)
+                        } else {
+                            None
+                        },
+                    )
+                } else {
+                    let h = if crate::system::is_mpu_enabled() {
+                        sys.p.mpu_tt_region(addr)
+                    } else {
+                        None
+                    };
+                    (
+                        sys.p.mpu_permits_v8(addr, false, false, as_priv, neg_prio),
+                        sys.p.mpu_permits_v8(addr, true, false, as_priv, neg_prio),
+                        h,
+                    )
+                };
+                if let Some(n) = hit {
+                    resp |= n | (1 << 16);
+                }
+                if r {
+                    resp |= 1 << 18;
+                }
+                if r && w {
+                    resp |= 1 << 19;
+                }
+                if secure {
+                    if let Some(attr) = sys.p.tz_attribution(addr) {
+                        if attr.ns {
+                            if r {
+                                resp |= 1 << 20; // NSR
+                            }
+                            if r && w {
+                                resp |= 1 << 21; // NSRW
+                            }
+                        }
+                    }
+                }
+            }
+            return resp;
+        }
+        if self.v8m {
+            // rsemu's priority<0 is "any active handler" (thread = 0
+            // there); here thread mode reads ipsr==0.
+            let neg_prio = self.ipsr != 0;
+            let r = sys.p.mpu_permits_v8(addr, false, false, as_priv, neg_prio);
+            let w = sys.p.mpu_permits_v8(addr, true, false, as_priv, neg_prio);
+            if running_priv && crate::system::is_mpu_enabled() {
+                if let Some(n) = sys.p.mpu_tt_region(addr) {
+                    resp |= n | (1 << 16);
+                }
+            }
+            if r {
+                resp |= 1 << 18;
+            }
+            if r && w {
+                resp |= 1 << 19;
+            }
+            if self.secure_only {
+                if let Some(attr) = sys.p.sau_attribution(addr) {
+                    if let Some(n) = attr.sregion {
+                        resp |= ((n as u32) << 8) | (1 << 17);
+                    }
+                    if let Some(n) = attr.iregion {
+                        resp |= ((n as u32) << 24) | (1 << 23);
+                    }
+                    if attr.ns {
+                        if r {
+                            resp |= 1 << 20;
+                        }
+                        if r && w {
+                            resp |= 1 << 21;
+                        }
+                    } else {
+                        resp |= 1 << 22;
+                    }
+                }
+            }
+            return resp;
+        }
+        if running_priv && crate::system::is_mpu_enabled() {
+            if let Some(n) = sys.p.mpu_tt_region(addr) {
+                resp |= n | (1 << 16);
+            }
+        }
+        let as_priv = running_priv && !unpriv;
+        let hfnmi = self.ipsr == 2 || self.ipsr == 3;
+        let r = sys.p.mpu_check_priv(addr, 4, false, false, as_priv, hfnmi).is_none();
+        let w = sys.p.mpu_check_priv(addr, 4, true, false, as_priv, hfnmi).is_none();
+        if r {
+            resp |= 1 << 18;
+        }
+        if r && w {
+            resp |= 1 << 19;
+        }
+        resp
+    }
+
     /// SHCSR active bit for a system handler (MemManage bit 0, BusFault 1,
     /// UsageFault 3, SVCall 7, PendSV 10, SysTick 11). External IRQs use
     /// NVIC IABR instead (maintained separately).
@@ -920,6 +2045,7 @@ impl Cpu {
             -12 => 1 << 0,
             -11 => 1 << 1,
             -10 => 1 << 3,
+            -9 => 1 << 4, // S4: SecureFault active (SFACTIVE)
             -5 => 1 << 7,
             -2 => 1 << 10,
             -1 => 1 << 11,
@@ -927,9 +2053,20 @@ impl Cpu {
         }
     }
 
-    /// Set/clear the SHCSR active bit on entry/return (read-modify-write
-    /// so guest-written SHCSR bits are preserved).
-    fn set_shcsr_active(sys: &WasmSystem, irq: i32) {
+    /// S5c: set the active bit of one instance. Banked exceptions go
+    /// to the NVIC cell's per-instance masks (which the SCB SHCSR view
+    /// composes); non-banked system exceptions keep the stored-word
+    /// RMW (called with the target state live).
+    fn set_shcsr_active_inst(sys: &WasmSystem, irq: i32, ns_inst: bool) {
+        if crate::peripherals::nvic::Nvic::is_banked_exc(irq) {
+            let core1 = crate::system::current_core() != 1;
+            if core1 {
+                sys.p.nvic.borrow_mut().activate_inst(irq, ns_inst, true);
+            } else {
+                sys.p.nvic2.borrow_mut().activate_inst(irq, ns_inst, true);
+            }
+            return;
+        }
         let b = Self::shcsr_act_bit(irq);
         if b != 0 {
             let s = sys.p.read(sys, 0xE000ED24, 4);
@@ -937,7 +2074,15 @@ impl Cpu {
         }
     }
 
-    fn clear_shcsr_active(sys: &WasmSystem, irq: i32) {
+    fn clear_shcsr_active_inst(sys: &WasmSystem, irq: i32, ns_inst: bool) {
+        if crate::peripherals::nvic::Nvic::is_banked_exc(irq) {
+            if crate::system::current_core() != 1 {
+                sys.p.nvic.borrow_mut().activate_inst(irq, ns_inst, false);
+            } else {
+                sys.p.nvic2.borrow_mut().activate_inst(irq, ns_inst, false);
+            }
+            return;
+        }
         let b = Self::shcsr_act_bit(irq);
         if b != 0 {
             let s = sys.p.read(sys, 0xE000ED24, 4);
@@ -965,10 +2110,12 @@ impl Cpu {
         sys: &WasmSystem,
         mem: &mut FlatMemory,
         irq: i32,
+        ns_inst: bool,
         to_psp: bool,
-        fp_ext: bool,
+        fp_size: u8,
     ) {
-        self.nvic_cell(sys).borrow_mut().take_pending_irq(irq);
+        let fp_ext = fp_size != 0;
+        self.nvic_cell(sys).borrow_mut().take_pending_inst(irq, ns_inst);
         self.it_stack.push(SavedIt {
             cond: self.it_cond,
             mask: self.it_mask,
@@ -977,12 +2124,14 @@ impl Cpu {
         });
         self.it_n = 0;
         self.it_idx = 0;
+        thumb::sync_it_xpsr(self);
         let prev_fpccr = sys.p.read(sys, 0xE000EF34, 4);
         self.fp_stack.push(SavedFp {
             lspact: prev_fpccr & 1 != 0,
             fpcar: sys.p.read(sys, 0xE000EF38, 4),
         });
-        self.exc_stack.push(ExcEntry { irq, to_psp, fp_ext });
+        self.exc_stack.push(ExcEntry { irq, to_psp, fp_size, to_secure: self.secure });
+        self.exc_log(2, irq);
         // The chained handler needs no FP reserve of its own here: the
         // reused frame already spans it (sizes matched), and a lazy reserve
         // just reuses FPCAR (the first-FPU-use hook stacks into the frame).
@@ -990,7 +2139,13 @@ impl Cpu {
         // Outer handler still active (stack deeper than this entry) means
         // the eventual return goes back to handler mode via F1.
         let nested = self.exc_stack.len() > 1;
-        self.regs.r[14] = if nested {
+        self.regs.r[14] = if self.tz && self.v8m {
+            // Same-state chain only (the return-side guard declines
+            // cross-state chains), so from==to==current.
+            encode_exc_return_tz(nested, to_psp, fp_ext, self.secure, self.secure)
+        } else if self.v8m {
+            encode_exc_return_v8(nested, to_psp, fp_ext, self.secure_only)
+        } else if nested {
             if fp_ext {
                 EXC_RETURN_HANDLER_FP
             } else {
@@ -1010,7 +2165,7 @@ impl Cpu {
         self.ipsr = vector;
         self.event_register = true;
         crate::system::set_current_ipsr(vector);
-        Self::set_shcsr_active(sys, irq);
+        Self::set_shcsr_active_inst(sys, irq, ns_inst);
         if irq == -2 {
             sys.p.write(sys, 0xE000ED04, 4, 1 << 27); // PENDSVCLR
         } else if irq == -1 {
@@ -1020,7 +2175,7 @@ impl Cpu {
         crate::system::set_cpu_context(true, irq == -13 || irq == -14);
         self.nvic_cell(sys).borrow_mut().set_in_interrupt(true);
         let vtor = sys.p.read(sys, 0xE000ED08, 4);
-        let handler = mem.read32(vtor.wrapping_add(vector * 4));
+        let handler = mem.fetch32(vtor.wrapping_add(vector * 4));
         self.regs.r[15] = handler | 1;
     }
 
@@ -1038,7 +2193,11 @@ impl Cpu {
         let cfsr = sys.p.read(sys, 0xE000ED28, 4);
         sys.p.write(sys, 0xE000ED28, 4, cfsr | bfsr);
         sys.p.write(sys, 0xE000ED38, 4, addr); // BFAR
-        let target = if sys.p.read(sys, 0xE000ED24, 4) & (1 << 17) != 0 {
+        // S5c: BUSFAULTENA canonical storage is the Secure SHCSR word
+        // (shared view under BFHFNMINS) — consult it directly rather
+        // than the live view, which hides the bit from NS when
+        // BFHFNMINS=0 even though the fault then targets Secure.
+        let target = if sys.p.shcsr_enable_inst(17, false) {
             -11
         } else {
             -13
@@ -1087,6 +2246,17 @@ impl Cpu {
             }
             let trace_on = TRACE_ON.load(Ordering::Relaxed);
             let tb_on = TB_ACTIVE.load(Ordering::Relaxed);
+            // Deferred SecureFault (S4, see mem.rs mpu_deny): oldest
+            // fault first, ahead of the MPU channel.
+            if crate::system::secure_fault_pending() {
+                if let Some((bits, addr)) = crate::system::take_secure_fault() {
+                    self.raise_secure(sys, mem, bits, addr);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             // Deferred MPU data fault from the previous instruction (see
             // mem.rs): raise before fetching the next one. Takes precedence
             // over new interrupt delivery (the fault is older).
@@ -1208,6 +2378,37 @@ impl Cpu {
                     continue;
                 }
             }
+            // S4 fetch attribution (rsemu fetch_insn_tz, MIT): Secure
+            // fetching NS memory is INVTRAN; NS fetching Secure non-NSC
+            // memory is INVEP — an SG veneer (wholly NSC, two halfwords)
+            // is the only NS->Secure fetch allowed, so both halfwords
+            // of a wide fetch are checked.
+            if self.tz && self.v8m {
+                let sf = sys.p.tz_attribution(pc).and_then(|a| {
+                    if self.secure && a.ns {
+                        Some(1u32 << 4) // INVTRAN
+                    } else if !self.secure && !a.ns && !a.nsc {
+                        Some(1u32 << 0) // INVEP
+                    } else {
+                        None
+                    }
+                }).or_else(|| {
+                    if l == 4 && !self.secure {
+                        sys.p.tz_attribution(pc.wrapping_add(2)).and_then(|a| {
+                            if !a.ns && !a.nsc { Some(1u32 << 0) } else { None }
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bits) = sf {
+                    self.raise_secure(sys, mem, bits, None);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             // Fused hot loops (see thumb::fused_spin/fused_poll/fused_memcpy): multiple
             // members in one dispatch on measured shapes. Bail to the
             // normal path on any mismatch (zero behavioral delta when
@@ -1223,7 +2424,7 @@ impl Cpu {
             // memcpy (wide LDRB/STRB) and delay (BL leaves) are
             // wide-insn shapes, and spin/poll gate with them for one
             // predictable branch instead of five.
-            let fused_n = if self.m0_strict {
+            let fused_n = if self.m0_strict || self.v8m {
                 0
             } else if (op & 0xF800) == 0x3800
                 && self.it_n == 0
@@ -1314,6 +2515,12 @@ impl Cpu {
                 // maybe_set is one Option check + one atomic load.
                 // NOT full sys.tick(): no peripheral sweep per 16 insns.
                 if self.deliver_irqs {
+                    // WB-layout I2C IRQ bus-time deferral lands here (not
+                    // just at step-end tick): per-byte latency must stay
+                    // ~I2C_IRQ_DELAY instructions regardless of JS step
+                    // size, or multi-byte interrupt transfers overrun
+                    // the guest's dyntimeo budget (PX4 FMUv6x at24c).
+                    crate::system::i2c_drain_due_irqs(sys);
                     self.nvic_cell(sys).borrow_mut().maybe_set_systick_intr_pending();
                 }
             }
@@ -1355,11 +2562,11 @@ impl Cpu {
             // borrow+walk for every IRQ-driven firmware.
             let pend_any = self.deliver_irqs && self.nvic_cell(sys).borrow().any_pending();
             if pend_any {
-                if let Some(irq) = self.select_pending(sys) {
+                if let Some((irq, ns_inst)) = self.select_pending_inst(sys) {
                     // Bind first: `if let` would extend the borrow_mut guard
                     // through the body and take_exception would re-borrow.
-                    self.nvic_cell(sys).borrow_mut().take_pending_irq(irq);
-                    self.take_exception(sys, mem, irq);
+                    self.nvic_cell(sys).borrow_mut().take_pending_inst(irq, ns_inst);
+                    self.take_exception_inst(sys, mem, irq, ns_inst);
                 }
             }
         }
@@ -1391,6 +2598,96 @@ impl Cpu {
         self.ppm_carry = total.rem_euclid(1_000_000);
         if published > 0 {
             crate::system::INSTRUCTION_COUNT.fetch_add(published as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// ART-lite charge for ONE instruction fetch at `pc` — the exact
+    /// state machine of the run-loop fetch hook above (line == buffered
+    /// line is free; the prefetched next line is free under PRFTEN and
+    /// re-arms prefetch; any other in-window line charges LATENCY and
+    /// re-arms). State (art_line/art_next) updates even at LATENCY=0 so
+    /// a later ACR write sees the same buffered/prefetched lines the
+    /// interpreter would have. Fetches outside the flash window are
+    /// no-ops (state untouched), matching the loop-top gate.
+    ///
+    /// The run loop inlines this for the entry fetch of every dispatch.
+    /// Fused paths call it for the fetches they execute internally
+    /// (their entry fetch was already charged at the loop top), and the
+    /// TB driver seeds/saves the same state around translated runs
+    /// (lib.rs get/set_art_state), so all three execution engines share
+    /// ONE ART state machine and charge the same stall total for the
+    /// same fetch sequence.
+    pub(crate) fn art_fetch(&mut self, pc: u32) {
+        if pc < ART_FLASH_MIN || pc >= ART_FLASH_MAX {
+            return;
+        }
+        let line = pc >> 4;
+        if line == self.art_line {
+            return;
+        }
+        if line == self.art_next {
+            self.art_line = line;
+            self.art_next = if crate::system::flash_acr() & (1 << 8) != 0 { line.wrapping_add(1) } else { ART_INVALID };
+        } else {
+            let acr = crate::system::flash_acr();
+            let lat = acr & 0xF;
+            if lat != 0 {
+                self.art_stall_cycles += lat as u64;
+            }
+            self.art_line = line;
+            self.art_next = if acr & (1 << 8) != 0 { line.wrapping_add(1) } else { ART_INVALID };
+        }
+    }
+
+    /// Charge `iters` repetitions of the fixed fetch sequence `pcs`
+    /// (instruction-start PCs, in order). Bulk fusions (memcpy,
+    /// stack-counter) execute thousands of identical iterations in one
+    /// dispatch; simulating every fetch would cost ~5 compares per
+    /// iteration even at LATENCY=0. Instead simulate until the
+    /// iteration-start ART state repeats (the reachable state space is
+    /// the handful of (line, next) pairs the sequence itself produces,
+    /// so this converges in a few iterations), then skip whole cycles
+    /// arithmetically — a repeated start state returns to itself after
+    /// one cycle by definition, so the end state after skipping is
+    /// exact — and simulate the remainder directly. Assumes the ACR
+    /// mirror is constant across the span (true for every real shape:
+    /// a mid-span ACR store would have to be a data write to the FLASH
+    /// ACR from inside the fused body).
+    pub(crate) fn art_fetch_seq(&mut self, pcs: &[u32], iters: u32) {
+        if iters == 0 || pcs.is_empty() {
+            return;
+        }
+        let mut starts: Vec<(u32, u32)> = Vec::new();
+        let mut stalls: Vec<u64> = Vec::new();
+        let mut done: u32 = 0;
+        while done < iters {
+            let st = (self.art_line, self.art_next);
+            if let Some(j) = starts.iter().position(|&s| s == st) {
+                let cyc_len = done - j as u32;
+                if cyc_len > 0 {
+                    let cyc_stall: u64 = stalls[j..].iter().sum();
+                    let rem = iters - done;
+                    let full = rem / cyc_len;
+                    if full > 0 {
+                        self.art_stall_cycles += cyc_stall * full as u64;
+                        done += full * cyc_len;
+                        // Simulate the (<cyc_len) remainder directly:
+                        // clear the table so detection cannot re-fire
+                        // with full==0 (the remainder is shorter than
+                        // one cycle, so no start state can repeat).
+                        starts.clear();
+                        stalls.clear();
+                        continue;
+                    }
+                }
+            }
+            starts.push(st);
+            let before = self.art_stall_cycles;
+            for &pc in pcs {
+                self.art_fetch(pc);
+            }
+            stalls.push(self.art_stall_cycles - before);
+            done += 1;
         }
     }
 }

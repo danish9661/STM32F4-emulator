@@ -4,7 +4,7 @@ import Layout from '@theme/Layout';
 import styles from './index.module.css';
 
 // Root landing: the splash/home page lives HERE (rendered by Docusaurus at
-// /STM32F4-emulator/), with buttons to the emulator UI that pages.yml
+// /stm32-emu/), with buttons to the emulator UI that pages.yml
 // copies flat from site/ — /console.html, /doom.html, /docs.html.
 export default function Home() {
   return (
@@ -12,17 +12,17 @@ export default function Home() {
       title="Live console, DOOM, 223 firmware builds"
       description="STM32F4 emulator: run real Cortex-M4 firmware in a browser tab — Rust CPU + peripheral model in WebAssembly.">
       <main className={styles.heroBanner}>
-        <h1 className={styles.heroTitle}>STM32F4 Emulator</h1>
+        <h1 className={styles.heroTitle}>STM32-Emu</h1>
         <p className={styles.heroSubtitle}>
           Real Cortex-M4 firmware on an emulated MCU — Rust CPU + Rust
           peripherals, all WebAssembly. No install, no plugins: it runs in
           this tab.
         </p>
         <div className={styles.buttons}>
-          <Link className={styles.btnPrimary} href="/STM32F4-emulator/console.html">
+          <Link className={styles.btnPrimary} href="/stm32-emu/console.html">
             Launch Console →
           </Link>
-          <Link className={styles.btnSecondary} href="/STM32F4-emulator/doom.html">
+          <Link className={styles.btnSecondary} href="/stm32-emu/doom.html">
             ▶ Play DOOM
           </Link>
           <Link className={styles.btnSecondary} to="/docs/usage">
@@ -57,10 +57,10 @@ export default function Home() {
         </p>
         <p className={styles.heroSubtitle} style={{ marginTop: '2rem', fontSize: '0.9rem' }}>
           Try now — no boot needed:{' '}
-          <Link href="/STM32F4-emulator/console.html?fw=blinky">blinky</Link> ·{' '}
-          <Link href="/STM32F4-emulator/console.html?fw=eth_http">eth_http</Link> ·{' '}
-          <Link href="/STM32F4-emulator/console.html?fw=can_test">can_test</Link> ·{' '}
-          <Link href="/STM32F4-emulator/console.html?fw=usb_cdc_test">usb_cdc_test</Link>
+          <Link href="/stm32-emu/console.html?fw=blinky">blinky</Link> ·{' '}
+          <Link href="/stm32-emu/console.html?fw=eth_http">eth_http</Link> ·{' '}
+          <Link href="/stm32-emu/console.html?fw=can_test">can_test</Link> ·{' '}
+          <Link href="/stm32-emu/console.html?fw=usb_cdc_test">usb_cdc_test</Link>
         </p>
       </main>
     </Layout>

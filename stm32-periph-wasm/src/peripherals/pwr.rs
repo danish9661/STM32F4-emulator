@@ -80,6 +80,32 @@ pub struct Pwr {
     /// H7 CR2 backup-regulator settle stamp: BRRDY (CR2 bit16, read-only)
     /// composes 1 once BREN (bit0) has been set for this window.
     bren_settle_until: u64,
+    /// STM32WB0 PWRC reseating (stm32wb09.svd PWRC @0x48500000; set from
+    /// SVD content by `from_svd` — a PWRC block defining CR1+SR1).
+    /// Seats: CR1@0x00/CR2@0x04/CR3@0x08/CR4@0x0C (verbatim stores in
+    /// cr/cr2/cr3/cr4), SR1@0x10 (wakeup flags composed from the csr
+    /// latch: WUF1@1 + IWUF@15), SR2@0x14 (SMPSRDY@2 composed = 1 —
+    /// the SMPS is ready at reset on silicon; SystemInit polls it
+    /// before configuring CR5 and spins forever against a hole —
+    /// PVDO@11 follows the CR2 PVDE law), CR5@0x1C, PUCRA..CR7@
+    /// 0x20..0x34 (pucr_pdcr[0..6]), SR3@0x38 reads 0 (standby flags
+    /// not modeled), tail 0x3C..0x94 verbatim stores (ENGTRIM@0x94
+    /// included — SystemInit RMWs it from the ROM-trim defaults).
+    /// There is no SCR on WB0 (0x18 is reserved, reads 0).
+    wb0_layout: bool,
+    wb0_tail: [u32; 24],
+    /// STM32U5 reseating (stm32u585.svd PWR @0x46020800; set from SVD
+    /// content by `from_svd` — a PWR block defining PWR_VOSR and no
+    /// SR1). Seats: CR1@0x00/CR2@0x04/CR3@0x08 verbatim stores,
+    /// VOSR@0x0C (VOS[17:16]/BOOSTEN@18 stored; VOSRDY@15 and
+    /// BOOSTRDY@14 composed after the post-write settle window —
+    /// TF-M/HAL SystemInit writes VOS, polls VOSRDY, writes BOOSTEN,
+    /// polls BOOSTRDY, and spins forever against the F4 default
+    /// layout where +0x0C reads 0),
+    /// SVMCR..PRIVCFGR@0x10..0x34 verbatim tail stores.
+    u5_layout: bool,
+    u5_vosr: u32,
+    u5_tail: [u32; 16],
 }
 // PVD/VOSRDY model note: PLS[7:5] is observable — PVDO (CSR bit 2) follows
 // it against a fixed emulated supply. The emulator has no analog rail, so
@@ -109,14 +135,26 @@ impl Default for Pwr {
             g4_layout: false, cr2: 0, cr3: 0, cr4: 0, cr5: 0, pucr_pdcr: [0; 14],
             h7_cr2: 0, h7_cr3: 0, h7_cpucr: 0, h7_d3cr: 0, h7_wkupepr: 0,
             bren_settle_until: 0,
+            wb0_layout: false,
+            wb0_tail: [0; 24],
+            u5_layout: false,
+            u5_vosr: 0,
+            u5_tail: [0; 16],
         }
     }
 }
 
 impl Pwr {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "PWR" { Some(Box::new(Self::default())) } else { None }
+        // "PWRC" = STM32WB0 spelling (stm32wb09.svd PWRC @0x48500000);
+        // the wb0 seat flip in from_svd reseats it.
+        if name == "PWR" || name == "PWRC" { Some(Box::new(Self::default())) } else { None }
     }
+
+    /// STM32WB0 PWRC reseating flip (SVD-content detected in
+    /// `from_svd`). See the field doc for the seat table.
+    pub fn set_wb0_layout(&mut self, v: bool) { self.wb0_layout = v; }
+    pub fn wb0_layout(&self) -> bool { self.wb0_layout }
 
     /// STM32L4 reseating flip (SVD-content detection in `from_svd`).
     pub fn set_l4_layout(&mut self, v: bool) { self.l4_layout = v; }
@@ -150,6 +188,11 @@ impl Pwr {
 
     pub fn g4_layout(&self) -> bool { self.g4_layout }
 
+    /// STM32U5 reseating flip (SVD-content detection in `from_svd`:
+    /// PWR_VOSR present, no SR1). See the field doc for the seat map.
+    pub fn set_u5_layout(&mut self, v: bool) { self.u5_layout = v; }
+    pub fn u5_layout(&self) -> bool { self.u5_layout }
+
     /// G4 SR1 view: WUF1 (bit0) <- csr WUF, SBF (bit8) <- csr SBF,
     /// WUFI (bit15) <- any wakeup flag present.
     fn g4_sr1(&self) -> u32 {
@@ -162,12 +205,14 @@ impl Pwr {
 
     /// G4 SR2 view: PVDO (bit11) follows the CR2 PVDE rule (0 while
     /// watching a healthy rail, 1 with detection off — same contract as
-    /// F4 CSR.PVDO); VOSF (bit10) = voltage-scaling flag ready.
+    /// F4 CSR.PVDO); VOSF (bit10) = voltage-scaling IN PROGRESS flag
+    /// (RM0394: 1 while scaling settles, 0 when ready — HAL waits for
+    /// VOSF==0; same law as the L4 SR2 arm below).
     fn g4_sr2(&self) -> u32 {
         use crate::system::instruction_count;
         let mut v = 0u32;
         if self.cr2 & 1 == 0 { v |= 1 << 11; }
-        if instruction_count() >= self.vos_settle_until { v |= 1 << 10; }
+        if instruction_count() < self.vos_settle_until { v |= 1 << 10; }
         v
     }
 
@@ -252,10 +297,13 @@ impl Peripheral for Pwr {
                     }
                     v
                 }
-                // CR3: writables stored; USB33RDY@26 follows USBREGEN@25.
+                // CR3: writables stored; USB33RDY@26 composes when either
+                // supply path is enabled (USUSB33DEN@24 direct/VBUS or
+                // USBREGEN@25 internal regulator — PX4 FMUv6x board init
+                // clears USBREGEN, sets USB33DEN, polls RDY; §loopd).
                 0x0C => {
                     let mut v = self.h7_cr3;
-                    if v & (1 << 25) != 0 { v |= 1 << 26; } else { v &= !(1 << 26); }
+                    if v & ((1 << 24) | (1 << 25)) != 0 { v |= 1 << 26; } else { v &= !(1 << 26); }
                     v
                 }
                 // CPUCR: PDDS bits 0-2 + HOLD2F@3/HOLD1F@4 stored
@@ -273,6 +321,33 @@ impl Peripheral for Pwr {
                 0x20 => 0, // WKUPCR: write-only clear register
                 0x24 => self.csr & 1, // WKUPFR: WKUPF1 = wakeup latch
                 0x28 => self.h7_wkupepr,
+                _ => 0,
+            };
+        }
+        if self.wb0_layout {
+            return match offset {
+                0x00 => self.cr,
+                0x04 => self.cr2,
+                0x08 => self.cr3,
+                0x0C => self.cr4,
+                // SR1: wakeup flags from the csr latch — WUF1@1 (the
+                // generic wakeup() latch) + IWUF@15 (any wakeup flag).
+                0x10 => {
+                    let wuf = self.csr & 1;
+                    (wuf << 1) | (wuf << 15)
+                }
+                // SR2: SMPSRDY@2 composed = 1 (SMPS ready at reset —
+                // SystemInit's first PWRC poll); PVDO@11 follows the
+                // CR2 PVDE law (1 while detection off).
+                0x14 => (1 << 2) | if self.cr2 & 1 == 0 { 1 << 11 } else { 0 },
+                0x18 => 0, // reserved (no SCR on WB0)
+                0x1C => self.cr5,
+                0x20..=0x34 => {
+                    let i = ((offset - 0x20) / 4) as usize;
+                    self.pucr_pdcr.get(i).copied().unwrap_or(0)
+                }
+                0x38 => 0, // SR3: reset value; standby flags not modeled
+                0x3C..=0x94 => self.wb0_tail[((offset - 0x3C) / 4) as usize],
                 _ => 0,
             };
         }
@@ -318,6 +393,28 @@ impl Peripheral for Pwr {
                 }
                 0x18 => 0, // SCR: write-only clear register
                 0x20..=0x5C => self.l4_pucr[((offset - 0x20) / 4) as usize],
+                _ => 0,
+            };
+        }
+        if self.u5_layout {
+            use crate::system::instruction_count;
+            return match offset {
+                0x00 => self.cr,
+                0x04 => self.cr2,
+                0x08 => self.cr3,
+                // VOSR (RM0454): VOS[17:16] + BOOSTEN@18 stored;
+                // VOSRDY@15 = 1 once the post-write settle window
+                // elapses, BOOSTRDY@14 follows BOOSTEN once settled
+                // (TF-M SystemInit polls both in sequence).
+                0x0C => {
+                    let mut v = self.u5_vosr & !((1 << 15) | (1 << 14));
+                    if instruction_count() >= self.vos_settle_until {
+                        v |= 1 << 15;
+                        if self.u5_vosr & (1 << 18) != 0 { v |= 1 << 14; }
+                    }
+                    v
+                }
+                0x10..=0x4C => self.u5_tail[((offset - 0x10) / 4) as usize],
                 _ => 0,
             };
         }
@@ -400,10 +497,39 @@ impl Peripheral for Pwr {
             }
             return;
         }
+        if self.wb0_layout {
+            match offset {
+                // CR1..CR4/CR5 + PUCRA..CR7 + tail (ENGTRIM@0x94):
+                // verbatim stores — SystemInit/HAL RMW these (RAMRET
+                // set/clear, SMPS BOM/NOSMPS in CR5, ENGTRIM trims).
+                0x00 => { self.cr = value; }
+                0x04 => { self.cr2 = value; }
+                0x08 => { self.cr3 = value; }
+                0x0C => { self.cr4 = value; }
+                0x1C => { self.cr5 = value; }
+                0x20..=0x34 => {
+                    let i = ((offset - 0x20) / 4) as usize;
+                    if let Some(r) = self.pucr_pdcr.get_mut(i) { *r = value; }
+                }
+                0x3C..=0x94 => { self.wb0_tail[((offset - 0x3C) / 4) as usize] = value; }
+                _ => {} // SR1/SR2/SR3 are read-only status
+            }
+            return;
+        }
         if self.g4_layout {
             match offset {
                 // CR1: LPMS[2:0] FPD_STOP3 DBP8 VOS[10:9] LPR14.
-                0x00 => { self.cr = value & 0x471F; }
+                // VOS change re-arms the settle window (VOSF@SR2.10
+                // reads 1 until it elapses — L4 CR1 arm precedent).
+                0x00 => {
+                    use crate::system::instruction_count;
+                    let old_vos = (self.cr >> 9) & 3;
+                    self.cr = value & 0x471F;
+                    if ((value >> 9) & 3) != old_vos {
+                        self.vos_settle_until =
+                            instruction_count().wrapping_add(1_000);
+                    }
+                }
                 0x04 => { self.cr2 = value; }
                 0x08 => { self.cr3 = value; }
                 0x0C => { self.cr4 = value; }
@@ -447,6 +573,25 @@ impl Peripheral for Pwr {
                 }
                 0x20..=0x5C => {
                     self.l4_pucr[((offset - 0x20) / 4) as usize] = value & 0xFFFF;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.u5_layout {
+            match offset {
+                0x00 => { self.cr = value; }
+                0x04 => { self.cr2 = value; }
+                0x08 => { self.cr3 = value; }
+                // VOSR write re-arms the VOSF settle window.
+                0x0C => {
+                    use crate::system::instruction_count;
+                    self.u5_vosr = value;
+                    self.vos_settle_until =
+                        instruction_count().wrapping_add(1_000);
+                }
+                0x10..=0x4C => {
+                    self.u5_tail[((offset - 0x10) / 4) as usize] = value;
                 }
                 _ => {}
             }
@@ -557,6 +702,31 @@ mod tests {
         p.write(&sys, 0x00, (1 << 18) | (1 << 8));
         crate::system::INSTRUCTION_COUNT.fetch_add(6_000, Ordering::Relaxed);
         assert_ne!(p.read(&sys, 0x04) & (3 << 18), 0, "UDRDY after settle");
+    }
+
+    #[test]
+    fn u5_vosr_vosf_settles_after_write() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Pwr::new("PWR").unwrap();
+        let p = boxed.as_any_mut().downcast_mut::<Pwr>().unwrap();
+        p.set_u5_layout(true);
+        // TF-M SystemInit: write VOS (bits 17:16 = 0b11), poll VOSRDY.
+        p.write(&sys, 0x0C, 0x0003_0000);
+        assert_eq!(p.read(&sys, 0x0C) & (1 << 15), 0, "VOSRDY 0 while settling");
+        crate::system::INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
+        let v = p.read(&sys, 0x0C);
+        assert_ne!(v & (1 << 15), 0, "VOSRDY 1 after settle window");
+        assert_eq!(v & (0x3 << 16), 0x3 << 16, "VOS field stored");
+        assert_eq!(v & (1 << 14), 0, "BOOSTRDY 0 while BOOSTEN clear");
+        // BOOSTEN (@18): BOOSTRDY (@14) follows after its own settle.
+        p.write(&sys, 0x0C, 0x0007_0000);
+        assert_eq!(p.read(&sys, 0x0C) & (1 << 14), 0, "BOOSTRDY 0 while settling");
+        crate::system::INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
+        assert_ne!(p.read(&sys, 0x0C) & (1 << 14), 0, "BOOSTRDY 1 after BOOSTEN settle");
+        // Tail stores round-trip (DBPR@0x28 used by BL2 Reset_Handler).
+        p.write(&sys, 0x28, 1);
+        assert_eq!(p.read(&sys, 0x28), 1, "DBPR stored");
     }
 
     #[test]
@@ -684,6 +854,10 @@ mod tests {
         let cr3 = p.read(&sys, 0x0C);
         assert_ne!(cr3 & (1 << 1), 0, "CR3 LDOEN stored");
         assert_ne!(cr3 & (1 << 26), 0, "CR3 USB33RDY follows USBREGEN");
+        p.write(&sys, 0x0C, 1 << 24); // USB33DEN only (PX4 FMUv6x init path)
+        assert_ne!(p.read(&sys, 0x0C) & (1 << 26), 0, "CR3 USB33RDY follows USB33DEN");
+        p.write(&sys, 0x0C, 0);
+        assert_eq!(p.read(&sys, 0x0C) & (1 << 26), 0, "CR3 USB33RDY clears with both enables off");
         p.write(&sys, 0x28, 0x3 | (1 << 8));
         assert_eq!(p.read(&sys, 0x28), 0x3 | (1 << 8), "WKUPEPR readback");
         // Wakeup flag at WKUPFR, cleared via WKUPCR.
@@ -738,6 +912,42 @@ mod tests {
         p.write(&sys, 0x08, 0xF << 20);
         assert_eq!(p.read(&sys, 0x08) & (0xF << 20), 0, "VBATL/VBATH read-only 0");
     }
+    // WB0 PWRC seats (stm32wb09.svd PWRC @0x48500000): SR2 SMPSRDY@2
+    // composes 1 at reset (SystemInit polls it before the CR5 SMPS
+    // config — against a benign hole the guest spins forever);
+    // SR1/SR3 reset 0 (the wakeup-restore gate stays closed); CR2
+    // RAMRET RMW round-trips; ENGTRIM@0x94 stores.
+    #[test]
+    fn wb0_pwrc_seats_and_smpsrdy() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Pwr::new("PWRC").unwrap();
+        let p = boxed.as_any_mut().downcast_mut::<Pwr>().unwrap();
+        p.set_wb0_layout(true);
+        assert_ne!(p.read(&sys, 0x14) & (1 << 2), 0, "SMPSRDY set at reset");
+        assert_ne!(p.read(&sys, 0x14) & (1 << 11), 0, "PVDO=1 while PVDE clear");
+        assert_eq!(p.read(&sys, 0x10), 0, "SR1 reset 0 (no spurious wakeup restore)");
+        assert_eq!(p.read(&sys, 0x38), 0, "SR3 reset 0");
+        // RAMRET1|2|3 set then GPIORET clear (the SystemInit sequence).
+        let v = p.read(&sys, 0x04) | (0x7 << 5);
+        p.write(&sys, 0x04, v);
+        assert_eq!(p.read(&sys, 0x04) & (0x7 << 5), 0x7 << 5, "CR2 RAMRET round-trip");
+        let v = p.read(&sys, 0x04) & !(1 << 8);
+        p.write(&sys, 0x04, v);
+        // PVDE on (CR2 bit0): PVDO drops (healthy rail).
+        let v = p.read(&sys, 0x04) | 1;
+        p.write(&sys, 0x04, v);
+        assert_eq!(p.read(&sys, 0x14) & (1 << 11), 0, "PVDO=0 watching PVDE");
+        assert_ne!(p.read(&sys, 0x14) & (1 << 2), 0, "SMPSRDY stays composed");
+        // CR5 + ENGTRIM verbatim stores (SystemInit RMW paths).
+        p.write(&sys, 0x1C, 0x1234);
+        assert_eq!(p.read(&sys, 0x1C), 0x1234, "CR5 round-trip");
+        p.write(&sys, 0x94, 0xABCD);
+        assert_eq!(p.read(&sys, 0x94), 0xABCD, "ENGTRIM round-trip");
+        // SR2 is read-only status: writes ignored.
+        p.write(&sys, 0x14, 0);
+        assert_ne!(p.read(&sys, 0x14) & (1 << 2), 0, "SR2 write ignored");
+    }
+
     #[test]
     fn g4_seats_cr1_sr1_scr() {
         let sys = crate::system::test_dummy_system();
@@ -763,5 +973,27 @@ mod tests {
         // PUCR bank store.
         p.write(&sys, 0x20, 0x5);
         assert_eq!(p.read(&sys, 0x20), 0x5, "PUCRA store");
+    }
+
+    // G4 SR2.VOSF polarity (RM0394: 1 = scaling in progress, 0 = ready;
+    // HAL_PWREx_ControlVoltageScaling waits for VOSF==0). The old
+    // compose set VOSF=1 at rest forever (inverted) and the CR1 arm
+    // never re-armed the settle window.
+    #[test]
+    fn g4_vosf_settles_to_zero() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Pwr::new("PWR").unwrap();
+        let p = boxed.as_any_mut().downcast_mut::<Pwr>().unwrap();
+        p.set_g4_layout(true);
+        assert_eq!(p.read(&sys, 0x14) & (1 << 10), 0, "VOSF ready (0) at rest");
+        p.write(&sys, 0x00, 0x200 | (2 << 9)); // DBP + VOS=10 (change from reset 01)
+        assert_ne!(p.read(&sys, 0x14) & (1 << 10), 0, "VOSF=1 during settle after VOS write");
+        INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
+        assert_eq!(p.read(&sys, 0x14) & (1 << 10), 0, "VOSF back to 0 after settle");
+        // Same-value rewrite does not restart the window.
+        p.write(&sys, 0x00, 0x200 | (2 << 9));
+        assert_eq!(p.read(&sys, 0x14) & (1 << 10), 0, "VOSF stays 0 on RMW rewrite");
     }
 }

@@ -37,7 +37,11 @@ pub struct Can {
     fd_len: [u8; 6],
     fmr: u32, fm1r: u32, fs1r: u32, ffa1r: u32, fa1r: u32,
     filter: [u32; 56],
-    irq_base: i32,
+    /// Event IRQ seats [TX, RX0, RX1, SCE]. Defaults are the F4
+    /// segregated vectors (CAN1 19-22, CAN2 63-66); mod.rs overwrites
+    /// from the SVD interrupt list — on F0 (F042/F072) all four
+    /// events share the single CEC_CAN vector 30.
+    irq_seats: [i32; 4],
     node: u8,
     // CAN2 shares the 28 global filter banks via its own register block,
     // accessing banks 14..27 (real F407 behavior).
@@ -46,40 +50,53 @@ pub struct Can {
 
 impl Can {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        let (irq_base, node, filter_off) = match name {
-            "CAN1" => (19, 1u8, 0usize),
-            "CAN2" => (63, 2u8, 14usize),
+        let (irq_seats, node, filter_off) = match name {
+            "CAN1" => ([19, 20, 21, 22], 1u8, 0usize),
+            "CAN2" => ([63, 64, 65, 66], 2u8, 14usize),
             // STM32F303 carries a single bxCAN node the ST SVD names
             // plain "CAN" @0x40006400 (the CAN1 seat; shared vectors
             // USB_HP_CAN_TX=19 etc). Same register map as CAN1.
-            "CAN" => (19, 1u8, 0usize),
+            // (F042/F072 also name it plain "CAN", but silicon seats
+            // all events on the shared CEC_CAN vector 30 — mod.rs
+            // overwrites these defaults from the SVD.)
+            "CAN" => ([19, 20, 21, 22], 1u8, 0usize),
             _ => return None,
         };
         Some(Box::new(Can {
             mcr: 0x0001_0002, msr: 0x0000_0C02, tsr: 0x1C00_0000,
-            irq_base, node, filter_off,
+            irq_seats, node, filter_off,
             ..Self::default()
         }))
     }
 
+    /// SVD-parsed event seats [TX, RX0, RX1, SCE] (mod.rs).
+    pub fn set_irq_seats(&mut self, seats: [i32; 4]) {
+        self.irq_seats = seats;
+    }
+
+    /// Current event seats (census pin).
+    pub fn irq_seats(&self) -> [i32; 4] {
+        self.irq_seats
+    }
+
     fn fire_interrupts(&mut self, sys: &System) {
-        let base = self.irq_base;
+        let seats = self.irq_seats;
         // TX (TMEIE bit 0) — fires when a mailbox completes (TME 16..18,
         // historically also CODE bits 24..26 set at request time)
         if self.ier & 0x01 != 0 && self.tsr & 0x0707_0000 != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(base);
+            sys.p.nvic.borrow_mut().set_intr_pending(seats[0]);
         }
         // RX0 (FMPIE0 bit 1, FFIE0 bit 2, FOVIE0 bit 3)
         if self.ier & 0x0E != 0 && self.rf0r & 0x03 != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(base + 1);
+            sys.p.nvic.borrow_mut().set_intr_pending(seats[1]);
         }
         // RX1 (FMPIE1 bit 4, FFIE1 bit 5, FOVIE1 bit 6)
         if self.ier & 0x70 != 0 && self.rf1r & 0x03 != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(base + 2);
+            sys.p.nvic.borrow_mut().set_intr_pending(seats[2]);
         }
         // SCE (EWGIE bit 7, EPVIE bit 8, BOFIE bit 9, LECIE bit 10, ERRIE bit 11)
         if self.ier & 0xF80 != 0 && self.esr != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(base + 3);
+            sys.p.nvic.borrow_mut().set_intr_pending(seats[3]);
         }
     }
 
@@ -381,7 +398,7 @@ impl Default for Can {
             fd_len: [0; 6],
             fmr: 0x2A1C_0E01, fm1r: 0, fs1r: 0xFFFF_FFFF, ffa1r: 0, fa1r: 0,
             filter: [0; 56],
-            irq_base: 0, node: 0, filter_off: 0,
+            irq_seats: [0; 4], node: 0, filter_off: 0,
         }
     }
 }
@@ -845,5 +862,28 @@ mod tests {
         arbitrate_bus(&sys);
         sys.p.write(&sys, CAN1 + 0x00C, 4, 0x20); // release the 16B FD frame
         assert_eq!(sys.p.can_fd_len(CAN1, 0, 0), 0, "classic slot has no FD length");
+    }
+
+    // F0 shared seat (CEC_CAN=30, SVD-parsed in mod.rs): every event
+    // pends vector 30 — never the segregated 19-22 defaults.
+    // Fail-pre: without set_irq_seats this pends 19/20/21/22.
+    #[test]
+    fn shared_seat_pends_vector30_for_all_events() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        let mut c = Can::new("CAN").unwrap();
+        let can = c.as_any_mut().downcast_mut::<Can>().unwrap();
+        can.set_irq_seats([30, 30, 30, 30]);
+        assert_eq!(can.irq_seats(), [30, 30, 30, 30]);
+        // TX-complete + RX0-nonempty + SCE conditions all live.
+        can.ier = 0xFFFF;
+        can.tsr |= 1 << 16; // TME0
+        can.rf0r |= 1;      // FMP0
+        can.esr = 1;        // LEC
+        can.fire_interrupts(&sys);
+        assert!(sys.p.nvic.borrow().irq_pending(30), "events pend shared CEC_CAN 30");
+        for v in [19, 20, 21, 22] {
+            assert!(!sys.p.nvic.borrow().irq_pending(v), "never segregated seat {v}");
+        }
     }
 }

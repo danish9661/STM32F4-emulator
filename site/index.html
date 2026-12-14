@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="STM32F4 emulator landing: launch the live browser console (223 firmware builds, 5 chips) or play DOOM on an emulated STM32F407." />
+<meta name="description" content="STM32-Emu landing: launch the live browser console (492 firmware builds, 37 chip records) or play DOOM on an emulated STM32F407." />
 <meta name="google-site-verification" content="15oUGn7tDY5qFKh0oX7q0zWcuUJ_nFIIjjZk6ixculo" />
 <meta name="robots" content="index, follow" />
 <meta name="theme-color" content="#0e1216" />
-<title>STM32F4 Emulator — live console, DOOM, 223 firmware builds</title>
-<link rel="canonical" href="https://danish9661.github.io/STM32F4-emulator/" />
-<meta property="og:url" content="https://danish9661.github.io/STM32F4-emulator/" />
+<title>STM32-Emu — live console, DOOM, 492 firmware builds</title>
+<link rel="canonical" href="https://danish9661.github.io/stm32-emu/" />
+<meta property="og:url" content="https://danish9661.github.io/stm32-emu/" />
 <meta property="og:type" content="website" />
-<meta property="og:site_name" content="STM32F4 Emulator" />
-<meta property="og:title" content="STM32F4 Emulator — live console, DOOM, 223 firmware builds" />
-<meta property="og:description" content="Run real Cortex-M4 firmware in a browser tab — Rust CPU + peripheral model in WebAssembly. Networking demos, 223 firmware presets, and DOOM." />
-<meta property="og:image" content="https://danish9661.github.io/STM32F4-emulator/img/shot-landing.png" />
+<meta property="og:site_name" content="STM32-Emu" />
+<meta property="og:title" content="STM32-Emu — live console, DOOM, 492 firmware builds" />
+<meta property="og:description" content="Run real Cortex-M0/M3/M4/M7 firmware in a browser tab — Rust CPU + peripheral model in WebAssembly. Networking demos, 492 firmware presets, and DOOM." />
+<meta property="og:image" content="https://danish9661.github.io/stm32-emu/img/shot-landing.png" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="STM32F4 Emulator — live console, DOOM, 223 firmware builds" />
-<meta name="twitter:description" content="Run real Cortex-M4 firmware in a browser tab — Rust CPU + peripheral model in WebAssembly. Networking demos, 223 firmware presets, and DOOM." />
-<meta name="twitter:image" content="https://danish9661.github.io/STM32F4-emulator/img/shot-landing.png" />
+<meta name="twitter:title" content="STM32-Emu — live console, DOOM, 492 firmware builds" />
+<meta name="twitter:description" content="Run real Cortex-M0/M3/M4/M7 firmware in a browser tab — Rust CPU + peripheral model in WebAssembly. Networking demos, 492 firmware presets, and DOOM." />
+<meta name="twitter:image" content="https://danish9661.github.io/stm32-emu/img/shot-landing.png" />
 <link rel="icon" href="favicon.svg" type="image/svg+xml" />
 <link rel="icon" href="favicon-32x32.png" sizes="32x32" type="image/png" />
 <link rel="icon" href="favicon-16x16.png" sizes="16x16" type="image/png" />
@@ -150,7 +150,7 @@ footer a { color: var(--dim); }
 <body>
 <header>
   <span class="mark" aria-hidden="true"></span>
-  <h1>STM32F4 Emulator <span>— bench build</span></h1>
+  <h1>STM32-Emu <span>— bench build</span></h1>
   <nav>
     <a href="index.html" aria-current="page">Home</a>
     <a href="console.html">Console</a>
@@ -163,7 +163,7 @@ footer a { color: var(--dim); }
   <div class="top">
     <div>
       <h2>Run real STM32 firmware in your browser.</h2>
-      <p class="lede">A Cortex-M4 and its peripherals, emulated in WebAssembly. Pick one of <b>223 firmware builds</b> across five chips, watch it boot over UART, poke its pins — no install, no plugins.</p>
+      <p class="lede">Cortex-M0/M3/M4/M7 cores and their peripherals, emulated in WebAssembly. Pick one of <b>492 firmware builds</b> across 37 chip records, watch it boot over UART, poke its pins — no install, no plugins.</p>
       <div class="actions">
         <a class="btn btn-primary" href="console.html">Open console</a>
         <a class="btn btn-ghost" href="doom.html">Play DOOM</a>
@@ -174,9 +174,9 @@ footer a { color: var(--dim); }
     <div class="spec">
       <h3>Unit under test</h3>
       <dl>
-        <div class="row"><dt>Peripherals modeled</dt><dd>41 / 41</dd></div>
-        <div class="row"><dt>Firmware builds</dt><dd>223</dd></div>
-        <div class="row"><dt>Chips</dt><dd>F401 · F411 · F407 · VE · F429</dd></div>
+        <div class="row"><dt>Peripherals modeled</dt><dd>71 / 71</dd></div>
+        <div class="row"><dt>Firmware builds</dt><dd>492</dd></div>
+        <div class="row"><dt>Chips</dt><dd>M0 · M0+ · M3 · M4 · M7 — 37 records</dd></div>
         <div class="row"><dt>DOOM</dt><dd>35 fps</dd></div>
         <div class="row"><dt>Core</dt><dd>Rust → WASM</dd></div>
       </dl>
@@ -189,7 +189,7 @@ footer a { color: var(--dim); }
     <a class="go" href="console.html">
       <span class="name">Live console</span>
       <span class="desc">UART terminal, GPIO grid, packet viewer, memory watch. Networking, displays, USB, FreeRTOS, sensors.</span>
-      <span class="hint">223 builds</span>
+      <span class="hint">492 builds</span>
     </a>
     <a class="go" href="doom.html">
       <span class="name">DOOM</span>

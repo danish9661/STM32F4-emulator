@@ -47,6 +47,13 @@ struct Dma2dJob {
 // cargo runs lib tests in parallel threads.
 static DMA2D_JOB: Mutex<Option<Dma2dJob>> = Mutex::new(None);
 
+/// Drop any staged transfer without running it (guest-reset hygiene:
+/// a job staged by the previous guest must not execute into the fresh
+/// guest's framebuffer).
+pub fn clear_job() {
+    let _ = DMA2D_JOB.lock().unwrap().take();
+}
+
 /// Take the staged transfer for the JS driver (16 words, or empty).
 pub fn take_job() -> Option<[u32; 16]> {
     DMA2D_JOB.lock().unwrap().take().map(|j| {

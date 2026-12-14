@@ -15,6 +15,11 @@ pub struct Regs {
     /// tasks by writing PSP via MRS/MSR while in handler mode.
     pub msp: u32,
     pub psp: u32,
+    /// ARMv8-M stack limits (MSPLIM/PSPLIM, SYSm 10/11): the lowest legal
+    /// value of the respective stack pointer. 0 at reset (never violated:
+    /// every SP is >= 0). Bits [2:0] are RES0 (masked on MSR).
+    pub msplim: u32,
+    pub psplim: u32,
     /// VFPv4-SP single-precision file S0-S31 (raw f32 bits; Dd aliases
     /// S(2d)/S(2d+1)). Reset to 0 (hardware UNKNOWN; zero is the sane pick).
     pub s: [u32; 32],
@@ -35,7 +40,7 @@ impl Regs {
         r[13] = sp;
         r[14] = 0xFFFFFFFD;
         r[15] = pc | 1;
-        Self { r, xpsr: 0x01000000, primask: 0, basepri: 0, faultmask: false, control: 0, msp: sp, psp: 0, s: [0u32; 32], dhi: [0u64; 16], fpscr: 0 }
+        Self { r, xpsr: 0x01000000, primask: 0, basepri: 0, faultmask: false, control: 0, msp: sp, psp: 0, msplim: 0, psplim: 0, s: [0u32; 32], dhi: [0u64; 16], fpscr: 0 }
     }
 
     /// Read double register D`i` (0..31, little-endian pair):

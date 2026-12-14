@@ -36,6 +36,26 @@ const CASES = [
     // Board-filter + new-preset coverage: Arduino on real variant maps.
     { label: 'arduino_f407vg', fw: 'arduino_disco_f407vg', markers: ['Arduino done'], timeoutMs: 120000 },
     { label: 'arduino_f401re', fw: 'arduino_nucleo_f401re', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f446re', fw: 'arduino_nucleo_f446re', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f412ce', fw: 'arduino_bp_f412ce', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f417ig', fw: 'arduino_generic_f417ig', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f767zi', fw: 'arduino_nucleo_f767zi', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f413zh', fw: 'arduino_nucleo_f413zh', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_l432kc', fw: 'arduino_nucleo_l432kc', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_g431kb', fw: 'arduino_nucleo_g431kb', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f405rg', fw: 'arduino_generic_f405rg', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f765ii', fw: 'arduino_generic_f765ii', markers: ['Arduino done'], timeoutMs: 120000 },
+    // H745 dual-core: CM7 (bank1) releases CM4 (bank2, core2Firmware),
+    // HSEM mailbox round-trip; the guest prints TIMEOUT on failure.
+    { label: 'h745_dual', fw: 'h745_dual_test', markers: ['H745 HANDSHAKE OK'], failMarkers: ['TIMEOUT'], timeoutMs: 90000 },
+    // Tier-3 M0/M0+ (strict_cm0 boards; CANtact has no LED_BUILTIN —
+    // marker-only case like bp_f412ce/generic_f417ig above).
+    { label: 'arduino_f072rb', fw: 'arduino_nucleo_f072rb', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_g071rb', fw: 'arduino_nucleo_g071rb', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_f030r8', fw: 'arduino_nucleo_f030r8', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'arduino_cantact_f042f6', fw: 'arduino_cantact_f042f6', markers: ['Arduino done'], timeoutMs: 120000 },
+    { label: 'adc_f413', fw: 'adc_demo_f413', markers: ['=== ADC Demo: done ==='], timeoutMs: 60000 },
+    { label: 'eth_f405', fw: 'eth_http_f405', markers: ['TCP connected'], timeoutMs: 120000 },
     { label: 'flash_test',     fw: 'flash_test',     markers: ['FLASH TEST DONE'],              timeoutMs: 60000 },
     // NOTE: no 'FAIL' failMarker here — both firmwares print a zero-count
     // "FAIL: 00000000" summary line on success (same convention as
@@ -51,6 +71,9 @@ const CASES = [
     { label: 'fsmc_f429', fw: 'fsmc_test_f429', markers: ['=== FSMC Test: done ==='], timeoutMs: 60000 },
     { label: 'dcmi_f429', fw: 'dcmi_test_f429', markers: ['=== DCMI Test: done ==='], timeoutMs: 120000 },
     { label: 'adc_f429', fw: 'adc_demo_f429', markers: ['=== ADC Demo: done ==='], timeoutMs: 60000 },
+    { label: 'adc_f446', fw: 'adc_demo_f446', markers: ['=== ADC Demo: done ==='], timeoutMs: 60000 },
+    { label: 'adc_f412', fw: 'adc_demo_f412', markers: ['=== ADC Demo: done ==='], timeoutMs: 60000 },
+    { label: 'adc_f417', fw: 'adc_demo_f417', markers: ['=== ADC Demo: done ==='], timeoutMs: 60000 },
     { label: 'mpu_f401', fw: 'mpu_test_f401', markers: ['MPU all PASS', 'MPU done'], timeoutMs: 60000 },
     { label: 'dma2d', fw: 'dma2d_test', markers: ['=== DMA2D Test: done ==='], timeoutMs: 60000 },
     { label: 'comprehensive_f429', fw: 'comprehensive_test_f429', markers: ['=== DONE ===', 'FAIL: 00000000'], timeoutMs: 120000 },

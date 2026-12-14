@@ -120,9 +120,9 @@ Or in the repo root: `npm run serve`.
 Docs + splash at the site root, emulator UI flat beside them (GitHub
 Pages, CI-deployed — `pages.yml` copies `site/*` to the build root):
 
-- splash: https://danish9661.github.io/STM32F4-emulator/
-- console app: https://danish9661.github.io/STM32F4-emulator/console.html
-- DOOM: https://danish9661.github.io/STM32F4-emulator/doom.html
+- splash: https://danish9661.github.io/stm32-emu/
+- console app: https://danish9661.github.io/stm32-emu/console.html
+- DOOM: https://danish9661.github.io/stm32-emu/doom.html
 
 ### What you get
 
@@ -240,7 +240,7 @@ window.__bindings.read32(addr)        // raw model read
 ## Using the emulator as a library (npm package)
 
 ```js
-import { createSTM32F407, createNetSim, FIRMWARES } from 'stm32f4-emu';
+import { createSTM32F407, createNetSim, FIRMWARES } from 'stm32-emu';
 
 const netsim = createNetSim();                 // canned DHCP/TCP/HTTP peer
 const emu = await createSTM32F407({
@@ -267,7 +267,7 @@ live display framebuffers (`mcu.display`), SWD/JTAG/power/probe helpers.
 Full surface in [facade.md](facade.md):
 
 ```js
-import { STM32F4, decodeFirmware } from 'stm32f4-emu';
+import { STM32F4, decodeFirmware } from 'stm32-emu';
 const mcu = await STM32F4.create({ firmware: decodeFirmware('blinky') });
 mcu.gpio.pin('A', 5).on('change', (high) => console.log('PA5', high));
 mcu.onExtiEdge = (line) => console.log('EXTI', line);
@@ -352,7 +352,7 @@ The `RemoteEmu` adapter has built-in robustness:
 ### Programmatic usage
 
 ```js
-import { createRemoteEmulator } from 'stm32f4-emu/remote';
+import { createRemoteEmulator } from 'stm32-emu/remote';
 
 const emu = await createRemoteEmulator('ws://127.0.0.1:8234', {
     onDisconnect: () => console.log('bridge down'),

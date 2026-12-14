@@ -533,4 +533,4 @@ page-side sampling is the metric; <8% is noise on this box.
   drain-all port (707bdc8 analog), npm build PASS, committed
   12bca45a on OpenHW-studio-frontend test/stm32f4-components and
   pushed. NOTE: A2 merge will require vendor 78 rebuild + FE
-  re-mirror. EMU 9627ea0 already ancestor of wt-stm32f4-emu HEAD.
+  re-mirror. EMU 9627ea0 already ancestor of wt-stm32-emu HEAD.

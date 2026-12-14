@@ -70,7 +70,7 @@ static int qspi_write(unsigned int addr, unsigned int val) {
     QSPI_DCR = 0;
     QSPI_AR = addr;
     QSPI_DLR = 3;                // 4 bytes (DLR = len-1)
-    QSPI_CCR = (0u << 28) | (1u << 24) | 0x02; // FMODE=write, DMODE=1-line, cmd 0x02
+    QSPI_CCR = (0u << 26) | (1u << 24) | 0x02; // FMODE=write [27:26], DMODE=single [25:24], cmd 0x02
     QSPI_DR = val;               // pushes the word, completes the transfer
     t = 0;
     while (!(QSPI_SR & QSPI_SR_TC) && t < 1000000) t++;
@@ -85,7 +85,7 @@ static int qspi_read(unsigned int addr, unsigned int *out) {
     QSPI_DCR = 0;
     QSPI_AR = addr;
     QSPI_DLR = 3;
-    QSPI_CCR = (1u << 28) | (1u << 24) | 0x03; // FMODE=read, DMODE=1-line, cmd 0x03
+    QSPI_CCR = (1u << 26) | (1u << 24) | 0x03; // FMODE=read [27:26], DMODE=single [25:24], cmd 0x03
     unsigned int v = QSPI_DR;    // pops the word, completes the transfer
     t = 0;
     while (!(QSPI_SR & QSPI_SR_TC) && t < 1000000) t++;

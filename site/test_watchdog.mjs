@@ -26,7 +26,10 @@ function fail(msg) { console.error('WDOG FAIL: ' + msg); process.exit(1); }
         'IWDG reset detected',
     ];
     // The MCU auto-reboots on watchdog expiry; run until the reset is detected.
-    for (let i = 0; i < 300; i++) {
+    // Budget sized for the silicon LSI rate (PR=/8, RLR=0xFFF at HSI 16 MHz:
+    // 4095 ticks x 4000 inst ≈ 16M inst after the last pet, plus the pet
+    // phase) — the pre-fix model expired ~64x sooner and needed only 300.
+    for (let i = 0; i < 700; i++) {
         emu.step(100000);
         uart += emu.drainUart().toString();
         if (uart.includes('IWDG reset detected')) break;

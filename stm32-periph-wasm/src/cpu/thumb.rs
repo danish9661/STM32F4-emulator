@@ -1315,8 +1315,49 @@ fn fault(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16,
         c.raise_sync(sys, mem, -13);
         return c.fault.is_none();
     }
+    // Cortex-M3 strict: undefined instructions (and BKPT, sharing this
+    // path) take the UsageFault ladder — vector 6 when SHCSR
+    // USGFAULTENA is set, else HardFault escalation — instead of the
+    // loud halt. r15 still holds pc|1 (no `adv` yet), so the take is
+    // precise at the faulting instruction, like silicon.
+    if c.m3_strict {
+        c.raise_sync(sys, mem, Cpu::usage_target(sys));
+        return c.fault.is_none();
+    }
+    // ARMv8-M: undefined encodings latch UFSR.UNDEFINSTR (CFSR bit 16)
+    // and take the UsageFault ladder, like silicon (DDI 0553). Only
+    // under the opt-in v8m mode; the v7-M loud halt is unchanged.
+    if c.v8m {
+        let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+        sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 16));
+        c.raise_sync(sys, mem, Cpu::usage_target(sys));
+        return c.fault.is_none();
+    }
     c.fault = Some(super::CpuFault { pc, op1, op2, len: l });
     false
+}
+/// ARMv8-M STKOF on an instruction SP write: latch UFSR.STKOF (CFSR
+/// bit 20) and raise through the UsageFault ladder. SP keeps its old
+/// value and nothing was written — callers check BEFORE any access
+/// (rsemu check_sp_writeback shape). PC still points at the faulting
+/// instruction (no `adv` yet), so the take is precise.
+fn stkof_fault(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory) -> bool {
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 20));
+    c.raise_sync(sys, mem, Cpu::usage_target(sys));
+    c.fault.is_none()
+}
+
+/// ARMv8-M acquire/release alignment: mandatory whatever
+/// CCR.UNALIGN_TRP says. Latch UFSR.UNALIGNED (CFSR bit 24) and raise;
+/// PC advances first, matching the div-by-zero trap's precise-at-next
+/// convention in this decoder.
+fn acqrel_align_fault(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32) -> bool {
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
+    adv(cpu, pc, 4);
+    cpu.raise_sync(sys, mem, Cpu::usage_target(sys));
+    cpu.fault.is_none()
 }
 /// CCR.DIV_0_TRP handling for SDIV/UDIV with a zero divisor: latch
 /// DIVBYZERO (UFSR bit 9) and raise; trap clear returns 0 like silicon.
@@ -1365,7 +1406,16 @@ fn branch(
     op2: u16,
     l: u8,
 ) -> bool {
-    if (t & 0x0FFFFFE0) == 0x0FFFFFE0 {
+    // S4: FNC_RETURN (0xFEFFFFFF, Thumb bit either way) routes to
+    // function_return under the TrustZone tier — checked FIRST because
+    // it also matches the EXC_RETURN mask below (rsemu FunctionReturn).
+    if c.tz && c.v8m && (t | 1) == crate::cpu::FNC_RETURN {
+        return c.function_return(sys, mem, pc);
+    }
+    // v8-M EXC_RETURNs (0xFFFFFFBx) fail the v7-M mask above; under
+    // v8m any 0xFF-prefixed branch target routes to exception_return,
+    // which validates it (illegal = INVPC).
+    if (t & 0x0FFFFFE0) == 0x0FFFFFE0 || (c.v8m && t & 0xFF00_0000 == 0xFF00_0000) {
         return c.exception_return(sys, mem, t, pc);
     }
     if t & 1 == 0 {
@@ -1434,6 +1484,62 @@ fn cond_ok(c: &Cpu, cc: u32) -> bool {
         _ => false,
     }
 }
+/// ITSTATE encoding into EPSR bits (rsemu `itstate`/`set_itstate`,
+/// DDI 0403 A2.5.2): byte = firstcond:mask maps to xPSR[15:10] (high 6)
+/// and xPSR[26:25] (low 2). Silicon carries ITSTATE ONLY here — entry
+/// stacks it, return restores it — so guest-crafted frames (ChibiOS
+/// epilogue xPSR=0x01000000) legitimately clear it. The executor fields
+/// (cond/mask/n/idx) are the working form; sync keeps xPSR in step.
+pub(crate) fn itstate_xpsr_bits(c: &Cpu) -> u32 {
+    let remaining = c.it_n.saturating_sub(c.it_idx);
+    if remaining == 0 {
+        return 0;
+    }
+    // Condition of remaining slot s (1-based within the remaining block):
+    // original slot j = idx+s, per the it_ok rule.
+    let slot_cond = |s: u8| -> u8 {
+        let j = c.it_idx + s;
+        if j == 1 {
+            c.it_cond
+        } else {
+            let b = (c.it_mask >> (5 - j)) & 1;
+            if b == (c.it_cond & 1) { c.it_cond } else { c.it_cond ^ 1 }
+        }
+    };
+    let first = slot_cond(1);
+    // Terminator bit at position 4-remaining; free bits above it encode
+    // the later slots' then/else choice against `first`.
+    let mut maskp: u8 = 1 << (4 - remaining);
+    for s in 2..=remaining {
+        let bit = 5 - s; // mask' bit deciding slot s (slot2 -> bit3)
+        // Slot cond = first iff mask'bit == first[0]; pick the bit so the
+        // decoded slot condition matches the original slot's condition.
+        let need = if slot_cond(s) == first { first & 1 } else { (first & 1) ^ 1 };
+        if need == 1 {
+            maskp |= 1 << bit;
+        }
+    }
+    let byte = ((first as u32) << 4) | maskp as u32;
+    ((byte >> 2) << 10) | ((byte & 3) << 25)
+}
+
+/// Mirror the executor IT fields into live xPSR ITSTATE bits.
+pub(crate) fn sync_it_xpsr(c: &mut Cpu) {
+    c.regs.xpsr = (c.regs.xpsr & !((0x3Fu32 << 10) | (3 << 25))) | itstate_xpsr_bits(c);
+}
+
+/// Decode ITSTATE from a stacked xPSR (exception return). Returns
+/// (cond, mask, n); idx restarts at 0 (remaining slots are a fresh
+/// block whose firstcond is the next slot's condition).
+pub(crate) fn it_fields_from_xpsr(xpsr: u32) -> (u8, u8, u8) {
+    let byte = (((xpsr >> 10) & 0x3F) << 2) | ((xpsr >> 25) & 3);
+    let mask = (byte & 0xF) as u8;
+    if byte == 0 || mask == 0 {
+        return (0, 0, 0);
+    }
+    ((byte >> 4) as u8, mask, 4 - mask.trailing_zeros() as u8)
+}
+
 /// IT-block predication. Returns true when the current instruction executes.
 /// Always consumes one IT slot. GAS-verified rule: slot j>=2 uses `cond`
 /// iff mask bit (5-j) equals cond bit 0, else the inverse condition.
@@ -1458,6 +1564,7 @@ fn it_ok(c: &mut Cpu, sys: &WasmSystem) -> bool {
         c.it_n = 0;
         c.it_idx = 0;
     }
+    sync_it_xpsr(c);
     if !take {
         // Predicated-skipped slot: zero guest cycles on silicon (DWT FOLD).
         sys.p.dwt_count_fold(sys);
@@ -1628,6 +1735,10 @@ pub(crate) fn fused_spin(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc
         // executes normally — the fused step accounts SUBS+BNE only.
         adv(c, pc, 4);
     }
+    // ART: the entry SUBS fetch (pc) was charged at the run-loop top;
+    // the BNE fetch (p2) happens inside this fusion — charge it here.
+    // The taken target (P-2) / fallthrough (P+4) fetch next dispatch.
+    c.art_fetch(p2);
     #[cfg(test)]
     FUSED_SPIN_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     2
@@ -1704,6 +1815,10 @@ pub(crate) fn fused_poll(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc
     } else {
         adv(c, pc, 6);
     }
+    // ART: entry LDR fetch charged at the loop top; charge the LSLS
+    // (p2) and B.cond (p4) fetches executed inside this fusion.
+    c.art_fetch(p2);
+    c.art_fetch(p4);
     #[cfg(test)]
     FUSED_POLL_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     3
@@ -1822,6 +1937,9 @@ fn peek_leaf(mem: &FlatMemory, target: u32, addrs: &mut Vec<u32>) -> Option<Leaf
 /// up to that insn.
 fn exec_leaf(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pk: &LeafPeek) -> bool {
     for st in pk.steps[..pk.n].iter() {
+        // ART: every leaf insn fetch (incl. the tail branch and bx lr)
+        // is charged here — unfused, each would hit the run-loop hook.
+        c.art_fetch(st.pc);
         if st.tail != 0 {
             if !branch(c, sys, mem, st.tail | 1, st.pc, st.op, 0, 4) {
                 return false;
@@ -1951,18 +2069,24 @@ pub(crate) fn fused_delay(
     done += leaf1.n as u32;
     c.regs.r[14] = p8 | 1; // BL2 at P+4: LR = (P+8)|1
     done += 1;
+    // ART: BL2 fetch (p4) + tail fetches below; BL1 (pc) was charged
+    // at the run-loop top, leaf bodies inside exec_leaf.
+    c.art_fetch(p4);
     if !exec_leaf(c, sys, mem, &leaf2) {
         return done;
     }
     done += leaf2.n as u32;
+    c.art_fetch(p8);
     if !exec16(c, sys, mem, subs, p8) {
         return done;
     }
     done += 1;
+    c.art_fetch(p10);
     if !exec16(c, sys, mem, cmp_op, p10) {
         return done;
     }
     done += 1;
+    c.art_fetch(p12);
     if !exec16(c, sys, mem, bcc, p12) {
         return done;
     }
@@ -2092,6 +2216,16 @@ pub(crate) fn fused_memcntdn(
         c.regs.r[15] = target | 1; // resume at loop top
     } else {
         adv(c, pc, 14); // BLT not taken: next instruction after the loop
+    }
+    // ART: entry LDR fetch (pc) charged at the loop top for iteration
+    // 1. Every later fetch (incl. pc on iterations 2..n) is charged
+    // here: per iteration the charged PCs are p2/p4/p6/p8/p12 (p10 is
+    // CMP.W's second halfword — the interpreter charges at p8 only).
+    // art_fetch_seq skips whole ART-state cycles arithmetically, so a
+    // 1M-iteration run costs a handful of simulations, not 6M compares.
+    c.art_fetch_seq(&[p2, p4, p6, p8, p12], 1);
+    if n > 1 {
+        c.art_fetch_seq(&[pc, p2, p4, p6, p8, p12], n - 1);
     }
     #[cfg(test)]
     FUSED_MEMCOUNT_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2311,6 +2445,16 @@ pub(crate) fn fused_memcpy(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, 
                         // next dispatch re-enters the fusion.
                         c.regs.r[15] = pc | 1;
                     }
+                    // ART: entry LDRB.W fetch (pc) charged at the loop
+                    // top for iteration 1; charge the STRB.W/CMP/BNE
+                    // fetches of every iteration (p2/p6 are second
+                    // halfwords — uncharged by the interpreter too).
+                    // Cycle-skipping keeps a 4096-byte chunk at a
+                    // handful of simulations.
+                    c.art_fetch_seq(&[p4, p8, p10], 1);
+                    if nn > 1 {
+                        c.art_fetch_seq(&[pc, p4, p8, p10], nn - 1);
+                    }
                     #[cfg(test)]
                     FUSED_MEMCPY_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(test)]
@@ -2341,6 +2485,11 @@ pub(crate) fn fused_memcpy(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, 
     } else {
         adv(c, pc, 12);
     }
+    // ART: entry fetch charged at the loop top; charge this
+    // iteration's STRB.W/CMP/BNE fetches (see the bulk arm above).
+    c.art_fetch(p4);
+    c.art_fetch(p8);
+    c.art_fetch(p10);
     #[cfg(test)]
     FUSED_MEMCPY_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     4
@@ -2348,6 +2497,22 @@ pub(crate) fn fused_memcpy(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, 
 
 pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc: u32) -> bool {
     let o = op as u32;
+    // Diagnostic snapshot at the fmuv3 exit-from-isr trampoline (svc):
+    // full IT/gate state BEFORE it_ok consumption.
+    if pc == 0x0800_5466 {
+        cpu.dbg_svc_tramp = [
+            cpu.it_n as u32,
+            cpu.it_idx as u32,
+            cpu.it_cond as u32,
+            cpu.it_mask as u32,
+            cpu.regs.basepri as u32,
+            cpu.regs.xpsr >> 28,
+            cpu.ipsr,
+            0,
+            0,
+            cpu.exc_priority_inst(sys, -5, cpu.inst_ns_of(-5)) as u32,
+        ];
+    }
     // Snapshot predication BEFORE it_ok consumes/resets the slot.
     cpu.it_pred = cpu.it_n > 0;
     // IT predication: a not-taken instruction is still a 2-byte NOP for PC
@@ -2655,6 +2820,18 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
                 cpu.regs.r[rd] = v;
             }
             _ => {
+                // BXNS/BLXNS (hw[2:0]==100): UNDEFINED without the
+                // Security Extension (rsemu v8m tier shape); under
+                // TrustZone a Secure-state branch to NS (rsemu bxns,
+                // MIT), UNDEFINED from NS state. ARMv7-M keeps BX/BLX
+                // on the same bits, bit7 = link.
+                if cpu.v8m && o & 7 == 4 {
+                    if !cpu.tz || !cpu.secure {
+                        return fault(cpu, sys, mem, pc, op, 0, 2);
+                    }
+                    let t = rr(cpu, rs, pc);
+                    return cpu.bxns(sys, mem, o & 0x80 != 0, t, pc);
+                }
                 let t = rr(cpu, rs, pc);
                 if o & 0x80 != 0 {
                     // BLX reg: LR = next addr; target must stay Thumb
@@ -2767,11 +2944,17 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
     // ADD/SUB SP imm (1011_0000_0/1_xxxxxxx)
     if o & 0xFF00 == 0xB000 {
         let im = (o & 0x7F) * 4;
-        if o & 0x80 == 0 {
-            cpu.regs.r[13] = cpu.regs.r[13].wrapping_add(im);
+        let new_sp = if o & 0x80 == 0 {
+            cpu.regs.r[13].wrapping_add(im)
         } else {
-            cpu.regs.r[13] = cpu.regs.r[13].wrapping_sub(im);
+            cpu.regs.r[13].wrapping_sub(im)
+        };
+        // ARMv8-M stack limit: the write is refused (SP unchanged,
+        // STKOF) when it would cross below the limit.
+        if cpu.sp_violates(sys, new_sp) {
+            return stkof_fault(cpu, sys, mem);
         }
+        cpu.regs.r[13] = new_sp;
         adv(cpu, pc, 2);
         return true;
     }
@@ -2813,6 +2996,10 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         let list = o & 0xFF;
         let nl = list.count_ones() + if o & 0x100 != 0 { 1 } else { 0 };
         let mut sp = cpu.regs.r[13].wrapping_sub(nl * 4);
+        // ARMv8-M: checked before any store below the limit is made.
+        if cpu.sp_violates(sys, sp) {
+            return stkof_fault(cpu, sys, mem);
+        }
         cpu.regs.r[13] = sp;
         for i in 0..8 {
             if (list >> i) & 1 == 1 {
@@ -2875,8 +3062,15 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         if !cpu.deliver_irqs {
             return fault(cpu, sys, mem, pc, op, 0, 2);
         }
+        // Diagnostic outcome at the fmuv3 exit-from-isr trampoline svc
+        // (snapshot itself is taken at the exec16 head, pre-it_ok).
+        let tramp_diag = pc == 0x0800_5466;
         adv(cpu, pc, 2);
         cpu.raise_sync(sys, mem, -5);
+        if tramp_diag {
+            cpu.dbg_svc_tramp[7] = (cpu.ipsr == 11) as u32;
+            cpu.dbg_svc_tramp[8] = cpu.fault.is_some() as u32;
+        }
         return cpu.fault.is_none();
     }
     if o & 0xFF00 == 0xDE00 {
@@ -2963,6 +3157,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         cpu.it_mask = (o & 0xF) as u8;
         cpu.it_n = 4 - cpu.it_mask.trailing_zeros() as u8;
         cpu.it_idx = 0;
+        sync_it_xpsr(cpu);
         adv(cpu, pc, 2);
         return true;
     }
@@ -3032,6 +3227,7 @@ fn alu_op(
             let r = a & b;
             if s {
                 nz(cpu, r);
+                cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
             }
             if rd_is_test {
                 None
@@ -3043,6 +3239,7 @@ fn alu_op(
             let r = a & !b;
             if s {
                 nz(cpu, r);
+                cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
             }
             Some(r)
         }
@@ -3050,6 +3247,7 @@ fn alu_op(
             let r = a | b;
             if s {
                 nz(cpu, r);
+                cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
             }
             Some(r)
         }
@@ -3057,6 +3255,7 @@ fn alu_op(
             let r = a | !b;
             if s {
                 nz(cpu, r);
+                cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
             }
             Some(r)
         }
@@ -3064,6 +3263,7 @@ fn alu_op(
             let r = a ^ b;
             if s {
                 nz(cpu, r);
+                cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
             }
             if rd_is_test {
                 None
@@ -3131,6 +3331,33 @@ fn alu_op(
     }
 }
 
+/// Cortex-M3 strict gate: true for encodings the ARMv7-M base profile
+/// (no DSP extension, no VFP) leaves undefined but the M4F decoder
+/// executes — see the call site in `exec32` for the family list.
+fn m3_unsupported(o1: u32, o2: u32) -> bool {
+    // VFP coprocessor space (vldm/vstm/vmrs/vmov/MCR/MRC live here in
+    // the decoder) + the FE00 rounding-VCVT space.
+    if (0xEC00..=0xEFFF).contains(&o1) || (o1 & 0xFF00) == 0xFE00 {
+        return true;
+    }
+    // TBB/TBH: E8D0|Rn + F000/F010 table op2.
+    if (o1 & 0x0FF0) == 0x08D0 && ((o2 & 0xFFF0) == 0xF000 || (o2 & 0xFFF0) == 0xF010) {
+        return true;
+    }
+    // FB multiply space: DSP-extension ops 1-4 wholesale; op 12 only
+    // the SMLALD sub-form (sub==0xC; plain SMLAL stays legal); op 13
+    // only the non-SDIV shape (SMLSLD; the F:F shape is SDIV).
+    if (o1 & 0xFF00) == 0xFB00 {
+        return match (o1 >> 4) & 0xF {
+            1 | 2 | 3 | 4 => true,
+            12 => ((o2 >> 4) & 0xF) == 0xC,
+            13 => (o2 & 0xF0F0) != 0xF0F0,
+            _ => false,
+        };
+    }
+    false
+}
+
 pub fn exec32(
     cpu: &mut Cpu,
     sys: &WasmSystem,
@@ -3146,13 +3373,20 @@ pub fn exec32(
             adv(cpu, pc, 4);
             return true;
         }
-        // ARMv6-M strict: the whole 32-bit space is undefined except
-        // MRS/MSR (which v6-M defines with a restricted register set).
-        // The carve-out mirrors the MRS/MSR arm shapes below exactly and
-        // excludes the v7-M-only system registers our decoder maps to
+        // ARMv6-M strict: the 32-bit space is undefined except BL
+        // (defined on v6-M — how M0 code calls; without the carve-out
+        // every real M0 firmware HardFaults at its first bl, caught
+        // booting Arduino NUCLEO_F072RB: stacked PC at `bl SystemInit`),
+        // DSB/DMB/ISB barriers (NOPs on v6-M silicon; same boot caught
+        // the DSB in HAL_NVIC_DisableIRQ — see the gate below) and
+        // MRS/MSR (restricted register set). The carve-outs mirror
+        // the BL/MRS/MSR arm shapes below exactly (BL: o1&0xF800==0xF000
+        // && o2&0xF000==0xF000, exec32 arm at the F000 branch block) and
+        // exclude the v7-M-only system registers our decoder maps to
         // BASEPRI/BASEPRI_MAX/FAULTMASK (sysm 17/18/19); everything else
-        // — MOVW, wide ALU, FPU, DSP, barriers, coprocessor — faults to
-        // HardFault via `fault`. One predicted branch on the hot path.
+        // — MOVW, wide ALU, FPU, DSP, coprocessor, B.W, BLX-imm —
+        // faults to HardFault via `fault`. One predicted branch on
+        // the hot path.
         if cpu.m0_strict {
             let sysm = o2 & 0xFF;
             let mrs_v6 = o1 & 0xFFF0 == 0xF3E0
@@ -3161,8 +3395,107 @@ pub fn exec32(
             let msr_v6 = o1 & 0xFFF0 == 0xF380
                 && o2 & 0xFF00 == 0x8800
                 && matches!(sysm, 0 | 1 | 2 | 3 | 8 | 9 | 16 | 20);
-            if !mrs_v6 && !msr_v6 {
+            let bl_v6 = o1 & 0xF800 == 0xF000 && o2 & 0xF000 == 0xF000;
+            // Barriers (DSB/DMB/ISB, F3BF 8F4x/5x/6x): v7-M encodings
+            // that GAS accepts for cortex-m0plus and ST HAL emits for
+            // F0/G0 (__DSB() in HAL_NVIC_DisableIRQ) — executed as
+            // NOPs on ARMv6-M silicon (in-order, no barriers to
+            // implement). Without the carve-out Arduino F0/G0 boots
+            // HardFault at the first HAL_NVIC_* call. CLREX (8F2F)
+            // and DBG hints stay faulted (genuinely v7-M).
+            let barrier_v6 = o1 == 0xF3BF && matches!(o2 & 0xFFF0, 0x8F40 | 0x8F50 | 0x8F60);
+            if !mrs_v6 && !msr_v6 && !bl_v6 && !barrier_v6 {
                 return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
+        }
+        // Cortex-M3 strict: the M4-only surfaces are undefined on the
+        // ARMv7-M base profile — the whole VFP coprocessor space
+        // (decoder arm: o1 in EC00-EFFF, plus the FE00 rounding-VCVT
+        // space), TBB/TBH, and the DSP-extension multiply families
+        // (FB ops 1-4 = SMLAXY/SMULXY, SMLAD/SMUAD, SMLAW/SMULW,
+        // SMLSD/SMUSD; op 12 sub==0xC = SMLALD; op 13 non-SDIV shape =
+        // SMLSLD). SDIV/UDIV (ops 9/13 F:F shapes), SMLAL/UMLAL/UMAAL,
+        // SMMLA/SMMLS and USAD8 stay legal — ARMv7-M/ARMv6T2. One
+        // predicted branch on the hot path, mirroring the m0 gate.
+        if cpu.m3_strict && m3_unsupported(o1, o2) {
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
+        }
+        // ARMv8.1-M low-overhead loops (DDI0553, MVE chapter; no rsemu
+        // source — spec + assembler/decoder probes in
+        // .pw-scratch/heliumspike_s7a, clang -mcpu=cortex-m55):
+        //   DLS     F04x E001   LR := R[Rn]            (x = Rn, bit6=1)
+        //   DLSTP   F0dx E001   LR := R[Rn], dt := d   (d: 0=.8 1=.16 2=.32 3=.64)
+        //   LE      F00F Cxxx   LR -= 1; branch while LR != 0
+        //   LETP    F01F Cxxx   LR -= VLMAX(dt); branch while LR > 0
+        //   WLS     F04x Cxxx   Rn==0 ? branch label : LR := R[Rn]
+        //   WLSTP   F0dx Cxxx   Rn==0 ? branch label : LR := R[Rn], dt := d
+        // Branch imm (LE/LETP backward, WLS/WLSTP forward label):
+        //   mag_hw = imm11 - (1 - J2), imm11 = op2[10:0], J2 = op2[11];
+        //   target = PC+4 -/+ 2*mag_hw. Fitted to clang assembler output
+        //   and LLVM/GNU decoder sweeps over the full imm11/J2 grid
+        //   (19/19 firmware sites: memset DLS/LE, CMSIS WLS/WLSTP/LETP).
+        // Even imm11 is not a loop encoding (LLVM <unknown>, assemblers
+        // never emit it): left to the branch-space fault below,
+        // unchanged. Rn==15 likewise faults (GNU: DLS lr,pc is
+        // UNPREDICTABLE). Flags are never touched by this family.
+        // v8m-gated: with v8m off every shape keeps its current
+        // BLX-space fault fate bit-identically.
+        if cpu.v8m {
+            let rn = (o1 & 0xF) as usize;
+            let dt = ((o1 >> 4) & 0x3) as usize;
+            if o2 == 0xE001
+                && (o1 & 0xFFC0 == 0xF000 || o1 & 0xFFF0 == 0xF040)
+                && rn != 15
+            {
+                cpu.regs.r[14] = rr(cpu, rn, pc);
+                if o1 & 0x40 == 0 {
+                    cpu.tail_dt = Some(dt as u8);
+                }
+                adv(cpu, pc, 4);
+                return true;
+            }
+            let imm11 = (o2 & 0x7FF) as i32;
+            if o2 & 0xF000 == 0xC000 && imm11 & 1 == 1 {
+                let mag = imm11 - (1 - ((o2 >> 11) & 1) as i32);
+                let back = pc.wrapping_add(4).wrapping_sub((mag * 2) as u32);
+                let fwd = pc.wrapping_add(4).wrapping_add((mag * 2) as u32);
+                if o1 == 0xF00F {
+                    cpu.regs.r[14] = cpu.regs.r[14].wrapping_sub(1);
+                    if cpu.regs.r[14] != 0 {
+                        return branch(cpu, sys, mem, back | 1, pc, op1, op2, 4);
+                    }
+                    adv(cpu, pc, 4);
+                    return true;
+                }
+                if o1 == 0xF01F {
+                    let Some(tdt) = cpu.tail_dt else {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    };
+                    const VLMAX: [u32; 4] = [16, 8, 4, 2];
+                    cpu.regs.r[14] = cpu.regs.r[14].wrapping_sub(VLMAX[tdt as usize]);
+                    if (cpu.regs.r[14] as i32) > 0 {
+                        return branch(cpu, sys, mem, back | 1, pc, op1, op2, 4);
+                    }
+                    adv(cpu, pc, 4);
+                    return true;
+                }
+                if o1 & 0xFFF0 == 0xF040 && rn != 15 {
+                    if rr(cpu, rn, pc) == 0 {
+                        return branch(cpu, sys, mem, fwd | 1, pc, op1, op2, 4);
+                    }
+                    cpu.regs.r[14] = rr(cpu, rn, pc);
+                    adv(cpu, pc, 4);
+                    return true;
+                }
+                if o1 & 0xFFC0 == 0xF000 && rn != 15 {
+                    if rr(cpu, rn, pc) == 0 {
+                        return branch(cpu, sys, mem, fwd | 1, pc, op1, op2, 4);
+                    }
+                    cpu.regs.r[14] = rr(cpu, rn, pc);
+                    cpu.tail_dt = Some(dt as u8);
+                    adv(cpu, pc, 4);
+                    return true;
+                }
             }
         }
         // USAT / SSAT (saturate). Shares hw1 with MSR (0xF380|Rn) but o2[15]
@@ -3254,6 +3587,50 @@ pub fn exec32(
                 17 | 18 => cpu.regs.basepri as u32,     // BASEPRI(+_MAX reads BASEPRI)
                 19 => cpu.regs.faultmask as u32,        // FAULTMASK (real state now)
                 20 => cpu.regs.control,                 // CONTROL
+                // ARMv8-M stack limits (SYSm 10/11): privileged reads
+                // only — unprivileged reads 0 (rsemu read_special shape).
+                10 | 11 => {
+                    if !cpu.v8m {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    if cpu.ipsr == 0 && cpu.regs.control & 1 != 0 {
+                        0
+                    } else if sysm == 10 {
+                        cpu.regs.msplim
+                    } else {
+                        cpu.regs.psplim
+                    }
+                }
+                // _NS aliases (MSP_NS/PSP_NS/MSPLIM_NS/PSPLIM_NS =
+                // 0x88..0x8B, PRIMASK_NS..CONTROL_NS = 0x90..0x94,
+                // SP_NS = 0x98): zero without the Security Extension;
+                // under TrustZone, Secure-privileged reads of the NS
+                // bank, zero from NS state (rsemu read_special_ns, MIT).
+                0x88 | 0x89 | 0x8A | 0x8B | 0x90 | 0x91 | 0x93 | 0x94 | 0x98 => {
+                    if !cpu.v8m {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    if !cpu.tz || !cpu.secure {
+                        0
+                    } else {
+                        let privileged = cpu.ipsr != 0 || cpu.regs.control & 1 == 0;
+                        match sysm {
+                            0x88 if privileged => cpu.other.msp,
+                            0x89 if privileged => cpu.other.psp,
+                            0x8A if privileged => cpu.other.msplim,
+                            0x8B if privileged => cpu.other.psplim,
+                            0x90 if privileged => cpu.other.primask as u32,
+                            0x91 if privileged => cpu.other.basepri as u32,
+                            0x93 if privileged => cpu.other.faultmask as u32,
+                            0x94 => cpu.other.control | (cpu.regs.control & 4),
+                            0x98 => {
+                                let psp_sel = cpu.ipsr == 0 && cpu.other.control & 2 != 0;
+                                if psp_sel { cpu.other.psp } else { cpu.other.msp }
+                            }
+                            _ => 0,
+                        }
+                    }
+                }
                 _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
             };
             adv(cpu, pc, 4);
@@ -3281,16 +3658,72 @@ pub fn exec32(
                     }
                 }
                 19 => cpu.regs.faultmask = v & 1 != 0, // FAULTMASK
+                // ARMv8-M stack limits: privileged writes only, bits
+                // [2:0] RES0. Unprivileged writes are no-ops (not faults).
+                10 | 11 => {
+                    if !cpu.v8m {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    if cpu.ipsr != 0 || cpu.regs.control & 1 == 0 {
+                        if sysm == 10 {
+                            cpu.regs.msplim = v & !7;
+                        } else {
+                            cpu.regs.psplim = v & !7;
+                        }
+                    }
+                }
+                // _NS aliases ignore writes without the Security
+                // Extension; under TrustZone, Secure-privileged writes
+                // land in the NS bank (rsemu write_special_tz, MIT).
+                // From NS state every _NS write is ignored.
+                0x88 | 0x89 | 0x8A | 0x8B | 0x90 | 0x91 | 0x93 | 0x94 | 0x98 => {
+                    if !cpu.v8m {
+                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                    }
+                    if cpu.tz && cpu.secure {
+                        let privileged = cpu.ipsr != 0 || cpu.regs.control & 1 == 0;
+                        if sysm == 0x98 {
+                            let psp_sel = cpu.ipsr == 0 && cpu.other.control & 2 != 0;
+                            if psp_sel {
+                                cpu.other.psp = v & !3;
+                            } else {
+                                cpu.other.msp = v & !3;
+                            }
+                        } else if privileged {
+                            match sysm {
+                                0x88 => cpu.other.msp = v & !3,
+                                0x89 => cpu.other.psp = v & !3,
+                                0x8A => cpu.other.msplim = v & !7,
+                                0x8B => cpu.other.psplim = v & !7,
+                                0x90 => cpu.other.primask = v & 1 != 0,
+                                0x91 => cpu.other.basepri = (v & 0xFF) as u8,
+                                0x93 => {
+                                    if v & 1 == 0 || cpu.execution_priority(sys) > -1 {
+                                        cpu.other.faultmask = v & 1 != 0;
+                                    }
+                                }
+                                0x94 => {
+                                    cpu.other.control = v & 3;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 20 => {
                     // MSR CONTROL: an SPSEL change switches the current stack
                     // (hardware swaps r13 with the other bank). From
                     // unprivileged Thread mode the nPRIV/SPSEL bits are
                     // ignored (no escalation by MSR); privileged writes go
                     // through (the MPU-test unpriv/priv dance proves both).
+                    // S4: SFPA (bit 3) is Secure-writable (rsemu
+                    // write_special_tz); NS writes preserve it.
+                    let sfpa_in = v & 8;
                     let mut v = v & 3;
                     if cpu.ipsr == 0 && cpu.regs.control & 1 != 0 {
                         v = cpu.regs.control & 3;
                     }
+                    let sfpa_next = if cpu.tz && cpu.secure { sfpa_in } else { cpu.regs.control & 8 };
                     if (v ^ cpu.regs.control) & 2 != 0 {
                         if v & 2 != 0 {
                             cpu.regs.msp = cpu.regs.r[13];
@@ -3300,7 +3733,13 @@ pub fn exec32(
                             cpu.regs.r[13] = cpu.regs.msp;
                         }
                     }
-                    cpu.regs.control = v;
+                    // FPCA (bit 2) is read-only sticky state (set by
+                    // hardware on thread FPU use, never by MSR): preserve
+                    // it across the write. Clearing it here made the next
+                    // exception entry take a basic frame and lose the
+                    // thread's FP context (ArduPilot/ChibiOS lane).
+                    // SFPA (bit 3, S4) rides along per sfpa_next above.
+                    cpu.regs.control = (cpu.regs.control & 4) | v | sfpa_next;
                     // Privilege may have changed (nPRIV bit): refresh the
                     // MPU cache (handlers stay privileged regardless).
                     crate::system::set_cpu_context(
@@ -3486,6 +3925,7 @@ pub fn exec32(
                 cpu.regs.r[rd] = imm;
                 if s {
                     nz(cpu, imm);
+                    cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
                 }
                 adv(cpu, pc, 4);
                 return true;
@@ -3497,6 +3937,7 @@ pub fn exec32(
                 cpu.regs.r[rd] = !imm;
                 if s {
                     nz(cpu, !imm);
+                    cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
                 }
                 adv(cpu, pc, 4);
                 return true;
@@ -3779,7 +4220,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
+                    8..=11 => {
                         if o2 & 0xC0 != 0x80 {
                             return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
@@ -3813,7 +4254,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
+                    8..=11 => {
                         // UXT AH / UXTH (op2 = F:Rd:10:rot:Rm)
                         if o2 & 0xF0C0 != 0xF080 {
                             return fault(cpu, sys, mem, pc, op1, op2, 4);
@@ -3839,7 +4280,7 @@ pub fn exec32(
                     return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let sub = (o2 >> 4) & 0xF;
-                if op == 2 && (sub == 8 || sub == 9) {
+                if op == 2 && (8..=11).contains(&sub) {
                     if o2 & 0xF0C0 != 0xF080 {
                         return fault(cpu, sys, mem, pc, op1, op2, 4);
                     }
@@ -3883,7 +4324,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 | 9 => {
+                    8..=11 => {
                         if o2 & 0xF0C0 != 0xF080 {
                             return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
@@ -3927,7 +4368,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
+                    8..=11 => {
                         if o2 & 0xC0 != 0x80 {
                             return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
@@ -3961,8 +4402,10 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
-                        // UXTAB / UXTB (op2 = F:Rd:10:rot:Rm)
+                    8..=11 => {
+                        // UXTAB / UXTB (op2 = F:Rd:10:rot:Rm; nibble is
+                        // 10:rot = 8..11, so rot!=0 must not fault —
+                        // Crazyflie strcmp via eprintf hit ror #24 here)
                         if o2 & 0xF0C0 != 0xF080 {
                             return fault(cpu, sys, mem, pc, op1, op2, 4);
                         }
@@ -4754,6 +5197,7 @@ pub fn exec32(
             cpu.regs.r[rd] = !sv;
             if s {
                 nz(cpu, !sv);
+                cpu.regs.xpsr = (cpu.regs.xpsr & !0x20000000) | (co << 29);
             }
             adv(cpu, pc, 4);
             return true;
@@ -4802,6 +5246,17 @@ pub fn exec32(
                 .wrapping_add((mem.read16(tab.wrapping_add(idx.wrapping_mul(2))) as u32) * 2);
             return branch(cpu, sys, mem, t | 1, pc, op1, op2, 4);
         }
+        // SG (E97F E97F): claimed before the LDRD-literal shape below
+        // (rsemu decode order). A NOP without the Security Extension;
+        // under TrustZone the veneer check (rsemu secure_gateway, MIT):
+        // in Secure/NSC memory from NS it enters Secure state.
+        if cpu.v8m && o1 == 0xE97F && o2 == 0xE97F {
+            if cpu.tz {
+                cpu.secure_gateway(sys, pc);
+            }
+            adv(cpu, pc, 4);
+            return true;
+        }
         // LDREX / STREX. Store nibbles: 0x0840 (word, o2 = Rt:Rd:imm8,
         // imm scaled x4) or 0x08C0 (byte/halfword, o2 = Rt:F:size:Rd, no
         // offset). Load nibbles below. GAS: `strex r0,r1,[r2]`=e842 1000,
@@ -4810,6 +5265,41 @@ pub fn exec32(
         if (o1 & 0x0FF0) == 0x0840 || (o1 & 0x0FF0) == 0x08C0 {
             let rt = ((o2 >> 12) & 0xF) as usize;
             if (o1 & 0x0FF0) == 0x08C0 {
+                // ARMv8-M STL*/STLEX*: op3=o2[7:4] 8/9/A plain (o2[3:0]=F)
+                // or C/D/E exclusive (o2[3:0]=Rd). Alignment is mandatory.
+                if cpu.v8m {
+                    let op3 = (o2 >> 4) & 0xF;
+                    let bytes = [1u32, 2, 4][(op3 & 3) as usize];
+                    let plain = matches!(op3, 8 | 9 | 10) && o2 & 0xF == 0xF;
+                    let excl = matches!(op3, 12 | 13 | 14);
+                    if plain || excl {
+                        let addr = rr(cpu, rn, pc);
+                        if addr % bytes != 0 {
+                            return acqrel_align_fault(cpu, sys, mem, pc);
+                        }
+                        let v = rr(cpu, rt, pc);
+                        let put = |mem: &mut FlatMemory| match bytes {
+                            1 => mem.write8(addr, v as u8),
+                            2 => {
+                                mem.write8(addr, v as u8);
+                                mem.write8(addr.wrapping_add(1), (v >> 8) as u8);
+                            }
+                            _ => mem.write32(addr, v),
+                        };
+                        if excl {
+                            let ok = cpu.excl_addr == Some(addr);
+                            if ok {
+                                put(mem);
+                            }
+                            cpu.excl_addr = None;
+                            cpu.regs.r[(o2 & 0xF) as usize] = if ok { 0 } else { 1 };
+                        } else {
+                            put(mem);
+                        }
+                        adv(cpu, pc, 4);
+                        return true;
+                    }
+                }
                 // Byte/halfword: o2 = Rt:F:size:Rd, no offset form exists.
                 if o2 & 0x0F00 != 0x0F00 {
                     return fault(cpu, sys, mem, pc, op1, op2, 4);
@@ -4833,6 +5323,20 @@ pub fn exec32(
             }
             // Word form (nibble 0x0840 only): o2 = Rt:Rd:imm8.
             let rd = ((o2 >> 8) & 0xF) as usize;
+            // TT/TTT/TTA/TTAT share this space: Rt==15 && o2[5:0]==0
+            // (an STREX with Rt==PC is UNPREDICTABLE in both arches).
+            // TTA* (alt bit7) is UNDEFINED without the Security
+            // Extension; under TrustZone it asks the other state's MPU
+            // (rsemu tt_response_tz, MIT).
+            if cpu.v8m && rt == 15 && o2 & 0x3F == 0 {
+                if o2 & 0x80 != 0 && !cpu.tz {
+                    return fault(cpu, sys, mem, pc, op1, op2, 4);
+                }
+                let resp = cpu.tt_response(sys, rr(cpu, rn, pc), o2 & 0x40 != 0, o2 & 0x80 != 0);
+                cpu.regs.r[rd] = resp;
+                adv(cpu, pc, 4);
+                return true;
+            }
             let addr =
                 rr(cpu, rn, pc).wrapping_add((o2 & 0xFF).wrapping_mul(4));
             mem.write32(addr, rr(cpu, rt, pc));
@@ -4846,6 +5350,30 @@ pub fn exec32(
             }
             let rt = ((o2 >> 12) & 0xF) as usize;
             if (o1 & 0x0FF0) == 0x08D0 {
+                // ARMv8-M LDA*/LDAEX*: op3=o2[7:4] 8/9/A plain or C/D/E
+                // exclusive, o2[3:0]=F. Alignment is mandatory.
+                if cpu.v8m {
+                    let op3 = (o2 >> 4) & 0xF;
+                    if matches!(op3, 8 | 9 | 10 | 12 | 13 | 14) && o2 & 0xF == 0xF {
+                        let bytes = [1u32, 2, 4][(op3 & 3) as usize];
+                        let addr = rr(cpu, rn, pc);
+                        if addr % bytes != 0 {
+                            return acqrel_align_fault(cpu, sys, mem, pc);
+                        }
+                        let v = match bytes {
+                            1 => mem.read8(addr) as u32,
+                            2 => (mem.read8(addr) as u32)
+                                | ((mem.read8(addr.wrapping_add(1)) as u32) << 8),
+                            _ => mem.read32(addr),
+                        };
+                        if op3 >= 12 {
+                            cpu.excl_addr = Some(addr);
+                        }
+                        cpu.regs.r[rt] = v;
+                        adv(cpu, pc, 4);
+                        return true;
+                    }
+                }
                 // Byte/halfword: [3:0] fixed F (no offset form exists).
                 let size = (o2 >> 4) & 0xF;
                 if (size != 4 && size != 5) || o2 & 0xF != 0xF {
@@ -4880,6 +5408,11 @@ pub fn exec32(
                 return fault(cpu, sys, mem, pc, op1, op2, 4);
             }
             let mut a = cpu.regs.r[rn];
+            // ARMv8-M STMDB SP!: refuse the whole store before any
+            // write below the limit (PUSH.W shares this arm).
+            if !ia && w && rn == 13 && cpu.sp_violates(sys, a.wrapping_sub(n * 4)) {
+                return stkof_fault(cpu, sys, mem);
+            }
             if !ia {
                 a = a.wrapping_sub(n * 4);
                 if w {
@@ -5053,16 +5586,30 @@ pub fn exec32(
             let fpccr = sys.p.read(sys, 0xE000EF34, 4);
             if fpccr & 1 != 0 {
                 let fpcar = sys.p.read(sys, 0xE000EF38, 4);
+                // S5c VLSTM: the reserving entry's frame size (168 =
+                // TS frame) adds S16-S31 after FPSCR (FPCAR+0x48) and
+                // clears the live file after the push (rsemu
+                // preserve_fp_tz).
+                let vlstm = cpu.exc_stack.last().map_or(false, |e| e.fp_size == 168);
                 // Pre-validate like exception frames (MLSPERR + loud halt
                 // on violation — same unrecoverable rule).
                 if crate::system::is_mpu_enabled()
-                    && sys.p.mpu_check(fpcar, 64, true, false).is_some()
+                    && sys.p.mpu_check(fpcar, if vlstm { 128 } else { 64 }, true, false).is_some()
                 {
                     crate::system::latch_memmanage_fault(sys, 1 << 5, None);
                     return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 for i in 0..16 {
                     mem.write32(fpcar.wrapping_add(4 * i as u32), cpu.regs.s[i]);
+                }
+                if vlstm {
+                    for i in 16..32 {
+                        mem.write32(fpcar.wrapping_add(0x48 + 4 * (i as u32 - 16)), cpu.regs.s[i]);
+                    }
+                    for i in 0..32 {
+                        cpu.regs.s[i] = 0;
+                    }
+                    cpu.regs.fpscr = 0;
                 }
                 sys.p.write(sys, 0xE000EF34, 4, fpccr & !1);
             }

@@ -23,7 +23,15 @@ impl Wwdg {
     fn prescaler(&self) -> u32 {
         match (self.cfr >> 7) & 3 { 0 => 1, 1 => 2, 2 => 4, 3 => 8, _ => 1 }
     }
-    fn tick_instructions(&self) -> u64 { 256 * self.prescaler() as u64 }
+    fn tick_instructions(&self) -> u64 {
+        // Silicon law (RM0090): the counter clocks at PCLK1/(4096×
+        // prescaler), so one tick lasts 4096×prescaler PCLK1 cycles =
+        // 4096×prescaler×SYSCLK/PCLK1 instruction-clock cycles. The old
+        // flat 256×prescaler expired ~64× too fast at the F407's usual
+        // SYSCLK/4 PCLK1 (the WWDG twin of the IWDG LSI fix).
+        (4096 * self.prescaler() as u64 * crate::system::sysclk_hz()
+            / crate::system::pclk1_hz()).max(1)
+    }
 
     fn early_wakeup(&mut self, sys: &System) {
         self.sr |= 1;
@@ -51,7 +59,10 @@ impl Wwdg {
         let elapsed = now.saturating_sub(self.last_tick);
         let ticks = elapsed / self.tick_instructions();
         if ticks == 0 { return; }
-        self.last_tick = now;
+        // Whole ticks only (never `= now`): carry the sub-tick remainder
+        // so coarse tick_n chunks expire at the same virtual total as
+        // fine ticks (IWDG twin; see iwdg.rs tick_counter).
+        self.last_tick += ticks * self.tick_instructions();
         let counter = self.cr & 0x7F;
         if counter < ticks as u32 {
             // Underflow: wrap and keep counting. A reset is generated only
@@ -136,9 +147,86 @@ mod tests {
         assert!(wwdg_reset_flag(), "window violation must request a WWDG reset");
     }
 
+    // Rate law pin: counter clocked from PCLK1/(4096×prescaler)
+    // (RM0090 WWDG). At SYSCLK=168 MHz / PCLK1=42 MHz (PPRE1=/4) with
+    // WDGTB=3 (/8): tick = 4096×8×(168/42) = 131072 SYSCLK cycles;
+    // underflow from 0x7F needs 128 ticks ≈ 16.8M cycles — NOT the old
+    // flat 256×prescaler rate (2048 inst/tick, expiry ~262k cycles),
+    // the same class as the IWDG LSI fix (`iwdg_expires_at_lsi_rate`).
+    #[test]
+    fn wwdg_expires_at_pclk_rate() {
+        use std::sync::Mutex;
+        static WWDG_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _g = WWDG_TEST_LOCK.lock().unwrap();
+        clear_watchdog_reset_flags();
+        crate::system::mco_publish(0, 1, 0, 1, 168_000_000);
+        crate::system::pclk1_publish(42_000_000);
+        let mut boxed = Wwdg::new("WWDG").unwrap();
+        let w = boxed.as_any_mut().downcast_mut::<Wwdg>().unwrap();
+        let sys = test_dummy_system();
+        w.write(&sys, 0x04, (3u32 << 7) | 0x7F); // WDGTB=3 (/8), W=0x7F
+        INSTRUCTION_COUNT.store(1_000_000, Ordering::Relaxed);
+        w.write(&sys, 0x00, 0x80 | 0x7F); // enable + load 0x7F
+        // 16M cycles = 122 ticks: counter 5 left, no reset yet.
+        INSTRUCTION_COUNT.fetch_add(16_000_000, Ordering::Relaxed);
+        w.tick(&sys);
+        assert!(!wwdg_reset_flag(), "must not expire at 16M cycles (PCLK1/4096/8 law)");
+        // +1M more: 7 further ticks crosses underflow (5 < 7) -> reset.
+        INSTRUCTION_COUNT.fetch_add(1_000_000, Ordering::Relaxed);
+        w.tick(&sys);
+        assert!(wwdg_reset_flag(), "must expire by 17M cycles (~128 ticks at PCLK1/4096/8)");
+        clear_watchdog_reset_flags();
+        crate::system::mco_publish(0, 1, 0, 1, 0);
+        crate::system::pclk1_publish(0);
+        INSTRUCTION_COUNT.store(0, Ordering::Relaxed);
+    }
+
+    // Coarse-chunk twin of the IWDG pin: tick_n batching must expire at
+    // the same virtual total regardless of chunk size (the pre-fix
+    // `last_tick = now` discarded the remainder per call).
+    #[test]
+    fn wwdg_coarse_chunks_expire_at_same_virtual_total() {
+        use std::sync::Mutex;
+        static WWDG_TEST_LOCK2: Mutex<()> = Mutex::new(());
+        let _g = WWDG_TEST_LOCK2.lock().unwrap();
+        crate::system::mco_publish(0, 1, 0, 1, 16_000_000);
+        crate::system::pclk1_publish(16_000_000);
+        let run = |chunk: u64| -> u64 {
+            clear_watchdog_reset_flags();
+            let mut boxed = Wwdg::new("WWDG").unwrap();
+            let w = boxed.as_any_mut().downcast_mut::<Wwdg>().unwrap();
+            let sys = test_dummy_system();
+            w.write(&sys, 0x04, (3u32 << 7) | 0x7F); // WDGTB=3 (/8), W=0x7F
+            INSTRUCTION_COUNT.store(1_000_000, Ordering::Relaxed);
+            w.write(&sys, 0x00, 0x80 | 0x7F);
+            let start = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            for _ in 0..10_000_000 {
+                INSTRUCTION_COUNT.fetch_add(chunk, Ordering::Relaxed);
+                w.tick(&sys);
+                if wwdg_reset_flag() { break; }
+            }
+            INSTRUCTION_COUNT.load(Ordering::Relaxed) - start
+        };
+        let fine = run(256);
+        let coarse = run(120_013);
+        // tick = 4096*8 = 32768; underflow at 128 ticks = 4,194,304.
+        assert!(fine >= 4_194_304 && fine < 4_194_304 + 256, "fine expiry {fine}");
+        assert!(coarse >= 4_194_304 && coarse < 4_194_304 + 120_013,
+            "coarse expiry {coarse} must match fine within one chunk");
+        clear_watchdog_reset_flags();
+        crate::system::mco_publish(0, 1, 0, 1, 0);
+        crate::system::pclk1_publish(0);
+        INSTRUCTION_COUNT.store(0, Ordering::Relaxed);
+    }
+
     #[test]
     fn ewi_fires_at_window() {
         clear_watchdog_reset_flags();
+        // Self-contained clocks: earlier suite tests leave SYSCLK/PCLK1
+        // publications behind (process globals), which would change
+        // tick_instructions() under this pin.
+        crate::system::mco_publish(0, 1, 0, 1, 16_000_000);
+        crate::system::pclk1_publish(16_000_000);
         let mut boxed = Wwdg::new("WWDG").unwrap();
         let w = boxed.as_any_mut().downcast_mut::<Wwdg>().unwrap();
         let sys = test_dummy_system();
@@ -149,9 +237,14 @@ mod tests {
         w.write(&sys, 0x00, 0x80 | 0x7F);
         // Advance the clock far enough that the counter drops to <= 0x3F,
         // crossing the window edge and firing the early-wakeup interrupt.
-        INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+        // PCLK1 law at reset clocks (SYSCLK=PCLK1=16 MHz): tick =
+        // 4096×8 = 32768 cycles, so 64 ticks ≈ 2.1M cycles to 0x3F.
+        INSTRUCTION_COUNT.fetch_add(2_200_000, Ordering::Relaxed);
         w.tick(&sys);
-        assert!(w.read(&sys, 0x08) & 1 != 0, "EWIF should be set at the window edge");
+        let sr = w.read(&sys, 0x08);
+        crate::system::mco_publish(0, 1, 0, 1, 0);
+        crate::system::pclk1_publish(0);
+        assert!(sr & 1 != 0, "EWIF should be set at the window edge");
         assert!(
             sys.p.nvic.borrow().irq_pending(0),
             "WWDG early-wakeup interrupt (IRQ 0) should be pending"

@@ -3,14 +3,19 @@ use std::sync::atomic::Ordering;
 use super::Peripheral;
 
 fn bcd_add(a: u32, b: u32, max: u32) -> (u32, bool) {
-    let raw = a + b;
-    let al = (a & 0x0F) + (b & 0x0F);
-    let adj_low = if al > 9 { al - 10 } else { al };
-    let carry = (al > 9) as u32;
-    let ah = (a >> 4) + (b >> 4) + carry;
-    let val = (ah << 4) | adj_low;
-    let overflow = if max >= 0x59 { ah > 5 || (ah == 5 && adj_low > 9) } else { ah > 2 || (ah == 2 && adj_low > 3) };
-    (val, overflow || raw > max)
+    // Binary add with modulo wrap (59+1 -> 00 carry, 23+1 -> 00 carry).
+    // The old digit-wise version stored the unwrapped tens digit on
+    // overflow (0x60/0x24...), so TR ran into invalid BCD (seconds
+    // 60-79, hours 24-63) indefinitely -- CircuitPython's BCD-to-binary
+    // epoch conversion then fed garbage into its alarm/timezone math
+    // (pyboard_v11 boot loop: TR readbacks like 0x61066 / 39:52:77).
+    let tens_mask = if max >= 0x59 { 0x7 } else { 0x3 };
+    let modulus = if max >= 0x59 { 60 } else { 24 };
+    let to_bin = |x: u32| (((x >> 4) & tens_mask) * 10) + (x & 0xF);
+    let sum = to_bin(a) + to_bin(b);
+    let overflow = sum >= modulus;
+    let v = sum % modulus;
+    (((v / 10) << 4) | (v % 10), overflow)
 }
 
 fn bcd_inc_tr(tr: u32) -> u32 {
@@ -90,6 +95,13 @@ pub struct Rtc {
     shiftr: u32, tstr: u32, tsdr: u32, tsssr: u32, calr: u32,
     tafcr: u32, alrmassr: u32, alrmbssr: u32, bkp: [u32; 20],
     last_inst: u64,
+    /// Sub-second phase: prescaled RTCCLK ticks elapsed within the
+    /// current second (0..PREDIV_S). SSR counts down (PREDIV_S - phase)
+    /// inside advance_time; without this the model's SSR sat at its
+    /// reset/write value forever while TR advanced in whole seconds,
+    /// so guest epoch/subsecond code (CircuitPython
+    /// rtc_get_epoch_ms) read a frozen sub-second byte.
+    ssr_phase: u64,
     /// Wakeup-timer countdown state: reload value armed by a WUTR write
     /// while WUTE is set; counts down in whole seconds alongside TR.
     /// Silicon clocks it from RTCCLK/2/4/8/16 or 1Hz+WUCKSEL; here one
@@ -353,24 +365,51 @@ impl Rtc {
         // registers are writable and the counter does not advance).
         // (This was gated on ISR bit 0, ALRAWF, which is a
         // hardware-managed write flag and says nothing about the
-        // calendar — with the ISR write semantics below it could
+        // calendar -- with the ISR write semantics below it could
         // never clear, freezing time forever after any ISR write
         // that left ALRAWF set, e.g. HAL's enter-init 0xFFFFFFFF.)
+        //
+        // Sub-second ticks (elapsed / (PREDIV_A+1)) drive both the SSR
+        // down-counter (PREDIV_S .. 0 within each second) and the
+        // whole-second steps: (PREDIV_S+1) sub-ticks make one calendar
+        // second, at which TR increments and the alarm comparator is
+        // evaluated. Alarms latch ONLY on that calendar tick -- never
+        // combinationally on CR/ALRMAR/ALRMASSR writes (see the write
+        // arms): silicon sets ALRAF at the match event, so a
+        // fully-masked alarm enabled mid-second fires at the next
+        // second boundary, not in the same store sequence that armed
+        // it (CircuitPython's almSched re-arm loop stormed IRQ41
+        // twice per iteration that way and never reached its WFI).
         if self.isr & (1 << 7) == 0 {
             let now = INSTRUCTION_COUNT.load(Ordering::Relaxed);
             let elapsed = now.wrapping_sub(self.last_inst);
             if elapsed > 100 {
-                let async_prer = (self.prer >> 16) & 0x7F;
-                let sync_prer = self.prer & 0x7FFF;
-                let ticks_per_sec = (async_prer + 1) * (sync_prer + 1);
-                let secs = elapsed / ticks_per_sec.max(1) as u64;
-                if secs > 0 {
-                    for _ in 0..secs.min(100) {
+                let async_prer = ((self.prer >> 16) & 0x7F) as u64 + 1;
+                let sync_prer = (self.prer & 0x7FFF) as u64 + 1;
+                let sub_ticks = elapsed / async_prer;
+                let phase = self.ssr_phase + sub_ticks;
+                let secs = phase / sync_prer;
+                self.ssr_phase = phase % sync_prer;
+                self.ssr = ((sync_prer - 1 - self.ssr_phase) & 0x7FFF) as u32;
+                if secs > 100 {
+                    // Huge jump (sleep fast-forward / init exit after a
+                    // long stall): cap the catch-up like before and drop
+                    // the phase so SSR restarts at the top of a second.
+                    self.ssr_phase = 0;
+                    self.ssr = ((sync_prer - 1) & 0x7FFF) as u32;
+                    self.last_inst = now;
+                    for _ in 0..100 {
                         self.tr = bcd_inc_tr(self.tr);
                         self.tick_second(sys);
                         self.check_alarm(sys);
                     }
-                    self.last_inst = now;
+                } else {
+                    for _ in 0..secs {
+                        self.tr = bcd_inc_tr(self.tr);
+                        self.tick_second(sys);
+                        self.check_alarm(sys);
+                    }
+                    self.last_inst = now.wrapping_sub(elapsed % async_prer);
                 }
             }
         }
@@ -462,8 +501,12 @@ impl Peripheral for Rtc {
             0x00 => self.tr = value,
             0x04 => self.dr = value,
             0x08 => {
+                // No alarm re-check: enabling ALRAE/ALRAIE must not
+                // combinationally latch ALRAF/ALRBF mid-sequence.
+                // Silicon latches at the calendar-match tick (see
+                // advance_time); a masked alarm armed now fires at
+                // the next second boundary.
                 self.cr = value;
-                self.check_alarm(sys);
             }
             0x0C => {
                 // RM0090 RTC_ISR write semantics:
@@ -503,7 +546,15 @@ impl Peripheral for Rtc {
                 // CR=0x1123, masked ALRMAR — handler/wrapper PCs dominated
                 // every sample; see cpyrtc probe.)
             }
-            0x10 => self.prer = value,
+            0x10 => {
+                self.prer = value;
+                // Prescaler change restarts the sub-second counter at
+                // the top of a second (SSR reloads PREDIV_S).
+                let sync = (value & 0x7FFF) as u64 + 1;
+                self.ssr_phase = 0;
+                self.ssr = ((sync - 1) & 0x7FFF) as u32;
+                self.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            }
             0x14 => {
                 self.wutr = value & 0xFFFF;
                 // Arming: reload the countdown from the written value
@@ -514,15 +565,22 @@ impl Peripheral for Rtc {
             }
             0x18 => self.calibr = value,
             0x1C => {
+                // No combinational re-check (see CR write): the new
+                // alarm value takes effect at the next calendar tick.
                 self.alrmar = value;
-                self.check_alarm(sys);
             }
             0x20 => {
                 self.alrmbr = value;
-                self.check_alarm(sys);
             }
             0x24 => self.wpr = value,
-            0x28 => self.ssr = value,
+            0x28 => {
+                self.ssr = value;
+                // Guest-programmed SSR: resync the down-counter phase
+                // so advance_time continues counting down from it.
+                let sync = (self.prer & 0x7FFF) as u64 + 1;
+                let v = (value & 0x7FFF) as u64;
+                self.ssr_phase = if v < sync { sync - 1 - v } else { 0 };
+            }
             0x2C => self.apply_shiftr(sys, value),
             0x30 => self.tstr = value,
             0x34 => self.tsdr = value,
@@ -532,12 +590,10 @@ impl Peripheral for Rtc {
             0x44 => {
                 self.alrmassr = value;
                 self.ssa_set = true; // gate now enforced (see ss_match)
-                self.check_alarm(sys);
             }
             0x48 => {
                 self.alrmbssr = value;
                 self.ssb_set = true;
-                self.check_alarm(sys);
             }
             0x50..=0x9C => {
                 let idx = ((offset - 0x50) / 4) as usize;
@@ -601,21 +657,30 @@ mod tests {
         let mut boxed = Rtc::new("RTC").unwrap();
         let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
         r.write(&sys, 0x0C, 0);
+        r.write(&sys, 0x10, 999); // PRER: 1000 ticks/sec (async=1)
         r.write(&sys, 0x00, 0x0012_3050);
         r.write(&sys, 0x28, 0x100); // SSR
         r.write(&sys, 0x1C, 0x0012_3050 | (1 << 31) | (1 << 23) | (1 << 15) | (1 << 7)); // ALRMAR = TR, date masked
         r.write(&sys, 0x44, 0x100); // ALRMASSR SS=SSR, MASKSS=0 (all bits)
         r.write(&sys, 0x08, 1 << 8); // ALRAE
+        // Alarms latch at the calendar tick, not on the enable write:
+        // advance one second (2000 inst at PRER=999) to fire the match.
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(2000);
+        let _ = r.read(&sys, 0x00);
         assert_ne!(r.isr & (1 << 8), 0, "ALRAF with matching SSR");
-        // Mismatch blocks.
+        // Mismatch blocks (SSR drifts by one; tick to evaluate).
         r.write(&sys, 0x0C, 0); // (clear ALRAF: flag bits clear on write-0)
         r.isr &= !(1 << 8);
         r.write(&sys, 0x28, 0x101); // SSR drifts by one
         r.write(&sys, 0x08, 1 << 8); // re-arm check
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(2000);
+        let _ = r.read(&sys, 0x00);
         assert_eq!(r.isr & (1 << 8), 0, "ALRAF blocked on SSR mismatch");
-        // MASKSS=15: gate passes regardless.
+        // MASKSS=15: gate passes regardless (next tick).
         r.write(&sys, 0x44, (15 << 24) | 0);
         r.write(&sys, 0x08, 1 << 8);
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(2000);
+        let _ = r.read(&sys, 0x00);
         assert_ne!(r.isr & (1 << 8), 0, "MASKSS=15 passes any SSR");
     }
 
@@ -667,6 +732,61 @@ mod tests {
         assert_ne!(r.read(&sys, 0x00), 0x0012_3050u32, "TR advances outside init mode");
     }
 
+    // SSR counts down from PREDIV_S within each second (advance_time):
+    // at PRER=999 (1000 sub-ticks/sec) SSR walks 999 -> 0 while TR
+    // holds, then reloads. The old model never decremented SSR, so
+    // guest subsecond reads (CircuitPython epoch_ms) saw a frozen
+    // byte forever.
+    #[test]
+    fn ssr_counts_down_within_second() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Rtc::new("RTC").unwrap();
+        let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
+        r.write(&sys, 0x0C, 0);
+        r.write(&sys, 0x10, 999); // PRER write reloads SSR to 999
+        r.write(&sys, 0x00, 0x0012_3050);
+        assert_eq!(r.ssr, 999, "SSR reloads to PREDIV_S on PRER write");
+        // 250 sub-ticks (async=1): SSR 999 -> 749, TR unchanged.
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(250);
+        let _ = r.read(&sys, 0x28);
+        assert_eq!(r.ssr, 749, "SSR counts down inside the second");
+        assert_eq!(r.tr, 0x0012_3050, "TR holds inside the second");
+        // 1000 ticks from phase 250: one second rolls over (phase 250
+        // carried, TR +1s, SSR still 749 in the new second).
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(1000);
+        let _ = r.read(&sys, 0x28);
+        assert_eq!(r.tr, 0x0012_3051, "TR increments at second boundary");
+        assert_eq!(r.ssr, 749, "SSR phase carries across the boundary");
+        // Guest SSR write resyncs the countdown from the written value:
+        // 250 ticks later SSR has walked 100 -> (wrap) 850, TR +1s.
+        r.write(&sys, 0x28, 100);
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(250);
+        let _ = r.read(&sys, 0x28);
+        assert_eq!(r.ssr, 850, "SSR continues down from guest write (wrapped)");
+        assert_eq!(r.tr, 0x0012_3052, "TR increments again");
+    }
+
+    // bcd_inc_tr must wrap BCD fields (59->00 with carry, 23->00): the
+    // old bcd_add stored the unwrapped tens digit, so TR seconds ran
+    // 60..79 and hours 24..63 indefinitely (invalid BCD a quarter of the
+    // time), corrupting any guest BCD->binary conversion (CircuitPython
+    // pyboard_v11 epoch/alarm math).
+    #[test]
+    fn bcd_inc_tr_wraps_fields() {
+        assert_eq!(bcd_inc_tr(0x0000_5959), 0x0001_0000, "00:59:59 -> 01:00:00");
+        assert_eq!(bcd_inc_tr(0x0023_5959), 0x0000_0000, "23:59:59 -> 00:00:00");
+        assert_eq!(bcd_inc_tr(0x0012_5959), 0x0013_0000, "12:59:59 -> 13:00:00");
+        assert_eq!(bcd_inc_tr(0x0000_0059), 0x0000_0100, "00:00:59 -> 00:01:00");
+        assert_eq!(bcd_inc_tr(0x0000_0009), 0x0000_0010, "00:00:09 -> 00:00:10");
+        // A full minute of ticks from 00:00:50 must stay valid BCD and
+        // land on 00:01:00 at the 10th tick, 00:01:50 at the 60th.
+        let mut tr = 0x0000_0050u32;
+        for _ in 0..10 { tr = bcd_inc_tr(tr); }
+        assert_eq!(tr, 0x0000_0100, "10 ticks: 00:01:00");
+        for _ in 0..50 { tr = bcd_inc_tr(tr); }
+        assert_eq!(tr, 0x0000_0150, "60 ticks: 00:01:50");
+    }
+
     // Clearing ALRAF via an ISR write must not re-latch it in the same
     // write even when TR still matches a fully-masked alarm (the
     // CircuitPython pyboard boot storm: HAL_RTC_AlarmIRQHandler clears
@@ -683,8 +803,12 @@ mod tests {
         r.write(&sys, 0x00, 0x0012_3050); // TR 12:30:50
         // Fully-masked alarm A: matches every second.
         r.write(&sys, 0x1C, (1 << 31) | (1 << 23) | (1 << 15) | (1 << 7));
-        r.write(&sys, 0x08, 1 << 8); // ALRAE: instant match on enable
-        assert_ne!(r.isr & (1 << 8), 0, "ALRAF latched on alarm enable");
+        r.write(&sys, 0x08, 1 << 8); // ALRAE: no combinational latch
+        assert_eq!(r.isr & (1 << 8), 0, "ALRAF not latched on enable write (tick-only)");
+        // Next calendar tick latches it (masked alarm matches).
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(2000);
+        let _ = r.read(&sys, 0x00);
+        assert_ne!(r.isr & (1 << 8), 0, "ALRAF latched at calendar tick");
         // Clear ALRAF exactly as the IRQ handler does (write ISR bit8=0):
         // must stay clear despite TR still matching the masked alarm.
         r.write(&sys, 0x0C, r.isr & !(1 << 8));

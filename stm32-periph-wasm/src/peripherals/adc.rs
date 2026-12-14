@@ -21,6 +21,11 @@ pub struct AdcCommon {
     ccr: u32,
     /// Latched simultaneous pair (dual-mode CDR): (lo, hi, valid).
     dual_pair: (u16, u16, bool),
+    /// Per-ADC regular-conversion generations at latch time: the latch
+    /// refreshes only when BOTH have advanced since (EOC flags alone
+    /// stay set forever under peek sampling).
+    dual_g1: u64,
+    dual_g2: u64,
     /// New-family common seats (H7 ADC12_Common/ADC3_Common; F303
     /// ADC1_2/ADC3_4 share them): CSR@0x00 CCR@0x08 CDR@0x0C
     /// CDR2@0x10, where F4 has CSR@0/CCR@4/CDR@8. Set by construction
@@ -42,16 +47,27 @@ impl AdcCommon {
     /// Snapshot (eoc, ovr, dr) of the ADC named `want`, found by slot
     /// type+name (NOT by F4 base: H7/G4/F3 seat ADC1/2/3 elsewhere).
     /// Non-consuming peek — never the SR/DR read arms.
-    fn adc_snapshot(sys: &System, want: &str) -> Option<(bool, bool, u32)> {
+    fn adc_snapshot(sys: &System, want: &str) -> Option<(bool, bool, u32, u64)> {
         for slot in &sys.p.peripherals {
             let mut b = slot.peripheral.borrow_mut();
             if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
                 if a.name == want {
-                    return Some((a.sr_eoc(), a.sr_ovr(), a.dr));
+                    return Some((a.sr_eoc(), a.sr_ovr(), a.dr, a.conv_gen));
                 }
             }
         }
         None
+    }
+
+    /// Per-ADC regular-conversion generations (ADC1, ADC2): bumped in
+    /// set_eoc. The CDR latch refreshes only when BOTH have advanced
+    /// since the latch was taken — EOC flags alone stay set forever
+    /// (peeks never consume), so one-sided reconversions made
+    /// both_ready permanently true and the latch refreshed on every
+    /// read under tick-driven completion.
+    fn adc_gens(sys: &System) -> (u64, u64) {
+        let g = |want: &str| Self::adc_snapshot(sys, want).map(|s| s.3).unwrap_or(0);
+        (g("ADC1"), g("ADC2"))
     }
 
     /// Both ADC1+ADC2 conversion-ready (EOC set in their SR)?
@@ -105,6 +121,17 @@ pub struct Adc {
     jdr: [u32; 4],
     dr: u32,
     last_conv_start: u64,
+    /// Regular-conversion generation (bumped in set_eoc): the CDR
+    /// dual-latch refresh condition compares these, not EOC flags.
+    conv_gen: u64,
+    /// Single-shot consumed latch: set when the one conversion armed by
+    /// a SWSTART edge completes; cleared only by the next SWSTART edge.
+    /// Without it, tick-driven start_conversion re-completed the same
+    /// conversion on every tick past the deadline (gen churn broke the
+    /// CDR dual-latch hold; DR kept re-converting in CONT-less mode).
+    conv_consumed: bool,
+    /// Cached ADC clock divider (PRESC x PPRE2), refreshed in tick().
+    clk_div: u64,
     /// Injected-conversion timing anchor (virtual instruction clock),
     /// mirroring `last_conv_start` for the regular path.
     last_inj_start: u64,
@@ -159,6 +186,9 @@ impl Default for Adc {
             jdr: [0; 4],
             dr: 0,
             last_conv_start: 0,
+            conv_consumed: false,
+            conv_gen: 0,
+            clk_div: 2,
             last_inj_start: 0,
             jsw_was_set: false,
             new_layout: false,
@@ -180,6 +210,10 @@ impl Adc {
         // the F3 register map differs — see the f3 census note in mod.rs).
         match name {
             "ADC1" | "ADC2" | "ADC3" | "ADC4" | "ADC5" => Some(Box::new(Self { name: name.to_string(), ..Self::default() })),
+            // STM32F0/G0 name the single block plain "ADC" (ISR-seat
+            // new-family map — the mod.rs ISR flip + SVD IRQ override
+            // apply, same as ADC1 on G4/H7 maps).
+            "ADC" => Some(Box::new(Self { name: name.to_string(), ..Self::default() })),
             _ => None,
         }
     }
@@ -277,6 +311,7 @@ impl Adc {
     }
 
     fn set_eoc(&mut self, sys: &System) {
+        self.conv_gen = self.conv_gen.wrapping_add(1);
         // Overrun: a new conversion completes while EOC is still set (the
         // previous DR was never read). Silicon latches OVR (SR bit 5) and
         // — with OVRIE — pends the IRQ; the new sample still lands in DR.
@@ -298,6 +333,33 @@ impl Adc {
         }
     }
 
+    /// CPU cycles per ADC clock cycle: ADCCLK = PCLK2 / PRESC, and one
+    /// model instruction is one SYSCLK cycle, so a conversion taking N
+    /// ADC cycles takes N*PRESC*PPRE2 model cycles. Without this scale
+    /// conversions run PRESC*PPRE2 times too fast (ArduPilot's ADC1
+    /// DMA IRQ floods at ~98% duty and priority-starves every slower
+    /// IRQ — USB enumeration wedges after the first multi-packet
+    /// transfer). CCR PRESC bits[17:16]: 00=/2 01=/4 10=/6 11=/8;
+    /// RCC CFGR PPRE2 bits[13:11]: 0xx=/1, 100=/2, 101=/4, 110=/8,
+    /// 111=/16. Benign reads (F1 maps, test dummy systems) give the
+    /// reset-shaped /2 x /1, matching the pre-fix default behavior.
+    fn adc_clk_div(&self, _sys: &System) -> u64 {
+        self.clk_div
+    }
+
+    /// Refresh the cached divider. ONLY call from slot-safe contexts
+    /// (tick sweep, never from a read arm): sys.p.read borrow_mut()s the
+    /// CCR/RCC slots, and AdcCommon::read -> csr_bits -> adc.read chains
+    /// already hold the common slot — reading it here panicked
+    /// "already borrowed" (common_block_mirrors_flags_and_data).
+    fn refresh_clk_div(&mut self, sys: &System) {
+        let ccr = sys.p.read(sys, 0x4001_2304, 4);
+        let presc: u64 = match (ccr >> 16) & 3 { 0 => 2, 1 => 4, 2 => 6, _ => 8 };
+        let cfgr = sys.p.read(sys, 0x4002_3808, 4);
+        let ppre2: u64 = match (cfgr >> 13) & 7 { 0 | 1 => 1, 4 => 2, 5 => 4, 6 => 8, _ => 16 };
+        self.clk_div = presc * ppre2;
+    }
+
     fn start_conversion(&mut self, sys: &System) {
         let n = instruction_count();
         let elapsed = n.saturating_sub(self.last_conv_start);
@@ -313,30 +375,46 @@ impl Adc {
                 _ => 3,
             };
             let conv_cycles = sampling_cycles + 12;
-            if elapsed >= conv_cycles as u64 {
+            let conv_cpu = conv_cycles as u64 * self.adc_clk_div(sys);
+            if elapsed >= conv_cpu {
+                // Silicon converts by TIME, not by register reads: in
+                // CONT mode every elapsed conversion completes now
+                // (catch-up loop, anchored += so the remainder carries),
+                // driven from tick() as well as CR2 reads. Single-shot
+                // completes once per call past the deadline (existing
+                // behavior; the SWSTART edge re-arms the anchor).
+                let cont = self.cr2 & (1 << 1) != 0;
+                let count = if cont {
+                    ((elapsed / conv_cpu) as usize).min(4096)
+                } else if self.conv_consumed {
+                    0
+                } else {
+                    1
+                };
                 let channel = self.sqr3 & 0x1F;
-                let mut val = adc_get_override(&self.name, channel).unwrap_or_else(|| match channel {
-                    16 | 17 => 1200 + (adc_rand() % 50),
-                    18 => 1500,
-                    _ => adc_rand() % 4096,
-                });
-                // ALIGN (CR2 bit 11): left-aligned results sit at DR[15:4]
-                // (the 12-bit sample shifted up 4). Right-aligned (reset)
-                // is the plain value. Overrides are 12-bit samples too,
-                // so alignment applies to them the same way.
-                if self.cr2 & (1 << 11) != 0 {
-                    val = (val & 0xFFF) << 4;
+                for _ in 0..count {
+                    let mut val = adc_get_override(&self.name, channel).unwrap_or_else(|| match channel {
+                        16 | 17 => 1200 + (adc_rand() % 50),
+                        18 => 1500,
+                        _ => adc_rand() % 4096,
+                    });
+                    // ALIGN (CR2 bit 11): left-aligned results sit at DR[15:4]
+                    // (the 12-bit sample shifted up 4). Right-aligned (reset)
+                    // is the plain value. Overrides are 12-bit samples too,
+                    // so alignment applies to them the same way.
+                    if self.cr2 & (1 << 11) != 0 {
+                        val = (val & 0xFFF) << 4;
+                    }
+                    self.dr = val;
+                    self.set_eoc(sys);
+                    self.check_awd(sys, channel, val & 0xFFF);
                 }
-                self.dr = val;
-                self.set_eoc(sys);
-                self.check_awd(sys, channel, val & 0xFFF);
-                // CONT (CR2 bit 1): continuous mode restarts the sequence
-                // as soon as the conversion completes — re-anchor the
-                // start clock so the next conversion begins immediately
-                // (silicon pipelines them back-to-back; single-shot needs
-                // a fresh SWSTART edge, handled by the CR2 write arm).
-                if self.cr2 & (1 << 1) != 0 {
-                    self.last_conv_start = n;
+                if cont {
+                    self.last_conv_start = self.last_conv_start
+                        .wrapping_add(count as u64 * conv_cpu);
+                } else if count > 0 {
+                    // Single-shot: consume the SWSTART edge (see field doc).
+                    self.conv_consumed = true;
                 }
             }
         }
@@ -355,7 +433,7 @@ impl Adc {
                 let fields = [self.jsqr & 0x1F, (self.jsqr >> 5) & 0x1F,
                               (self.jsqr >> 10) & 0x1F, (self.jsqr >> 15) & 0x1F];
                 let conv_cycles = 15 + 12; // default sample time + 12
-                if jelapsed >= conv_cycles as u64 {
+                if jelapsed >= conv_cycles as u64 * self.adc_clk_div(sys) {
                     for i in 0..jl as usize {
                         let ch = fields[i] & 0x1F;
                         let v = adc_get_override(&self.name, ch).unwrap_or_else(|| match ch {
@@ -413,8 +491,13 @@ impl Adc {
         // DMA request could ever arm). Correct mask: 0x7FF0_0FFF.
         // (Bit 22 survives the mask and reads back the level.)
         self.cr2 = value & 0x7FF0_0FFF;
-        if value & (1 << 30) != 0 && was_swstart == 0 {
+        // Launch arm: a 0→1 edge, OR any SWSTART=1 write after the
+        // previous conversion consumed its edge (silicon HW-clears
+        // SWSTART at launch, so the next =1 is a fresh edge; guests
+        // that re-write SWSTART to retrigger rely on this).
+        if value & (1 << 30) != 0 && (was_swstart == 0 || self.conv_consumed) {
             self.last_conv_start = instruction_count();
+            self.conv_consumed = false;
         }
         // Arm one injected sequence on the 0→1 transition only
         // (silicon starts the injected group on the edge; holding
@@ -712,6 +795,57 @@ mod tests {
     }
 
     #[test]
+    fn conversion_time_scales_with_adc_prescaler_and_ppre2() {
+        // Silicon: ADCCLK = PCLK2/PRESC, PCLK2 = SYSCLK/PPRE2. A 15-cycle
+        // conversion (SMP=3 + 12) at PRESC=/4 x PPRE2=/2 takes 120 model
+        // (SYSCLK) cycles, not 15. Unscaled, ArduPilot's ADC1 DMA IRQ
+        // flooded at ~98% duty and priority-starved USB IRQ67 forever
+        // (enumeration wedged after GET_CFG). Anti-vacuous: at +60 cycles
+        // EOC must still be clear; past 120 it must set.
+        let mut boxed = Adc::new("ADC1").unwrap();
+        let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
+        let sys = crate::system::test_dummy_system();
+        sys.p.write(&sys, 0x4001_2304, 4, 1 << 16); // ADC_CCR PRESC=/4
+        sys.p.write(&sys, 0x4002_3808, 4, 4 << 13); // RCC_CFGR PPRE2=/2
+        adc_set_override("ADC1", 5, 0x0ABC);
+        adc.write(&sys, 0x34, 5); // SQR3: channel 5 (SMPR2=0 -> 3 cycles)
+        adc.write(&sys, 0x08, (1 << 30) | 1); // CR2: SWSTART + ADON
+        Peripheral::tick(adc, &sys); // refresh cached divider (tick-safe context)
+        INSTRUCTION_COUNT.fetch_add(60, Ordering::Relaxed);
+        Peripheral::tick(adc, &sys);
+        assert_eq!(adc.read(&sys, 0x00) & (1 << 1), 0, "EOC must wait out the scaled conversion time");
+        INSTRUCTION_COUNT.fetch_add(200, Ordering::Relaxed);
+        Peripheral::tick(adc, &sys);
+        assert_ne!(adc.read(&sys, 0x00) & (1 << 1), 0, "EOC sets once 120-model-cycle conversion elapses");
+        assert_eq!(adc.read(&sys, 0x4C), 0x0ABC);
+        adc_clear_override("ADC1", 5);
+        sys.p.write(&sys, 0x4001_2304, 4, 0);
+        sys.p.write(&sys, 0x4002_3808, 4, 0);
+    }
+
+    #[test]
+    fn cont_tick_completes_by_time_not_reads() {
+        // Silicon converts by time: a CONT+DMA guest that never reads
+        // CR2 still gets one DMA sample per conversion period (tick-
+        // driven catch-up). Before tick() existed, completion waited
+        // on CR2 reads, coupling the rate to the guest's poll cadence
+        // (ArduPilot's ADC DMA IRQ flooded at poll rate and starved
+        // every slower-priority IRQ).
+        use crate::system::adc_take_dma;
+        while !adc_take_dma().is_empty() {}
+        let mut boxed = Adc::new("ADC1").unwrap();
+        let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
+        let sys = crate::system::test_dummy_system();
+        adc.write(&sys, 0x34, 5);
+        // CR2: SWSTART | CONT | DMA | ADON
+        adc.write(&sys, 0x08, (1 << 30) | (1 << 8) | (1 << 1) | 1);
+        INSTRUCTION_COUNT.fetch_add(1000, Ordering::Relaxed);
+        Peripheral::tick(adc, &sys);
+        let staged = adc_take_dma();
+        assert!(staged.len() >= 2, "tick must complete >=2 conversions in 1000 cycles without CR2 reads, got {}", staged.len());
+    }
+
+    #[test]
     fn awd_fires_irq_only_outside_thresholds() {
         use crate::system::test_dummy_system;
         let sys = test_dummy_system();
@@ -955,6 +1089,15 @@ mod tests {
 
 impl Peripheral for Adc {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    fn tick(&mut self, sys: &System) {
+        // Time-driven conversion completion (silicon converts whether
+        // or not the guest reads CR2 — DMA-mode drivers never do).
+        // ADON-gated; single-shot guests still complete on schedule.
+        if self.cr2 & 1 != 0 {
+            self.refresh_clk_div(sys);
+            self.start_conversion(sys);
+        }
+    }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
         if self.new_layout { return self.new_read(sys, offset); }
         match offset {
@@ -1056,12 +1199,14 @@ impl AdcCommon {
         // and STM32H7 ADC12_Common/ADC3_Common (SVD-verified seats).
         let (new_layout, pair3) = match name {
             "ADC_Common" | "ADCCommon" | "C_ADC" => (false, false),
-            "ADC1_2" | "ADC12_Common" => (true, false),
+            // "ADC123_Common" = STM32L432 ST-tool SVD spelling (single
+            // common block, new-family CSR/CCR/CDR seats).
+            "ADC1_2" | "ADC12_Common" | "ADC123_Common" => (true, false),
             "ADC3_4" | "ADC3_Common" | "ADC345_Common" => (true, true),
             _ => return None,
         };
         Some(Box::new(Self {
-            ccr: 0, dual_pair: (0, 0, false),
+            ccr: 0, dual_pair: (0, 0, false), dual_g1: 0, dual_g2: 0,
             new_layout, pair3, new_cdr2: 0,
         }))
     }
@@ -1087,7 +1232,7 @@ impl AdcCommon {
             let names: &[&str] = if self.pair3 { &["ADC3", "ADC4", "ADC5"] } else { &["ADC1", "ADC2"] };
             for (i, nm) in names.iter().enumerate() {
                 let base = if i == 0 { 0 } else { 16 };
-                if let Some((eoc, ovr, _)) = Self::adc_snapshot(sys, nm) {
+                if let Some((eoc, ovr, _, _)) = Self::adc_snapshot(sys, nm) {
                     if eoc { v |= 1 << (base + 2); }
                     if ovr { v |= 1 << (base + 4); }
                 }
@@ -1095,7 +1240,7 @@ impl AdcCommon {
             return v;
         }
         for (i, nm) in ["ADC1", "ADC2", "ADC3"].iter().enumerate() {
-            if let Some((eoc, ovr, _)) = Self::adc_snapshot(sys, nm) {
+            if let Some((eoc, ovr, _, _)) = Self::adc_snapshot(sys, nm) {
                 if eoc {
                     v |= 1 << (1 + 8 * i);
                 }
@@ -1140,11 +1285,11 @@ impl Peripheral for AdcCommon {
                     } else {
                         (Self::adc_snapshot(sys, "ADC1"), Self::adc_snapshot(sys, "ADC2"))
                     };
-                    if let Some((eoc, ovr, _)) = mst {
+                    if let Some((eoc, ovr, _, _)) = mst {
                         if eoc { v |= 1 << 2; }
                         if ovr { v |= 1 << 4; }
                     }
-                    if let Some((eoc, ovr, _)) = slv {
+                    if let Some((eoc, ovr, _, _)) = slv {
                         if eoc { v |= 1 << 18; }
                         if ovr { v |= 1 << 20; }
                     }
@@ -1152,9 +1297,15 @@ impl Peripheral for AdcCommon {
                 }
                 0x08 => self.ccr,
                 0x0C => {
-                    if self.dual_mode() && Self::both_ready(sys) {
+                    if self.dual_mode() && Self::both_ready(sys) && {
+                        let (g1, g2) = Self::adc_gens(sys);
+                        g1 > self.dual_g1 && g2 > self.dual_g2
+                    } {
                         let (lo, hi) = Self::peek_halves(sys);
+                        let (g1, g2) = Self::adc_gens(sys);
                         self.dual_pair = (lo, hi, true);
+                        self.dual_g1 = g1;
+                        self.dual_g2 = g2;
                         (lo as u32) | ((hi as u32) << 16)
                     } else if self.dual_pair.2 && self.dual_mode() {
                         (self.dual_pair.0 as u32) | ((self.dual_pair.1 as u32) << 16)
@@ -1181,9 +1332,15 @@ impl Peripheral for AdcCommon {
             // peek (no DR read: that would clear EOC and eat the other
             // side's flag mid-sample, so the latch could never hold).
             0x08 => {
-                if self.dual_mode() && Self::both_ready(sys) {
+                if self.dual_mode() && Self::both_ready(sys) && {
+                    let (g1, g2) = Self::adc_gens(sys);
+                    g1 > self.dual_g1 && g2 > self.dual_g2
+                } {
                     let (lo, hi) = Self::peek_halves(sys);
+                    let (g1, g2) = Self::adc_gens(sys);
                     self.dual_pair = (lo, hi, true);
+                    self.dual_g1 = g1;
+                    self.dual_g2 = g2;
                     (lo as u32) | ((hi as u32) << 16)
                 } else if self.dual_pair.2 && self.dual_mode() {
                     (self.dual_pair.0 as u32) | ((self.dual_pair.1 as u32) << 16)

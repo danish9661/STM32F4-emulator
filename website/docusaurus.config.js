@@ -2,15 +2,15 @@
 
 /** @type {import('@docusaurus/types').Config} */
 const config = {
-  title: 'STM32F4 Emulator',
+  title: 'STM32-Emu',
   tagline: 'Real Cortex-M4 firmware on an emulated MCU — Rust CPU + Rust peripherals, all WebAssembly',
   favicon: 'img/favicon.svg',
 
   url: 'https://danish9661.github.io',
-  baseUrl: '/STM32F4-emulator/',
+  baseUrl: '/stm32-emu/',
 
   organizationName: 'danish9661',
-  projectName: 'STM32F4-emulator',
+  projectName: 'stm32-emu',
   deploymentBranch: 'gh-pages',
   trailingSlash: false,
 
@@ -29,7 +29,7 @@ const config = {
       ({
         docs: {
           sidebarPath: './sidebars.js',
-          editUrl: 'https://github.com/danish9661/STM32F4-emulator/tree/master/website/',
+          editUrl: 'https://github.com/danish9661/stm32-emu/tree/master/website/',
         },
         blog: false,
         theme: {
@@ -44,7 +44,7 @@ const config = {
     ({
       image: 'img/social-card.png',
       navbar: {
-        title: 'STM32F4 Emulator',
+        title: 'STM32-Emu',
         logo: {
           alt: 'STM32F4 Logo',
           src: 'img/logo.svg',
@@ -57,17 +57,17 @@ const config = {
             label: 'Documentation',
           },
           {
-            href: '/STM32F4-emulator/console.html',
+            href: '/stm32-emu/console.html',
             label: 'Live Demo',
             position: 'left',
           },
           {
-            href: 'https://github.com/danish9661/STM32F4-emulator',
+            href: 'https://github.com/danish9661/stm32-emu',
             label: 'GitHub',
             position: 'right',
           },
           {
-            href: 'https://www.npmjs.com/package/stm32f4-emu',
+            href: 'https://www.npmjs.com/package/stm32-emu',
             label: 'npm',
             position: 'right',
           },
@@ -88,15 +88,15 @@ const config = {
           {
             title: 'Community',
             items: [
-              { label: 'GitHub', href: 'https://github.com/danish9661/STM32F4-emulator' },
-              { label: 'npm', href: 'https://www.npmjs.com/package/stm32f4-emu' },
+              { label: 'GitHub', href: 'https://github.com/danish9661/stm32-emu' },
+              { label: 'npm', href: 'https://www.npmjs.com/package/stm32-emu' },
             ],
           },
           {
             title: 'More',
             items: [
-              { label: 'Live Demo', href: '/STM32F4-emulator/console.html' },
-              { label: 'DOOM', href: '/STM32F4-emulator/doom.html' },
+              { label: 'Live Demo', href: '/stm32-emu/console.html' },
+              { label: 'DOOM', href: '/stm32-emu/doom.html' },
             ],
           },
         ],

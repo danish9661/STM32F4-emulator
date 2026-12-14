@@ -56,6 +56,7 @@ impl Default for GpioPorts {
             output_state: [0; NUM_PORTS],
         };
         g.register_eth_mirrors();
+        g.register_sdio_d0_mirror();
         g
     }
 }
@@ -140,6 +141,17 @@ impl GpioPorts {
         });
     }
 
+    /// SDIO DAT0 busy-line mirror (PC8 on F4 SDIO boards): the card
+    /// holds DAT0 low while a write block programs (`sdio_d0_busy`,
+    /// gated on the SDIO POWER bits so PC8 reads normally until the
+    /// guest powers the SDIO block). NuttX's write-complete wait
+    /// polls this pin / takes its EXTI rising edge — without the
+    /// mirror it never releases (PX4 mkfatfs hang). Atomic-only read
+    /// (reentrancy rule, same as the ETH mirrors).
+    pub fn register_sdio_d0_mirror(&mut self) {
+        self.add_read_callback(Pin::new(2, 8), |_| !crate::system::sdio_d0_busy());
+    }
+
     pub fn add_write_callback(&mut self, pin: Pin, cb: impl FnMut(&System, bool) + 'static) {
         self.write_callbacks[pin.port as usize].push((pin.pin, Box::new(cb)));
     }
@@ -211,6 +223,28 @@ impl GpioPorts {
                 v |= 1 << *pin;
             }
         }
+        // TIM OCx/OCxN pad resolution (AF-muxed outputs): REPLACE the
+        // bit, not OR — a timer driving LOW must override a stale ODR
+        // bit or pull residue, like silicon. Runs after the OR
+        // callbacks so a TIM AF function wins on shared pins (PB11
+        // TIM2_CH4 AF1 vs ETH TX_EN, PC8 TIM8_CH3 AF3 vs SDIO DAT0):
+        // the AF nibble selects exactly one function. Atomics only
+        // (system::tim_pin_pad_level) — this runs under the GPIO
+        // borrow, so slot scans would panic "already borrowed".
+        for pin in 0..16u8 {
+            // F1 AFIO-remap resolver as the fallback (F4 maps never
+            // publish AFIO_F1_PRESENT, so this is None there): the
+            // MAPR field, not an AFR nibble, routes the TIM channel.
+            let resolved = crate::system::tim_pin_pad_level(port, pin)
+                .or_else(|| crate::system::f1_tim_pad_level(port, pin));
+            if let Some(level) = resolved {
+                if level {
+                    v |= 1 << pin;
+                } else {
+                    v &= !(1 << pin);
+                }
+            }
+        }
         v
     }
 
@@ -264,6 +298,13 @@ pub struct Gpio {
     f1_layout: bool,
     f1_crl: u32,
     f1_crh: u32,
+    /// BRR register present (STM32F0/G0 GPIO @0x28 — the reset-only
+    /// sibling of BSRR; F4 silicon has no BRR, the seat is reserved).
+    /// Set from SVD content by `from_svd` (a GPIO block defining
+    /// BRR). STM32Duino's digitalWrite LOW path stores to BRR on
+    /// F0/G0 builds (objdump-verified), so without it LED-off never
+    /// lands on those maps. Off = F4 map, byte-identical.
+    has_brr: bool,
 }
 
 impl Gpio {
@@ -286,8 +327,19 @@ impl Gpio {
             self.f1_crl = 0x4444_4444;
             self.f1_crh = 0x4444_4444;
         }
+        if v {
+            // Publish the seeded words so the F1 TIM pad resolver sees
+            // the reset state (all floating inputs: never AF).
+            crate::system::f1_gpio_store(self.port as usize, false, self.f1_crl);
+            crate::system::f1_gpio_store(self.port as usize, true, self.f1_crh);
+        }
     }
     pub fn f1_layout(&self) -> bool { self.f1_layout }
+
+    /// BRR-present flip (SVD-content detection in `from_svd`: a GPIO
+    /// block defining BRR — F0/G0 maps).
+    pub fn set_has_brr(&mut self, v: bool) { self.has_brr = v; }
+    pub fn has_brr(&self) -> bool { self.has_brr }
 
     fn f1_nibble(&self, pin: u8) -> u32 {
         if pin < 8 {
@@ -412,6 +464,11 @@ impl Gpio {
                 sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, false);
             }
         });
+        // Publish the post-lock composed word for the F1 TIM pad
+        // resolver (system::f1_tim_pad_level). Locked/SWJ-reserved
+        // nibbles keep their old value in `new_word`, so the mirror
+        // always matches what the guest reads back.
+        crate::system::f1_gpio_store(self.port as usize, hi, new_word);
     }
 
     /// LCKR lock-key sequence, shared by the F4 (0x1C) and F1 (0x18)
@@ -672,6 +729,19 @@ impl Peripheral for Gpio {
                 }
                 self.afrh = value;
             }
+            0x28 => {
+                // BRR (F0/G0 only, SVD-gated): reset ODR bits [15:0].
+                if self.has_brr {
+                    let reset = value & 0xFFFF;
+                    for pin in 0..16u8 {
+                        if reset & (1 << pin) != 0 {
+                            self.od &= !(1 << pin);
+                            sys.p.gpio.borrow_mut().set_output_pin(self.port, pin, false);
+                            sys.p.gpio.borrow_mut().write_port(sys, self.port, pin, false);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -805,6 +875,30 @@ mod tests {
         assert_eq!(idr4(sys), 0, "output mode ignores pull-up (ODR=0)");
         wr(sys, b + 0x14, 1 << 4);
         assert_eq!(idr4(sys), 1, "output mode reads ODR back");
+    }
+
+    // F1 AFIO remap pin: TIM2_CH1's OC pad follows TIM2_REMAP between
+    // PA0 (field 00) and PA15 (field 10) in the GPIO IDR read path.
+    // PA15 needs SWJ_CFG=010 first (default 000 locks the JTDI pin).
+    #[test]
+    fn f1_tim_remap_moves_oc_pad() {
+        let sys = setup();
+        flip_f1(&sys, 0x4002_0000, true); // GPIOA
+        sys.p.syscfg.borrow_mut().set_f1_layout(true);
+        // TIM2 CH1 drives HIGH (level bit0 + driven bit8 of the pin word).
+        crate::system::tim_pin_publish(2, 0x101);
+        // SWJ_CFG=010 (SW-DP only, PA15 released) + TIM2_REMAP=2.
+        sys.p.syscfg.borrow_mut().write(&sys, 0x04, (0b010 << 24) | (2 << 8));
+        // PA15 = AF push-pull 50 MHz (nibble CNF=10,MODE=11 = 0xB);
+        // PA0 likewise in CRL.
+        wr(&sys, 0x4002_0000 + 0x04, (0x4444_4444 & !(0xFu32 << 28)) | (0xB << 28));
+        wr(&sys, 0x4002_0000 + 0x00, (0x4444_4444 & !0xFu32) | 0xB);
+        assert_eq!((rd(&sys, 0x4002_0000 + 0x08) >> 15) & 1, 1, "TIM2_CH1 remapped onto PA15");
+        assert_eq!(rd(&sys, 0x4002_0000 + 0x08) & 1, 0, "PA0 unrouted at TIM2_REMAP=2");
+        // TIM2_REMAP=0: CH1 returns to PA0, PA15 goes quiet.
+        sys.p.syscfg.borrow_mut().write(&sys, 0x04, 0b010 << 24);
+        assert_eq!(rd(&sys, 0x4002_0000 + 0x08) & 1, 1, "TIM2_CH1 back on PA0");
+        assert_eq!((rd(&sys, 0x4002_0000 + 0x08) >> 15) & 1, 0, "PA15 quiet at TIM2_REMAP=0");
     }
 
     #[test]

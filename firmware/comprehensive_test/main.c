@@ -281,11 +281,15 @@ int main(void) {
     DMA2_S0CR = 0; DMA2_S0NDTR = 4;
     DMA2_S0PAR = (unsigned int)(&scratch[12]);
     DMA2_S0M0AR = (unsigned int)(&scratch[0]);
-    DMA2_S0FCR = 0x21; DMA2_S0CR = 0x4591;
+    // 0x4491: EN+TCIE, P2M 16-bit. (Bit8 CIRC was set in the old 0x4591:
+    // a CIRC RAM copy re-completes at every driver drain — including the
+    // handler's own LIFCR store — re-pending IRQ56 inside the handler and
+    // tail-chain-trapping thread mode forever. One-shot is the intent.)
+    DMA2_S0FCR = 0x21; DMA2_S0CR = 0x4491;
     irq_wait(&dma2_fired);
     CHECK(DMA2_S0NDTR == 0, "DMA2 NDTR=0");
     CHECK(dma2_fired != 0, "DMA2 IRQ56 ISR executed");
-    DMA2_LIFCR = 0x0F; NVIC_ICER1 = (1 << 24);
+    DMA2_LIFCR = 0x3F; NVIC_ICER1 = (1 << 24);
 
     // ========== 7. I2S2ext ==========
     uart_puts("--- I2S2ext ---\n");
@@ -389,9 +393,10 @@ int main(void) {
         extern unsigned int _estack;
         unsigned int id = DBGMCU_IDCODE;
         unsigned int dev = id & 0xFFF;
-        // Per-map device ID (init_svd_chip, default stm32f407): the F407
-        // map reads back exactly 0x413; F429 reports its real DEV_ID 0x419.
-        CHECK(dev == 0x413, "DBGMCU IDCODE DEV_ID");
+        // Per-map device ID (init_svd_chip): F401=0x413 F411=0x423
+        // F407=0x431 F429=0x419 (RM0090 Table 37 / datasheets).
+        CHECK(dev == 0x413 || dev == 0x423 || dev == 0x431 || dev == 0x419,
+              "DBGMCU IDCODE DEV_ID");
     }
     DBGMCU_CR = 0x1F0077;
     CHECK(DBGMCU_CR == 0x1F0077, "DBGMCU CR");

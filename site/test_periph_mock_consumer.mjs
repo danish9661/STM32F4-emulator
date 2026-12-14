@@ -136,6 +136,38 @@ function t_dbgmcu_idcode() {
     ok((R(0xE0042000) >>> 0) === 0x10016413, 'dbgmcu: F407 full-word restore 0x10016413');
     W(0xE0042004, 0x1F0077);
     ok(R(0xE0042004) === 0x1F0077, 'dbgmcu: CR 0x1F0077 round-trips');
+    // Variants round 2 DEV_ID pins (each on its OWN SVD map). The
+    // f767/f413 cases pin the init_svd_chip loop fix: 0x40015800 is
+    // SAI1's slot start on F4/F7 maps and sorted-vec order visits it
+    // before the DBGMCU slot at 0xE0042000 — breaking on the failed
+    // downcast there silently dropped the pin (read the F407 default
+    // word on F746/F767/F413 maps).
+    const svdOf = (f) => readFileSync(new URL('./vendor/' + f + '.svd', import.meta.url), 'utf8');
+    init_svd_chip(svdOf('stm32f767'), 'stm32f767zi');
+    ok((R(0xE0042000) & 0xFFF) === 0x451, 'dbgmcu: F767ZI DEV_ID 0x451 (SAI1-collision pin)');
+    init_svd_chip(svdOf('stm32f413'), 'stm32f413zh');
+    ok((R(0xE0042000) & 0xFFF) === 0x463, 'dbgmcu: F413ZH DEV_ID 0x463 (SAI1-collision pin)');
+    init_svd_chip(svdOf('stm32l432'), 'stm32l432kc');
+    ok((R(0xE0042000) & 0xFFF) === 0x435, 'dbgmcu: L432KC DEV_ID 0x435');
+    init_svd_chip(svdOf('stm32g431'), 'stm32g431kb');
+    ok((R(0xE0042000) & 0xFFF) === 0x468, 'dbgmcu: G431KB DEV_ID 0x468');
+    init_svd_chip(svdOf('stm32f405'), 'stm32f405rg');
+    ok((R(0xE0042000) >>> 0) === 0x10016413, 'dbgmcu: F405RG DEV_ID 0x413 full word');
+    // Docs-audit gap pins (2026-12-14): G474/L476/F103 had board
+    // records but no init_svd_chip arm — read the F407 default here.
+    init_svd_chip(svdOf('stm32g474'), 'stm32g474re');
+    ok((R(0xE0042000) & 0xFFF) === 0x466, 'dbgmcu: G474RE DEV_ID 0x466');
+    init_svd_chip(svdOf('stm32l476'), 'stm32l476');
+    ok((R(0xE0042000) & 0xFFF) === 0x461, 'dbgmcu: L476 DEV_ID 0x461');
+    init_svd_chip(svdOf('stm32f103cb'), 'stm32f103cb');
+    ok((R(0xE0042000) & 0xFFF) === 0x410, 'dbgmcu: F103CB DEV_ID 0x410');
+    // F765II record (2026-12-14): DEV_ID 0x451 sourced from
+    // stm32f7xx_ll_system.h (STM32F76xxx note), on its own SVD map
+    // (DBG spelling + SAI1 collision class, same as F767).
+    init_svd_chip(svdOf('stm32f765'), 'stm32f765ii');
+    ok((R(0xE0042000) & 0xFFF) === 0x451, 'dbgmcu: F765II DEV_ID 0x451 (SAI1-collision pin)');
+    // Restore the F407 map for later sections.
+    init_svd_chip(svd407, 'stm32f407');
 }
 
 // ── DCMI: pin-sync harness (COMPLETE) ──────────────────────────────────────
@@ -386,6 +418,61 @@ function t_tim_enc() {
     tim_encoder_step('TIM2', 0, true);
     ok(R(TIM2 + 0x24) === 0 && (R(TIM2 + 0x10) & 1) !== 0, 'tim: up-wrap rolls + UIF');
     W(TIM2 + 0x08, 0); W(TIM2 + 0x00, 0); W(TIM2 + 0x10, 0); // clean
+}
+
+// ── TIM OCx/OCxN pin levels in GPIO IDR (COMPLETE) ──────────────────────
+// TIM1 CH1/CH1N on PA8/PB13 (AF1): the complementary pair is observable
+// at the pins with dead-time narrowing (both-off gaps), DTG=0 exact
+// complement, MOE=0 idle levels, and OSSI/OSSR idle-high. Sampling by
+// tick_n(100) chunks (advance caps at 100 ticks per tick call, so the
+// sample cadence is exact: CNT = 100*k mod 1000).
+function t_tim_pins() {
+    const pa8 = () => (R(GPIOA + 0x10) >> 8) & 1;
+    const pb13 = () => (R(GPIOB + 0x10) >> 13) & 1;
+    W(GPIOA + 0x00, 2 << 16); W(GPIOA + 0x24, 1);        // PA8 AF1
+    W(GPIOB + 0x00, 2 << 26); W(GPIOB + 0x24, 1 << 20);  // PB13 AF1
+    W(TIM1 + 0x28, 0); W(TIM1 + 0x2C, 999);              // PSC=0, ARR=999
+    W(TIM1 + 0x18, 6 << 4);                              // OC1M = PWM1
+    W(TIM1 + 0x34, 250);                                 // CCR1
+    W(TIM1 + 0x20, 0x01 | 0x04);                         // CC1E|CC1NE
+    W(TIM1 + 0x44, (1 << 15) | 100);                     // MOE + DTG=100
+    W(TIM1 + 0x00, 1);                                   // CEN
+    const sample = () => [pa8(), pb13()];
+    const run = (n) => { const s = []; for (let i = 0; i < n; i++) { tick_n(100); s.push(sample()); } return s; };
+    // With DT=100 (samples at CNT 100,200,...,900,0): OCx high at
+    // 100/200 only, OCxN high at 400..900, both-off gaps at 0 and 300,
+    // and never both-on (complementary + dead time).
+    const s1 = run(10);
+    ok(s1.every(([a, b]) => !(a && b)), 'tim-pins: DT>0 never both-on', JSON.stringify(s1));
+    ok(s1.some(([a, b]) => a === 0 && b === 0), 'tim-pins: DT>0 both-off gap exists');
+    ok(s1.some(([a, b]) => a === 1 && b === 0), 'tim-pins: DT>0 OCx pulse narrowed but present');
+    ok(s1.some(([a, b]) => a === 0 && b === 1), 'tim-pins: DT>0 OCxN pulse present');
+    // DTG=0: exact complement at every sample (one on, one off).
+    W(TIM1 + 0x44, 1 << 15);
+    const s2 = run(10);
+    ok(s2.every(([a, b]) => a !== b), 'tim-pins: DTG=0 always complementary', JSON.stringify(s2));
+    // MOE=0: both pins idle LOW regardless of CNT.
+    W(TIM1 + 0x44, 0);
+    const s3 = run(5);
+    ok(s3.every(([a, b]) => a === 0 && b === 0), 'tim-pins: MOE=0 both idle low');
+    // OSSI|OSSR: idle levels drive both HIGH.
+    W(TIM1 + 0x44, (1 << 10) | (1 << 11));
+    ok(pa8() === 1 && pb13() === 1, 'tim-pins: MOE=0 + OSSI/OSSR idle high');
+    // Toggle-on-match mode + DT: OCxREF toggles at CCR; each rising
+    // edge (both outputs) is delayed DT — both-off gaps at the toggle
+    // edges, never both-on. Pre-fix passthrough was exactly-one-on.
+    W(TIM1 + 0x18, 3 << 4);                              // OC1M = toggle
+    W(TIM1 + 0x34, 250);                                 // CCR1
+    W(TIM1 + 0x44, (1 << 15) | 100);                     // MOE + DTG=100
+    W(TIM1 + 0x00, 1);                                   // CEN
+    const s4 = run(20);
+    ok(s4.every(([a, b]) => !(a && b)), 'tim-pins toggle: DT>0 never both-on', JSON.stringify(s4));
+    ok(s4.some(([a, b]) => a === 0 && b === 0), 'tim-pins toggle: both-off gap at toggle edges');
+    ok(s4.some(([a, b]) => a === 1 && b === 0), 'tim-pins toggle: OCx pulse present after DT');
+    ok(s4.some(([a, b]) => a === 0 && b === 1), 'tim-pins toggle: OCxN pulse present after DT');
+    // Cleanup: undrive + unmux so later sections see a quiet part.
+    W(TIM1 + 0x20, 0); W(TIM1 + 0x44, 0); W(TIM1 + 0x00, 0);
+    W(GPIOA + 0x00, 0); W(GPIOB + 0x00, 0);
 }
 
 // ── ADC AWD + DMA + TRGO + ITM + STALL (COMPLETE pins) ──────────────────
@@ -1492,6 +1579,7 @@ const tests = [
     ['hmac SHA-1 RFC 2202 TC1 known-answer', t_hmac_sha1],
     ['adc dual-simultaneous latch (COMPLETE)', t_adc_dual],
     ['tim encoder counting (COMPLETE)', t_tim_enc],
+    ['tim OCx/OCxN pin levels + dead-time (COMPLETE)', t_tim_pins],
     ['adc AWD + DMA staging (COMPLETE)', t_adc_awd_dma],
     ['tim TRGO routing (COMPLETE)', t_trgo],
     ['itm 32-port stimulus (COMPLETE)', t_itm],
@@ -1612,18 +1700,35 @@ function t_gap9() {
     W(RTC + 0x2C, 1 << 31); // ADD1S
     ok((R(RTC + 0x00) & 0x7F) === 0x50, 'rtc: SHIFTR ADD1S adds one second');
     // RTC ALRMASSR: exact SS match fires, mismatch blocks, MASKSS=15 passes.
+    // Alarms latch at the calendar tick (not on the enable write), so
+    // each case ticks time forward one second (PRER=999: 1000 sub-ticks/s)
+    // before sampling ISR.
+    W(RTC + 0x10, 999); // PRER: 1000 ticks/sec (SSR reloads to 999)
+    W(RTC + 0x00, 0x00123050); // TR 12:30:50 (SHIFTR section left sec at 50)
     W(RTC + 0x1C, 0x00123050 | (1 << 31) | (1 << 23) | (1 << 15) | (1 << 7)); // ALRMAR = TR, date masked
     W(RTC + 0x28, 0x100); // SSR
     W(RTC + 0x44, 0x100); // ALRMASSR SS match, MASKSS=0
     W(RTC + 0x08, R(RTC + 0x08) | (1 << 8)); // ALRAE
+    ok((R(RTC + 0x0C) & (1 << 8)) === 0, 'rtc: ALRAF not latched on enable write');
+    tick_n(2000); // one+ calendar tick: TR 12:30:50->51, SSR back to 0x100 phase
     ok((R(RTC + 0x0C) & (1 << 8)) !== 0, 'rtc: ALRAF with matching SSR');
     W(RTC + 0x28, 0x101); // SSR drifts
     W(RTC + 0x0C, R(RTC + 0x0C) & ~(1 << 8)); // clear ALRAF
     W(RTC + 0x08, R(RTC + 0x08) | (1 << 8)); // re-arm check
+    tick_n(2000);
     ok((R(RTC + 0x0C) & (1 << 8)) === 0, 'rtc: ALRAF blocked on SSR mismatch');
     W(RTC + 0x44, (15 << 24) | 0); // MASKSS=15: gate passes always
     W(RTC + 0x08, R(RTC + 0x08) | (1 << 8));
+    tick_n(2000);
     ok((R(RTC + 0x0C) & (1 << 8)) !== 0, 'rtc: MASKSS=15 passes any SSR');
+    // SSR counts down within a second (999 -> 749 after 250 ticks).
+    W(RTC + 0x10, 999); // reload SSR=999
+    tick_n(250);
+    ok((R(RTC + 0x28) & 0x7FFF) === 999 - 250, 'rtc: SSR counts down within second');
+    // TR wraps BCD fields (59->00 with carry, never 60+).
+    W(RTC + 0x00, 0x00125959); // 12:59:59
+    tick_n(2000); // >=1s (async=1: 2000 sub-ticks = 2s) -> 13:00:01
+    ok((R(RTC + 0x00) & 0x7F) === 0x01 && ((R(RTC + 0x00) >> 16) & 0x3F) === 0x13, 'rtc: TR BCD wraps 59->00 with hour carry');
     W(RTC + 0x08, R(RTC + 0x08) & ~(1 << 8)); // clean
     // USART mute: RWU drops silently; WAKE=0 idle exit; WAKE=1 mark exit.
     W(USART1 + 0x0C, (1 << 13) | (1 << 2) | (1 << 1)); // UE+RE+RWU (WAKE=0)

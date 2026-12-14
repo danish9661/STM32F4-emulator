@@ -74,7 +74,8 @@ pub fn dbgmcu_frozen(sys: &System, name: &str) -> bool {
         return false;
     }
     for slot in &sys.p.peripherals {
-        if slot.start == 0xE004_2000 {
+        // F0/G0 DBGMCU sits at 0x40015800 (APB), F4/F7 at 0xE0042000.
+        if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 {
             let mut b = slot.peripheral.borrow_mut();
             if let Some(d) = b.as_any_mut().downcast_mut::<Dbgmcu>() {
                 if let Some(bit) = apb1_freeze_bit(name) {
@@ -89,7 +90,8 @@ pub fn dbgmcu_frozen(sys: &System, name: &str) -> bool {
                 }
                 return false;
             }
-            break;
+            // Not a Dbgmcu (the minimal F4 map seats SAI1 at
+            // 0x40015800, sorted before E0042000): keep scanning.
         }
     }
     false
@@ -228,7 +230,7 @@ mod idcode_tests {
         let mut boxed = Dbgmcu::new("DBGMCU").unwrap();
         let d = boxed.as_any_mut().downcast_mut::<Dbgmcu>().unwrap();
         assert_eq!(d.read(&sys, 0x00), 0x1001_6413, "F407 default IDCODE");
-        for (dev, want) in [(0x423u16, 0x1000_6423u32), (0x431, 0x1000_6431), (0x419, 0x1000_6419), (0x413, 0x1001_6413u32), (0x411, 0x1001_6411u32), (0x446, 0x1000_6446u32), (0x450, 0x1000_6450u32)] {
+        for (dev, want) in [(0x423u16, 0x1000_6423u32), (0x431, 0x1000_6431), (0x419, 0x1000_6419), (0x413, 0x1001_6413u32), (0x411, 0x1001_6411u32), (0x446, 0x1000_6446u32), (0x450, 0x1000_6450u32), (0x422, 0x1000_6422u32)] {
             d.set_idcode(dev);
             assert_eq!(d.read(&sys, 0x00), want, "DEV_ID {dev:#x}");
         }

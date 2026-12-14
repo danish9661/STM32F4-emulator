@@ -32,6 +32,10 @@ pub struct Dfsdm {
     name: String,
     ch: [Channel; 8],
     flt: [Filter; 4],
+    /// Per-filter IRQ vectors (default L476 DFSDM1 [61,62,63,42];
+    /// from_svd overrides from the SVD's own interrupt entries —
+    /// F767 DFSDM1_FLT = 99..102, F413 DFSDM2_FILTER1..4 = 98..101).
+    flt_irq: [i32; 4],
 }
 
 #[derive(Default, Clone, Copy)]
@@ -133,15 +137,29 @@ fn sign24(v: u32) -> i32 {
 
 impl Dfsdm {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "DFSDM1" {
+        // "DFSDM" = ST-tool generic spelling (STM32L432 DFSDM1 and
+        // STM32F767's block @0x40017400); "DFSDM2" = STM32F413's second
+        // instance (4 filters, same register map).
+        if name == "DFSDM1" || name == "DFSDM" || name == "DFSDM2" {
             Some(Box::new(Self {
                 name: name.to_string(),
                 ch: [Channel::default(); 8],
                 flt: [Filter::default(), Filter::default(), Filter::default(), Filter::default()],
+                flt_irq: FLT_IRQ,
             }))
         } else {
             None
         }
+    }
+
+    /// SVD-vector override (mod.rs from_svd, LPTIM pattern).
+    pub fn set_flt_irq(&mut self, irq: [i32; 4]) {
+        self.flt_irq = irq;
+    }
+
+    /// Current per-filter vectors (census-pin probe).
+    pub fn flt_irq(&self) -> [i32; 4] {
+        self.flt_irq
     }
 
     fn stages(f: &Filter) -> usize {
@@ -187,7 +205,7 @@ impl Dfsdm {
             | if awdf { 1 << 4 } else { 0 };
         let en = flt.cr2 & 0x1F; // JEOCIE REOCIE JOVRIE ROVRIE AWDIE
         if live & en != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(FLT_IRQ[f]);
+            sys.p.nvic.borrow_mut().set_intr_pending(self.flt_irq[f]);
         }
     }
 
@@ -473,7 +491,12 @@ mod tests {
         assert_eq!(d.read(&sys, 0x104), 0x1F);
         d.write(&sys, 0x010, 0xA5A5_5A5A); // CH0 DATINR @0x10
         assert_eq!(d.read(&sys, 0x010), 0xA5A5_5A5A, "CH0 DATINR store");
-        assert!(Dfsdm::new("DFSDM2").is_none(), "only DFSDM1 claims");
+        // Variants r2: DFSDM (ST generic spelling, L432/F767) and DFSDM2
+        // (F413 second instance) claim the same model; vectors are
+        // SVD-driven per instance (mod.rs hook).
+        assert!(Dfsdm::new("DFSDM").is_some(), "generic DFSDM claims");
+        assert!(Dfsdm::new("DFSDM2").is_some(), "DFSDM2 claims");
+        assert!(Dfsdm::new("DFSDM9").is_none(), "unknown DFSDM names do not claim");
     }
 
     // Constant all-ones / all-zeros bitstreams settle at the

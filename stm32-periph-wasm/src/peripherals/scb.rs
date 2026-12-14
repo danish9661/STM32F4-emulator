@@ -3,12 +3,26 @@ use super::Peripheral;
 
 pub struct Scb {
     vtor: u32,       // 0x08
+    /// TrustZone (S4): the other security state's VTOR, swapped with
+    /// `vtor` on every security transition (rsemu SysBank). Reset mirrors
+    /// `vtor` (both banks vector at flash base until programmed).
+    vtor_ns: u32,
     icsr: u32,       // 0x04
     aircr: u32,      // 0x0C
     scr: u32,        // 0x10
     ccr: u32,        // 0x14
-    shpr: [u32; 3],  // 0x18-0x20 system handler priorities (SHPR1-SHPR3)
-    shcsr: u32,      // 0x24
+    shpr: [u32; 3],  // 0x18-0x20 system handler priorities (SHPR1-SHPR3), Secure instances
+    /// S5c: Non-secure SHPR words (SHPR1_NS..3_NS storage for the
+    /// non-banked bytes — BusFault exc5 under BFHFNMINS, DebugMon
+    /// exc12 — which rsemu keeps in the single `priority` array; the
+    /// banked bytes live in the NVIC cell's `ns_priority`). Selected
+    /// by the live security state, never swapped (an alias access
+    /// flips CURRENT_SECURE, so the view selection follows it).
+    shpr_ns: [u32; 3],
+    shcsr: u32,      // 0x24 (Secure instance enables; banked act/pend bits composed live)
+    /// S5c: Non-secure SHCSR instance enables (MEMFAULTENA/
+    /// USGFAULTENA/BUSFAULTENA banked halves in rsemu's SysBank).
+    shcsr_ns: u32,
     cfsr: u32,       // 0x28
     hfsr: u32,       // 0x2C
     dfsr: u32,       // 0x30
@@ -16,6 +30,13 @@ pub struct Scb {
     bfar: u32,       // 0x38
     afsr: u32,       // 0x3C
     cpacr: u32,      // 0x88 (0x0 in the SVD's split FPU_CPACR slot)
+    /// S5c: CPACR_NS bank (swapped with `cpacr` on every security
+    /// transition — rsemu SysBank `cpacr`, MIT).
+    cpacr_ns: u32,
+    /// S5c: NSACR at 0x8C (Secure-writable; gates the NS CPACR view
+    /// through rsemu's `spread`). Reset 0: NS CPACR reads/writes are
+    /// RAZ/WI until Secure opens coprocessors to NS.
+    nsacr: u32,
     csselr: u32,     // 0x84 CSSELR (Cortex-M7 cache size selection)
     /// The cache-maintenance window at 0xE000EF50 (ICIALLU..BPIALL,
     /// CMSIS SCB_Type offsets 0x250..0x278) is its own slot — the SCB
@@ -37,6 +58,7 @@ impl Default for Scb {
     fn default() -> Self {
         Self {
             vtor: 0x0800_0000,
+            vtor_ns: 0x0800_0000,
             aircr: 0xFA05_0000,
             shcsr: 0x0000_0000,
             // CCR reset: STKALIGN=1 (bit 9) like silicon — exception entry
@@ -65,6 +87,246 @@ impl Scb {
 
     pub fn vtor(&self) -> u32 { self.vtor }
 
+    /// S4: exchange VTOR with the banked copy on a security transition.
+    pub fn tz_swap_vtor(&mut self) {
+        std::mem::swap(&mut self.vtor, &mut self.vtor_ns);
+    }
+
+    /// S5c: exchange CPACR with its Non-secure bank on a security
+    /// transition (rsemu SysBank `cpacr`).
+    pub fn tz_swap_cpacr(&mut self) {
+        std::mem::swap(&mut self.cpacr, &mut self.cpacr_ns);
+    }
+
+    /// S5c: AIRCR.BFHFNMINS from the stored AIRCR (Secure-owned bit;
+    /// stored only under the TrustZone tier).
+    fn bfhfnmins(&self) -> bool {
+        self.aircr & (1 << 13) != 0
+    }
+
+    /// S5c: NSACR spread to CPACR two-bit fields (rsemu `spread`):
+    /// NSACR bit n set => CPn field reads/writes as fully granted.
+    fn nsacr_spread(&self) -> u32 {
+        let mut m = 0u32;
+        for n in 0..12 {
+            if self.nsacr & (1 << n) != 0 {
+                m |= 3 << (2 * n);
+            }
+        }
+        m
+    }
+
+    /// S5c: CPACR as the live view sees it (rsemu `read_word_tz`
+    /// ED88 arm): Non-secure reads the NS bank gated by NSACR. The
+    /// live `cpacr` field IS the current state's bank (tz_swap_cpacr
+    /// exchanges it with `cpacr_ns` on transitions), so the view is
+    /// a mask on the live field, never the banked copy.
+    fn cpacr_view(&self) -> u32 {
+        if crate::system::tz_active() && !crate::system::current_secure() {
+            self.cpacr & self.nsacr_spread()
+        } else {
+            self.cpacr
+        }
+    }
+
+    /// S5c: live-view SHPR word (rsemu `shpr_byte`/`read_word_tz`,
+    /// MIT): from Non-secure state the banked bytes read
+    /// `ns_priority` (NVIC cell), BusFault reads its Secure byte only
+    /// under BFHFNMINS, DebugMon (exc 12) reads the shared byte, and
+    /// every other byte reads 0. Secure (or tz off): the stored word.
+    fn shpr_word(&self, sys: &System, idx: usize, ns: bool) -> u32 {
+        if !ns {
+            return self.shpr[idx];
+        }
+        let first = 4 + idx * 4;
+        let mut v = 0u32;
+        for k in 0..4 {
+            let n = first + k;
+            let byte = match n {
+                4 | 6 | 11 | 14 | 15 => {
+                    Self::nvic_cell(sys, self.core2).borrow().ns_priority_byte(n as u32)
+                }
+                12 => ((self.shpr_ns[idx] >> (8 * k)) & 0xFF) as u8,
+                5 if self.bfhfnmins() => ((self.shpr[idx] >> (8 * k)) & 0xFF) as u8,
+                _ => 0,
+            };
+            v |= (byte as u32) << (8 * k);
+        }
+        v
+    }
+
+    /// S5c: priority byte of exception `n` for the given instance
+    /// (Secure instances from `shpr`, Non-secure banked from the NVIC
+    /// cell's `ns_priority`, non-banked from the shared words). The
+    /// CPU's selection reads through here so both instances arbitrate
+    /// correctly whichever state is live.
+    pub fn shpr_byte_inst(&self, sys: &System, exc_num: u32, ns_inst: bool) -> u8 {
+        if ns_inst && crate::peripherals::nvic::Nvic::is_banked_exc(exc_num as i32 - 16) {
+            return Self::nvic_cell(sys, self.core2).borrow().ns_priority_byte(exc_num);
+        }
+        if exc_num < 4 || exc_num > 15 {
+            return 0;
+        }
+        let idx = ((exc_num - 4) / 4) as usize;
+        let shift = 8 * ((exc_num - 4) % 4);
+        let word = if ns_inst { self.shpr_ns[idx] } else { self.shpr[idx] };
+        // Non-banked system exceptions share the Secure byte (BusFault
+        // under BFHFNMINS, DebugMon always): map their NS-instance
+        // query onto the Secure word when no NS byte was stored.
+        let word = if ns_inst && word == 0 && !crate::peripherals::nvic::Nvic::is_banked_exc(exc_num as i32 - 16) {
+            self.shpr[idx]
+        } else {
+            word
+        };
+        ((word >> shift) & 0xFF) as u8
+    }
+
+    /// S5c: the live SHCSR word with banked pend/active bits composed
+    /// from the NVIC cell's per-instance masks (rsemu `shcsr_view`):
+    /// enables come from the live instance's stored word; MemManage/
+    /// UsageFault/SVCall/PendSV/SysTick active+pending bits read the
+    /// live state's instance. BusFault/NMI/SecureFault/DebugMon bits
+    /// stay on the stored bits (single instances, as before).
+    fn shcsr_view(&self, sys: &System, ns: bool) -> u32 {
+        let mut v = if ns { self.shcsr_ns } else { self.shcsr };
+        let tz = crate::system::tz_active();
+        // Banked ACTIVE bits (0/3/7/10/11) compose from the NVIC
+        // cell's masks in every mode (S5c moved their storage there;
+        // tz off reads the Secure instance). Banked PEND bits
+        // (12/13/15/21) compose only under TrustZone — with tz off
+        // they keep the pre-S5c stored-word behavior.
+        v &= !((1 << 0) | (1 << 3) | (1 << 7) | (1 << 10) | (1 << 11));
+        if tz {
+            v &= !((1 << 12) | (1 << 13) | (1 << 15) | (1 << 21));
+        }
+        if ns {
+            // Secure-only bits hidden from NS (rsemu shcsr_view).
+            v &= !((1 << 19) | (1 << 20));
+            // BUSFAULTENA is a single shared storage (the Secure
+            // word in this tree; rsemu keeps it unbanked): the NS
+            // view shows it only under BFHFNMINS.
+            if self.bfhfnmins() {
+                let secure_bit17 = self.shcsr & (1 << 17);
+                v = (v & !(1 << 17)) | secure_bit17;
+            } else {
+                v &= !(1 << 17);
+            }
+        }
+        let nvic = Self::nvic_cell(sys, self.core2).borrow();
+        let banked_bits: [(i32, u32, u32); 5] = [
+            (-12, 1 << 0, 1 << 13),  // MemManage act/pend
+            (-10, 1 << 3, 1 << 12),  // UsageFault act/pend
+            (-5, 1 << 7, 1 << 15),   // SVCall act/pend
+            (-2, 1 << 10, 0),        // PendSV act (pend via ICSR)
+            (-1, 1 << 11, 0),        // SysTick act (pend via ICSR)
+        ];
+        for (irq, act, pend) in banked_bits {
+            if nvic.is_active_inst(irq, ns) {
+                v |= act;
+            }
+            if tz && pend != 0 && nvic.irq_pending_inst(irq, ns) {
+                v |= pend;
+            }
+        }
+        if tz && !ns && nvic.irq_pending_inst(-13, false) {
+            v |= 1 << 21; // HARDFAULTPND (Secure instance)
+        }
+        if tz && ns && nvic.irq_pending_inst(-13, true) {
+            v |= 1 << 21; // HARDFAULTPND (Non-secure instance)
+        }
+        v
+    }
+
+    /// S5c: instance enable bit of SHCSR (MEMFAULTENA bit16 /
+    /// USGFAULTENA bit18) for arbitration's `enabled_for` gate.
+    pub fn shcsr_enable_inst(&self, bit: u32, ns_inst: bool) -> bool {
+        let word = if ns_inst { self.shcsr_ns } else { self.shcsr };
+        word & (1 << bit) != 0
+    }
+
+    /// S5c: CPACR write as the live view sees it (rsemu ED88 write
+    /// arm): from Non-secure state only the NSACR-spread fields of
+    /// the NS bank are writable; Secure writes the Secure bank.
+    fn write_cpacr(&mut self, value: u32) {
+        if crate::system::tz_active() && !crate::system::current_secure() {
+            // Live field is the NS bank (see cpacr_view).
+            let writable = 0x00F0_0000 & self.nsacr_spread();
+            self.cpacr = (self.cpacr & !writable) | (value & writable);
+        } else {
+            self.cpacr = value & 0x00F0_0000;
+        }
+    }
+
+    /// S5c: SHPR write as the live view sees it (rsemu ED18-ED20
+    /// write arm): banked bytes go to `ns_priority` from NS state,
+    /// DebugMon (exc12) to the shared NS word, BusFault (exc5) to
+    /// the Secure word only under BFHFNMINS; Secure writes as before.
+    fn write_shpr(&mut self, sys: &System, idx: usize, value: u32) {
+        if !(crate::system::tz_active() && !crate::system::current_secure()) {
+            self.shpr[idx] = value & 0xF0F0_F0F0;
+            return;
+        }
+        let first = 4 + idx * 4;
+        for k in 0..4 {
+            let n = first + k;
+            let byte = ((value >> (8 * k)) & 0xF0) as u8;
+            match n {
+                4 | 6 | 11 | 14 | 15 => {
+                    Self::nvic_cell(sys, self.core2).borrow_mut().set_ns_priority(n as u32, byte);
+                }
+                12 => {
+                    let shift = 8 * k;
+                    self.shpr_ns[idx] = (self.shpr_ns[idx] & !(0xFF << shift)) | ((byte as u32) << shift);
+                }
+                5 if self.bfhfnmins() => {
+                    let shift = 8 * k;
+                    self.shpr[idx] = (self.shpr[idx] & !(0xFF << shift)) | ((byte as u32) << shift);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// S5c: SHCSR write as the live view sees it (rsemu ED24 write
+    /// arm): enables store into the live instance's word; the
+    /// banked active/pending bit positions drive the NVIC cell's
+    /// per-instance masks (this is also how the CPU core's
+    /// set/clear_shcsr_active RMW lands). BusFault active/pend and
+    /// DebugMon active stay stored bits (single instances).
+    fn write_shcsr(&mut self, sys: &System, value: u32) {
+        let ns = crate::system::tz_active() && !crate::system::current_secure();
+        if ns {
+            self.shcsr_ns = value & 0x000F_FFFF;
+            // BUSFAULTENA shared storage (see shcsr_view): an NS
+            // write under BFHFNMINS updates the canonical Secure word.
+            if self.bfhfnmins() {
+                if value & (1 << 17) != 0 {
+                    self.shcsr |= 1 << 17;
+                } else {
+                    self.shcsr &= !(1 << 17);
+                }
+            }
+        } else {
+            self.shcsr = value & 0x000F_FFFF;
+        }
+        // Active drives run in every mode (shcsr_view composes them
+        // from the masks unconditionally); pending drives only under
+        // TrustZone (tz-off SHCSR pend bits keep stored-word law).
+        let on = |bit: u32| value & (1 << bit) != 0;
+        let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
+        nvic.activate_inst(-12, ns, on(0));
+        nvic.activate_inst(-10, ns, on(3));
+        nvic.activate_inst(-5, ns, on(7));
+        nvic.activate_inst(-2, ns, on(10));
+        nvic.activate_inst(-1, ns, on(11));
+        if crate::system::tz_active() {
+            nvic.pend_inst(-10, ns, on(12));
+            nvic.pend_inst(-12, ns, on(13));
+            nvic.pend_inst(-5, ns, on(15));
+            nvic.pend_inst(-13, ns, on(21));
+        }
+    }
+
     /// CPU2's SCB instance (dual-core phase 2): same reset state as
     /// CPU1's, ICSR arms routed to `nvic2` (see the `core2` field).
     pub fn for_core2() -> Self {
@@ -85,7 +347,12 @@ impl Scb {
             // half always reads VECTKEYSTAT (0xFA05). The old mask kept the
             // high halfword instead, which silently dropped PRIGROUP even
             // past a correct key (second half of the dead-AIRCR bug).
-            self.aircr = (0xFA05 << 16) | (value & 0x0000_0F00);
+            // PRIGROUP always writable; the Secure-state AIRCR bits
+            // (PRIS bit14, BFHFNMINS bit13, SYSRESETREQS bit3 — rsemu
+            // `tz::aircr`) store only under the TrustZone tier, so the
+            // pre-S4 readback law is bit-identical with the tier off.
+            let secure_bits = if crate::system::tz_active() { 0x6108 } else { 0 };
+            self.aircr = (0xFA05 << 16) | (value & (0x0000_0F00 | secure_bits));
             let vectkey = (value >> 16) & 0xFFFF;
             if vectkey == 0x05FA {
                 let sysreset = (value >> 2) & 1;
@@ -134,7 +401,14 @@ impl Scb {
             Self::nvic_cell(sys, self.core2).borrow_mut().clear_pending(irq::PENDSV);
             self.icsr &= !(1 << 28);
         }
-        self.icsr = (self.icsr & 0xE01F_FFFF) | (value & 0x1FE0_0000) | (value & 0x1FF);
+        // VECTACTIVE[8:0] (and VECTPENDING[21:12]/ISRPENDING[22]) are
+        // read-only live-composed fields: a guest RMW (`SCB->ICSR |=
+        // PENDSVSET`, Zephyr exc_exit) writes the readback value back
+        // including the then-active exception number — storing those
+        // bits OR-accumulates them into every later read (BusFault 5
+        // read back as 83|15|5=95 → Zephyr "Spurious interrupt IRQ79").
+        // Never store them; clear any stale stored low fields too.
+        self.icsr = (self.icsr & 0xE01F_FFFF & !0x7F_FFFF) | (value & 0x1FE0_0000);
     }
 }
 
@@ -148,10 +422,11 @@ impl Peripheral for Scb {
         }
         if self.cpacr_slot {
             return match offset {
-                0 => self.cpacr,
+                0 => self.cpacr_view(),
                 _ => 0,
             };
         }
+        let ns_live = crate::system::tz_active() && !crate::system::current_secure();
         match offset {
             0x00 => {
                 // CPUID - r0p1 of Cortex-M4: Implementer/Variant/
@@ -169,25 +444,75 @@ impl Peripheral for Scb {
                 // IPSR) plus the stored flag bits and current pend vector.
                 // SET-pending bits track live model state (a stored SET bit
                 // alone would read stale after a take cleared the model).
-                let mut v = self.icsr & 0xE01F_FFFF;
-                v |= (Self::nvic_cell(_sys, self.core2).borrow().get_pending_vector()) << 16;
+                // Stored low fields (VECTACTIVE/VECTPENDING/ISRPENDING)
+                // are RO on silicon and live-composed below — mask them
+                // out of the stored base so stale bits can never OR in.
+                let mut v = (self.icsr & 0xE01F_FFFF) & !(1 << 11) & !0x7F_FFFF;
+                // S5c: VECTPENDING is the live security view's vector
+                // (banked instances of the live state + its external
+                // IRQs); tz off keeps the single-instance read.
+                let pend_vec = Self::nvic_cell(_sys, self.core2).borrow()
+                    .get_pending_vector_inst(ns_live);
+                v |= (pend_vec & 0x3FF) << 12; // VECTPENDING[21:12]
+                if pend_vec != 0 {
+                    v |= 1 << 22; // ISRPENDING
+                }
+                // RETTOBASE[11]: 1 iff an exception is active and it is
+                // the only active one (external IABR bits + SHCSR system
+                // active bits 0,1,3,7,10,11). HardFault/NMI active state
+                // lives outside both (HFSR), so a sole-active read there
+                // has total 0 — covered by the <= 1 arm.
+                if crate::system::current_ipsr() != 0 {
+                    let ext = Self::nvic_cell(_sys, self.core2).borrow().active_count();
+                    // S5c: RETTOBASE counts the live view's composed
+                    // SHCSR active bits (per-instance) under tz.
+                    let sysact = (self.shcsr_view(_sys, ns_live) & 0xC8B).count_ones();
+                    if ext + sysact <= 1 {
+                        v |= 1 << 11;
+                    }
+                }
                 v |= crate::system::current_ipsr() & 0x1FF;
-                if Self::nvic_cell(_sys, self.core2).borrow().irq_pending(-2) {
+                // S5c: SET-pending bits read the LIVE state's instance.
+                if Self::nvic_cell(_sys, self.core2).borrow().irq_pending_inst(-2, ns_live) {
                     v |= 1 << 28; // PENDSVSET live
                 }
-                if Self::nvic_cell(_sys, self.core2).borrow().irq_pending(-1) {
+                if Self::nvic_cell(_sys, self.core2).borrow().irq_pending_inst(-1, ns_live) {
                     v |= 1 << 26; // SYSTICKSET live
                 }
                 v
             }
             0x08 => self.vtor,
-            0x0C => self.aircr,
+            0x0C => {
+                // S4 NS view (rsemu read_word_tz): Non-secure state sees
+                // PRIGROUP + BFHFNMINS only (PRIS/SYSRESETREQS are Secure).
+                if crate::system::tz_active() && !crate::system::current_secure() {
+                    self.aircr & (0xFFFF_0000 | 0x0F00 | (1 << 13))
+                } else {
+                    self.aircr
+                }
+            }
             0x10 => self.scr,
-            0x14 => self.ccr,
-            0x18 => self.shpr[0],
-            0x1C => self.shpr[1],
-            0x20 => self.shpr[2],
-            0x24 => self.shcsr,
+            // ARMv8-M: NONBASETHRDENA (bit 0) and STKALIGN (bit 9) are
+            // RES1 (Cortex-M33 TRM reset CCR = 0x201) — compose them on
+            // read while v8m mode is active.
+            0x14 => self.ccr | if crate::system::v8m_active() { 0x201 } else { 0 },
+            // S5c: SHPR reads compose the live security view.
+            0x18 => self.shpr_word(_sys, 0, ns_live),
+            0x1C => self.shpr_word(_sys, 1, ns_live),
+            0x20 => self.shpr_word(_sys, 2, ns_live),
+            0x24 => {
+                // S5c: full per-instance view (rsemu `shcsr_view`); tz
+                // off keeps the S4 stored-word read plus the live
+                // SECUREFAULTPND (bit 20) — now composed inside the
+                // view helper for the Secure instance.
+                let mut v = self.shcsr_view(_sys, ns_live);
+                if crate::system::tz_active() && crate::system::current_secure()
+                    && Self::nvic_cell(_sys, self.core2).borrow().irq_pending(-9)
+                {
+                    v |= 1 << 20;
+                }
+                v
+            }
             0x28 => self.cfsr,
             0x2C => self.hfsr,
             0x30 => self.dfsr,
@@ -195,7 +520,14 @@ impl Peripheral for Scb {
             0x38 => self.bfar,
             0x3C => self.afsr,
             // 0x40-0x84 reserved
-            0x88 => self.cpacr,
+            0x88 => self.cpacr_view(),
+            // S5c NSACR: Secure-readable, RAZ from NS (and with tz off,
+            // the pre-existing no-arm RAZ behavior).
+            0x8C => if crate::system::tz_active() && crate::system::current_secure() {
+                self.nsacr
+            } else {
+                0
+            },
             // Cache topology (Cortex-M7; cortex-m crate RegisterBlock offsets).
             // All read RAZ while the host cache model is off (an M4 without
             // caches has no such registers — PM0253 §4.5.3: unconfigured
@@ -236,7 +568,7 @@ impl Peripheral for Scb {
         }
         if self.cpacr_slot {
             if offset == 0 {
-                self.cpacr = value & 0x00F0_0000;
+                self.write_cpacr(value);
             }
             return;
         }
@@ -255,17 +587,30 @@ impl Peripheral for Scb {
                 crate::cpu::mem::set_dc_cache_on(value & (1 << 16) != 0);
                 crate::cpu::mem::set_ic_cache_on(value & (1 << 17) != 0);
             }
-            0x18 => self.shpr[0] = value,
-            0x1C => self.shpr[1] = value,
-            0x20 => self.shpr[2] = value,
-            0x24 => self.shcsr = value & 0x0007_FFFF,
+            // SHPR priority bytes: top nibble only (same 4-bit NVIC
+            // implementation as IPR — see nvic.rs). S5c: live-view
+            // routing (NS bytes to ns_priority/shared NS word).
+            0x18 => self.write_shpr(sys, 0, value),
+            0x1C => self.write_shpr(sys, 1, value),
+            0x20 => self.write_shpr(sys, 2, value),
+            // Bit 19 (SECUREFAULTENA) joins the writable set under the
+            // TrustZone tier; the pre-S4 mask law holds with it off
+            // (bit 19 stored-but-inert: nothing reads it without tz).
+            // S5c: instance-routed store + banked act/pend drives.
+            0x24 => self.write_shcsr(sys, value),
             0x28 => self.cfsr = value & 0xFFFF_FFFF,
             0x2C => self.hfsr = value & 0x7FFF,
             0x30 => self.dfsr = value & 0xFFFF,
             0x34 => self.mmfar = value,
             0x38 => self.bfar = value,
             0x3C => self.afsr = value,
-            0x88 => self.cpacr = value & 0x00F0_0000,
+            0x88 => self.write_cpacr(value),
+            // S5c NSACR: Secure-writable under the TrustZone tier.
+            0x8C => {
+                if crate::system::tz_active() && crate::system::current_secure() {
+                    self.nsacr = value & 0x0C00;
+                }
+            }
             0x84 => self.csselr = value & 0xF, // Level[3:1], InD[0]
             _ => {}
         }
@@ -297,6 +642,72 @@ mod tests {
         crate::cpu::mem::set_dc_cache_on(false);
         crate::cpu::mem::set_ic_cache_on(false);
         crate::cpu::mem::set_cache_enabled(false);
+    }
+
+    // ICSR live composition: VECTPENDING sits at bits [21:12] with
+    // ISRPENDING (bit22), and RETTOBASE (bit11) reads 1 iff an exception
+    // is active and it is the only one (ChibiOS's ARMCM4 IRQ epilogue
+    // gates its reschedule check on RETTOBASE; ArduPilot's TIM5 alarm
+    // handler never rescheduled with it stuck at 0).
+    #[test]
+    fn icsr_rettobase_and_vectpending_compose() {
+        let sys = test_dummy_system();
+        let mut scb = Scb::default();
+        crate::system::set_current_ipsr(0); // thread mode (global shared across tests)
+        // Enable IRQ51 (ISER1 word at slot offset 0x04) and pend it.
+        sys.p.nvic.borrow_mut().write(&sys, 0x04, 1 << 19);
+        sys.p.nvic.borrow_mut().set_intr_pending(51);
+        let v = scb.read(&sys, 0x04);
+        assert_eq!((v >> 12) & 0x3FF, 67, "VECTPENDING=exc67 at bits[21:12]");
+        assert_ne!(v & (1 << 22), 0, "ISRPENDING set");
+        assert_eq!(v & (1 << 11), 0, "RETTOBASE=0 in thread mode");
+        // Enter IRQ50 as the sole active exception: RETTOBASE=1.
+        sys.p.nvic.borrow_mut().write(&sys, 0x04, 1 << 18);
+        sys.p.nvic.borrow_mut().set_intr_pending(50);
+        sys.p.nvic.borrow_mut().take_pending_irq(50);
+        crate::system::set_current_ipsr(66);
+        let v = scb.read(&sys, 0x04);
+        assert_eq!(v & 0x1FF, 66, "VECTACTIVE=66");
+        assert_ne!(v & (1 << 11), 0, "RETTOBASE=1 sole active");
+        // Nest IRQ51: RETTOBASE drops while two exceptions are active.
+        sys.p.nvic.borrow_mut().take_pending_irq(51);
+        crate::system::set_current_ipsr(67);
+        let v = scb.read(&sys, 0x04);
+        assert_eq!(v & (1 << 11), 0, "RETTOBASE=0 nested");
+        sys.p.nvic.borrow_mut().clear_active(50);
+        sys.p.nvic.borrow_mut().clear_active(51);
+        crate::system::set_current_ipsr(0);
+    }
+
+    // ICSR VECTACTIVE is read-only: Zephyr's `SCB->ICSR |= PENDSVSET`
+    // RMW (exc_exit.c) inside handlers wrote the then-active exception
+    // number back; storing+OR-accumulating it made a later BusFault
+    // (exc 5) read VECTACTIVE=83|15|5=95, so Zephyr reported a
+    // spurious IRQ79 (nucleo_f746zg cdc_acm serial-string fetch).
+    // Writes must never store the RO low fields; reads compose live.
+    #[test]
+    fn icsr_vectactive_ignores_rmw_writeback() {
+        let sys = test_dummy_system();
+        let mut scb = Scb::default();
+        crate::system::set_current_ipsr(0);
+        // RMW inside IRQ67 handler (exc 83): readback | PENDSVSET.
+        crate::system::set_current_ipsr(83);
+        let v = scb.read(&sys, 0x04);
+        assert_eq!(v & 0x1FF, 83, "live VECTACTIVE in handler");
+        scb.write(&sys, 0x04, v | (1 << 28));
+        // RMW inside SysTick handler (exc 15).
+        crate::system::set_current_ipsr(15);
+        let v = scb.read(&sys, 0x04);
+        scb.write(&sys, 0x04, v | (1 << 28));
+        // BusFault taken (exc 5): readback must be exactly 5, not 95.
+        crate::system::set_current_ipsr(5);
+        let v = scb.read(&sys, 0x04);
+        assert_eq!(v & 0x1FF, 5, "VECTACTIVE is live-only, RMW-proof");
+        // A direct write of garbage low bits is ignored the same way.
+        scb.write(&sys, 0x04, 0x1FF);
+        let v = scb.read(&sys, 0x04);
+        assert_eq!(v & 0x1FF, 5, "writeback low bits never stored");
+        crate::system::set_current_ipsr(0);
     }
 
     #[test]

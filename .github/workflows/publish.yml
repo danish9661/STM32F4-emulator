@@ -118,7 +118,7 @@ jobs:
           node -e "
             const fs = require('fs');
             const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            pkg.name = '@' + process.env.GITHUB_REPOSITORY_OWNER.toLowerCase() + '/stm32f4-emu';
+            pkg.name = '@' + process.env.GITHUB_REPOSITORY_OWNER.toLowerCase() + '/stm32-emu';
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
           "
         env:

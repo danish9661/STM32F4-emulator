@@ -9,6 +9,11 @@ pub struct SysTick {
     /// read back while disabled — silicon holds the counter stopped).
     cvr: u32,
     calib: u32,
+    /// TrustZone (S4): the other security state's CSR/RVR/CVR (a part
+    /// with the extension has two SysTick timers — rsemu SysBank).
+    bank_csr: u32,
+    bank_rvr: u32,
+    bank_cvr: u32,
     /// Dual-core phase 2 (WB55): this instance serves CPU2. The fire
     /// state (period/last-reload/COUNTFLAG) lives in the NVIC struct,
     /// so this flag selects `nvic2` vs `nvic` for every arm below —
@@ -36,14 +41,14 @@ fn val_at(rvr: u32, last_reload: u64, now: u64) -> u32 {
 
 impl Default for SysTick {
     fn default() -> Self {
-        Self { csr: 0, rvr: 0, cvr: 0, calib: 0, core2: false }
+        Self { csr: 0, rvr: 0, cvr: 0, calib: 0, bank_csr: 0, bank_rvr: 0, bank_cvr: 0, core2: false }
     }
 }
 
 impl SysTick {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "SysTick" || name == "STK" {
-            Some(Box::new(Self { csr: 0, rvr: 0, cvr: 0, calib: 0, core2: false }))
+            Some(Box::new(Self { csr: 0, rvr: 0, cvr: 0, calib: 0, bank_csr: 0, bank_rvr: 0, bank_cvr: 0, core2: false }))
         } else {
             None
         }
@@ -51,7 +56,14 @@ impl SysTick {
 
     /// CPU2's SysTick instance (dual-core phase 2).
     pub fn for_core2() -> Self {
-        Self { csr: 0, rvr: 0, cvr: 0, calib: 0, core2: true }
+        Self { csr: 0, rvr: 0, cvr: 0, calib: 0, bank_csr: 0, bank_rvr: 0, bank_cvr: 0, core2: true }
+    }
+
+    /// S4: exchange the live register file with the banked copy.
+    pub fn tz_swap_regs(&mut self) {
+        std::mem::swap(&mut self.csr, &mut self.bank_csr);
+        std::mem::swap(&mut self.rvr, &mut self.bank_rvr);
+        std::mem::swap(&mut self.cvr, &mut self.bank_cvr);
     }
 
     /// This instance's NVIC cell (fire state lives there).

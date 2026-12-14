@@ -71,11 +71,29 @@ const TIM_BASE = {
 const TIM_APB2 = new Set(['TIM1', 'TIM8', 'TIM9', 'TIM10', 'TIM11']);
 const timDefaultClock = (timer) => (TIM_APB2.has(timer) ? 168e6 : 84e6);
 
+// Advanced timers (BDTR/MOE/dead-time/complementary outputs).
+const TIM_ADVANCED = new Set(['TIM1', 'TIM8']);
+
+// BDTR DTG decode (RM0090 §17.5) in tDTS units — same ranges as the
+// model's dead_time_ticks (tim.rs).
+function timDeadTicks(bdtr) {
+    const dtg = bdtr & 0xFF;
+    if (dtg <= 0x7F) return dtg;
+    if (dtg <= 0xBF) return 64 + (dtg & 0x3F);
+    if (dtg <= 0xDF) return (32 + (dtg & 0x1F)) * 2;
+    return (32 + (dtg & 0x1F)) * 8;
+}
+
 // Read-only PWM observer for one output-compare channel (1-4) of a timer:
 // decodes CR1/CCER/PSC/ARR/CCRn via emu.read32, the same approach
 // emulator.js's built-in buzzer device uses internally, generalized to any
 // timer/channel. Base for a servo-angle or PWM-dimmed-LED component — map
-// `.duty` (0-1) to whatever range your virtual device needs.
+// `.duty` (0-1) to whatever range your virtual device needs. `.duty` /
+// `.dutyN` are the PAD-level active fractions: OCxM (PWM2 inverts the
+// segment), dead-time narrowing on advanced timers (CCxNE + MOE gated,
+// DTG decoded), CCxP/CCxNP polarity, and MOE=0 → 0 — the same shaping
+// the model's tim_pwm_pulse_us[_n] probes and the GPIO IDR pin levels
+// apply, so a raw-CCR consumer no longer needs the model probe.
 export class Pwm {
     constructor(emu, timer, channel = 1, { clockHz } = {}) {
         const base = TIM_BASE[timer];
@@ -94,6 +112,7 @@ export class Pwm {
         const r = (off) => this.emu.read32(this.base + off);
         return {
             cr1: r(0x00), ccer: r(0x20), psc: r(0x28), arr: r(0x2C),
+            bdtr: r(0x44),
             ccr: r(0x34 + (this.channel - 1) * 4),
         };
     }
@@ -105,11 +124,49 @@ export class Pwm {
         return div > 0 ? this.clockHz / div : 0;
     }
 
+    // Shared duty core: `n` selects the complementary output. Returns
+    // the pad-level active fraction (0-1). Dead-time (advanced timers
+    // with the complementary stage on) narrows the active segment by
+    // DT counter ticks, clamped at 0 — the same law as the model's
+    // pin levels. Non-PWM modes keep the legacy CCR fraction for the
+    // main channel (no pulse width exists there; use `.mode`).
+    _duty(n) {
+        const { cr1, ccer, psc, arr, ccr, bdtr } = this._regs();
+        const sh = (this.channel - 1) * 4;
+        const cen = cr1 & 1;
+        const arr1 = arr + 1;
+        if (!cen || arr === 0) return 0;
+        const mode = this.mode;
+        const frac = ccr / arr1;
+        const adv = TIM_ADVANCED.has(this.timer);
+        if (n) {
+            if (!adv || !((ccer >> (sh + 2)) & 1)) return 0; // CCxNE
+            if (!(bdtr & (1 << 15))) return 0;               // MOE
+            if (mode !== 6 && mode !== 7) return 0;
+            let active = mode === 6 ? 1 - frac : frac;
+            active = Math.max(0, active - (timDeadTicks(bdtr) / (psc + 1)) / arr1);
+            return (ccer >> (sh + 3)) & 1 ? 1 - active : active; // CCxNP
+        }
+        if (!((ccer >> sh) & 1)) return 0; // CCxE
+        let active = mode === 7 ? 1 - frac : frac;
+        if (adv) {
+            if (!(bdtr & (1 << 15))) return 0; // MOE gates the outputs
+            if ((ccer >> (sh + 2)) & 1) {      // CCxNE: dead-time shapes
+                active = Math.max(0, active - (timDeadTicks(bdtr) / (psc + 1)) / arr1);
+            }
+        }
+        return (ccer >> (sh + 1)) & 1 ? 1 - active : active; // CCxP
+    }
+
     get duty() {
-        const { cr1, ccer, arr, ccr } = this._regs();
-        const ccEnabled = (ccer >> ((this.channel - 1) * 4)) & 1;
-        if (!(cr1 & 1) || !ccEnabled || arr === 0) return 0;
-        return ccr / (arr + 1);
+        return this._duty(false);
+    }
+
+    // Complementary-output (OCxN) pad duty: 0 unless an advanced timer
+    // with CCxNE set, MOE set, and a PWM mode — dead-time narrowed and
+    // CCxNP-polarity applied, like the main channel.
+    get dutyN() {
+        return this._duty(true);
     }
 
     // Output-compare mode of this channel (OC1M/OC2M 3-bit field from

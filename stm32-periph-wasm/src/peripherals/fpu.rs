@@ -22,7 +22,23 @@ pub struct Fpu {
     /// is CPACR-full && this bit; reads via VMRS report bit 30 accordingly
     /// and bit 31 (EX) is derived live from LSPACT by the caller.
     fpexc_en: bool,
+    /// S5c banked copies (the OTHER security state's FPCCR/FPCAR/
+    /// FPDSCR/FPEXC.EN; rsemu SysBank fpccr subset + fpcar + fpdscr,
+    /// MIT). Whole-word swap on security transitions (rsemu swaps
+    /// only the banked FPCCR bits and keeps the Secure-only view bits
+    /// live-masked; here the Secure-only bits are simply never
+    /// writable into the NS copy, so whole-word and subset swap are
+    /// observably identical for them). Reset mirrors the Secure copy
+    /// (ASPEN|LSPEN set in both states at reset, DDI 0553).
+    fpccr_ns: u32,
+    fpcar_ns: u32,
+    fpdscr_ns: u32,
+    fpexc_en_ns: bool,
 }
+
+/// FPCCR Secure-only view bits (rsemu `fpccr_s::SECURE_ONLY`, MIT):
+/// LSPENS|CLRONRETS|TS|SFRDY|S — RAZ/WI from Non-secure state.
+const FPCCR_SECURE_ONLY: u32 = (1 << 29) | (1 << 27) | (1 << 26) | (1 << 7) | (1 << 2);
 
 /// Cortex-M4F (VFPv4-SP, 32xS + 16xD alias) ID values (M4F TRM; pinned by
 /// cpu test `fpu_mvfr_and_cpacr_reset`).
@@ -48,6 +64,8 @@ impl Default for Fpu {
             fpccr: 0xC000_0000, fpcar: 0, fpdscr: 0,
             mvfr0: MVFR0, mvfr1: MVFR1, mvfr2: MVFR2,
             fpexc_en: true,
+            fpccr_ns: 0xC000_0000, fpcar_ns: 0, fpdscr_ns: 0,
+            fpexc_en_ns: true,
         }
     }
 }
@@ -60,6 +78,15 @@ impl Fpu {
     /// FPEXC.EN shadow for the VMRS/VMSR FPU-exception-register path.
     pub fn fpexc_en(&self) -> bool { self.fpexc_en }
     pub fn set_fpexc_en(&mut self, v: bool) { self.fpexc_en = v; }
+
+    /// S5c: exchange the live FP system state with the banked copy on
+    /// a security transition (rsemu `Sys::swap_bank` FP rows).
+    pub fn tz_swap(&mut self) {
+        std::mem::swap(&mut self.fpccr, &mut self.fpccr_ns);
+        std::mem::swap(&mut self.fpcar, &mut self.fpcar_ns);
+        std::mem::swap(&mut self.fpdscr, &mut self.fpdscr_ns);
+        std::mem::swap(&mut self.fpexc_en, &mut self.fpexc_en_ns);
+    }
 
     /// Select the Cortex-M7 (FPv5-DP) MVFR constants (chip hint from
     /// `init_svd_chip`: H743/F746-class cores). False restores M4F.
@@ -76,7 +103,16 @@ impl Peripheral for Fpu {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
         match offset {
-            0x0 => self.fpccr,
+            // S5c: the live word is the current state's bank; mask
+            // the Secure-only view bits defensively on the NS bank
+            // (write masks already keep them out).
+            0x0 => if crate::system::tz_active() && !crate::system::current_secure() {
+                // FPCCR_SECURE_ONLY kept for the view-mask contract.
+                let _ = FPCCR_SECURE_ONLY;
+                self.fpccr & !FPCCR_SECURE_ONLY
+            } else {
+                self.fpccr
+            },
             0x4 => self.fpcar,
             0x8 => self.fpdscr,
             0xC => self.mvfr0,
@@ -89,7 +125,24 @@ impl Peripheral for Fpu {
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         match offset {
             // ASPEN|LSPEN + THREAD|USER|LSPACT only (bit 2 is reserved).
-            0x0 => self.fpccr = value & 0xC000_000B,
+            // S5c (rsemu fpccr_s arms): under TrustZone, Secure may also
+            // write TS/CLRONRET/LSPENS/CLRONRETS; Non-secure may not
+            // write the SECURE_ONLY bits, and LSPEN is locked when the
+            // Secure bank's LSPENS is set (CLRONRET likewise locked by
+            // CLRONRETS — it is outside the base mask here, so the lock
+            // is observably met). SFRDY/S stay read-only status bits.
+            0x0 => {
+                let mut mask = 0xC000_000Bu32;
+                if crate::system::tz_active() {
+                    if crate::system::current_secure() {
+                        mask |= (1 << 26) | (1 << 28) | (1 << 29) | (1 << 27);
+                    } else if self.fpccr_ns & (1 << 29) != 0 {
+                        // Secure bank holds LSPENS: LSPEN locked for NS.
+                        mask &= !(1 << 30);
+                    }
+                }
+                self.fpccr = value & mask;
+            }
             0x4 => self.fpcar = value & !7,
             // AHP|DN|FZ|RMode only.
             0x8 => self.fpdscr = value & 0x07C0_0000,

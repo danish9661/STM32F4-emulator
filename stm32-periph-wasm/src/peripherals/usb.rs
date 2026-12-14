@@ -159,6 +159,10 @@ pub struct UsbFs {
     gusbcfg: u32,
     grstctl: u32,
     gint_sticky: u32, // W1C event bits (USBRST/ENUMDNE/IEPINT/OEPINT...)
+    /// Enumerated SESSION state (host_enumerated sets, bus/core reset
+    /// clears): SOF generation keys off this, NOT the W1C ENUMDNE
+    /// sticky — drivers clear ENUMDNE on entry and silicon SOFs continue.
+    enumerated: bool,
     gintmsk: u32,
     rxfifo_depth: u32,
     nptxfifo: u32,      // GNPTXFSIZ / DIEPTXF0 (EP0 TX)
@@ -177,6 +181,9 @@ pub struct UsbFs {
     in_ep: [UsbEp; N_EPS],
     out_ep: [UsbEp; N_EPS],
     rx_status: VecDeque<u32>, // GRXSTSP queue (POP on read)
+    // Parallel to rx_status: ep+1 when this OUT packet's XFRC completion
+    // is deferred to the GRXSTSP pop (FIFO mode; see inject_out), else 0.
+    rx_xfrc: VecDeque<u8>,
     rx_data: VecDeque<u8>,    // RXFIFO bytes (read via 0x50001000)
     tx_data: [VecDeque<u8>; N_EPS],
     in_ready: [Option<Vec<u8>>; N_EPS], // completed IN blob (empty = ZLP)
@@ -218,6 +225,7 @@ impl Default for UsbFs {
             gusbcfg: 0,
             grstctl: 0,
             gint_sticky: 0,
+            enumerated: false,
             gintmsk: 0,
             rxfifo_depth: 0,
             nptxfifo: 0,
@@ -236,6 +244,7 @@ impl Default for UsbFs {
             in_ep: Default::default(),
             out_ep: Default::default(),
             rx_status: VecDeque::new(),
+            rx_xfrc: VecDeque::new(),
             rx_data: VecDeque::new(),
             tx_data: Default::default(),
             in_ready: Default::default(),
@@ -381,6 +390,59 @@ impl UsbFs {
         self.tx_depth_words(ep).saturating_sub(used)
     }
 
+    /// DIEPINT.TXFE (bit 7): read-only status, asserted while the IN
+    /// endpoint's TX FIFO is empty, its DIEPEMPMSK bit is set, and the
+    /// endpoint is enabled (EPENA) (RM0090/DWC2). FIFO-mode IN drivers
+    /// depend on it: TinyUSB dwc2 arms EPENA + DIEPEMPMSK in
+    /// dcd_edpt_xfer and pushes the payload from the TXFE interrupt
+    /// (ep_fifo_write in the ISR). Polling firmware never reads bit 7,
+    /// which hid its absence until PYBV11 (TinyUSB FIFO mode) stalled
+    /// with EPENA armed, DIEPEMPMSK=1 and no data ever pushed
+    /// (DIEPEMPMSK gate in ep_in_int_status). The EPENA gate matters
+    /// symmetrically: without it TXFE stays level-asserted after a
+    /// completed control transfer (DIEPEMPMSK remains set), and
+    /// CircuitPython 9.2.9's dwc2 ISR pushes a stale zero buffer into
+    /// the FIFO while disarmed — the next arming then transmits those
+    /// staged zeros (cfg9 = nine zero bytes; fine-trace proven).
+    fn txfe(&self, ep: usize) -> bool {
+        (self.die_pempmsk >> ep) & 1 != 0
+            && self.tx_depth_words(ep) > 0
+            && self.tx_data[ep].is_empty()
+            && (self.in_ep[ep].ctl >> 31) & 1 != 0
+    }
+
+    /// GSNPSID (+0x40) silicon ID per instance. TinyUSB's dwc2 driver
+    /// gates core init on it: `dwc2_core_init` compares the read
+    /// against 0x4F540000 (dedicated FS PHY) / 0x55310000 and
+    /// 0x55320000 (HS cores) and returns failure WITHOUT touching any
+    /// register on a mismatch — with the model's read-as-0, OpenMV
+    /// (H743, OTG2) silently never initialised USB at all (no fault,
+    /// no register writes, REPL idle forever). FS seat = 0x4F540000;
+    /// HS + H7 OTG2 seats = 0x55310000 (both accepted by the gate).
+    fn gsnpsid(&self) -> u32 {
+        if self.irq == USB_IRQ {
+            0x4F54_0000
+        } else {
+            0x5531_0000
+        }
+    }
+
+    /// GHWCFG2 (+0x48): DWC2 hardware-config register. TinyUSB's dwc2
+    /// ISR bounds BOTH the IN and OUT endpoint loops by
+    /// `ubfx(GHWCFG2, 10, 4) + 1` (CircuitPython pyboard: ISR at
+    /// 0x8034566 IN / 0x80346c0 OUT) — the read-as-0 here made those
+    /// loops process EP0 only, so EP2 IN XFRC (CDC TX) and EP2 OUT
+    /// (CDC RX) were never serviced: the first CDC packet went out,
+    /// then the dwc2 event queue stayed empty forever (no xfer-complete
+    /// event was ever posted for EP>=1). Field [13:10] is NUM_IN_EPS-1
+    /// (guest adds 1); the model has N_EPS endpoints per direction.
+    /// All other GHWCFG2 fields read 0 (the FS core-init path this
+    /// firmware takes does not consume them; PYBV11's driver caches
+    /// its endpoint count elsewhere and is unaffected).
+    fn ghwcfg2(&self) -> u32 {
+        ((N_EPS as u32 - 1) & 0xF) << 10
+    }
+
     /// GRXST status word (STM32 GRXSTSP_Device layout per SVD):
     /// EPNUM[3:0] BCNT[14:4] DPID[16:15] PKTSTS[20:17] FRMNUM[24:21].
     /// (Generic DWC_otg puts PKTSTS at [24:21]; STM32 silicon — and every
@@ -437,6 +499,11 @@ impl UsbFs {
             if self.in_ep[i].int & self.diepmsk != 0 && (self.daintmsk >> i) & 1 != 0 {
                 iep = true;
             }
+            // TXFE asserts IEPINT through DAINTMSK alone (its mask is
+            // DIEPEMPMSK, not DIEPINTMSK).
+            if self.txfe(i) && (self.daintmsk >> i) & 1 != 0 {
+                iep = true;
+            }
             if self.out_ep[i].int & self.doepmsk != 0 && (self.daintmsk >> (16 + i)) & 1 != 0 {
                 oep = true;
             }
@@ -476,8 +543,10 @@ impl UsbFs {
     /// from the HS personality (HS = 480 Mbit/s, FS = 12 Mbit/s) — the
     /// observable contract for firmware that sizes DMA/FIFO budgets.
     fn tick_sof(&mut self, sys: &System, now: u64) {
-        // Gate: enumerated (ENUMDNE sticky) + out of suspend + VBUS present.
-        if self.gint_sticky & (1 << 13) == 0 {
+        // Gate: enumerated session + out of suspend + VBUS present.
+        // (NOT the ENUMDNE sticky: drivers W1C-clear it on entry and
+        // silicon SOF frames continue regardless.)
+        if !self.enumerated {
             self.sof_last = now;
             return;
         }
@@ -570,11 +639,12 @@ impl UsbFs {
         v
     }
 
-    /// DAINT live value: IN[i] = DIEPINT[i] nonzero, OUT in bits 16+.
+    /// DAINT live value: IN[i] = DIEPINT[i] nonzero (TXFE counts —
+    /// silicon raises DAINT.IN on the TXFE condition), OUT in bits 16+.
     fn daint(&self) -> u32 {
         let mut v = 0u32;
         for i in 0..N_EPS {
-            if self.in_ep[i].int != 0 {
+            if self.in_ep[i].int != 0 || self.txfe(i) {
                 v |= 1 << i;
             }
             if self.out_ep[i].int != 0 {
@@ -630,6 +700,12 @@ impl UsbFs {
         for _ in 0..n {
             pkt.push(self.tx_data[ep].pop_front().unwrap());
         }
+        // The pushed FIFO words drain with the packet on silicon —
+        // including pad bytes past XFRSIZ in the final word (guest
+        // push loops write ceil(len/4) words). Leftover pad in
+        // tx_data would keep TXFE (FIFO-empty) deasserted after the
+        // first transfer and stall every later IN.
+        self.tx_data[ep].clear();
         // Internal DMA attribution: when GAHBCFG DMAEN (bit 5) is set the
         // move counts as a DMA move — latch the count where firmware polls
         // it. Same bytes, same completion; only the accounting differs.
@@ -666,6 +742,7 @@ impl UsbFs {
     /// STM32's dedicated FS PHY is the FS48 personality, hence 0b11;
     /// 0b01 is reserved here. Do not "fix" FS to 0b01.)
     pub fn host_enumerated(&mut self, sys: &System) {
+        self.enumerated = true;
         self.gint_sticky |= 1 << 13; // ENUMDNE
         self.dsts = (self.dsts & !6) | if self.hs { 0 } else { 6 };
         self.update_irq(sys);
@@ -681,11 +758,31 @@ impl UsbFs {
         if self.rx_data.len() + 8 > USB_QUEUE_CAP {
             return; // RX staging full: drop the packet (see USB_QUEUE_CAP)
         }
+        // DWC2 hardware clears the EP0 STALL bits when a SETUP packet is
+        // received (both directions) — HAL's control-transfer state
+        // machine relies on it (Pybricks prime: EP0 IN left stalled after
+        // the devdesc status stage; without the hardware clear every
+        // later control read stalls forever).
+        self.in_stall[0] = false;
+        self.out_stall[0] = false;
+        self.in_ep[0].ctl &= !(1 << 21);
+        self.out_ep[0].ctl &= !(1 << 21);
         for b in data.iter().take(8) {
             self.rx_data.push_back(*b);
         }
         self.rx_status
             .push_back(Self::rx_status_word(0, 8, 0, 6)); // SETUP received
+        self.rx_xfrc.push_back(0);
+        // DWC2 silicon then pushes a SETUP_DATA_COMPLETE status word
+        // (PKTSTS=4, BCNT=0): dwc2 generations that queue
+        // DCD_EVENT_SETUP_RECEIVED on the complete word (OpenMV's
+        // TinyUSB fork) never fire the event without it — the setup
+        // packet sits in the driver buffer forever (step-traced:
+        // bytes copied, event never called). Newer dwc2 queues on the
+        // data word and ignores/validates the complete word.
+        self.rx_status
+            .push_back(Self::rx_status_word(0, 0, 0, 4)); // SETUP complete
+        self.rx_xfrc.push_back(0);
         self.update_irq(sys);
     }
 
@@ -714,25 +811,70 @@ impl UsbFs {
             0,
             2,
         )); // OUT data received
+        // DOEPTSIZ residue decrements per received packet like silicon
+        // (XFRSIZ -= bytes, PKTCNT -= 1): HAL's DataOutStage computes the
+        // transferred length as programmed_len - XFRSIZ_residue, so a
+        // stale residue reports a zero-length packet and the guest drops
+        // the payload (PYBV11 EP3 OUT, step-traced: XFRSIZ stayed 64).
+        {
+            let tsiz = self.out_ep[ep].tsiz;
+            let xfrsiz = (tsiz & 0x7_FFFF).saturating_sub(data.len() as u32);
+            let pktcnt = ((tsiz >> 19) & 0x1FF).saturating_sub(1);
+            self.out_ep[ep].tsiz =
+                (tsiz & !0x7_FFFF & !(0x1FF << 19)) | xfrsiz | (pktcnt << 19);
+        }
         let mpsiz = self.mpsiz(ep, true);
-        if (data.len() as u32) < mpsiz || data.len() as u32 >= self.out_ep[ep].out_expected {
+        let completing =
+            (data.len() as u32) < mpsiz || data.len() as u32 >= self.out_ep[ep].out_expected;
+        let dma = self.gahbcfg & (1 << 5) != 0;
+        if completing {
             self.out_ep[ep].out_expected = 0;
-            // Complete clears EPENA like silicon (firmware re-arms).
-            self.out_ep[ep].ctl &= !(1 << 31);
-            self.out_ep[ep].int |= 1; // XFRC
-            // Internal-DMA mode: latch the received count into the EP DMA
-            // address register (firmware polls DIEPDMA/DOEPDMA instead of
-            // GRXSTSP). Same completion; only the accounting differs.
-            if self.gahbcfg & (1 << 5) != 0 {
+            if dma {
+                // Internal-DMA mode: silicon completes at packet end and
+                // latches the received count into the EP DMA register
+                // (firmware polls DIEPDMA/DOEPDMA instead of GRXSTSP).
+                // Same completion; only the accounting differs.
+                // Complete clears EPENA like silicon (firmware re-arms).
+                self.out_ep[ep].ctl &= !(1 << 31);
+                self.out_ep[ep].int |= 1; // XFRC
                 self.dma_moved_out[ep] = self.dma_moved_out[ep].wrapping_add(data.len() as u64);
-                if ep == 0 {
-                    self.out_ep[ep].dma = self.dma_moved_out[ep] as u32;
-                } else {
-                    self.out_ep[ep].dma = self.dma_moved_out[ep] as u32;
-                }
+                self.out_ep[ep].dma = self.dma_moved_out[ep] as u32;
+                self.rx_xfrc.push_back(0);
+            } else if data.is_empty() {
+                // Zero-length OUT (control status stage): nothing for a
+                // callback to copy, and polling firmware legitimately
+                // waits XFRC without popping GRXSTSP first — complete
+                // immediately like silicon packet completion.
+                self.out_ep[ep].ctl &= !(1 << 31);
+                self.out_ep[ep].int |= 1; // XFRC
+                self.rx_xfrc.push_back(0);
+            } else {
+                // FIFO mode: XFRC (+ EPENA clear) is DEFERRED until the
+                // guest pops this packet's GRXSTSP status word — the
+                // same deferral inject_setup applies to STUP. ST-lib
+                // handlers (Betaflight F4) service OEPINT before the
+                // RXFLVL pop in one invocation; a pre-set XFRC made the
+                // DataOut callback copy a stale zero count and strand
+                // the packet one transfer behind (MATEKF405TE '#'). The
+                // pop in the RXFLVL path raises XFRC, so the OEPINT
+                // loop later in the same invocation sees the filled
+                // buffer.
+                self.rx_xfrc.push_back((ep as u8) + 1);
+                // DWC2 silicon then queues an OUT_TRANSFER_COMPLETE
+                // status word (PKTSTS=3, BCNT=0) when the transfer
+                // completes. dwc2 generations that raise the bulk-RX
+                // event from the complete word's dispatch (OpenMV's
+                // TinyUSB fork: RXFLVL TBB on PKTSTS=3 -> DOEPINT XFRC
+                // -> dcd_event_handler, step-traced) never fire the
+                // event without it — the payload is copied into the
+                // guest FIFO and then dropped on the floor.
+                self.rx_status
+                    .push_back(Self::rx_status_word(ep as u32, 0, 0, 3));
+                self.rx_xfrc.push_back(0);
             }
         } else {
             self.out_ep[ep].out_expected -= data.len() as u32;
+            self.rx_xfrc.push_back(0);
         }
         self.update_irq(sys);
     }
@@ -1012,7 +1154,9 @@ impl UsbFs {
     fn read_ep_in(&mut self, _sys: &System, ep: usize, off: u32) -> u32 {
         match off {
             0x00 => self.in_ep[ep].ctl,
-            0x08 => self.in_ep[ep].int,
+            // TXFE (bit 7) is read-only live status, never stored in
+            // `int` (DIEPINT W1C writes therefore cannot clear it).
+            0x08 => self.in_ep[ep].int | if self.txfe(ep) { 1 << 7 } else { 0 },
             0x10 => self.in_ep[ep].tsiz,
             0x14 => self.in_ep[ep].dma,
             0x18 => self.tx_space_words(ep), // DTXFSTS: space in words
@@ -1047,7 +1191,14 @@ impl UsbFs {
                 if value & (1 << 21) == 0 && was_stall {
                     self.in_stall[ep] = false;
                 }
-                if value & (1 << 30) != 0 {
+                if value & (1 << 31) != 0 {
+                    // EPENA set in the same write wins over EPDIS: hardware
+                    // clears EPDIS on enable. HAL's EPStartXfer RMW ORs
+                    // EPENA|CNAK onto the readback (EPDIS=1 included), so
+                    // treating the written EPDIS as a disable command left
+                    // every OUT endpoint permanently disabled (PYBV11).
+                    self.in_ep[ep].ctl &= !(1 << 30);
+                } else if value & (1 << 30) != 0 {
                     // EPDIS: halt the endpoint, report disabled.
                     self.in_ep[ep].ctl &= !(1 << 31);
                     self.in_ep[ep].int |= 1 << 1; // EPDISD
@@ -1094,7 +1245,10 @@ impl UsbFs {
                 if value & (1 << 21) == 0 && was_stall {
                     self.out_stall[ep] = false;
                 }
-                if value & (1 << 30) != 0 {
+                if value & (1 << 31) != 0 {
+                    // EPENA+EPDIS in one write: enable wins (see IN arm).
+                    self.out_ep[ep].ctl &= !(1 << 30);
+                } else if value & (1 << 30) != 0 {
                     self.out_ep[ep].ctl &= !(1 << 31);
                     self.out_ep[ep].int |= 1 << 1; // EPDISD
                 }
@@ -1126,6 +1280,10 @@ impl Peripheral for UsbFs {
         self.tick_sof(sys, crate::system::instruction_count());
         // Host port-reset completion (no-op unless a reset is in flight).
         self.tick_host(sys);
+        // NOTE: no blanket update_irq here — TXFE pend edges are the
+        // DIEPEMPMSK write and the DFIFO/completion arms (both call
+        // update_irq); a per-tick level pend re-raised NVIC67 for
+        // polling firmware between harness steps (test_usb regressed).
     }
 
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
@@ -1155,10 +1313,23 @@ impl Peripheral for UsbFs {
                 // GRXSTSP pop: popping a SETUP status word (PKTSTS==6)
                 // raises DOEPINT0.STUP now (deferred from inject_setup,
                 // q.v.) so OEPINT-driven setup callbacks always see the
-                // FIFO-filled buffer.
+                // FIFO-filled buffer. Popping an OUT-data word whose
+                // completion was deferred (FIFO mode, q.v. inject_out)
+                // likewise raises that EP's XFRC (+ EPENA clear) now.
                 let w = self.rx_status.pop_front().unwrap_or(0);
+                let xfrc_ep = self.rx_xfrc.pop_front().unwrap_or(0);
+                let mut raised = false;
+                if xfrc_ep != 0 {
+                    let ep = (xfrc_ep - 1) as usize;
+                    self.out_ep[ep].int |= 1; // XFRC
+                    self.out_ep[ep].ctl &= !(1 << 31);
+                    raised = true;
+                }
                 if (w >> 17) & 0xF == 6 {
                     self.out_ep[0].int |= 1 << 3; // STUP
+                    raised = true;
+                }
+                if raised {
                     self.update_irq(sys);
                 }
                 w
@@ -1170,6 +1341,8 @@ impl Peripheral for UsbFs {
                 self.tx_space_words(0) & 0xFFFF
             }
             0x038 => self.gccfg,
+            0x040 => self.gsnpsid(), // GSNPSID: dwc2 core-init gate
+            0x048 => self.ghwcfg2(), // GHWCFG2: dwc2 ISR endpoint-loop bound
             0x03C => 0, // CID: informational only
             0x100 => 0, // HPTXFSIZ (host-only)
             // ---- host block (FHMOD=1 only; reads 0 in device mode) ----
@@ -1331,6 +1504,7 @@ impl Peripheral for UsbFs {
                 }
                 if value & (1 << 4) != 0 {
                     self.rx_status.clear();
+                    self.rx_xfrc.clear();
                     self.rx_data.clear();
                 }
                 self.grstctl = value & !(1 | (1 << 4) | (1 << 5));
@@ -1407,7 +1581,10 @@ impl Peripheral for UsbFs {
             }
             0x828 => self.dvbusdis = value,
             0x82C => self.dvbuspulse = value,
-            0x834 => self.die_pempmsk = value,
+            0x834 => {
+                self.die_pempmsk = value;
+                self.update_irq(sys);
+            }
             o if (0x900..0x980).contains(&o) => {
                 let ep = ((o - 0x900) / 0x20) as usize;
                 if ep < N_EPS {
@@ -1542,6 +1719,34 @@ mod tests {
         assert!(found, "USB slot registered in new_wasm map");
     }
 
+    // SOF generation keys off the enumerated SESSION, not the ENUMDNE
+    // sticky bit: drivers W1C-clear ENUMDNE on entry (ChibiOS handler
+    // writes back GINTSTS&GINTMSK) and silicon SOF frames continue.
+    #[test]
+    fn sof_continues_after_enumdne_cleared() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        for slot in &sys.p.peripherals {
+            if slot.start == 0x5000_0000 {
+                let mut u = slot.peripheral.borrow_mut();
+                let usb = u.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+                usb.host_enumerated(sys);
+                crate::system::INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+                usb.tick(sys);
+                assert_ne!(usb.read(sys, 0x014) & (1 << 3), 0, "SOF latched after enumerated");
+                usb.write(sys, 0x014, 0xFFFF_FFFF); // W1C clear all (incl ENUMDNE)
+                assert_eq!(usb.read(sys, 0x014) & (1 << 13), 0, "ENUMDNE cleared by W1C");
+                crate::system::INSTRUCTION_COUNT.fetch_add(200_000, Ordering::Relaxed);
+                usb.tick(sys);
+                assert_ne!(usb.read(sys, 0x014) & (1 << 3), 0, "SOF continues after ENUMDNE clear");
+                return;
+            }
+        }
+        panic!("USB slot missing");
+    }
+
     #[test]
     fn csrst_self_clears_and_flushes() {
         let sys = crate::system::WasmSystem::new();
@@ -1645,6 +1850,39 @@ mod tests {
                 usb.inject_out(sys, 0, &[1, 2, 3, 4]);
                 assert_eq!(usb.out_status(0), 0, "OUT clear resumes");
                 assert!(!usb.rx_status.is_empty(), "normal OUT queues again");
+                return;
+            }
+        }
+        panic!("USB slot missing");
+    }
+
+    #[test]
+    fn setup_packet_clears_ep0_stall() {
+        // DWC2: receiving a SETUP packet clears EP0 STALL (both dirs) in
+        // hardware — the guest never writes the bit clear itself (ST HAL
+        // DataOutStage leaves EP0 IN stalled after a control read, and
+        // the next SETUP must recover it: Pybricks prime enumeration).
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        for slot in &sys.p.peripherals {
+            if slot.start == 0x5000_0000 {
+                let mut u = slot.peripheral.borrow_mut();
+                let usb = u.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+                // Stall both EP0 directions the way firmware does.
+                let ctl = usb.read(sys, 0x900);
+                usb.write(sys, 0x900, ctl | (1 << 21)); // DIEPCTL0 STALL
+                let octl = usb.read(sys, 0xB00);
+                usb.write(sys, 0xB00, octl | (1 << 21)); // DOEPCTL0 STALL
+                assert_eq!(usb.in_status(0), 2, "IN STALL latched");
+                assert_eq!(usb.out_status(0), 2, "OUT STALL latched");
+                // A SETUP packet clears both, in the handshake state and
+                // in the guest-visible CTL readbacks.
+                usb.inject_setup(sys, &[0x80, 6, 0, 2, 0, 0, 9, 0]);
+                assert_eq!(usb.in_status(0), 0, "SETUP cleared IN stall");
+                assert_eq!(usb.out_status(0), 0, "SETUP cleared OUT stall");
+                assert_eq!(usb.read(sys, 0x900) & (1 << 21), 0, "DIEPCTL0 STALL bit cleared");
+                assert_eq!(usb.read(sys, 0xB00) & (1 << 21), 0, "DOEPCTL0 STALL bit cleared");
                 return;
             }
         }
@@ -1935,6 +2173,254 @@ mod tests {
             let ep1sts = usb.read(sys, 0x938) & 0xFFFF; // DIEPTXFSTS1 (ep1 block +0x18)
             assert_eq!(ep1sts, 32, "EP1 DTXFSTS = DIEPTXF1 depth");
         });
+    }
+
+    #[test]
+    fn txfe_asserts_when_emp_masked_and_fifo_empty() {
+        // PYBV11 (TinyUSB dwc2, FIFO mode): dcd_edpt_xfer arms EPENA +
+        // DIEPEMPMSK[0] and the payload is pushed from the TXFE
+        // interrupt. The model never composed DIEPINT.TXFE, so DAINT.IN0
+        // and GINTSTS.IEPINT never asserted and the push never ran
+        // (EP0 IN stalled armed). TXFE is read-only live status:
+        // emp bit set + programmed depth + empty TX FIFO.
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x028, 0x0020_0080); // GNPTXFSIZ depth 128 (EP0)
+            usb.write(sys, 0x81C, 1); // DAINTMSK: IN0
+            // dcd_edpt_xfer arms EPENA + DIEPEMPMSK; TXFE needs both
+            // (EPENA gate pinned by txfe_requires_epena).
+            usb.write(sys, 0x910, 9 | (1 << 19)); // DIEPTSIZ0
+            usb.write(sys, 0x900, 1 << 31); // EPENA (deferred: no data yet)
+            assert_eq!(usb.read(sys, 0x908) & (1 << 7), 0, "no TXFE before emp");
+            usb.write(sys, 0x834, 1); // DIEPEMPMSK[0]
+            assert_ne!(usb.read(sys, 0x908) & (1 << 7), 0, "TXFE on emp + empty");
+            assert_ne!(usb.read(sys, 0x818) & 1, 0, "DAINT.IN0 on TXFE");
+            assert_ne!(usb.read(sys, 0x014) & (1 << 18), 0, "GINTSTS.IEPINT on TXFE");
+            // A DFIFO push makes the FIFO non-empty: TXFE drops.
+            usb.write(sys, 0x1000, 0xAABB_CCDD);
+            assert_eq!(usb.read(sys, 0x908) & (1 << 7), 0, "TXFE drops when non-empty");
+            // W1C ack of bit7 must not stick (read-only status).
+            usb.write(sys, 0x908, 1 << 7);
+            assert_eq!(usb.read(sys, 0x908) & (1 << 7), 0, "still dropped (non-empty)");
+            // Clearing emp drops TXFE even with data drained.
+            usb.tx_data[0].clear();
+            usb.write(sys, 0x834, 0);
+            assert_eq!(usb.read(sys, 0x908) & (1 << 7), 0, "no TXFE without emp");
+            usb.write(sys, 0x834, 1);
+            assert_ne!(usb.read(sys, 0x908) & (1 << 7), 0, "TXFE back: emp + empty");
+        });
+    }
+
+    #[test]
+    fn txfe_reasserts_after_completion_drains_fifo() {
+        // Push loops write ceil(len/4) words: an 18-byte packet lands
+        // as 20 FIFO bytes. Completion must drain the pad too, or
+        // FIFO-empty TXFE never re-asserts for the next transfer
+        // (PYBV11 cfg9 SETUP timed out after a good devdesc).
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x028, 0x0020_0080); // GNPTXFSIZ depth 128
+            usb.write(sys, 0x81C, 1); // DAINTMSK IN0
+            usb.write(sys, 0x834, 1); // DIEPEMPMSK[0]
+            usb.write(sys, 0x910, 18 | (1 << 19)); // DIEPTSIZ0: 18B, 1 pkt
+            let ctl = usb.read(sys, 0x900);
+            usb.write(sys, 0x900, ctl | (1 << 31)); // EPENA before data
+            assert_eq!(usb.in_status(0), 0, "deferred until pushed");
+            for i in 0..5u32 {
+                usb.write(sys, 0x1000, 0x4040_4040 + i); // 20B pushed
+            }
+            assert_eq!(usb.in_status(0), 1, "complete at XFRSIZ");
+            assert_eq!(usb.take_in(0).len(), 18, "blob is XFRSIZ bytes");
+            assert_eq!(usb.read(sys, 0x02C), 128, "FIFO fully drained (pad gone)");
+            // Completion auto-cleared EPENA: TXFE stays off until the
+            // next transfer re-arms (EPENA gate, txfe_requires_epena)…
+            assert_eq!(usb.read(sys, 0x908) & (1 << 7), 0, "no TXFE while disarmed");
+            let ctl = usb.read(sys, 0x900);
+            usb.write(sys, 0x900, ctl | (1 << 31)); // EPENA re-arm (deferred)
+            assert_ne!(usb.read(sys, 0x908) & (1 << 7), 0, "TXFE re-asserts on re-arm");
+        });
+    }
+
+    #[test]
+    fn txfe_requires_epena() {
+        // DWC2 TXFE generates only while the endpoint is enabled:
+        // DIEPEMPMSK + empty FIFO with EPENA=0 must NOT assert TXFE
+        // (no DIEPINT bit, no DAINT.IN, no GINTSTS.IEPINT). Without the
+        // gate, a level TXFE after a completed control transfer makes
+        // TinyUSB 9.2.9's dwc2 ISR push a stale zero buffer into the
+        // FIFO while disarmed; the next arming then transmits those
+        // staged zeros (CircuitPython 9.2.9 cfg9 = nine zero bytes).
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x028, 0x0020_0080); // GNPTXFSIZ depth 128 (EP0)
+            usb.write(sys, 0x81C, 1); // DAINTMSK: IN0
+            usb.write(sys, 0x834, 1); // DIEPEMPMSK[0]; EPENA still 0
+            assert_eq!(usb.read(sys, 0x908) & (1 << 7), 0, "no TXFE while EPENA=0");
+            assert_eq!(usb.read(sys, 0x818) & 1, 0, "no DAINT.IN0 while EPENA=0");
+            assert_eq!(usb.read(sys, 0x014) & (1 << 18), 0, "no GINTSTS.IEPINT while EPENA=0");
+            usb.write(sys, 0x910, 9 | (1 << 19)); // DIEPTSIZ0: 9B, 1 pkt
+            usb.write(sys, 0x900, 1 << 31); // EPENA (deferred: no data yet)
+            assert_ne!(usb.read(sys, 0x908) & (1 << 7), 0, "TXFE once EPENA set");
+            assert_ne!(usb.read(sys, 0x818) & 1, 0, "DAINT.IN0 once EPENA set");
+        });
+    }
+
+    #[test]
+    fn out_tsiz_residue_decrements_and_epena_wins_over_epdis() {
+        // PYBV11 EP3 OUT (TinyUSB dwc2 + STM32 HAL): EPStartXfer arms with
+        // an RMW that ORs EPENA|CNAK onto the CTL readback (EPDIS=1 from
+        // the open/disable state included) — enable must win and hardware
+        // clears EPDIS. And HAL's DataOutStage computes the received
+        // length as programmed_len - DOEPTSIZ.XFRSIZ residue, so the
+        // residue must decrement per packet or the payload reads as a
+        // zero-length packet and is dropped (EP0 masks this via the
+        // GRXSTSP BCNT path; EP1-3 do not).
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0xB20, 64 | (1 << 15)); // DOEPCTL1: USBAEP|MPSIZ64
+            usb.write(sys, 0xB30, 64 | (1 << 19)); // DOEPTSIZ1: XFRSIZ64 PKTCNT1
+            usb.write(sys, 0xB20, 64 | (1 << 15) | (1 << 30) | (1 << 31) | (1 << 26));
+            assert_ne!(usb.read(sys, 0xB20) & (1 << 31), 0, "EPENA wins over written EPDIS");
+            assert_eq!(usb.read(sys, 0xB20) & (1 << 30), 0, "EPDIS cleared by enable");
+            assert_eq!(usb.read(sys, 0xB28) & (1 << 1), 0, "no EPDISD on enable win");
+            usb.inject_out(sys, 1, &[0xAA; 15]);
+            let tsiz = usb.read(sys, 0xB30);
+            assert_eq!(tsiz & 0x7_FFFF, 49, "XFRSIZ residue 64-15");
+            assert_eq!((tsiz >> 19) & 0x1FF, 0, "PKTCNT drained");
+            // FIFO-mode XFRC is deferred to the GRXSTSP pop (see
+            // out_xfrc_defers_until_grxstsp_pop): pop, then XFRC.
+            assert_eq!(usb.read(sys, 0xB28) & 1, 0, "XFRC deferred until pop");
+            let _ = usb.read(sys, 0x020);
+            assert_ne!(usb.read(sys, 0xB28) & 1, 0, "XFRC on short packet after pop");
+            // EPDIS alone still disables.
+            usb.write(sys, 0xB20, 64 | (1 << 30));
+            assert_eq!(usb.read(sys, 0xB20) & (1 << 31), 0, "EPENA clear on sole EPDIS");
+            assert_ne!(usb.read(sys, 0xB28) & (1 << 1), 0, "EPDISD on sole EPDIS");
+        });
+    }
+
+    #[test]
+    fn setup_pushes_data_then_complete_status_words() {
+        // DWC2 silicon queues SETUP_DATA (PKTSTS=6, BCNT=8) followed by
+        // SETUP_DATA_COMPLETE (PKTSTS=4, BCNT=0). dwc2 generations that
+        // raise DCD_EVENT_SETUP_RECEIVED on the complete word (OpenMV's
+        // TinyUSB fork) stall forever without it.
+        with_fs_usb(|usb, sys| {
+            usb.inject_setup(sys, &[0x80, 0x06, 0x00, 0x01, 0, 0, 64, 0]);
+            let w1 = usb.read(sys, 0x020);
+            assert_eq!((w1 >> 17) & 0xF, 6, "first word: SETUP data");
+            assert_eq!((w1 >> 4) & 0x7FF, 8, "BCNT=8");
+            assert_eq!(usb.read(sys, 0x1000) & 0xFF, 0x80, "setup byte0 in DFIFO");
+            let _ = usb.read(sys, 0x1000); let _ = usb.read(sys, 0x1000); let _ = usb.read(sys, 0x1000);
+            let _ = usb.read(sys, 0x1000); let _ = usb.read(sys, 0x1000); let _ = usb.read(sys, 0x1000);
+            let _ = usb.read(sys, 0x1000);
+            let w2 = usb.read(sys, 0x020);
+            assert_eq!((w2 >> 17) & 0xF, 4, "second word: SETUP complete");
+            assert_eq!((w2 >> 4) & 0x7FF, 0, "BCNT=0 on complete");
+            assert_eq!(w2 & 0xF, 0, "EPNUM 0");
+        });
+    }
+
+    #[test]
+    fn out_xfrc_defers_until_grxstsp_pop() {
+        // BF F4 (ST-lib handler): OEPINT is serviced before the RXFLVL
+        // pop in one invocation, so a pre-set XFRC callbacks with a
+        // stale zero count and strands the packet one transfer behind
+        // (MATEKF405TE '#' sat in xfer_buff, APP_Tx ring empty). FIFO
+        // mode defers XFRC (+ EPENA clear) to the GRXSTSP pop — the
+        // STUP pattern from the SETUP deferral. DMA mode (GAHBCFG
+        // DMAEN) keeps immediate completion.
+        with_fs_usb(|usb, sys| {
+            // Arm EP1 OUT: TSIZ 64B/1pkt, MPSIZ 64 + EPENA.
+            usb.write(sys, 0xB30, 64 | (1 << 19)); // DOEPTSIZ1
+            let octl = usb.read(sys, 0xB20);
+            usb.write(sys, 0xB20, (octl & !0x7F) | 64 | (1 << 31));
+            usb.inject_out(sys, 1, &[0x23]);
+            assert_eq!(usb.read(sys, 0xB28) & 1, 0, "no XFRC before GRXSTSP pop");
+            assert_ne!(usb.read(sys, 0xB20) & (1 << 31), 0, "EPENA held until pop");
+            let st = usb.read(sys, 0x020); // GRXSTSP pop
+            assert_eq!((st >> 17) & 0xF, 2, "OUT data status word");
+            assert_eq!(st & 0xF, 1, "EPNUM 1");
+            assert_ne!(usb.read(sys, 0xB28) & 1, 0, "XFRC raised by the pop");
+            assert_eq!(usb.read(sys, 0xB20) & (1 << 31), 0, "EPENA cleared by the pop");
+            assert_eq!(usb.read(sys, 0x1000) & 0xFF, 0x23, "DFIFO byte intact (shared RXFIFO at EP0 window)");
+            // Completion queues a second status word (PKTSTS=3, BCNT=0)
+            // for the transfer-complete dispatch (OpenMV dwc2 fork).
+            let cw = usb.read(sys, 0x01C); // GRXSTSR peek
+            assert_eq!((cw >> 17) & 0xF, 3, "complete word: PKTSTS=3");
+            assert_eq!((cw >> 4) & 0x7FF, 0, "BCNT=0 on complete word");
+            assert_eq!(cw & 0xF, 1, "EPNUM 1 on complete word");
+            let cw2 = usb.read(sys, 0x020); // pop it
+            assert_eq!(cw2, cw, "complete word pops verbatim");
+            assert_eq!(usb.read(sys, 0x01C), 0, "status queue drained");
+            // Partial packet (len == MPSIZ, more expected): pop raises
+            // nothing; the completing packet defers, then raises.
+            usb.write(sys, 0xB28, 1); // ack XFRC
+            usb.write(sys, 0xB30, 128 | (2 << 19)); // DOEPTSIZ1: 128B, 2pkts
+            let octl = usb.read(sys, 0xB20);
+            usb.write(sys, 0xB20, octl | (1 << 31));
+            usb.inject_out(sys, 1, &vec![0xAA; 64]);
+            let _ = usb.read(sys, 0x020);
+            assert_eq!(usb.read(sys, 0xB28) & 1, 0, "partial: no XFRC on pop");
+            usb.inject_out(sys, 1, &vec![0xBB; 64]);
+            assert_eq!(usb.read(sys, 0xB28) & 1, 0, "completing packet: still deferred");
+            let _ = usb.read(sys, 0x020);
+            assert_ne!(usb.read(sys, 0xB28) & 1, 0, "XFRC after completing pop");
+            // Zero-length OUT (control status stage) completes at once:
+            // polling firmware waits XFRC without popping GRXSTSP.
+            usb.write(sys, 0xB28, 1); // ack XFRC
+            let octl = usb.read(sys, 0xB20);
+            usb.write(sys, 0xB20, octl | (1 << 31));
+            usb.inject_out(sys, 1, &[]);
+            assert_ne!(usb.read(sys, 0xB28) & 1, 0, "zero-length OUT: immediate XFRC");
+        });
+    }
+
+    #[test]
+    fn in_epena_wins_over_epdis_in_same_write() {
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x910, 4 | (1 << 19)); // DIEPTSIZ0: 4B, 1 pkt
+            usb.write(sys, 0x1000, 0xAABB_CCDD); // TX FIFO has the 4B
+            let ctl = usb.read(sys, 0x900);
+            usb.write(sys, 0x900, ctl | (1 << 30) | (1 << 31)); // EPDIS readback + EPENA
+            assert_eq!(usb.in_status(0), 1, "IN completes on the EPENA edge");
+            assert_eq!(usb.read(sys, 0x900) & (1 << 30), 0, "EPDIS cleared by enable");
+        });
+    }
+
+    /// dwc2 core-init gate: GSNPSID must read a silicon ID or TinyUSB
+    /// returns failure untouched (OpenMV H743 sat at REPL idle with USB
+    /// never initialised). FS=0x4F540000, HS/OTG2=0x55310000.
+    #[test]
+    fn gsnpsid_matches_silicon_ids() {
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        let accepted = [0x4F54_0000u32, 0x5531_0000, 0x5532_0000];
+        for (name, want) in [
+            ("USB_OTG_FS", 0x4F54_0000u32),
+            ("USB_OTG_HS", 0x5531_0000),
+            ("USB_OTG2_HS", 0x5531_0000),
+        ] {
+            let mut boxed = UsbFs::new(name).expect(name);
+            let usb = boxed.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+            let id = usb.read(sys, 0x040);
+            assert!(accepted.contains(&id), "{name} GSNPSID {id:#x} not accepted");
+            assert_eq!(id, want, "{name} GSNPSID");
+        }
+    }
+
+    /// GHWCFG2 (+0x48) NUM_IN_EPS field [13:10] must be N_EPS-1: dwc2
+    /// ISRs loop `for (ep = 0; ep <= field; ep++)`, so a 0 read (the
+    /// old model) confined every EP>=1 completion to never being
+    /// serviced (CircuitPython CDC TX/RX stall after packet 1).
+    #[test]
+    fn ghwcfg2_num_in_eps_covers_model_endpoints() {
+        let sys = crate::system::WasmSystem::new();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        for name in ["USB_OTG_FS", "USB_OTG_HS", "USB_OTG2_HS"] {
+            let mut boxed = UsbFs::new(name).expect(name);
+            let usb = boxed.as_any_mut().downcast_mut::<UsbFs>().unwrap();
+            let v = usb.read(sys, 0x048);
+            assert_eq!((v >> 10) & 0xF, (super::N_EPS as u32) - 1, "{name} GHWCFG2 NUM_IN_EPS-1");
+        }
     }
 
     // ---- minimal host mode pins (FHMOD=1) ----

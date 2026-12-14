@@ -128,6 +128,7 @@ impl Bdma {
             peripheral,
             pinc: ch.cr & (1 << 6) != 0,
             p_size: psize,
+            d_size: 0, pack_mode: 0, // BDMA has no packet packing
         });
         let flags = (((ch.cr >> 1) & 1) as u8)
             | (((ch.cr >> 2) & 1) as u8) << 1

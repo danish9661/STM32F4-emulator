@@ -181,11 +181,22 @@ static void ep0_out_arm(void) {
     DOEPCTL0 |= EPENA | CNAK;
 }
 // OUT data stage on EP0: returns received length (via GRXSTSP BCNT).
+// DWC2 silicon queues a SETUP_DATA_COMPLETE status word (PKTSTS=4,
+// BCNT=0) right after the SETUP_DATA word — skip it (and any other
+// non-OUT status) until the OUT data word arrives.
 static unsigned int ep0_out_recv(unsigned char *dst, unsigned int maxlen) {
     ep0_out_arm();
-    WAIT(GINTSTS & G_RXFLVL, "ep0rx");
-    unsigned int st = GRXSTSP;
-    unsigned int bcnt = (st >> 4) & 0x7FFF;
+    unsigned int st;
+    for (;;) {
+        WAIT(GINTSTS & G_RXFLVL, "ep0rx");
+        st = GRXSTSP;
+        if (((st >> 17) & 0xF) == 2) break;
+        if (((st >> 17) & 0xF) != 4) {
+            unsigned int skip = (((st >> 4) & 0x7FF) + 3) / 4;
+            for (unsigned int i = 0; i < skip; i++) (void)FIFO0;
+        }
+    }
+    unsigned int bcnt = (st >> 4) & 0x7FF;
     if (bcnt > maxlen) bcnt = maxlen;
     unsigned int words = (bcnt + 3) / 4;
     for (unsigned int i = 0; i < words; i++) {
@@ -428,12 +439,12 @@ int main(void) {
     for (;;) {
         WAIT(GINTSTS & G_RXFLVL, "rx");
         unsigned int st = GRXSTSP;
-        unsigned int ep = st & 0xF, pkt = (st >> 21) & 0xF;
+        unsigned int ep = st & 0xF, pkt = (st >> 17) & 0xF; // STM32 GRXSTSP: PKTSTS[20:17]
         if (ep == 0 && pkt == 6) {
             handle_setup();
         } else if (ep == 1 && pkt == 2 && configured) {
             // CBW arrives via the shared RX FIFO (all OUT traffic does).
-            unsigned int bcnt = (st >> 4) & 0x7FFF;
+            unsigned int bcnt = (st >> 4) & 0x7FF;
             if (bcnt > sizeof(cbw_buf)) bcnt = sizeof(cbw_buf);
             unsigned int words = (bcnt + 3) / 4;
             for (unsigned int i = 0; i < words; i++) {
@@ -447,7 +458,7 @@ int main(void) {
             DOEPTSIZ1 = (1 << 19) | 64;
             DOEPCTL1 |= EPENA | CNAK;
         } else {
-            unsigned int bcnt = (st >> 4) & 0x7FFF;
+            unsigned int bcnt = (st >> 4) & 0x7FF;
             for (unsigned int i = 0; i < (bcnt + 3) / 4; i++) (void)FIFO0;
         }
     }

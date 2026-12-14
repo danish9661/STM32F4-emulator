@@ -70,6 +70,9 @@ pub(crate) fn init_for_test(s: WasmSystem) {
 pub fn init() {
     console_error_panic_hook::set_once();
     set_sys(WasmSystem::new());
+    // Guest-reset path (JS fullReset/watchdogReboot reinit without
+    // reset_state): drop the previous guest's runtime queues/mirrors.
+    system::reset_runtime_state();
 }
 
 /// Initialize the emulator from an SVD XML string (e.g., STM32F407.svd).
@@ -78,6 +81,7 @@ pub fn init() {
 pub fn init_svd(svd_xml: &str) {
     console_error_panic_hook::set_once();
     set_sys(WasmSystem::new_svd(svd_xml));
+    system::reset_runtime_state();
 }
 
 /// Initialize from SVD + chip name for per-chip identity (DBGMCU IDCODE
@@ -104,23 +108,110 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         c if c.contains("f205") || c.contains("f207")
             || c.contains("f215") || c.contains("f217") => Some(0x411),
         c if c.contains("f407") => Some(0x413),
+        // F417 shares the F405/F407 DEV_ID 0x413 (RM0090 table; in-tree
+        // dbgmu.rs note, OpenOCD-sourced).
+        c if c.contains("f417") => Some(0x413),
+        // STM32F446xC/E DEV_ID 0x423 (RM0390) and F412xC/E 0x422
+        // (RM0409) — ASSUMPTION: no local source pins these values
+        // (CMSIS headers define only the field masks), same caveat
+        // class as the F207 arm above. No in-tree firmware branches
+        // on DEV_ID, so a wrong guess degrades to a mislabelled
+        // DBGMCU read only.
+        c if c.contains("f446") => Some(0x423),
+        c if c.contains("f412") => Some(0x422),
+        // Variants round-3 (2026-12-14): F469/F479 DEV_ID 0x434 and
+        // F765/F767/F769/F777/F779 0x451 are sourced from ST
+        // stm32f4xx_ll_system.h / stm32f7xx_ll_system.h device-ID
+        // notes (core 2.12.0; F765II record 2026-12-14 — the
+        // ll_system.h note covers STM32F76xxx, DEV_ID 0x451).
+        // H742/H750 share the H7 DEV_ID 0x450
+        // (STM32H7_DEV_ID in stm32h742xx.h / stm32h750xx.h).
+        // G491 0x479 is an ASSUMPTION: no local header pins it
+        // (CubeProgrammer/edbg tables report 0x479; unverified
+        // against a local source), same caveat class as F446 above.
+        c if c.contains("f469") || c.contains("f479") => Some(0x434),
+        c if c.contains("f765") || c.contains("f769")
+            || c.contains("f777") || c.contains("f779") => Some(0x451),
+        c if c.contains("h742") || c.contains("h750") => Some(0x450),
+        c if c.contains("g491") => Some(0x479),
+        // Cortex-M33 variants (S5a, 2026-12-14): U575/U585 0x483,
+        // H563/H573 0x485, L552/L562 0x4B2 — ASSUMPTION: no in-tree
+        // source pins the numeric values (CMSIS headers define only
+        // the IDCODE field masks; OpenOCD stm32x5x scripts carry no
+        // expected_ids). Same caveat class as the F446/G491 arms.
+        c if c.contains("u575") || c.contains("u585") => Some(0x483),
+        c if c.contains("h563") || c.contains("h573") => Some(0x485),
+        c if c.contains("l552") || c.contains("l562") => Some(0x4B2),
+        // STM32F405RG shares the F405/F407 DEV_ID 0x413 (RM0090 table;
+        // in-tree dbgmu.rs note, silicon-verified via OpenOCD).
+        c if c.contains("f405") => Some(0x413),
+        // STM32F767ZI DEV_ID 0x451 sourced (stm32f7xx_ll_system.h:
+        // "For STM32F77xxx and STM32F76xxx devices, the device ID is
+        // 0x451"); STM32F413ZH DEV_ID 0x463 sourced
+        // (stm32f4xx_ll_system.h: "For STM32F413xx and STM32F423xx
+        // devices, the device ID is 0x463").
+        c if c.contains("f767") => Some(0x451),
+        c if c.contains("f413") => Some(0x463),
+        // STM32L432KC DEV_ID 0x435 (RM0394 L43x/L44x; OpenOCD
+        // DEVID_STM32L43_L44XX) and STM32G431KB DEV_ID 0x468 (RM0440
+        // G43x/G44x; OpenOCD DEVID_STM32G43_G44XX + ST Community
+        // G431RB readback) — ASSUMPTION, same caveat class as above.
+        c if c.contains("l432") => Some(0x435),
+        c if c.contains("g431") => Some(0x468),
+        // STM32G474RE DEV_ID 0x466 and STM32L476RG DEV_ID 0x461 —
+        // ASSUMPTION: values carried by the boards.js/CHIPS records
+        // (and the docs-audit cross-check); no local header pins the
+        // numerics (stm32g4xx_ll_system.h / stm32l4xx_ll_system.h
+        // define only the DEV_ID field masks). Same caveat class
+        // as the G491/F446 arms above. Pinned in
+        // site/test_periph_mock_consumer.mjs t_dbgmcu_idcode.
+        c if c.contains("g474") => Some(0x466),
+        c if c.contains("l476") => Some(0x461),
+        // STM32F103CB DEV_ID 0x410 sourced (stm32f1xx_ll_system.h:
+        // "For Medium Density devices, the device ID is 0x410" —
+        // the xB medium-density line; Low=0x412, High=0x414).
+        c if c.contains("f103") => Some(0x410),
+        // STM32F0 (RM0091 DBGMCU IDCODE table): F030x8 = 0x440,
+        // F030xC = 0x442, F030x4/x6 small = 0x444, F07x = 0x445,
+        // bxCAN parts (F042/F048/F072) = 0x448. Our boards: F030R8
+        // (x8) 0x440; F042 + F072 (CAN) 0x448. Values per the
+        // ST-community RM0091 table; REV_ID half stays the generic
+        // reconstruction (set_idcode fallback).
+        c if c.contains("f030") => Some(0x440),
+        c if c.contains("f042") || c.contains("f072") => Some(0x448),
+        // STM32G071 DEV_ID 0x460 — ASSUMPTION: the G0 family chip IDs
+        // are 0x456/0x460/0x466/0x467 (OpenOCD stm32g0x-derived
+        // lists); RM0444's per-part table was not locally available
+        // to pin G071/G081 vs G030/G050. No in-tree firmware branches
+        // on DEV_ID, so a wrong guess degrades to a mislabelled
+        // DBGMCU read only (same caveat class as F446/F412 above).
+        c if c.contains("g071") => Some(0x460),
         _ => None,
     };
     if let Some(dev) = dev {
         for slot in &sys.p.peripherals {
-            if slot.start == 0xE004_2000 {
+            // F4/F7 DBGMCU sits at 0xE0042000; F0/G0 DBGMCU is an
+            // APB peripheral at 0x40015800 (RM0091/RM0444).
+            // BREAK ONLY ON A SUCCESSFUL PIN: 0x40015800 is also SAI1's
+            // slot start on F4/F7 maps, and the sorted slot vec visits
+            // it before 0xE0042000 — breaking on the failed downcast
+            // there silently dropped the DEV_ID pin on every SAI1 map
+            // (F746/F767/F413 read the F407 default word). Caught by
+            // the variants2 census probe; pinned in
+            // test_periph_mock_consumer.mjs t_dbgmcu_idcode.
+            if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 {
                 if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
                     .downcast_mut::<crate::peripherals::dbgmcu::Dbgmcu>() {
                     d.set_idcode(dev);
+                    break;
                 }
-                break;
             }
         }
     }
     // Per-chip MVFR constants (same hint thread as DEV_ID above):
     // Cortex-M7 DP cores (H743, F746) serve the FPv5-DP MVFR set;
     // everything else keeps the M4F defaults in the Fpu slot.
-    if chip.to_ascii_lowercase().contains("h743") || chip.to_ascii_lowercase().contains("f746") {
+    if chip.to_ascii_lowercase().contains("h743") || chip.to_ascii_lowercase().contains("f746") || chip.to_ascii_lowercase().contains("f765") || chip.to_ascii_lowercase().contains("f767") || chip.to_ascii_lowercase().contains("h742") || chip.to_ascii_lowercase().contains("h750") || chip.to_ascii_lowercase().contains("f769") {
         for slot in &sys.p.peripherals {
             if slot.start == 0xE000_EF34 {
                 if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
@@ -132,6 +223,7 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         }
     }
     set_sys(sys);
+    system::reset_runtime_state();
 }
 
 #[wasm_bindgen]
@@ -175,6 +267,24 @@ pub fn set_clock_ppm(ppm: i32) {
 #[wasm_bindgen]
 pub fn clock_ppm() -> i32 {
     system::clock_ppm()
+}
+
+/// Stored FLASH_ACR mirror (LATENCY[3:0] | PRFTEN<<8 | ICEN<<9 |
+/// DCEN<<10), published by the flash peripheral on every ACR write.
+/// The TB driver seeds each translated module's ART globals from this
+/// plus the CPU's buffered/prefetched line state, so translated runs
+/// charge the same fetch stalls as interpreted ones. 0 = reset state.
+#[wasm_bindgen]
+pub fn flash_acr() -> u32 {
+    system::flash_acr()
+}
+
+/// Published virtual-cycle clock (INSTRUCTION_COUNT): executed
+/// instructions + ART stalls, ppm-scaled. The TB/fetch pin reads it
+/// to compare TB-on vs TB-off cycle deltas at LATENCY>0.
+#[wasm_bindgen]
+pub fn instruction_count() -> u64 {
+    system::instruction_count()
 }
 /// MPU enable state for drivers (translated-block submission rule: only
 /// MPU-clean stretches run translated; guarded RAM stays interpreted).
@@ -392,6 +502,15 @@ pub fn mdma_trigger_source(channel: u32, tsel: u32) -> bool {
     crate::peripherals::mdma::mdma_trigger_source(sys(), channel as usize, tsel)
 }
 
+/// Harness = the EEFx pin: fire HRTIM external event `ev` (1..=10) on
+/// `timer` (0=A..5=F) so capture units with EXEVnCPT enabled latch CNT
+/// (tim_inject_capture analogue — the model has no EEFx pin layer).
+/// Returns true iff a capture fired. See peripherals/hrtim.rs.
+#[wasm_bindgen]
+pub fn hrtim_inject_event(timer: u32, ev: u32) -> bool {
+    crate::peripherals::hrtim::hrtim_inject_event(sys(), timer, ev)
+}
+
 /// Harness = the failing oscillator: mark RCC HSE (bit 0) / PLL (bit 1)
 /// dead or alive. Dead sources read RDY 0 and SWS falls back to HSI.
 #[wasm_bindgen]
@@ -603,6 +722,10 @@ pub fn tb_mem_kind(addr: u32) -> u32 {
 }
 
 #[wasm_bindgen]
+/// MHU diagnostic counters ([sent HP->SE, HP->HE, HE->SE, HE->HP,
+/// se_replies HP, se_replies HE]); zeros when unclaimed.
+pub fn mhu_stats() -> Vec<u32> { sys().p.mhu_stats().to_vec() }
+
 pub fn qspi_mmap_live() -> bool {
     let sys = crate::sys();
     sys.p.qspi_mmap_live()
@@ -677,6 +800,21 @@ pub fn dma_get_pending(index: u32) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// Like `dma_get_pending` but leaves the entry staged (driver peek for
+/// readiness-gated completions, e.g. UART RX DMA).
+#[wasm_bindgen]
+pub fn dma_peek_pending(index: u32) -> Vec<u32> {
+    sys().peek_pending_dma_transfer(index as usize)
+        .map(|t| t.to_u32_vec())
+        .unwrap_or_default()
+}
+
+/// Queued RX bytes on the USART at `base` (0 when absent).
+#[wasm_bindgen]
+pub fn uart_rx_available(base: u32) -> u32 {
+    sys().p.uart_rx_available(base)
+}
+
 #[wasm_bindgen]
 pub fn dma_set_completed(stream_idx: u32, success: bool) {
     sys().mark_dma_completed(stream_idx as usize, success);
@@ -717,19 +855,76 @@ fn dma_periph_read_inner(addr: u32, size: u32, pinc: bool, psize: u32) -> Vec<u8
 }
 
 /// DMA peripheral-side chunked write: write `bytes` to peripheral `addr` in
-/// 4-byte chunks (tail chunk partial). Replaces the JS per-chunk periph_write
-/// loop (one WASM call instead of size/4).
+/// PSIZE beats (tail beat partial). Replaces the JS per-chunk periph_write
+/// loop (one WASM call instead of size/4). Beats follow the guest's DMA
+/// PSIZE, like the read path: an 8-bit beat clocks ONE byte at SPI/USART
+/// DR (the old fixed 4-byte chunking clocked only the low byte per chunk,
+/// silently dropping 3/4 of DMA-driven SPI — ArduPilot's ChibiOS DMA SPI
+/// RDID never reached the peer), while 32-bit beats keep SDIO FIFO word
+/// writes intact.
 #[wasm_bindgen]
-pub fn dma_periph_write(addr: u32, bytes: Vec<u8>) {
+pub fn dma_periph_write(addr: u32, bytes: Vec<u8>, pinc: bool, psize: u32) {
+    // Tell streaming peripherals these writes are the DMA engine (SPI
+    // queues its RX bytes for the companion RX stream; see
+    // Spi::rx_fifo).
+    system::set_dma_write_active(true);
+    let beat = (psize.max(1)) as usize;
     let mut j = 0usize;
     while j < bytes.len() {
-        let chunk = std::cmp::min(4, bytes.len() - j);
+        let chunk = std::cmp::min(beat, bytes.len() - j);
         let mut val = 0u32;
         for k in 0..chunk {
             val |= (bytes[j + k] as u32) << (k * 8);
         }
-        sys().p.write(&*sys(), addr + j as u32, chunk as u8, val);
+        // PINC=0 targets a FIFO register (SDIO FIFO port, SPI/USART DR):
+        // every chunk goes to the SAME address. Walking addr+j wrote
+        // past the FIFO into dead offsets, so e.g. PX4's CMD24 write
+        // stream never reached the SDIO FIFO (DCNT frozen at 512).
+        let ra = if pinc { addr + j as u32 } else { addr };
+        sys().p.write(&*sys(), ra, chunk as u8, val);
         j += chunk;
+    }
+    system::set_dma_write_active(false);
+}
+
+/// Chunk addresses for a DMA peripheral write of `len` bytes in PSIZE
+/// beats (pure helper so the PINC contract is unit-testable): PINC=1
+/// walks addr, addr+beat, ...; PINC=0 repeats addr.
+pub(crate) fn dma_write_addrs(addr: u32, len: usize, pinc: bool, psize: u32) -> Vec<u32> {
+    let beat = (psize.max(1)) as usize;
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    while j < len {
+        out.push(if pinc { addr + j as u32 } else { addr });
+        j += beat;
+    }
+    out
+}
+
+#[cfg(test)]
+mod dma_write_tests {
+    use super::dma_write_addrs;
+    #[test]
+    fn dma_write_fifo_same_addr_when_pinc_clear() {
+        assert_eq!(
+            dma_write_addrs(0x4001_2C80, 16, false, 4),
+            vec![0x4001_2C80, 0x4001_2C80, 0x4001_2C80, 0x4001_2C80],
+            "PINC=0 (SDIO FIFO) repeats the FIFO address"
+        );
+        assert_eq!(
+            dma_write_addrs(0x4001_2C80, 16, true, 4),
+            vec![0x4001_2C80, 0x4001_2C84, 0x4001_2C88, 0x4001_2C8C],
+            "PINC=1 walks by beat"
+        );
+        assert_eq!(dma_write_addrs(0x4001_2C80, 0, false, 4), Vec::<u32>::new());
+        assert_eq!(dma_write_addrs(0x4001_2C80, 5, false, 4).len(), 2, "tail beat counts");
+        // 8-bit beats (SPI/USART DR): one write per byte.
+        assert_eq!(dma_write_addrs(0x4001_300C, 3, false, 1).len(), 3, "byte beats per byte");
+        assert_eq!(
+            dma_write_addrs(0x4001_300C, 3, true, 1),
+            vec![0x4001_300C, 0x4001_300D, 0x4001_300E],
+            "PINC=1 walks by byte beat"
+        );
     }
 }
 
@@ -1901,7 +2096,10 @@ pub fn add_spi_sd_card(peripheral: &str, blocks: u32, cs: Option<String>) {
 /// (address byte bit7=read, bits6:0=addr, auto-inc data phase; the
 /// address-phase transfer returns `status`), 1 = nRF24L01+ (command
 /// byte, STATUS-first wire byte, R/W_REGISTER, payload FIFOs — queue
-/// RX payloads with `spi_regfile_push_payload`). Must be called before
+/// RX payloads with `spi_regfile_push_payload`), 2 = FM25V RAMTRON
+/// (cmd byte + 24-bit address), 3 = Bosch BMI270 (MFRC shape plus one
+/// dummy turnaround byte before read data; writes have no dummy).
+/// Must be called before
 /// init(). `size` is the register count (<=128); `init` seeds the
 /// registers. Answers per byte in the same transfer, unlike the JS tap
 /// (see spi_regfile.rs).
@@ -1939,6 +2137,30 @@ pub fn add_spi_regfile_masked(peripheral: &str, cs: Option<String>, size: u32, i
         ro_mask: ro_mask.to_vec(),
     };
     let dev = SpiRegFile::new(config);
+    system::get_ext_devices().lock().unwrap().spi_regfiles
+        .push(std::rc::Rc::new(std::cell::RefCell::new(dev)));
+}
+
+/// Add an FM25V RAMTRON FRAM peer with an explicit part profile:
+/// `addr_len` address bytes per READ/WRITE (2 for FM25V02-class, 3 for
+/// FM25V10-class) and the 9 RDID data bytes clocked after cmd 0x9F
+/// (bytes [7..8] are the capacity/part match key table drivers check —
+/// FM25V02A: [.., 0xC2, 0x22, 0x08]). `init` seeds the flat image
+/// (pass 0xFF-filled for erased FRAM). Must be called before init().
+#[wasm_bindgen]
+pub fn add_spi_ramtron(peripheral: &str, cs: Option<String>, size: u32, init: &[u8], addr_len: u8, rdid: &[u8]) {
+    use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig, FRAMING_RAMTRON};
+    let config = SpiRegFileConfig {
+        peripheral: peripheral.to_string(),
+        cs,
+        size: size as usize,
+        init: init.to_vec(),
+        status: 0,
+        framing: FRAMING_RAMTRON,
+        ro_mask: Vec::new(),
+    };
+    let mut dev = SpiRegFile::new(config);
+    dev.set_ramtron_profile(addr_len, rdid);
     system::get_ext_devices().lock().unwrap().spi_regfiles
         .push(std::rc::Rc::new(std::cell::RefCell::new(dev)));
 }
@@ -2049,12 +2271,20 @@ pub fn i2c_push_rx_addr(peripheral: &str, address: u8, bytes: &[u8]) {
 /// reads return `regs[ptr++]` (pointer persists across address matches).
 #[wasm_bindgen]
 pub fn i2c_register_regfile(peripheral: &str, address: u8, size: usize, init: &[u8]) {
+    i2c_register_regfile_ex(peripheral, address, size, init, &[]);
+}
+
+/// Like `i2c_register_regfile`, plus per-register clear-on-read masks
+/// (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01).
+#[wasm_bindgen]
+pub fn i2c_register_regfile_ex(peripheral: &str, address: u8, size: usize, init: &[u8], clear_on_read: &[u8]) {
     use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
     let config = I2cRegFileConfig {
         peripheral: peripheral.to_string(),
         address,
         size,
         init: init.to_vec(),
+        clear_on_read: clear_on_read.to_vec(),
     };
     system::get_ext_devices().lock().unwrap().i2c_regfiles
         .push(std::rc::Rc::new(std::cell::RefCell::new(I2cRegFile::new(config))));
@@ -2281,14 +2511,39 @@ pub struct WasmCpu {
     /// future M7-class CPU2 can opt in symmetrically to `set_fp_dp`.
     /// Applied at creation and by `set_fp_dp2`; survives CPU2 resets.
     cpu2_fp_dp: bool,
+    /// Pending ARMv8-M mode for CPU2 (default false). STM32N6 HE is a
+    /// Cortex-M55 (v8.1-M): DLS/LE scalar loops are v8m-gated in the
+    /// decoder, so CPU2 needs its own flag beside CPU1's `set_v8m`.
+    /// Applied at creation and by `set_v8m2`; survives CPU2 resets.
+    cpu2_v8m: bool,
+    /// CPU2 private memory (STM32N6): when true, CPU2 runs against a
+    /// deep copy of `mem` (`mem2`, cloned at first use) instead of the
+    /// shared FlatMemory — HP/HE TCMs alias the same guest addresses
+    /// on silicon as private per-core banks. MMIO still routes to the
+    /// one shared peripheral model. Default false (WB55/H745 shared).
+    cpu2_private_mem: bool,
+    mem2: Option<Box<FlatMemory>>,
     mem: FlatMemory,
 }
 #[wasm_bindgen]
 impl WasmCpu {
     #[wasm_bindgen(constructor)]
-    pub fn new(sp: u32, pc: u32, flash_size: u32, ram_size: u32) -> Self { Self { cpu: Cpu::new(sp, pc), cpu2: None, cpu2_m0_strict: true, cpu2_fp_dp: false, mem: FlatMemory::new(flash_size as usize, ram_size as usize) } }
+    pub fn new(sp: u32, pc: u32, flash_size: u32, ram_size: u32) -> Self { Self { cpu: Cpu::new(sp, pc), cpu2: None, cpu2_m0_strict: true, cpu2_fp_dp: false, cpu2_v8m: false, cpu2_private_mem: false, mem2: None, mem: FlatMemory::new(flash_size as usize, ram_size as usize) } }
     /// Load firmware bytes (writes through flash protection).
     pub fn load_firmware(&mut self, data: &[u8], base: u32) { self.mem.load(data, base); }
+
+    /// Boot-alias DATA window below 0x10000 (see FlatMemory::alias_data_low):
+    /// true (default) on F4/WB, false on H7 (ITCM). The JS driver sets it
+    /// from the SVD/chip hint at emulator creation.
+    pub fn set_alias_data_low(&mut self, v: bool) { self.mem.alias_data_low = v; }
+    /// Move the flash window before `load_firmware` (default
+    /// 0x08000000): STM32N6 XSPI flash @0x80000000 sits inside the
+    /// FSMC/peripheral range, so without this every loaded byte
+    /// drops. See FlatMemory::set_flash_base.
+    pub fn set_flash_base(&mut self, base: u32) { self.mem.set_flash_base(base); }
+    /// Boot-alias DATA exclusion bound (default 0x10000; STM32N6
+    /// ITCM needs 0x40000). See FlatMemory::alias_data_top.
+    pub fn set_alias_data_top(&mut self, top: u32) { self.mem.set_alias_data_top(top); }
     pub fn read8(&self, addr: u32) -> u8 { self.mem.read8(addr) }
     pub fn write8(&mut self, addr: u32, v: u8) { self.mem.write8(addr, v) }
     pub fn read32(&self, addr: u32) -> u32 { self.mem.read32(addr) }
@@ -2365,6 +2620,40 @@ impl WasmCpu {
         if let Some(c2) = self.cpu2.as_mut() { c2.deliver_irqs = v; }
     }
     pub fn set_m0_strict(&mut self, v: bool) { self.cpu.m0_strict = v; }
+    /// Cortex-M3 strict mode (ARMv7-M base profile: no VFP, no
+    /// TBB/TBH, no DSP-extension multiplies; decoder faults take the
+    /// UsageFault ladder). Default false (M4F profile). Survives
+    /// `reset` like `m0_strict`; CPU1 only, mirroring `set_m0_strict`.
+    pub fn set_m3_strict(&mut self, v: bool) { self.cpu.m3_strict = v; }
+    /// Cortex-M33 (ARMv8-M Mainline, NS subset) mode: SG/TT/TTT,
+    /// LDAx/STLx (+exclusive forms), MSPLIM/PSPLIM + STKOF, v8-M
+    /// EXC_RETURN format. Default false (ARMv7-M profile). Survives
+    /// `reset` like `m3_strict`; CPU1 only, mirroring `set_m3_strict`.
+    /// Also latches the SCB CCR RES1 composition (system atomic).
+    pub fn set_v8m(&mut self, v: bool) {
+        self.cpu.v8m = v;
+        crate::system::set_v8m_active(v);
+    }
+    /// TrustZone present (S4): full dual-state Security Extension —
+    /// banked registers, SAU/IDAU attribution enforcement, SecureFault,
+    /// SG/BXNS/BLXNS/FNC_RETURN, callee-saved frames, ITNS/PRIS/
+    /// BFHFNMINS. Implies ARMv8-M (pair with `set_v8m(true)`). CPU1 only.
+    /// Also latches the model-side tz gate (system atomic).
+    pub fn set_tz(&mut self, v: bool) {
+        self.cpu.tz = v;
+        crate::system::set_tz_active(v);
+    }
+    /// SecureOnly tier (S3): the Security Extension is present and the
+    /// PE stays Secure — SAU storage feeds `TT`'s security half and
+    /// EXC_RETURN carries S/ES; nothing is enforced (no SecureFault,
+    /// which is the S4 full-TrustZone tier). Implies being an ARMv8-M
+    /// part (pair with `set_v8m(true)`); only consulted inside the v8m
+    /// paths. Also latches the model-side SAU gate (system atomic).
+    /// CPU1 only, mirroring `set_v8m`.
+    pub fn set_secure_only(&mut self, v: bool) {
+        self.cpu.secure_only = v;
+        crate::system::set_secure_only_active(v);
+    }
     /// Enable the double-precision FPU profile (Cortex-M7 class: DP
     /// arithmetic + D16-D31 file, fpv5-d16). Off by default (M4F
     /// single-precision profile — DP instructions fault loudly);
@@ -2393,6 +2682,18 @@ impl WasmCpu {
     /// semantics live in the interpreter).
     pub fn get_it_n(&self) -> u32 { self.cpu.it_n as u32 }
     pub fn get_pc(&self) -> u32 { self.cpu.regs.r[15] }
+    /// ART-lite buffered/prefetched flash line ids (pc>>4;
+    /// 0xFFFF_FFFF = none). The TB driver seeds translated modules
+    /// with these and writes the post-run state back, so TB and
+    /// interpreter fetches share one ART state machine.
+    pub fn get_art_state(&self) -> Vec<u32> {
+        vec![self.cpu.art_line, self.cpu.art_next]
+    }
+    /// Restore ART-lite line state after a translated run.
+    pub fn set_art_state(&mut self, line: u32, next: u32) {
+        self.cpu.art_line = line;
+        self.cpu.art_next = next;
+    }
     pub fn get_sp(&self) -> u32 { self.cpu.regs.r[13] }
     /// Write the live SP (r13). Needed by the flat translator, whose
     /// PUSH/POP decomposition moves SP inside a translated run; the
@@ -2453,6 +2754,33 @@ impl WasmCpu {
         self.cpu.regs.fpscr = (self.cpu.regs.fpscr & !0xFFC0_01FF) | (v & 0xFFC0_01FF);
     }
     pub fn get_primask(&self) -> u32 { self.cpu.regs.primask }
+    pub fn get_basepri(&self) -> u32 { self.cpu.regs.basepri as u32 }
+    pub fn get_faultmask(&self) -> u32 { self.cpu.regs.faultmask as u32 }
+    pub fn get_exc_depth(&self) -> u32 { self.cpu.exc_depth() as u32 }
+    pub fn get_ipsr_val(&self) -> u32 { self.cpu.ipsr_val() as u32 }
+    /// Diagnostic: packed last-INVPC record (see `Cpu::invpc_diag`).
+    pub fn get_invpc_diag(&self) -> u32 { self.cpu.invpc_diag() }
+
+    /// Diagnostic: live IT-block state packed [n:(idx<<8)|(cond<<12)|(mask<<16)]
+    /// (arduhunt2 svc-in-IT wedge discrimination; permanent diag export).
+    pub fn get_it_state(&self) -> u32 {
+        (self.cpu.it_n() as u32)
+            | ((self.cpu.it_idx() as u32) << 8)
+            | ((self.cpu.it_cond() as u32) << 12)
+            | ((self.cpu.it_mask() as u32) << 16)
+    }
+
+    /// Diagnostic: last fmuv3 trampoline-svc gate snapshot (see
+    /// `Cpu::dbg_svc_tramp`): [it_n, it_idx, it_cond, it_mask, basepri,
+    /// svc_group, masked, taken, faulted, svc_prio_byte].
+    pub fn get_svc_tramp_diag(&self) -> Vec<u32> { self.cpu.dbg_svc_tramp.to_vec() }
+    /// Diagnostic: tail-chain frame mismatches (see `Cpu::tail_diag`).
+    pub fn get_tail_diag(&self) -> u32 { self.cpu.tail_diag() }
+    /// Diagnostic: recent take/chain/return event ring (see `Cpu::dbg_exc_log`).
+    pub fn get_exc_log(&self) -> Vec<u32> { self.cpu.dbg_exc_log.clone() }
+    pub fn get_psp(&self) -> u32 { self.cpu.read_psp() }
+    pub fn get_msp(&self) -> u32 { self.cpu.read_msp() }
+    pub fn get_control(&self) -> u32 { self.cpu.regs.control }
     /// Fault program counter, or 0xFFFF_FFFF when running clean.
     pub fn fault_pc(&self) -> u32 { self.cpu.fault.map(|f| f.pc).unwrap_or(0xFFFF_FFFF) }
     /// Packed fault detail: op1 | op2<<16 | len<<... (see fault_op2/fault_len).
@@ -2486,11 +2814,13 @@ impl WasmCpu {
                 // (reset() does not touch either field).
                 c2.core_id = 1;
                 c2.deliver_irqs = self.cpu.deliver_irqs;
+                c2.v8m = self.cpu2_v8m;
             }
             None => {
                 let mut c2 = Box::new(Cpu::new(sp, pc | 1));
                 c2.m0_strict = self.cpu2_m0_strict;
                 c2.fp_dp = self.cpu2_fp_dp;
+                c2.v8m = self.cpu2_v8m;
                 c2.core_id = 1;
                 // Phase 2: CPU2 delivery mirrors CPU1's mode at
                 // creation (the JS driver sets CPU1's deliver flag
@@ -2498,6 +2828,78 @@ impl WasmCpu {
                 c2.deliver_irqs = self.cpu.deliver_irqs;
                 self.cpu2 = Some(c2);
             }
+        }
+        // STM32N6 private-TCM mode: clone the (fully loaded) shared
+        // memory once; CPU2 runs on the copy from here on. Callers load
+        // both images into `mem` before cpu2_set_pc_sp (the JS driver
+        // order), so the clone carries both flash banks.
+        if self.cpu2_private_mem {
+            self.ensure_mem2();
+        }
+    }
+
+    /// Create CPU2's private memory (deep copy of `mem`) if enabled
+    /// and absent. Setup-time only.
+    fn ensure_mem2(&mut self) {
+        if self.cpu2_private_mem && self.mem2.is_none() {
+            self.mem2 = Some(Box::new(self.mem.clone_memory()));
+        }
+    }
+
+    /// Set CPU2's ARMv8-M mode (mirror of `set_v8m` / `set_fp_dp2`).
+    /// May be called before `cpu2_set_pc_sp` (applied at creation) or
+    /// after (applies live). Default false.
+    pub fn set_v8m2(&mut self, v: bool) {
+        self.cpu2_v8m = v;
+        if let Some(c2) = self.cpu2.as_mut() {
+            c2.v8m = v;
+        }
+    }
+
+    /// Current CPU2 v8M state (pending flag before creation, live
+    /// instance value afterwards — mirrors `get_fp_dp2`).
+    pub fn get_v8m2(&self) -> bool {
+        match self.cpu2.as_ref() {
+            Some(c2) => c2.v8m,
+            None => self.cpu2_v8m,
+        }
+    }
+
+    /// Enable CPU2 private memory (see the `cpu2_private_mem` field).
+    /// Call before `cpu2_set_pc_sp`; the clone happens there (images
+    /// must already be loaded into the shared memory). Disabling after
+    /// creation keeps the existing copy (cpu2_step keeps using it).
+    pub fn set_cpu2_private_mem(&mut self, v: bool) {
+        self.cpu2_private_mem = v;
+        if v {
+            self.ensure_mem2();
+        }
+    }
+
+    /// Load firmware into CPU2's private memory (creating the clone
+    /// first when private mode is on; the shared memory otherwise).
+    pub fn load_firmware2(&mut self, data: &[u8], base: u32) {
+        self.ensure_mem2();
+        match self.mem2.as_mut() {
+            Some(m) => m.load(data, base),
+            None => self.mem.load(data, base),
+        }
+    }
+
+    /// CPU2-memory read (private copy when enabled, shared otherwise).
+    pub fn cpu2_read32(&self, addr: u32) -> u32 {
+        match self.mem2.as_ref() {
+            Some(m) => m.read32(addr),
+            None => self.mem.read32(addr),
+        }
+    }
+
+    /// CPU2-memory write (see `cpu2_read32`).
+    pub fn cpu2_write32(&mut self, addr: u32, v: u32) {
+        self.ensure_mem2();
+        match self.mem2.as_mut() {
+            Some(m) => m.write32(addr, v),
+            None => self.mem.write32(addr, v),
         }
     }
     /// Set CPU2's M0-strict mode (independent of CPU1's `set_m0_strict`).
@@ -2537,6 +2939,14 @@ impl WasmCpu {
             None => 0xFFFF_FFFF,
         }
     }
+    /// CPU2's live register file (r0-r15; empty when never created) —
+    /// dual-core fault-frame evidence (mirrors `get_regs` for CPU1).
+    pub fn get_regs2(&self) -> Vec<u32> {
+        match self.cpu2.as_ref() {
+            Some(c2) => c2.regs.r.to_vec(),
+            None => Vec::new(),
+        }
+    }
     /// Run CPU2 for up to `budget` instructions against the shared
     /// memory; returns executed instructions (0 when CPU2 was never
     /// created). Sets `current_core()==1` around the slice so NVIC
@@ -2545,8 +2955,12 @@ impl WasmCpu {
     /// callers must NOT tick_n the returned count (same rule as step()).
     pub fn cpu2_step(&mut self, budget: u32) -> u32 {
         crate::system::set_current_core(1);
+        self.ensure_mem2();
         let n = match self.cpu2.as_mut() {
-            Some(c2) => c2.run(sys(), &mut self.mem, budget),
+            Some(c2) => match self.mem2.as_mut() {
+                Some(m2) => c2.run(sys(), m2, budget),
+                None => c2.run(sys(), &mut self.mem, budget),
+            },
             None => 0,
         };
         crate::system::set_current_core(0);

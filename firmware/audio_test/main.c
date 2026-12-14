@@ -81,9 +81,9 @@ int main(void) {
     DMA_S0M0AR = (unsigned int)rxbuf;
     DMA_S0NDTR = RX_N;
     DMA_S0CR = (1 << 13) | (1 << 11) | 1; // MSIZE=16, PSIZE=16, PERIPH->MEM, EN
-    // TCIF0 in this model's LISR sits at bit 4 of the stream-0 field.
-    for (int i = 0; i < 2000000 && !(DMA1_LISR & (1 << 4)); i++); // TCIF0
-    if (!(DMA1_LISR & (1 << 4))) {
+    // TCIF0 silicon seat: bit 5 of the LISR stream-0 field (RM0090).
+    for (int i = 0; i < 2000000 && !(DMA1_LISR & (1 << 5)); i++); // TCIF0
+    if (!(DMA1_LISR & (1 << 5))) {
         uart_puts("DMA RX timeout\r\n=== Audio Test: FAIL ===\r\n");
         while (1);
     }

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="About the STM32F4 emulator: run real STM32F407 firmware in Node or the browser." />
+<meta name="description" content="About the STM32-Emu: run real STM32F407 firmware in Node or the browser." />
 <meta name="google-site-verification" content="15oUGn7tDY5qFKh0oX7q0zWcuUJ_nFIIjjZk6ixculo" />
 <meta name="robots" content="index, follow" />
 <meta name="theme-color" content="#0e1216" />
@@ -11,24 +11,24 @@
 <link rel="icon" href="favicon-32x32.png" sizes="32x32" type="image/png" />
 <link rel="icon" href="favicon-16x16.png" sizes="16x16" type="image/png" />
 <link rel="apple-touch-icon" href="apple-touch-icon.png" />
-<link rel="canonical" href="https://danish9661.github.io/STM32F4-emulator/about.html" />
+<link rel="canonical" href="https://danish9661.github.io/stm32-emu/about.html" />
 <meta property="og:type" content="website" />
-<meta property="og:site_name" content="STM32F4 Emulator" />
-<meta property="og:title" content="About — STM32F4 Emulator" />
-<meta property="og:description" content="About the STM32F4 emulator: run real STM32F407 firmware in Node or the browser." />
-<meta property="og:url" content="https://danish9661.github.io/STM32F4-emulator/about.html" />
-<meta property="og:image" content="https://danish9661.github.io/STM32F4-emulator/img/shot-console.png" />
+<meta property="og:site_name" content="STM32-Emu" />
+<meta property="og:title" content="About — STM32-Emu" />
+<meta property="og:description" content="About the STM32-Emu: run real STM32F407 firmware in Node or the browser." />
+<meta property="og:url" content="https://danish9661.github.io/stm32-emu/about.html" />
+<meta property="og:image" content="https://danish9661.github.io/stm32-emu/img/shot-console.png" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:image" content="https://danish9661.github.io/STM32F4-emulator/img/shot-console.png" />
-<title>About — STM32F4 Emulator</title>
+<meta name="twitter:image" content="https://danish9661.github.io/stm32-emu/img/shot-console.png" />
+<title>About — STM32-Emu</title>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "AboutPage",
-  "name": "About — STM32F4 Emulator",
-  "url": "https://danish9661.github.io/STM32F4-emulator/about.html",
-  "isPartOf": { "@type": "WebSite", "name": "STM32F4 Emulator", "url": "https://danish9661.github.io/STM32F4-emulator/" },
-  "description": "How the STM32F4 emulator works: Rust CPU, peripheral model, JS driver, firmware coverage, usage."
+  "name": "About — STM32-Emu",
+  "url": "https://danish9661.github.io/stm32-emu/about.html",
+  "isPartOf": { "@type": "WebSite", "name": "STM32-Emu", "url": "https://danish9661.github.io/stm32-emu/" },
+  "description": "How the STM32-Emu works: Rust CPU, peripheral model, JS driver, firmware coverage, usage."
 }
 </script>
 <style>
@@ -98,7 +98,7 @@
 </head>
 <body>
 <header>
-  <h1>STM32F4 Emulator</h1>
+  <h1>STM32-Emu</h1>
   <span class="tag">Run real STM32F407 firmware in Node or the browser</span>
   <nav>
     <a href="index.html">Home</a>
@@ -111,7 +111,7 @@
 
 <main>
   <h1 class="page">About</h1>
-  <p class="lede"><strong>stm32f4-emu</strong> runs <strong>real compiled STM32F407 firmware</strong> — not a reimplementation — by pairing a CPU emulator with a model of the on-chip peripherals. Boot a binary, watch its UART, poke GPIO and registers, drive it from scripts, a web UI, or an MCP client.</p>
+  <p class="lede"><strong>stm32-emu</strong> runs <strong>real compiled STM32F407 firmware</strong> — not a reimplementation — by pairing a CPU emulator with a model of the on-chip peripherals. Boot a binary, watch its UART, poke GPIO and registers, drive it from scripts, a web UI, or an MCP client.</p>
 
   <figure class="shot">
     <img src="img/shot-console.png" alt="The emulator console running the blinky firmware: UART terminal printing tick lines, firmware and machine-state panels" width="1200" height="750" loading="lazy" />
@@ -126,15 +126,15 @@
     <li><strong>JS driver</strong> — steps the core (<code>emu.step(budget)</code>), drains UART, services ETH TX/RX and DMA, drives virtual devices. Guest IRQs are delivered inline when the firmware opts in (<code>enable_irqs</code>/<code>irq_eth</code>/<code>freertos</code>/<code>lowpower</code>); polling firmware runs with delivery off.</li>
   </ul>
   <dl class="spec">
-    <div class="row"><dt>Peripherals modeled</dt><dd>41 / 41</dd></div>
-    <div class="row"><dt>Firmware builds</dt><dd>223</dd></div>
-    <div class="row"><dt>Chips</dt><dd>F401 · F411 · F407 · VE · F429</dd></div>
+    <div class="row"><dt>Peripherals modeled</dt><dd>71 / 71</dd></div>
+    <div class="row"><dt>Firmware builds</dt><dd>492</dd></div>
+    <div class="row"><dt>Chips</dt><dd>M0 · M0+ · M3 · M4 · M7 — 37 records</dd></div>
     <div class="row"><dt>DOOM</dt><dd>35 fps</dd></div>
   </dl>
   <p>Full design: <a href="docs/architecture.md">docs/architecture.md</a>. Per-peripheral matrix: <a href="docs/peripherals.md">docs/peripherals.md</a>.</p>
 
   <h2>What runs on it</h2>
-  <p class="sub">A few of the 223 builds.</p>
+  <p class="sub">A few of the 492 builds.</p>
   <table>
     <tr><th>Firmware</th><th>What it shows</th></tr>
     <tr><td><code>eth_http</code></td><td>DHCP → TCP handshake → HTTP GET/response, through a real gVisor stack or canned netsim.</td></tr>
@@ -177,8 +177,8 @@ python3 -m http.server 8123 --directory site
   <p>Pick a firmware preset, click <strong>Run</strong>, watch the UART terminal — plus a live GPIO grid, key peripheral registers, device panels, and real Ethernet with a gateway URL.</p>
 
   <h2 style="font-size:15px;margin-top:18px;">Node library</h2>
-  <pre><span class="c">// npm install stm32f4-emu  (or use the local checkout)</span>
-import { createSTM32F407 } from 'stm32f4-emu';
+  <pre><span class="c">// npm install stm32-emu  (or use the local checkout)</span>
+import { createSTM32F407 } from 'stm32-emu';
 import { readFileSync } from 'node:fs';
 
 const fw = new Uint8Array(readFileSync('firmware.bin'));
@@ -212,7 +212,7 @@ npx stm32f4-mcp          <span class="c"># speaks MCP over stdio</span></pre>
     <li><a href="CHANGELOG.md">CHANGELOG.md</a> — releases and features.</li>
   </ul>
 
-  <footer>stm32f4-emu — Rust CPU + peripheral model (WASM).</footer>
+  <footer>stm32-emu — Rust CPU + peripheral model (WASM).</footer>
 </main>
 </body>
 </html>

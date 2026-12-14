@@ -266,6 +266,96 @@ const ADJ_GLOBAL: u32 = 19;
 /// index 22, exported as `flatAcc`; reset by `run` at entry).
 const ACC_GLOBAL: u32 = 22;
 const FUEL_GLOBAL: u32 = 20;
+/// ART-lite fetch globals (loop modules; flat modules carry the same
+/// four at 23-26 — FLAT_ART_*_G — and charge identically).
+/// 22 = accumulated stall cycles (i64, zeroed by the driver per run),
+/// 23/24 = buffered/prefetched 128-bit line ids (ART_INVALID = none),
+/// 25 = stored FLASH_ACR mirror sampled by the driver per run. The
+/// driver seeds 23-25 from the CPU ART state, reads 22 back and ticks
+/// it into INSTRUCTION_COUNT beside the instruction count, then writes
+/// 23/24 back — one shared ART state machine across engines. At
+/// LATENCY=0 every charge adds 0 and the state still advances.
+const ART_STALL_G: u32 = 22;
+const ART_LINE_G: u32 = 23;
+const ART_NEXT_G: u32 = 24;
+const ART_ACR_G: u32 = 25;
+
+/// Emit one ART fetch charge for the statically known instruction pc.
+/// No-op outside the flash window (the interpreter's fetches there
+/// never touch ART state). Mirrors Cpu::art_fetch arm-for-arm.
+/// `g` = (stall, line, next, acr) global indices: loop modules use
+/// ART_*_G (22-25); flat modules use FLAT_ART_*_G (23-26, after
+/// flatAcc at 22) so both engines share one state machine via the
+/// driver's seed/take.
+fn emit_art_fetch_ex(c: &mut Code, pc: u32, g: (u32, u32, u32, u32)) {
+    if !(0x0800_0000..0x0820_0000).contains(&pc) {
+        return;
+    }
+    let (stall_g, line_g, next_g, acr_g) = g;
+    let line = pc >> 4;
+    // if (line != tbArtLine) { ... }
+    c.i32_const(line as i32).global_get(line_g).i32_ne();
+    c.if_void();
+    // if (line == tbArtNext) { hit } else { miss }
+    c.i32_const(line as i32).global_get(next_g).i32_eq();
+    c.if_void();
+    // hit: line becomes buffered; next = prften ? line+1 : INVALID
+    c.i32_const(line as i32).global_set(line_g);
+    c.global_get(acr_g).i32_const(8).i32_shr_u().i32_const(1).i32_and();
+    c.if_void();
+    c.i32_const(line.wrapping_add(1) as i32).global_set(next_g);
+    c.else_();
+    c.i32_const(-1).global_set(next_g);
+    c.end();
+    c.else_();
+    // miss: stall += LATENCY; line buffered; next re-armed as above
+    c.global_get(stall_g);
+    c.global_get(acr_g).i32_const(0xF).i32_and().i64_extend_u();
+    c.i64_add().global_set(stall_g);
+    c.i32_const(line as i32).global_set(line_g);
+    c.global_get(acr_g).i32_const(8).i32_shr_u().i32_const(1).i32_and();
+    c.if_void();
+    c.i32_const(line.wrapping_add(1) as i32).global_set(next_g);
+    c.else_();
+    c.i32_const(-1).global_set(next_g);
+    c.end();
+    c.end(); // line == next if
+    c.end(); // line != buffered if
+}
+
+fn emit_art_fetch(c: &mut Code, pc: u32) {
+    emit_art_fetch_ex(c, pc, (ART_STALL_G, ART_LINE_G, ART_NEXT_G, ART_ACR_G));
+}
+
+/// Flat-module ART globals (after flatAcc=22): same roles as ART_*_G.
+const FLAT_ART_STALL_G: u32 = 23;
+const FLAT_ART_LINE_G: u32 = 24;
+const FLAT_ART_NEXT_G: u32 = 25;
+const FLAT_ART_ACR_G: u32 = 26;
+const FLAT_ART_G: (u32, u32, u32, u32) = (FLAT_ART_STALL_G, FLAT_ART_LINE_G, FLAT_ART_NEXT_G, FLAT_ART_ACR_G);
+
+/// Tracked fetch emission for the walks: emit the charge only when the
+/// statically previous fetch line differs (or is unknown — walk
+/// starts, branch/skip targets, post-call continuations), which keeps
+/// at-LATENCY=0 overhead to one compare per line crossing instead of
+/// per instruction. `prev` is the previous fetched pc's line (None =
+/// unknown or last fetch outside the window, where ART state is
+/// untouched and the next in-window fetch must re-check at runtime).
+fn emit_art_maybe_ex(c: &mut Code, pc: u32, prev: &mut Option<u32>, g: (u32, u32, u32, u32)) {
+    let line = if (0x0800_0000..0x0820_0000).contains(&pc) {
+        Some(pc >> 4)
+    } else {
+        None
+    };
+    if *prev != line {
+        emit_art_fetch_ex(c, pc, g);
+    }
+    *prev = line;
+}
+
+fn emit_art_maybe(c: &mut Code, pc: u32, prev: &mut Option<u32>) {
+    emit_art_maybe_ex(c, pc, prev, (ART_STALL_G, ART_LINE_G, ART_NEXT_G, ART_ACR_G));
+}
 /// Scratch local for the skip condition (l7; l1-l6 are fuel/iters/temps
 /// owned by other code — emit_valid_check uses l1, seg guards l3/l4).
 const SKIP_LOCAL: u32 = 7;
@@ -318,6 +408,9 @@ fn emit_body_walk(
     let mut bhw = start_hw;
     let mut partial: u32 = 0;
     let mut ei = 0usize;
+    // ART fetch tracking: line of the previously emitted fetch in this
+    // walk (None = unknown entry / last fetch outside the window).
+    let mut art_prev: Option<u32> = None;
     // Skip exits strictly before the walk start.
     while ei < exits.len() && exits[ei].hw < bhw {
         ei += 1;
@@ -358,6 +451,10 @@ fn emit_body_walk(
             while open.last() == Some(&bhw) {
                 c.end();
                 open.pop();
+                // Skip-target entry: the next fetch may arrive via the
+                // skip branch, not from the previous item — force a
+                // runtime ART check at the next emitted fetch.
+                art_prev = None;
             }
         };
     }
@@ -392,6 +489,8 @@ fn emit_body_walk(
                     .rposition(|&th| th == sk.target_hw)
                     .map(|i| (open.len() - 1 - i) as u32);
                 if let Some(depth) = depth {
+                    // ART: the skip branch itself is fetched here.
+                    emit_art_maybe(c, base_pc.wrapping_add((bhw as u32) * 2), &mut art_prev);
                     emit_cond(c, sk.cc);
                     // local_set, NOT local_tee: the flag lives in the local
                     // and is re-read for the accounting and the branch. A tee
@@ -428,6 +527,15 @@ fn emit_body_walk(
             // Hole / true exit at `bhw` (kind-3 arm).
             if !advanced && ei < exits.len() && exits[ei].hw == bhw {
                 let e = &exits[ei];
+                // ART: a true exit branch is fetched before its arm
+                // evaluates; a resume hole is NOT executed by TB (the
+                // interpreter fetches it next), so no charge — and the
+                // following emits are dynamically unreachable.
+                if e.resume {
+                    art_prev = None;
+                } else {
+                    emit_art_maybe(c, base_pc.wrapping_add((bhw as u32) * 2), &mut art_prev);
+                }
                 emit_exit_arm(c, e, partial, n_count, cycle);
                 if !e.resume {
                     partial += 1;
@@ -461,6 +569,10 @@ fn emit_body_walk(
         // pc/ilen come from the entry (leaf followers carry callee
         // addresses; bhw is the caller-stream cursor and would resume
         // mid-caller on a miss).
+        // ART: charge this item's fetch when its line differs from the
+        // previous fetch in program order (runtime guard inside makes
+        // branch-entry cases exact; see emit_art_maybe).
+        emit_art_maybe(c, ent.pc, &mut art_prev);
         emit_item(
             c,
             it,
@@ -2933,6 +3045,7 @@ fn emit_tree(
             calls: &[(usize, usize)],
         ) -> Option<()> {
             let mut open_skip: Option<usize> = None;
+            let mut art_prev: Option<u32> = None;
             for op in ops.iter() {
                 let ophw = match *op {
                     BodyOp::Item(h, _) => h,
@@ -2947,12 +3060,15 @@ fn emit_tree(
                     c.end();
                     self.stack.pop();
                     open_skip = None;
+                    art_prev = None; // skip-target entry (see legacy walk)
                 }
                 match *op {
                     BodyOp::Item(hw, _) => {
+                        emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
                         self.counted(c, hw)?;
                     }
                     BodyOp::Skip(hw, cc, _, tgt) => {
+                        emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
                         emit_tick(c);
                         c.block_void();
                         self.stack.push(NFrame::Skip);
@@ -2961,7 +3077,8 @@ fn emit_tree(
                         open_skip = Some(tgt);
                         let _ = hw;
                     }
-                    BodyOp::Exit(_, cc, _, target) => {
+                    BodyOp::Exit(hw, cc, _, target) => {
+                        emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
                         emit_tick(c);
                         emit_cond(c, cc);
                         c.if_void();
@@ -2971,7 +3088,8 @@ fn emit_tree(
                         c.end();
                         self.stack.pop();
                     }
-                    BodyOp::Call(_, cc, _, fidx) => {
+                    BodyOp::Call(hw, cc, _, fidx) => {
+                        emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
                         emit_tick(c);
                         emit_cond(c, cc);
                         c.if_void();
@@ -2979,10 +3097,12 @@ fn emit_tree(
                         self.emit_call_continue(c, fidx)?;
                         c.end();
                         self.stack.pop();
+                        art_prev = None; // callee fetches intervened
                     }
                     BodyOp::Nest(hw) => {
                         let nest = nests.iter().find(|n| n.top == hw)?;
                         self.emit_nest(c, nest, &[])?;
+                        art_prev = None; // nest fetches intervened
                     }
                     BodyOp::Latch(_) => {}
                     BodyOp::Brk(hw) => {
@@ -2990,6 +3110,7 @@ fn emit_tree(
                         // conditional breaks iff taken (else fallthrough
                         // continues the nested body — VDP's c08 is bare B,
                         // synthetic BCS is conditional).
+                        emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
                         emit_tick(c);
                         let d = self.depth_of(NFrame::ExitB)?;
                         match self.edge_at(hw).map(|(_, cc, _)| cc) {
@@ -3119,6 +3240,8 @@ fn emit_tree(
     fn emit_dup(&mut self, c: &mut Code, cal: &TCallee, caller_top_pc: u32) -> Option<u32> {
         let mut cyc = 0u32;
         let mut h = cal.dup_src;
+        // ART: dup follows the nested loop (unknown predecessor fetch).
+        let mut art_prev: Option<u32> = None;
         // Straight items until the terminal branch.
         loop {
             if h >= cal.dup_end {
@@ -3127,6 +3250,7 @@ fn emit_tree(
             if let Some((sz, it)) = self.item_at(h) {
                 let segs = self.segs;
                 let pc = self.base_pc + (h as u32) * 2;
+                emit_art_maybe(c, pc, &mut art_prev);
                 emit_counted(c, &it, segs, &mut self.slots, pc, sz * 2);
                 cyc += 1;
                 h += sz;
@@ -3140,6 +3264,7 @@ fn emit_tree(
         if ttgt != self.base_pc + (cal.top as u32) * 2 {
             return None;
         }
+        emit_art_maybe(c, self.base_pc.wrapping_add((h as u32) * 2), &mut art_prev);
         emit_tick(c);
         emit_cond(c, tcc);
         let cont = self.depth_of(NFrame::Loop)?;
@@ -3155,6 +3280,7 @@ fn emit_tree(
             // caught by the native-truth test, not review).
             if let Some((rsz, rcc, rtgt)) = self.edge_at(h) {
                 if rcc.is_none() && rtgt == caller_top_pc {
+                    emit_art_maybe(c, self.base_pc.wrapping_add((h as u32) * 2), &mut art_prev);
                     emit_tick(c);
                     h += rsz;
                     continue;
@@ -3164,6 +3290,7 @@ fn emit_tree(
             let (sz, it) = self.item_at(h)?;
             let segs = self.segs;
             let pc = self.base_pc + (h as u32) * 2;
+            emit_art_maybe(c, pc, &mut art_prev);
             emit_counted(c, &it, segs, &mut self.slots, pc, sz * 2);
             cyc += 1;
             h += sz;
@@ -3179,6 +3306,8 @@ fn emit_tree(
             if ecc != cc {
                 return None;
             }
+            // ART: latch fetch (forced runtime check per iteration).
+            emit_art_fetch(c, self.base_pc.wrapping_add((li as u32) * 2));
             emit_tick(c);
             let cont = self.depth_of(NFrame::Loop)?;
             match cc {
@@ -3224,11 +3353,14 @@ fn emit_tree(
         let cyc = (cal.prefix_end - cal.top) as u32 + (cal.dup_end - cal.dup_src) as u32 + 2;
         st.fuel(c, cyc, base_pc + (cal.top as u32) * 2)?;
         // Prefix [top..prefix_end]: straight items (re-verified).
+        // ART: loop-top entry forces the first fetch check per pass.
+        let mut art_prev: Option<u32> = None;
         let mut h = cal.top;
         while h < cal.prefix_end {
             let (sz, it) = st.item_at(h)?;
             let segs = st.segs;
             let pc = base_pc + (h as u32) * 2;
+            emit_art_maybe(c, pc, &mut art_prev);
             emit_counted(c, &it, segs, &mut st.slots, pc, sz * 2);
             h += sz;
         }
@@ -3280,6 +3412,10 @@ fn emit_tree(
     for _ in 0..22 {
         m.global_mut_i32(0);
     }
+    m.global_mut_i64(0); // 22 tbArtStall
+    for _ in 0..3 {
+        m.global_mut_i32(0); // 23 tbArtLine, 24 tbArtNext, 25 tbArtAcr
+    }
     m.export_func("run", run_idx);
     if !is_direct(segs) {
         m.export_mem("mem", 0);
@@ -3287,6 +3423,7 @@ fn emit_tree(
     for (i, name) in [
         "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "xpsr", "tb_exit", "tb_addr", "sp",
         "r8", "r9", "r10", "r11", "r12", "lr", "dirtyCount", "skipAdj", "tbFuel", "tb_pc",
+        "tbArtStall", "tbArtLine", "tbArtNext", "tbArtAcr",
     ]
         .iter()
         .enumerate()
@@ -3353,6 +3490,7 @@ fn emit_tree(
             st_r.walk(&mut crun, &part_ops, &tree.top.nests, &top_calls.iter().map(|&(h, f, _)| (h, f)).collect::<Vec<_>>())?;
             // Partial latch: taken falls through into the full loop below;
             // Bcc-nt completes without looping (return kind-0).
+            emit_art_fetch(&mut crun, base_pc.wrapping_add((tree.top.li as u32) * 2));
             emit_tick(&mut crun);
             if let Some(k) = tree.top.cc {
                 emit_cond(&mut crun, k);
@@ -4131,6 +4269,10 @@ fn translate_at_impl(
     for _ in 0..22 {
         m.global_mut_i32(0);
     }
+    m.global_mut_i64(0); // 22 tbArtStall
+    for _ in 0..3 {
+        m.global_mut_i32(0); // 23 tbArtLine, 24 tbArtNext, 25 tbArtAcr
+    }
     m.export_func("run", run_idx);
     if !is_direct(&segs) {
         m.export_mem("mem", 0);
@@ -4138,6 +4280,7 @@ fn translate_at_impl(
     for (i, name) in [
         "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "xpsr", "tb_exit", "tb_addr", "sp",
         "r8", "r9", "r10", "r11", "r12", "lr", "dirtyCount", "skipAdj", "tbFuel", "tb_pc",
+        "tbArtStall", "tbArtLine", "tbArtNext", "tbArtAcr",
     ]
         .iter()
         .enumerate()
@@ -4282,6 +4425,7 @@ fn translate_at_impl(
         EntryMode::Mid { p_cost, .. } => (0, p_cost),
     };
     let mut n_out: u32 = 0;
+    let mut art_prev_prefix: Option<u32> = None;
     for ent in emitted.iter().take(emit_upto) {
         let (it, sz) = (&ent.it, ent.bytes);
         if let Item::Mem { base, off, size: msize, is_store, wb, .. } = *it {
@@ -4294,6 +4438,8 @@ fn translate_at_impl(
         // Exact item pc (holes/branches before it are halfwords too, and
         // leaf followers carry callee addresses): this pc is the kind-1
         // miss resume address, so a size-only walk would resume wrong.
+        // ART: prefix fetch charge (line-crossing tracked).
+        emit_art_maybe(&mut c, ent.pc, &mut art_prev_prefix);
         emit_item(
             &mut c,
             it,
@@ -4353,6 +4499,9 @@ fn translate_at_impl(
                 base_pc,
             );
             debug_assert_eq!(end_hw, li);
+            // ART: partial-pass latch fetch (forced: predecessor is the
+            // walk tail, which the helper cannot see here).
+            emit_art_fetch(&mut c, base_pc.wrapping_add((li as u32) * 2));
             match cc {
                 Some(cond) => {
                     emit_cond(&mut c, cond);
@@ -4398,6 +4547,9 @@ fn translate_at_impl(
         // (if{br(1)}: from inside the if, depth 1 is the loop = continue;
         // falling out of the if reaches $end. Plain br(0) in the loop
         // body also continues.)
+        // ART: latch fetch per iteration (forced runtime check; the
+        // body walk's last fetch line is not tracked across this seam).
+        emit_art_fetch(&mut c, base_pc.wrapping_add((li as u32) * 2));
         match cc {
             Some(cond) => {
                 emit_cond(&mut c, cond);
@@ -5701,7 +5853,15 @@ fn emit_flat_block(
     // the device fallback were written against.
     c.local(10, I32); // l0..l9 i32 (LTOT = l9)
     c.local(1, I64); // l10 i64 (device result scratch)
+    // ART fetch charging: entry check forced (prev=None at function
+    // entry — every entry path reaches here), then only at line
+    // crossings within the block, plus the terminator fetch. A miss
+    // exit before an item still leaves the fetch charged (silicon
+    // fetched it); the interpreter's re-execution then hits the
+    // buffered line, so the total stays exactly one miss.
+    let mut art_prev: Option<u32> = None;
     for (item, hw, pc, tick) in &b.items {
+        emit_art_maybe_ex(c, *pc, &mut art_prev, FLAT_ART_G);
         emit_item(c, item, &ExecCount::Flat, segs, *pc, hw * 2);
         // One charge per SOURCE instruction: a PUSH/POP decomposition
         // emits one item per register but ticks only on the last one.
@@ -5709,6 +5869,7 @@ fn emit_flat_block(
             emit_flat_tick(c);
         }
     }
+    emit_art_maybe_ex(c, b.term_pc, &mut art_prev, FLAT_ART_G);
     // The block terminator is itself an instruction (B/B.cond/BL/B.W/
     // bx lr) and must be charged. A pop {..,pc} already ticked its
     // trailing SpAdj at this pc, so it is not charged twice. Miss and
@@ -5834,11 +5995,18 @@ pub fn translate_flat(image: &[u8], segs_in: &[u32]) -> Option<FlatOut> {
     debug_assert_eq!(device_idx, DEVICE_IMPORT_IDX);
     m.import_memory("env", "memory", 1);
     // Globals 0-21 identical to loop modules (driver syncs by name);
-    // 22 = flatAcc (i64 run accumulator).
+    // 22 = flatAcc (i64 run accumulator); 23-26 = ART fetch state
+    // (tbArtStall i64, tbArtLine/tbArtNext/tbArtAcr i32) — same names
+    // the loop-TB seed/take uses, so flat runs share the one ART
+    // state machine with the interpreter and loop TB.
     for _ in 0..22 {
         m.global_mut_i32(0);
     }
-    m.global_mut_i64(0);
+    m.global_mut_i64(0); // 22 flatAcc
+    m.global_mut_i64(0); // 23 tbArtStall
+    for _ in 0..3 {
+        m.global_mut_i32(0); // 24 tbArtLine, 25 tbArtNext, 26 tbArtAcr
+    }
     // Defined-function declaration order == index order: run=1, dispatch=2,
     // covers=3, blocks=4..4+n (device import = 0).
     m.func(run_ty);
@@ -5861,6 +6029,10 @@ pub fn translate_flat(image: &[u8], segs_in: &[u32]) -> Option<FlatOut> {
         m.export_global(name, i as u32);
     }
     m.export_global("flatAcc", ACC_GLOBAL);
+    m.export_global("tbArtStall", FLAT_ART_STALL_G);
+    m.export_global("tbArtLine", FLAT_ART_LINE_G);
+    m.export_global("tbArtNext", FLAT_ART_NEXT_G);
+    m.export_global("tbArtAcr", FLAT_ART_ACR_G);
 
     // Code section order MUST match the declared func order:
     // run(1), dispatch(2), covers(3), blocks(4..4+n).
@@ -5959,6 +6131,28 @@ mod flat_tests {
         assert_eq!(blocks[0].items.len(), 1, "B is a terminator, not an item");
         assert_eq!(blocks[1].pc, 0x0800000E);
         assert_eq!(blocks[1].items.len(), 3, "MOVS + two NOPs");
+    }
+
+    #[test]
+    fn flat_module_exports_art_globals() {
+        // The flat driver seeds/takes ART state by NAME (same contract
+        // as loop TB); a missing export silently zeroes flat stall
+        // accounting at LATENCY>0. Pin the four names in the bytes.
+        let mut img = vec![0u8; 0x80];
+        img[4..8].copy_from_slice(&0x08000041u32.to_le_bytes());
+        for (i, hw) in [0xBF00u16, 0xBF00, 0x4770].iter().enumerate() {
+            let o = 0x40 + i * 2;
+            img[o..o + 2].copy_from_slice(&hw.to_le_bytes());
+        }
+        let out = super::translate_flat(&img, &[0x0800_0000, 0x80, 0x8000_0000])
+            .expect("tiny flat module must build");
+        for name in [b"tbArtStall".as_slice(), b"tbArtLine", b"tbArtNext", b"tbArtAcr"] {
+            assert!(
+                out.bytes.windows(name.len()).any(|w| w == name),
+                "flat module missing ART export {}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     #[test]

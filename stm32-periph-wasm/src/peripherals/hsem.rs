@@ -16,10 +16,14 @@
 //!   free (a second attempt by anyone leaves the owner untouched and
 //!   reads back the current owner's LOCK|COREID|PROCID).
 //! - RLR[n] is the read-lock view: reading it locks a free semaphore
-//!   (owner COREID 0 / PROCID 0 — a read carries no identity) but
-//!   raises NO interrupt flag for the other core (that silence is the
-//!   read-lock's purpose: peek-and-take without notifying). Writes to
-//!   RLR are ignored.
+//!   under the ACCESSING core's AXI identity (CM4: COREID 4 / PROCID 0
+//!   — proven by the MicroPython WB55 guest, which polls
+//!   `RLR3 == 0x80000400` at boot; stamping (0,0) hung it forever)
+//!   but raises NO interrupt flag for the other core (that silence is
+//!   the read-lock's purpose: peek-and-take without notifying). Writes
+//!   to RLR are ignored. Limitation: the stamp is always the main
+//!   (CM4) core's — the shared model has no per-access core tag, so a
+//!   future WB55 CM0+ core2 would read-lock as CM4 too.
 //! - Release: CR with KEY bits31:16 == 0xA5C3 (the clear key) releases
 //!   every semaphore whose stored COREID equals CR.COREID bits11:8.
 //!   A wrong key releases nothing.
@@ -117,12 +121,13 @@ impl Peripheral for Hsem {
                 sem_word(self.sems[idx].owner)
             }
             0x80..=0xFC => {
-                // Read-lock: a read of a free semaphore takes it
-                // (owner 0/0 by documented convention — a read carries
-                // no identity) WITHOUT flagging the other core.
+                // Read-lock: a read of a free semaphore takes it under
+                // the accessing core's identity (CM4: COREID 4, PROCID
+                // 0 — the WB55 guest polls RLR3 == 0x80000400) WITHOUT
+                // flagging the other core.
                 let idx = ((offset - 0x80) / 4) as usize;
                 if self.sems[idx].owner.is_none() {
-                    self.sems[idx].owner = Some((0, 0));
+                    self.sems[idx].owner = Some((4, 0));
                 }
                 sem_word(self.sems[idx].owner)
             }
@@ -272,11 +277,17 @@ mod tests {
         boxed.write(&sys, 0x110, 1 << 3); // C2IER0 sem3
         let v = boxed.read(&sys, 0x80 + 3 * 4); // RLR3 read-lock
         assert_ne!(v & 0x8000_0000, 0, "RLR read returns locked");
+        // Silicon stamps the accessing (CM4) core's identity:
+        // COREID=4 <<8 | PROCID=0. The MicroPython WB55 guest polls
+        // exactly 0x80000400 at boot — (0,0) hung it forever.
+        assert_eq!(v, 0x8000_0400, "RLR read-lock stamps CM4 identity (4,0)");
         assert_eq!(boxed.read(&sys, 0x118) & (1 << 3), 0, "read-lock raises no C2 flag");
         assert!(!sys.p.nvic.borrow().irq_pending(HSEM_IRQ), "read-lock pends nothing");
-        assert_eq!(sem(&sys, &mut boxed, 3), 0x8000_0000, "R3 shows the read-lock");
+        assert_eq!(sem(&sys, &mut boxed, 3), 0x8000_0400, "R3 shows the read-lock");
         boxed.write(&sys, 0x140, (HSEM_CLEAR_KEY << 16) | (0 << 8));
-        assert_eq!(sem(&sys, &mut boxed, 3), 0, "read-lock released by core 0 CR");
+        assert_eq!(sem(&sys, &mut boxed, 3), 0x8000_0400, "core-0 CR does not release a CM4 lock");
+        boxed.write(&sys, 0x140, (HSEM_CLEAR_KEY << 16) | (4 << 8));
+        assert_eq!(sem(&sys, &mut boxed, 3), 0, "read-lock released by owner-core CR");
     }
 
     #[test]

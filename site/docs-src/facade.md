@@ -1,14 +1,14 @@
 # Facade platform API (`STM32F4`)
 
-The `STM32F4` facade (`site/stm32f4.js`, exported from `stm32f4-emu` and
-`stm32f4-emu/stm32f4`) is the integration surface for Wokwi/OpenHW/Velxio-style
+The `STM32F4` facade (`site/stm32f4.js`, exported from `stm32-emu` and
+`stm32-emu/stm32f4`) is the integration surface for Wokwi/OpenHW/Velxio-style
 platforms: rp2040js/avr8js-shaped factories, GPIO/USART/SPI/I2C handles, plus
 polled peripheral-event callbacks, a full DMA controller view, live display
 framebuffers, an honest SWD/JTAG shim, power estimates, and probe-style memory
 access. Pure JS over the existing wasm exports — no Rust change was needed.
 
 ```js
-import { STM32F4, decodeFirmware } from 'stm32f4-emu';
+import { STM32F4, decodeFirmware } from 'stm32-emu';
 const mcu = await STM32F4.create({ firmware: decodeFirmware('blinky') });
 mcu.gpio.pin('A', 5).on('change', (high) => console.log('PA5', high));
 mcu.usart1.onData = (b) => process.stdout.write(String.fromCharCode(b));
@@ -38,7 +38,7 @@ SVD + flash/RAM sizes + clock + IDCODE, resolved from the `CHIPS` table
   MHz), `gpio.pin()` rejects banks past the chip's GPIO count (F401/F411
   are A-F), and `ledStatus()` defaults to the instance chip.
 - `mcu.chip` is the resolved record; `CHIPS`/`chipInfo()` are exported
-  from both `stm32f4-emu` and `stm32f4-emu/stm32f4`.
+  from both `stm32-emu` and `stm32-emu/stm32f4`.
 - Firmware loaders size to the chip: `loadBin`/`loadHex`/`loadELF`
   reject images outside the chip's flash/RAM windows (never clip).
   `parseIntelHex`/`parseElf` take optional `(flashSize, ramSize)` for

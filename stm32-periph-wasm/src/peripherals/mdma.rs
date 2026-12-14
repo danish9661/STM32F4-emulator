@@ -75,11 +75,31 @@
 //! guest-write path (same missing fabric as DMAMUX routing — the
 //! harness IS the request mux, and MAR/MDR simply store).
 //!
+//! Packet packing (PKE/PAM, RM0433 MDMA_TCR; HAL MDMA_DATAALIGN_*):
+//! `stage()` decodes TCR.PKE[25]/PAM[27:26] into the transfer's
+//! pack mode (system.rs `pack_mode`/`d_size`; `size` stays the SOURCE
+//! byte count) and both drains apply the same transform — Rust
+//! `pack_block` here for MemCopy (`service_sync_dma`), the JS mirror
+//! in `site/emulator.js` for peripheral Read/Write:
+//! - PKE=1 (mode 1): packed/unpacked, right-aligned LE — SSIZE<DSIZE
+//!   packs consecutive source elements into DSIZE words (tail
+//!   zero-padded); SSIZE>DSIZE truncates each element (remainder
+//!   discarded, per the SVD PAM case 2).
+//! - PKE=0, PAM=00 (mode 2, MDMA_DATAALIGN_RIGHT): each source element
+//!   zero-extended/truncated to DSIZE.
+//! - PKE=0, PAM=01 (mode 3, RIGHT_SIGNED): sign-extended (SSIZE<DSIZE).
+//! - PKE=0, PAM=10 (mode 4, LEFT): left-aligned in DSIZE (zero pad low
+//!   side; when SSIZE>DSIZE the high DSIZE bytes are kept).
+//! - PAM=11 is not a HAL-named mode: raw copy (mode 0).
+//! DAR advances by the PACKED destination length (`Chan::dst_bytes`);
+//! SAR advances by the source length, as silicon does.
+//!
 //! Honest residuals (documented, not silent):
-//! - SSIZE/DSIZE packing (PKE/PAM), endian exchange (BEX/HEX/WEX),
-//!   bursts and offsets (SINCOS/DINCOS): stored, not applied. Transfers
-//!   are byte streams of SSIZE when sources differ in size — PKE=0
-//!   silicon truncates/pads per element; we copy the raw bytes.
+//! - Endian exchange (BEX/HEX/WEX), bursts and increment offsets
+//!   (SINCOS/DINCOS): stored, not applied. Packing is explicitly
+//!   declined (mode 0, raw copy) while SINCOS/DINCOS != 0, because the
+//!   per-element address generation those modes need is not modeled;
+//!   the flat byte-stream drain cannot express them.
 //! - Fixed-destination peripheral streaming (DINC=fixed into a FIFO):
 //!   the JS `wProcessDma` write path walks addresses, so DMA-to-FIFO
 //!   with a fixed DAR lands sequentially — same contract limit as the
@@ -138,6 +158,9 @@ struct Chan {
     /// A descriptor was loaded but its block awaits the next request
     /// (TRGM != 3 and SWRM == 0 in the loaded TCR).
     await_req: bool,
+    /// Destination byte count of the staged block after packing
+    /// (= source bytes when pack_mode == 0). DAR advances by this.
+    dst_bytes: u32,
 }
 
 #[derive(Default)]
@@ -147,6 +170,90 @@ pub struct Mdma {
 
 fn size_of(sel: u32) -> u32 {
     1u32 << sel.min(3) // SSIZE/DSIZE: 00 byte, 01 half, 10 word, 11 dword
+}
+
+/// Packet mode decode from TCR (PKE bit25, PAM bits27:26) — see the
+/// module doc. Returns 0 (raw) when SSIZE == DSIZE, when PAM=11
+/// (unnamed in HAL), or while SINCOS/DINCOS != 0 (offset addressing
+/// is not modeled; packing over it would be silently wrong).
+pub fn pack_mode_of(tcr: u32) -> u8 {
+    let ssize = size_of((tcr >> 4) & 3);
+    let dsize = size_of((tcr >> 6) & 3);
+    if ssize == dsize || (tcr >> 8) & 0xF != 0 {
+        return 0;
+    }
+    if tcr & (1 << 25) != 0 {
+        return 1; // PKE: pack/unpack, right-aligned
+    }
+    match (tcr >> 26) & 3 {
+        0 => 2, // RIGHT: zero pad
+        1 => 3, // RIGHT_SIGNED: sign extend
+        2 => 4, // LEFT: left align
+        _ => 0, // PAM=11: no HAL name — raw copy
+    }
+}
+
+/// Destination byte count for a block of `src_len` source bytes under
+/// (ssize -> dsize, mode); mode 0 is the identity. Mirrored by the JS
+/// drain (it recomputes from the same fields, never trusts a length).
+pub fn pack_dst_len(src_len: usize, ssize: usize, dsize: usize, mode: u8) -> usize {
+    if mode == 0 || ssize == 0 || dsize == 0 {
+        return src_len;
+    }
+    match mode {
+        1 if ssize < dsize => src_len.div_ceil(dsize) * dsize,
+        1 => (src_len / ssize) * dsize, // unpack: truncate per element
+        _ => (src_len / ssize) * dsize,  // per-element pad/align
+    }
+}
+
+/// The packet transform both drains apply (module doc has the rules).
+/// Partial trailing source elements (src_len not a multiple of ssize)
+/// are dropped in the per-element modes; mode 1 pack zero-pads the
+/// final destination element instead.
+pub fn pack_block(data: &[u8], ssize: usize, dsize: usize, mode: u8) -> Vec<u8> {
+    if mode == 0 || ssize == 0 || dsize == 0 || ssize == dsize && mode == 1 {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(pack_dst_len(data.len(), ssize, dsize, mode));
+    if mode == 1 && ssize < dsize {
+        for chunk in data.chunks(dsize) {
+            out.extend_from_slice(chunk);
+            out.resize(out.len() + (dsize - chunk.len()), 0);
+        }
+        return out;
+    }
+    for el in data.chunks_exact(ssize) {
+        let raw = el.iter().enumerate().fold(0u64, |a, (i, &b)| a | (b as u64) << (8 * i));
+        match mode {
+            3 => {
+                // Sign-extend from ssize bits, then emit dsize LE bytes.
+                let bits = (ssize * 8) as u32;
+                let signed = ((raw << (64 - bits)) as i64 >> (64 - bits)) as u64;
+                for i in 0..dsize {
+                    out.push((signed >> (8 * i)) as u8);
+                }
+            }
+            4 => {
+                if dsize >= ssize {
+                    let shifted = raw << (8 * (dsize - ssize) as u32);
+                    for i in 0..dsize {
+                        out.push((shifted >> (8 * i)) as u8);
+                    }
+                } else {
+                    out.extend_from_slice(&el[ssize - dsize..]);
+                }
+            }
+            _ => {
+                // Modes 1 (unpack truncate) and 2 (right zero-pad):
+                // low dsize bytes of the LE element.
+                for i in 0..dsize {
+                    out.push((raw >> (8 * i)) as u8);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Mdma {
@@ -182,6 +289,9 @@ impl Mdma {
         let bytes = Self::block_bytes(ch);
         let ssize = size_of((ch.tcr >> 4) & 3);
         let dsize = size_of((ch.tcr >> 6) & 3);
+        let pack_mode = pack_mode_of(ch.tcr);
+        let dst_bytes = pack_dst_len(bytes as usize, ssize as usize, dsize as usize, pack_mode) as u32;
+        ch.dst_bytes = dst_bytes;
         let sbus = (ch.tbr >> 16) & 1 != 0;
         let dbus = (ch.tbr >> 17) & 1 != 0;
         let (direction, peripheral, pinc) = match (sbus, dbus) {
@@ -201,8 +311,9 @@ impl Mdma {
             peripheral,
             pinc,
             p_size: ssize as usize,
+            d_size: if pack_mode > 0 { dsize as usize } else { 0 },
+            pack_mode,
         });
-        let _ = dsize;
         // Completion IRQ info: bit0 = TCIE|CTCIE, bit1 = TEIE (the
         // system.rs flags word only gates the pend in mark_dma_completed).
         let flags = (((ch.cr >> 5) & 1) | ((ch.cr >> 2) & 1)) as u8
@@ -258,7 +369,10 @@ impl Mdma {
                     ch.sar = ch.sar.wrapping_add(bytes);
                 }
                 if (ch.bndtr >> 19) & 1 == 0 {
-                    ch.dar = ch.dar.wrapping_add(bytes);
+                    // Packed destination length (raw mode: dst_bytes
+                    // == source bytes by construction in stage()).
+                    let db = if ch.dst_bytes != 0 { ch.dst_bytes } else { bytes };
+                    ch.dar = ch.dar.wrapping_add(db);
                 }
                 restage = true;
             } else {
@@ -268,7 +382,8 @@ impl Mdma {
                     ch.sar = ch.sar.wrapping_add(bytes);
                 }
                 if ((ch.tcr >> 2) & 3) == 0 {
-                    ch.dar = ch.dar.wrapping_add(bytes);
+                    let db = if ch.dst_bytes != 0 { ch.dst_bytes } else { bytes };
+                    ch.dar = ch.dar.wrapping_add(db);
                 }
                 if ch.lar != 0 {
                     // Linked-list: queue the descriptor fetch; CTCIF
@@ -880,6 +995,105 @@ mod tests {
         wr(&sys, b2 + 0x0C, 1);
         assert!(!mdma_trigger(&sys, 2), "SWRM=1 ignores HW requests");
         assert_eq!(sys.pending_dma_count(), 0);
+    }
+
+    #[test]
+    fn pack_transform_modes_exact() {
+        // Mode 1 pack: 5 bytes -> two LE words, tail zero-padded.
+        assert_eq!(
+            pack_block(&[1, 2, 3, 4, 5], 1, 4, 1),
+            vec![1, 2, 3, 4, 5, 0, 0, 0],
+            "PKE pack byte->word"
+        );
+        // Mode 1 unpack: word -> low halfword per element.
+        assert_eq!(
+            pack_block(&[0xDD, 0xCC, 0xBB, 0xAA, 0x78, 0x56, 0x34, 0x12], 4, 2, 1),
+            vec![0xDD, 0xCC, 0x78, 0x56],
+            "PKE unpack word->half truncates"
+        );
+        // Mode 2 right zero-pad: half 0x8001 -> word 0x00008001.
+        assert_eq!(
+            pack_block(&[0x01, 0x80], 2, 4, 2),
+            vec![0x01, 0x80, 0x00, 0x00],
+            "PAM=00 zero-extend"
+        );
+        // Mode 3 right signed: half 0x8001 -> word 0xFFFF8001.
+        assert_eq!(
+            pack_block(&[0x01, 0x80], 2, 4, 3),
+            vec![0x01, 0x80, 0xFF, 0xFF],
+            "PAM=01 sign-extend"
+        );
+        // Mode 4 left: byte 0xAB -> word 0xAB000000.
+        assert_eq!(
+            pack_block(&[0xAB], 1, 4, 4),
+            vec![0x00, 0x00, 0x00, 0xAB],
+            "PAM=10 left-align"
+        );
+        // Mode 4 left-truncate (SSIZE>DSIZE): word 0xAABBCCDD -> 0xAABB.
+        assert_eq!(
+            pack_block(&[0xDD, 0xCC, 0xBB, 0xAA], 4, 2, 4),
+            vec![0xBB, 0xAA],
+            "PAM=10 keeps high bytes when truncating"
+        );
+        // Mode 0 identity; dst_len agrees with the transform output.
+        assert_eq!(pack_block(&[9, 8, 7], 1, 4, 0), vec![9, 8, 7]);
+        assert_eq!(pack_dst_len(5, 1, 4, 1), 8);
+        assert_eq!(pack_dst_len(8, 4, 2, 1), 4);
+        assert_eq!(pack_dst_len(4, 2, 4, 3), 8);
+        assert_eq!(pack_dst_len(7, 1, 4, 0), 7);
+    }
+
+    #[test]
+    fn pke_pack_stages_and_advances_packed_dar() {
+        let (sys, mut m) = mdma();
+        m.write(&sys, ch_base(0) + 0x18, 0x2000_0100);
+        m.write(&sys, ch_base(0) + 0x1C, 0x2000_0200);
+        // TCR: SSIZE=byte(0), DSIZE=word(2<<6), PKE=1, SINC/DINC=inc.
+        m.write(&sys, ch_base(0) + 0x10, (2 << 6) | (1 << 25));
+        m.write(&sys, ch_base(0) + 0x14, 4); // BNDT: 5 source bytes
+        m.write(&sys, ch_base(0) + 0x0C, 1 | (1 << 16));
+        let t = sys.take_pending_dma_transfer(0).expect("staged");
+        assert_eq!(t.pack_mode, 1, "PKE decodes to pack mode 1");
+        assert_eq!(t.d_size, 4, "destination width carried");
+        assert_eq!(t.size, 5, "size stays the source byte count");
+        assert_eq!(t.to_u32_vec().len(), 11, "JS vector grew append-only");
+        sys.mark_dma_completed(SLOT, true);
+        let _ = m.read(&sys, ch_base(0)); // latch
+        assert_eq!(m.read(&sys, ch_base(0) + 0x18), 0x2000_0105, "SAR += source bytes");
+        assert_eq!(m.read(&sys, ch_base(0) + 0x1C), 0x2000_0208, "DAR += packed words (2x4)");
+    }
+
+    #[test]
+    fn pam_pad_modes_stage_and_advance_per_element() {
+        let (sys, mut m) = mdma();
+        // PAM=01 signed, SSIZE=half, DSIZE=word: 4 src bytes -> 8 dst.
+        m.write(&sys, ch_base(1) + 0x18, 0x2000_0100);
+        m.write(&sys, ch_base(1) + 0x1C, 0x2000_0200);
+        m.write(&sys, ch_base(1) + 0x10, (1 << 4) | (2 << 6) | (1 << 26));
+        m.write(&sys, ch_base(1) + 0x14, 3);
+        m.write(&sys, ch_base(1) + 0x0C, 1 | (1 << 16));
+        let t = sys.take_pending_dma_transfer(0).expect("signed staged");
+        assert_eq!(t.pack_mode, 3, "PAM=01 decodes to sign-extend mode");
+        sys.mark_dma_completed(SLOT + 1, true);
+        let _ = m.read(&sys, ch_base(1));
+        assert_eq!(m.read(&sys, ch_base(1) + 0x1C), 0x2000_0208, "DAR += 2 dst words");
+        // PAM=10 left, SSIZE=byte, DSIZE=word.
+        m.write(&sys, ch_base(2) + 0x18, 0x2000_0100);
+        m.write(&sys, ch_base(2) + 0x1C, 0x2000_0200);
+        m.write(&sys, ch_base(2) + 0x10, (2 << 6) | (2 << 26));
+        m.write(&sys, ch_base(2) + 0x14, 3);
+        m.write(&sys, ch_base(2) + 0x0C, 1 | (1 << 16));
+        let t = sys.take_pending_dma_transfer(0).expect("left staged");
+        assert_eq!(t.pack_mode, 4, "PAM=10 decodes to left-align mode");
+        // SINCOS != 0 declines packing entirely (documented residual).
+        m.write(&sys, ch_base(3) + 0x18, 0x2000_0100);
+        m.write(&sys, ch_base(3) + 0x1C, 0x2000_0200);
+        m.write(&sys, ch_base(3) + 0x10, (2 << 6) | (1 << 25) | (1 << 8)); // PKE + SINCOS=1
+        m.write(&sys, ch_base(3) + 0x14, 3);
+        m.write(&sys, ch_base(3) + 0x0C, 1 | (1 << 16));
+        let t = sys.take_pending_dma_transfer(0).expect("offset staged raw");
+        assert_eq!(t.pack_mode, 0, "offset mode declines packing");
+        assert_eq!(t.d_size, 0);
     }
 
     #[test]

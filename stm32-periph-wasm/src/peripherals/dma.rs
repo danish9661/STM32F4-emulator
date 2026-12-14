@@ -21,12 +21,19 @@ pub struct Dma {
     /// defining CCR1/CNDTR1, or DMA2 on an f1_family map): ISR/IFCR
     /// at 0x00/0x04 with 4-bit per-channel flag groups, channels at
     /// a 0x14 stride (CCR/CNDTR/CPAR/CMAR), F1 CCR bit positions.
-    /// DMA1 channels 1..7 map to stream indices 0..6 (IRQs 11..17
-    /// coincide with the F4 DMA1 seats); DMA2 (F1 high-density
-    /// silicon, 5 channels per the F1 repo model) maps to 0..4
-    /// (IRQs 56..60 coincide with the F4 DMA2 seats) — see
-    /// `f1_channels`.
+    /// DMA1 channels 1..7 map to stream indices 0..6; DMA2 (F1
+    /// high-density silicon, 5 channels per the F1 repo model) maps
+    /// to 0..4 — see `f1_channels`. IRQ seats come from `f1_seats`
+    /// when the SVD stated them (mod.rs parses the block's own
+    /// interrupt list: F1/F3/G4/L4/WB seat per-channel 11..17 /
+    /// 56..60+, but F0/G0 group channels onto vectors 9/10/11 —
+    /// CH1=9, CH2_3=10, CH4+=11 per the F0x0/G071 SVDs); without a
+    /// parsed table the F4 formula below applies (11..17 / 56..60,
+    /// which coincides with the F1 silicon seats).
     f1_layout: bool,
+    /// Per-channel IRQ seats parsed from the SVD interrupt list
+    /// (index = channel-1). None = formula seats (`stream_irq`).
+    f1_seats: Option<[i32; 8]>,
     /// CSELR @0xA8 (L476 SVD: C1S..C7S nibbles, bits 3:0..27:24,
     /// reset 0x0000_0000) — the channel request-select register on
     /// F1-layout maps whose SVD defines it (L476 DMA1 + its derived
@@ -45,12 +52,30 @@ pub struct Dma {
 
 const CSELR_MASK: u32 = 0x0FFF_FFFF;
 
+/// F4 LISR/HISR within-field flag bits (RM0090 + SVD): FEIF+0,
+/// DMEIF+2, TEIF+3, HTIF+4, TCIF+5 (bit1 reserved). The internal
+/// `status` byte uses these same positions, so LISR/HISR compose is
+/// a plain shift by field base and IFCR extraction is a plain mask.
+pub(crate) const DMA_TCIF: u8 = 1 << 5;
+pub(crate) const DMA_HTIF: u8 = 1 << 4;
+pub(crate) const DMA_TEIF: u8 = 1 << 3;
+
+/// LISR/HISR stream-field bases (both registers): streams 0/4 at 0,
+/// 1/5 at 6, 2/6 at 16, 3/7 at 22 — reserved gap bits 12-15 and
+/// 28-31 sit between fields. (The old contiguous `i*6` packing put
+/// TCIF6 at bit16, the silicon FEIF6 seat, and TCIF0 at bit4, the
+/// silicon HTIF0 seat: PX4/NuttX polling TCIF6 at bit21 never saw
+/// DMA2S6 completion and timed out every SDIO transfer.)
+const DMA_LISR_BASES: [u32; 4] = [0, 6, 16, 22];
+
 impl Dma {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         // NOTE: prefix match would also swallow "DMA2D" (the Chrom-ART
         // engine, a separate model) and panic below in stream_irq — match
-        // the two real controllers exactly.
-        if name == "DMA1" || name == "DMA2" {
+        // the real controllers exactly. "DMA" alone = STM32WB0's single
+        // controller (stm32wb09.svd DMA @0x48700000, F1 channel map,
+        // 8 channels — see f1_channels).
+        if name == "DMA1" || name == "DMA2" || name == "DMA" {
             Some(Box::new(Self { name: name.to_string(), ..Self::default() }))
         } else {
             None
@@ -58,9 +83,32 @@ impl Dma {
     }
 
     fn stream_irq(&self, stream: usize) -> i32 {
+        // F1-layout maps pend their SVD-stated channel seats when
+        // mod.rs parsed them (F0/G0 grouped 9/10/10/11…, WB55 DMA2
+        // 55.., G474 CH8=96 — never the F4 stream formula).
+        if self.f1_layout {
+            if let Some(seats) = &self.f1_seats {
+                return seats[stream.min(7)];
+            }
+        }
+        // Silicon seats (F407 SVD): DMA1 streams 0-6 = IRQ11-17,
+        // stream7 = IRQ47; DMA2 streams 0-4 = IRQ56-60, streams
+        // 5/6/7 = IRQ68/69/70. (The old contiguous formulas put
+        // DMA1S7 at 18 and DMA2S5-7 at 61-63 — 61/62 are ETH and
+        // ETH_WKUP. PX4/NuttX enables IRQ69 for its SDIO DMA2S6
+        // completion, so the model's IRQ62 pend was never delivered
+        // and the sdmmc completion semaphore never posted.)
         match self.name.as_str() {
-            "DMA1" => 11 + stream as i32,
-            "DMA2" => 56 + stream as i32,
+            "DMA1" => match stream {
+                7 => 47,
+                s => 11 + s as i32,
+            },
+            "DMA2" => match stream {
+                5 => 68,
+                6 => 69,
+                7 => 70,
+                s => 56 + s as i32,
+            },
             _ => panic!("Unknown DMA controller: {}", self.name),
         }
     }
@@ -82,10 +130,26 @@ impl Dma {
         self.f1_layout
     }
 
+    /// SVD-parsed per-channel IRQ seats (mod.rs, from the block's
+    /// own interrupt list). None on maps whose SVD stated none.
+    pub fn set_f1_seats(&mut self, seats: [i32; 8]) {
+        self.f1_seats = Some(seats);
+    }
+
+    /// Current seat table (census pin).
+    pub fn f1_seats(&self) -> Option<[i32; 8]> {
+        self.f1_seats
+    }
+
     /// F1 channel count: DMA1 = 7 channels, DMA2 = 5 (F1 repo
-    /// dma.rs: DMA2 carries channels 1..5, IRQs 56..60).
+    /// dma.rs: DMA2 carries channels 1..5, IRQs 56..60); WB0's single
+    /// "DMA" carries 8 (DMA_CCR1..DMA_CCR8 in stm32wb09.svd).
     fn f1_channels(&self) -> usize {
-        if self.name == "DMA2" { 5 } else { 7 }
+        match self.name.as_str() {
+            "DMA2" => 5,
+            "DMA" => 8,
+            _ => 7,
+        }
     }
 
     /// Base global slot of this controller (DMA1 = 0, DMA2 = 8).
@@ -109,8 +173,8 @@ impl Dma {
     /// follows with no guest CCR/CR rewrite; the intr-info re-arm
     /// here lands AFTER mark_dma_completed consumed the finished
     /// transfer's info (it pends first), ready for the next TC.
-    /// Non-CIRC settle is unchanged (F1: CNDTR=0 + EN clears; F4:
-    /// DBM flip only).
+    /// Non-CIRC settle (both layouts): NDTR=0 + EN clears at TC
+    /// (stream state was live from EN until this moment).
     pub fn flip_stream_target(&mut self, sys: &System, slot: usize) {
         let (owner, stream_idx) = if slot < 8 {
             ("DMA1", slot)
@@ -139,7 +203,7 @@ impl Dma {
                 }
             };
             if requeue {
-                self.streams[stream_idx].status &= !((1 << 4) | (1 << 3));
+                self.streams[stream_idx].status &= !(DMA_TCIF | DMA_HTIF);
                 self.streams[stream_idx].do_xfer(&self.name, sys, stream_idx, true);
                 let cr = self.streams[stream_idx].cr;
                 let flags = ((cr >> 1) & 1) as u8
@@ -159,11 +223,17 @@ impl Dma {
                 s.next_cr = None; // cancel any pending EN-clear dance
                 s.ndtr_reload > 0
             } else {
+                // Non-CIRC terminal settle (silicon): NDTR reads 0
+                // and EN clears HERE at TC — stream state stayed
+                // live from EN until now (see the EN write arm).
+                s.ndtr = 0;
+                s.cr &= !1;
+                s.next_cr = None;
                 false
             }
         };
         if requeue {
-            self.streams[stream_idx].status &= !((1 << 4) | (1 << 3));
+            self.streams[stream_idx].status &= !(DMA_TCIF | DMA_HTIF);
             self.streams[stream_idx].do_xfer(&self.name, sys, stream_idx, false);
             let cr = self.streams[stream_idx].cr;
             let flags = ((cr >> 4) & 1) as u8
@@ -206,9 +276,9 @@ impl Peripheral for Dma {
                     // uses the GLOBAL slot so DMA2's LISR0 can never
                     // consume DMA1 stream 0's completion (or reverse).
                     if _sys.dma_check_completion(base + i) {
-                        self.streams[i].status |= (1 << 4) | (1 << 3);
+                        self.streams[i].status |= DMA_TCIF | DMA_HTIF;
                     }
-                    v |= (self.streams[i].status as u32) << (i * 6);
+                    v |= (self.streams[i].status as u32) << DMA_LISR_BASES[i];
                 }
                 v
             }
@@ -217,15 +287,21 @@ impl Peripheral for Dma {
                 let base = self.slot_base();
                 for i in 0..=3 {
                     if _sys.dma_check_completion(base + i + 4) {
-                        self.streams[i + 4].status |= (1 << 4) | (1 << 3);
+                        self.streams[i + 4].status |= DMA_TCIF | DMA_HTIF;
                     }
-                    v |= (self.streams[i + 4].status as u32) << (i * 6);
+                    v |= (self.streams[i + 4].status as u32) << DMA_LISR_BASES[i];
                 }
                 v
             }
             _ => {
                 match Access::from_offset(offset) {
-                    Access::StreamReg(i, o) => self.streams[i].read(&self.name, _sys, o, false),
+                    // Reserved offsets past Stream7 (0xD0+) decode to a
+                    // stream index >= 8: read-as-0, never index-panic
+                    // (a panic here poisons the borrow for every later
+                    // peripheral call in the process).
+                    Access::StreamReg(i, o) if i < self.streams.len() => {
+                        self.streams[i].read(&self.name, _sys, o, false)
+                    }
                     _ => 0,
                 }
             }
@@ -240,19 +316,19 @@ impl Peripheral for Dma {
         match offset {
             0x08 => {
                 for i in 0..=3 {
-                    let mask = (value >> (i * 6)) & 0x1F;
+                    let mask = (value >> DMA_LISR_BASES[i]) & 0x3F;
                     if mask != 0 { self.streams[i].status &= !(mask as u8); }
                 }
             }
             0x0C => {
                 for i in 0..=3 {
-                    let mask = (value >> (i * 6)) & 0x1F;
+                    let mask = (value >> DMA_LISR_BASES[i]) & 0x3F;
                     if mask != 0 { self.streams[i + 4].status &= !(mask as u8); }
                 }
             }
             _ => {
                 match Access::from_offset(offset) {
-                    Access::StreamReg(i, o) => {
+                    Access::StreamReg(i, o) if i < self.streams.len() => {
                         self.streams[i].write(&self.name, sys, i, o, value, self.stream_irq(i), false);
                     }
                     _ => {}
@@ -275,15 +351,15 @@ impl Dma {
                 let base = self.slot_base();
                 for ch in 0..nc {
                     if sys.dma_check_completion(base + ch) {
-                        self.streams[ch].status |= (1 << 4) | (1 << 3);
+                        self.streams[ch].status |= DMA_TCIF | DMA_HTIF;
                     }
                 }
                 let mut v = 0u32;
                 for ch in 0..nc {
                     let st = self.streams[ch].status;
-                    let tcif = (st >> 4) & 1;
-                    let htif = (st >> 3) & 1;
-                    let teif = (st >> 2) & 1;
+                    let tcif = (st >> 5) & 1;
+                    let htif = (st >> 4) & 1;
+                    let teif = (st >> 3) & 1;
                     let gif = if tcif | htif | teif != 0 { 1 } else { 0 };
                     v |= ((gif | (tcif << 1) | (htif << 2) | (teif << 3)) as u32) << (ch * 4);
                 }
@@ -315,10 +391,10 @@ impl Dma {
                 for ch in 0..self.f1_channels() {
                     let m = (value >> (ch * 4)) & 0xF;
                     let s = &mut self.streams[ch].status;
-                    if m & 1 != 0 { *s &= !((1 << 4) | (1 << 3) | (1 << 2)); }
-                    if m & 2 != 0 { *s &= !(1 << 4); }
-                    if m & 4 != 0 { *s &= !(1 << 3); }
-                    if m & 8 != 0 { *s &= !(1 << 2); }
+                    if m & 1 != 0 { *s &= !(DMA_TCIF | DMA_HTIF | DMA_TEIF); }
+                    if m & 2 != 0 { *s &= !DMA_TCIF; }
+                    if m & 4 != 0 { *s &= !DMA_HTIF; }
+                    if m & 8 != 0 { *s &= !DMA_TEIF; }
                 }
             }
             // CSELR store (f1_layout only; masked to C1S..C7S). Store-only by design.
@@ -472,7 +548,7 @@ impl Stream {
         // PINC: F4 bit 9 (bit 10 is MINC); F1 bit 6 (bit 7 is MINC).
         let pinc = if f1 { self.cr & (1 << 6) != 0 } else { (self.cr >> 9) & 1 != 0 };
         let p_size = Self::dma_size(if f1 { (self.cr >> 8) & 0b11 } else { (self.cr >> 11) & 0b11 });
-        sys.queue_dma_transfer(DmaTransfer {
+        let xfer = DmaTransfer {
             direction: dma_dir,
             // Global completion slot (DMA2 streams 8..16): the JS/core
             // driver echoes this back into dma_set_completed, and
@@ -485,7 +561,16 @@ impl Stream {
             peripheral,
             pinc,
             p_size,
-        });
+            d_size: 0, pack_mode: 0, // F4 DMA has no packet packing
+        };
+        // ADC-DR pacing record (system.rs mark_dma_completed gate):
+        // element count = bytes / PSIZE for peripheral-read streams.
+        if peripheral && dma_dir == crate::system::DmaDir::Read {
+            let elems = (size / p_size.max(1)) as u32;
+            crate::system::set_dma_peri_info(
+                xfer.stream_idx, peri_addr, elems, xfer.clone());
+        }
+        sys.queue_dma_transfer(xfer);
 
         log::debug!("{} queued DMA xfer stream={} dir={:?} src=0x{:08x} dst=0x{:08x} size={}",
             name, stream_idx, dir, src, dst, size);
@@ -549,21 +634,37 @@ impl Stream {
                 // HTIE, TEIE, DIR, CIRC, PINC, MINC, PSIZE, MSIZE,
                 // PL, MEM2MEM); reserved bits read 0.
                 value &= 0x7FFF;
+                // Stage only on the EN 0->1 edge: silicon ignores an
+                // EN=1 write while the stream is already enabled (no
+                // NDTR reload, no restart). Re-staging on every EN=1
+                // write duplicated transfers (Crazyflie cf2: the i2c
+                // driver's Renode-workaround DMA_Cmd(ENABLE) in its EV
+                // ISR re-staged the live I2C1 RX transfer; the JS
+                // driver then serviced it twice, the second write
+                // landing on the caller's dead stack frame).
+                let en_edge = self.cr & 1 == 0 && value & 1 != 0;
                 self.cr = value;
-                if value & 1 != 0 {
+                if value & 1 != 0 && en_edge {
                     self.ndtr_reload = self.ndtr;
                     self.do_xfer(name, sys, stream_idx, true);
                     // TCIF/HTIF latch at completion (ISR read path),
                     // never at EN — same contract as the F4 arm.
-                    self.status &= !((1 << 4) | (1 << 3));
+                    self.status &= !(DMA_TCIF | DMA_HTIF);
+                }
+                if value & 1 != 0 {
+                    // Interrupt enables are live-configurable (guest
+                    // DMA_ITConfig after DMA_Cmd(ENABLE)): re-arm the
+                    // intr-info snapshot on every EN=1 write, edge or not.
                     let tcie = ((value >> 1) & 1) as u8;
                     let htie = ((value >> 2) & 1) as u8;
                     let teie = ((value >> 3) & 1) as u8;
                     let flags = tcie | (htie << 1) | (teie << 2);
                     set_dma_intr_info(dma_global_slot(name, stream_idx), irq, flags);
-                    if tcie != 0 || htie != 0 || teie != 0 {
-                        sys.p.nvic.borrow_mut().set_intr_pending(irq);
-                    }
+                    // No pend at EN: silicon pends TCIE at terminal
+                    // count (mark_dma_completed). An EN-time pend ran
+                    // handlers twice per transfer (BF spiIrqHandler
+                    // freed the segment list, then faulted on the
+                    // completion pend with curSegment==BUS_SPI_FREE).
                     // CNDTR stays live until the TC hook
                     // (flip_stream_target) zeroes it or reloads it
                     // for CIRC; EN likewise stays set until TC.
@@ -575,8 +676,14 @@ impl Stream {
                 // set the target (silicon ignores it); mask it out so a
                 // read-modify-write of CR never flips the latch.
                 value &= !(1 << 19);
+                // EN 0->1 edge only (see the F1 arm): an EN=1 rewrite
+                // while enabled must not re-stage/reload. Crazyflie
+                // cf2's I2C1 RX stream was re-staged by the driver's
+                // DMA_Cmd(ENABLE) workaround in its EV ISR; the
+                // duplicate service wrote past the caller's frame.
+                let en_edge = self.cr & 1 == 0 && value & 1 != 0;
                 self.cr = value;
-                if value & 1 != 0 {
+                if value & 1 != 0 && en_edge {
                     // DBM re-arm: enabling always restarts at M0AR.
                     if value & (1 << 18) != 0 {
                         self.dbm_target_m1 = false;
@@ -589,7 +696,7 @@ impl Stream {
                     // transfer never queues — guest observes EN set
                     // with no completion, then TEIF).
                     if value & (1 << 18) != 0 && !self.fifo_mode() {
-                        self.status |= 1 << 2; // TEIF
+                        self.status |= DMA_TEIF;
                         if (value >> 2) & 1 != 0 {
                             sys.p.nvic.borrow_mut().set_intr_pending(irq);
                         }
@@ -598,29 +705,38 @@ impl Stream {
                     if self.check_fifo_error(sys, irq) {
                         return; // stalled: no transfer queued
                     }
-                    // CIRC reload source (F4 CR bit 8): latched before
-                    // the EN-time NDTR zeroing below.
+                    // CIRC reload source (F4 CR bit 8): latched at EN;
+                    // NDTR itself stays live until the TC settle.
                     self.ndtr_reload = self.ndtr;
                     self.do_xfer(name, sys, stream_idx, false);
                     // TCIF/HTIF are NOT set here: completion flags appear only
                     // once the JS driver services the queue (dma_set_completed
                     // -> dma_check_completion in the LISR/HISR read path).
-                    self.status &= !((1 << 4) | (1 << 3));
+                    self.status &= !(DMA_TCIF | DMA_HTIF);
+                }
+                if value & 1 != 0 {
+                    // Interrupt enables are live-configurable (guest
+                    // DMA_ITConfig after DMA_Cmd(ENABLE) rewrites CR
+                    // with EN still set): re-arm the intr-info snapshot
+                    // on every EN=1 write, edge or not. Gating this
+                    // with the stage starved TC pends (Crazyflie cf2:
+                    // TCIE armed only by the EV-ISR ITConfig rewrite).
                     let tcie = ((value >> 4) & 1) as u8;
                     let htie = ((value >> 3) & 1) as u8;
                     let teie = ((value >> 2) & 1) as u8;
                     let flags = tcie | (htie << 1) | (teie << 2);
                     set_dma_intr_info(dma_global_slot(name, stream_idx), irq, flags);
-                    if tcie != 0 || htie != 0 || teie != 0 {
-                        sys.p.nvic.borrow_mut().set_intr_pending(irq);
-                    }
-                    value &= !1;
-                    self.ndtr = 0;
-                    // CIRC streams keep EN in the stored CR (no
-                    // next_cr EN-clear): the TC requeue gate in
-                    // flip_stream_target tests CR EN, and silicon
-                    // never clears EN under CIRC.
-                    self.next_cr = if value & (1 << 8) != 0 { None } else { Some(value) };
+                    // No pend at EN (see F1 arm): pends at TC only.
+                    // NDTR + EN stay LIVE until the TC settle
+                    // (flip_stream_target): silicon decrements NDTR
+                    // per beat and clears EN at terminal count
+                    // (non-CIRC). Zeroing NDTR / clearing EN at EN
+                    // made NDTR/EN-polling consumers see an instant
+                    // false completion on stale buffer contents
+                    // (Pybricks prime btstack H4 RX: sz1/szN arms
+                    // read as already-done, HCI_Reset replies
+                    // discarded forever). CIRC reloads NDTR at TC.
+                    self.next_cr = None;
                 }
             }
             0x0004 => { self.ndtr = value & 0xFFFF; }
@@ -661,6 +777,21 @@ mod gap10_tests {
         (sys, d)
     }
 
+    // Reserved offsets past Stream7 (0xD0+) must read-as-0 / ignore
+    // writes, never index-panic (panics poison the peripherals RefCell
+    // for every later call). Found by a harness probe reading
+    // 0x400264EC on DMA2 (offset 0xEC -> stream index 9).
+    #[test]
+    fn reserved_stream_offsets_read_zero_no_panic() {
+        let (sys, mut d) = stream("DMA2");
+        for off in [0xD0u32, 0xEC, 0xF8, 0x100] {
+            assert_eq!(d.read(&sys, off), 0, "offset {off:#x} reads 0");
+            d.write(&sys, off, 0xFFFF_FFFF);
+        }
+        // Stream7 FCR (0xCC) still decodes to stream 7.
+        assert_eq!(d.read(&sys, 0xCC), 0);
+    }
+
     // FCR threshold contract: FTH field maps 0/1/2/3 → 1/2/3/4 words.
     #[test]
     fn fcr_threshold_maps_fth() {
@@ -695,6 +826,101 @@ mod gap10_tests {
         assert_eq!(b2.streams[0].status & 1, 0, "direct mode never FEIFs");
     }
 
+    // ADC-DR pacing gate (system.rs mark_dma_completed): a completion
+    // for an ADC-DR stream requeues without TCIF until the staged-
+    // conversion queue can fill the buffer (ArduPilot's ADC DMA IRQ
+    // flood starved USB IRQ67 at ~98% duty).
+    #[test]
+    fn adc_dr_completion_paces_on_staged_samples() {
+        let (sys, mut d) = stream("DMA2");
+        let b = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        while !crate::system::adc_take_dma().is_empty() {}
+        b.streams[0].par = 0x4001_204C; // ADC1_DR
+        b.streams[0].m0ar = 0x2000_0000;
+        b.streams[0].ndtr = 4;
+        b.streams[0].cr = (1 << 8) | (1 << 10) | (1 << 2); // CIRC | PSIZE=01<<10=bit10 | TCIE
+        let n0 = sys.pending_dma_count();
+        b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | 1, 56 + 0, false);
+        assert_eq!(sys.pending_dma_count(), n0 + 1, "EN stages the ADC transfer");
+        let _t = sys.take_pending_dma_transfer(0).expect("staged");
+        sys.mark_dma_completed(8, true); // DMA2 stream0 global slot 8
+        assert!(!sys.dma_check_completion(8), "no TCIF before staged samples fill the buffer");
+        assert_eq!(sys.pending_dma_count(), n0 + 1, "gated completion requeues the transfer");
+        for _ in 0..4 { crate::system::adc_stage_dma(0x800); }
+        let _t = sys.take_pending_dma_transfer(0).expect("requeued");
+        sys.mark_dma_completed(8, true);
+        assert!(sys.dma_check_completion(8), "TCIF latches once staged samples fill the buffer");
+    }
+
+    // TCIE pends at terminal count, never at EN. An EN-time pend made
+    // BF's spiIrqHandler run twice per SPI DMA exchange (once at
+    // stream enable, once at completion): the first run advanced/
+    // freed the segment list, the second dereferenced curSegment==0
+    // (BUS_SPI_FREE) through the boot alias and blx'd into the vector
+    // table (BMI270 gyro read hang, faultwatch-proven). Silicon sets
+    // TCIF and pends only when the transfer completes.
+    #[test]
+    fn en_write_with_tcie_does_not_pend_until_completion() {
+        let (sys, mut d) = stream("DMA2");
+        let b = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        sys.p.nvic.borrow_mut().clear_pending(56);
+        b.streams[0].par = 0x4001_300C; // SPI1_DR (not ADC: no pacing gate)
+        b.streams[0].m0ar = 0x2000_0000;
+        b.streams[0].ndtr = 4;
+        b.streams[0].cr = (1 << 10) | (1 << 4); // PSIZE=01 | TCIE (F4 CR bit4)
+        b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | 1, 56, false);
+        assert!(!sys.p.nvic.borrow().irq_pending(56), "EN write must not pend the TCIE IRQ");
+        let _t = sys.take_pending_dma_transfer(0).expect("transfer staged at EN");
+        sys.mark_dma_completed(8, true); // DMA2 stream0 global slot 8
+        assert!(sys.p.nvic.borrow().irq_pending(56), "completion pends the TCIE IRQ");
+        sys.p.nvic.borrow_mut().clear_pending(56);
+        // Consume the process-global completion latch so later tests
+        // reading DMA2's LISR don't inherit this slot's TCIF.
+        let _ = sys.dma_check_completion(8);
+    }
+
+    // EN=1 rewrite while already enabled must not re-stage: silicon
+    // treats it as a no-op (NDTR not reloaded, no restart). Crazyflie
+    // cf2's I2C1 RX stream hit this via the i2c driver's EV-ISR
+    // DMA_Cmd(ENABLE) workaround — the duplicate staging made the JS
+    // driver service the transfer twice, and the second write landed
+    // on the caller's dead stack frame (sensorsInit pop fault).
+    #[test]
+    fn en_rewrite_while_enabled_does_not_restage() {
+        let (sys, mut d) = stream("DMA2");
+        let b = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        b.streams[0].par = 0x4001_300C; // SPI1_DR
+        b.streams[0].m0ar = 0x2000_3000;
+        b.streams[0].ndtr = 2;
+        b.streams[0].cr = 1 << 10; // PSIZE=01, TCIE off at the edge
+        let n0 = sys.pending_dma_count();
+        sys.p.nvic.borrow_mut().clear_pending(56);
+        b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | 1, 56, false);
+        assert_eq!(sys.pending_dma_count(), n0 + 1, "EN edge stages");
+        // Workaround + ITConfig shape: DMA_ITConfig(TCIE) and
+        // DMA_Cmd(ENABLE) rewrites CR with EN still set. Neither may
+        // re-stage, but the TCIE bit must re-arm the intr-info latch
+        // (silicon TIE bits are live) or TC never pends.
+        b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | (1 << 4), 56, false);
+        assert_eq!(sys.pending_dma_count(), n0 + 1, "EN=1 rewrite must not re-stage");
+        let t = sys.take_pending_dma_transfer(0).expect("staged at edge");
+        assert_eq!(t.dst, 0x2000_3000);
+        sys.mark_dma_completed(8, true); // DMA2 stream0 global slot 8
+        assert!(sys.p.nvic.borrow().irq_pending(56), "TCIE armed by the EN=1 rewrite pends at TC");
+        sys.p.nvic.borrow_mut().clear_pending(56);
+        let _ = sys.dma_check_completion(8);
+        assert_eq!(sys.pending_dma_count(), n0, "queue drained");
+        // Disable, reprogram, re-enable: the new edge stages again.
+        b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr & !1, 56, false);
+        b.streams[0].m0ar = 0x2000_4000;
+        b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | 1, 56, false);
+        assert_eq!(sys.pending_dma_count(), n0 + 1, "re-enable edge stages again");
+        let t2 = sys.take_pending_dma_transfer(0).expect("re-staged");
+        assert_eq!(t2.dst, 0x2000_4000);
+        sys.mark_dma_completed(8, true);
+        let _ = sys.dma_check_completion(8);
+    }
+
     // DBM without FIFO (direct mode) is a config error: TEIF latches,
     // no transfer queued.
     #[test]
@@ -706,8 +932,105 @@ mod gap10_tests {
         b.streams[0].ndtr = 8;
         let n0 = sys.pending_dma_count();
         b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | 1, 56 + 0, false);
-        assert_ne!(b.streams[0].status & (1 << 2), 0, "TEIF on DBM+direct");
+        assert_ne!(b.streams[0].status & DMA_TEIF, 0, "TEIF on DBM+direct");
         assert_eq!(sys.pending_dma_count(), n0, "stalled: nothing queued");
+    }
+
+    // Silicon LISR/HISR layout (RM0090/SVD): within-field FEIF+0,
+    // TEIF+3, HTIF+4, TCIF+5; field bases [0, 6, 16, 22] for streams
+    // 0-3 (LISR) and 4-7 (HISR). Regression pin for PX4/NuttX: its
+    // SDIO completion waits on DMA2S6 TCIF at HISR bit21 — the old
+    // contiguous i*6 packing latched it at bit16 (the FEIF6 seat),
+    // so every SDIO transfer timed out in the guest.
+    #[test]
+    fn lisr_hisr_silicon_field_layout() {
+        let (_sys, mut d) = stream("DMA2");
+        let b = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        // Drain any stale completion latch left in the process-global
+        // DMA_COMPLETED slots by earlier tests (the LISR/HISR read
+        // path latches TCIF|HTIF from it), then set fields directly.
+        let _ = b.read(&_sys, 0x00);
+        let _ = b.read(&_sys, 0x04);
+        b.streams[0].status = DMA_TCIF; // LISR bit5
+        b.streams[2].status = DMA_TCIF | DMA_HTIF; // LISR bits21,20
+        b.streams[3].status = DMA_TCIF; // LISR bit27
+        b.streams[6].status = DMA_TCIF | DMA_HTIF; // HISR bits21,20
+        b.streams[7].status = DMA_TCIF; // HISR bit27
+        assert_eq!(b.read(&_sys, 0x00), (1 << 5) | (1 << 21) | (1 << 20) | (1 << 27),
+            "LISR fields at silicon bases");
+        assert_eq!(b.read(&_sys, 0x04), (1 << 21) | (1 << 20) | (1 << 27),
+            "HISR fields at silicon bases (TCIF6=bit21)");
+        // IFCR w1c at the silicon positions clears exactly that flag.
+        b.write(&_sys, 0x0C, 1 << 21); // HIFCR TCIF6
+        assert_eq!(b.read(&_sys, 0x04), (1 << 20) | (1 << 27),
+            "HIFCR bit21 clears TCIF6 only");
+        b.write(&_sys, 0x08, 1 << 21); // LIFCR TCIF2
+        assert_eq!(b.read(&_sys, 0x00), (1 << 5) | (1 << 20) | (1 << 27),
+            "LIFCR bit21 clears TCIF2 only");
+    }
+
+    // Silicon stream IRQ seats (F407 SVD): DMA1S7=47 (not 18),
+    // DMA2S5/6/7 = 68/69/70 (not 61/62/63 — those are ETH/ETH_WKUP).
+    // Regression pin for PX4/NuttX SDIO: guest enables IRQ69 for
+    // DMA2S6 completion; the old 56+6=62 pend was never delivered.
+    #[test]
+    fn stream_irq_silicon_seats() {
+        let (_s1, mut d1) = stream("DMA1");
+        let b1 = d1.as_any_mut().downcast_mut::<Dma>().unwrap();
+        let want1: Vec<i32> = (0..8).map(|s| b1.stream_irq(s)).collect();
+        assert_eq!(want1, vec![11, 12, 13, 14, 15, 16, 17, 47], "DMA1 seats");
+        let (sys, mut d) = stream("DMA2");
+        let b = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        let want2: Vec<i32> = (0..8).map(|s| b.stream_irq(s)).collect();
+        assert_eq!(want2, vec![56, 57, 58, 59, 60, 68, 69, 70], "DMA2 seats");
+        // Behavioral: DMA2S6 TCIE completion pends IRQ69, never 62.
+        b.streams[6].par = 0x4001_2C80; // SDIO FIFO (PX4 shape)
+        b.streams[6].m0ar = 0x2000_4640;
+        b.streams[6].ndtr = 512;
+        b.streams[6].fcr = 0;
+        b.streams[6].write("DMA2", &sys, 6, 0x0000, (1 << 4) | 1, b.stream_irq(6), false);
+        let _ = sys.take_pending_dma_transfer(14);
+        sys.p.nvic.borrow_mut().clear_pending(69);
+        sys.mark_dma_completed(14, true);
+        b.flip_stream_target(&sys, 14);
+        assert!(sys.p.nvic.borrow().irq_pending(69), "DMA2S6 TC pends IRQ69");
+        assert!(!sys.p.nvic.borrow().irq_pending(62), "DMA2S6 never pends IRQ62 (ETH_WKUP)");
+    }
+
+    // SDIO-FIFO DMA gate (PX4 lost wakeup): a transfer aimed at the
+    // SDIO FIFO port stages into the deferred queue while the DPSM is
+    // idle (guest dmastart precedes its data CMD on silicon — the DMA
+    // waits for SDIO requests). The system tick releases it once a
+    // data CMD arms the phase; non-SDIO DMA is never gated.
+    #[test]
+    fn sdio_fifo_dma_deferred_until_data_armed() {
+        use crate::system::{DmaDir, DmaTransfer};
+        crate::system::set_sdio_data_active(false);
+        let sys = test_dummy_system();
+        let sdio_xfer = DmaTransfer {
+            direction: DmaDir::Read, stream_idx: 14, dma_name: "DMA2".to_string(),
+            src: 0x4001_2C80, dst: 0x2000_4640, size: 512,
+            peri_addr: 0x4001_2C80, peripheral: true, pinc: false, p_size: 4, d_size: 0, pack_mode: 0,
+        };
+        sys.queue_dma_transfer(sdio_xfer);
+        assert_eq!(sys.pending_dma_count(), 0, "SDIO FIFO DMA deferred while DPSM idle");
+        sys.tick();
+        assert_eq!(sys.pending_dma_count(), 0, "still deferred after a tick with DPSM idle");
+        // CMD arm publishes the mirror (pinned in sdio.rs); tick releases.
+        crate::system::set_sdio_data_active(true);
+        sys.tick();
+        assert_eq!(sys.pending_dma_count(), 1, "deferred SDIO DMA released at tick after CMD arm");
+        let t = sys.take_pending_dma_transfer(0).expect("released transfer");
+        assert_eq!(t.peri_addr, 0x4001_2C80);
+        // Non-SDIO DMA stages immediately even with the mirror clear.
+        crate::system::set_sdio_data_active(false);
+        sys.queue_dma_transfer(DmaTransfer {
+            direction: DmaDir::Read, stream_idx: 14, dma_name: "DMA2".to_string(),
+            src: 0x4001_1004, dst: 0x2000_4640, size: 8,
+            peri_addr: 0x4001_1004, peripheral: true, pinc: false, p_size: 4, d_size: 0, pack_mode: 0,
+        });
+        assert_eq!(sys.pending_dma_count(), 1, "non-SDIO DMA stages immediately");
+        let _ = sys.take_pending_dma_transfer(0);
     }
 
     // DBM+CT: EN arms M0 (CT reads 0); flip at TC points at M1 (CT=1).
@@ -808,6 +1131,39 @@ mod gap10_tests {
         assert_eq!(d.read(&sys, 0x00) & 0xF, 0, "IFCR GIF clears the group");
     }
 
+    // F0/G0 grouped seats (SVD-parsed table): ch1+2 TC pends vectors
+    // 9/10 — never the F4 stream seats 11/12. Fail-pre: without
+    // set_f1_seats this pends 12 (the stream formula).
+    #[test]
+    fn f1_grouped_seats_pend_svd_vectors() {
+        let (sys, mut d) = f1_dma();
+        d.as_any_mut().downcast_mut::<Dma>().unwrap()
+            .set_f1_seats([9, 10, 10, 11, 11, 11, 11, 11]);
+        let dm = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        assert_eq!(dm.f1_seats(), Some([9, 10, 10, 11, 11, 11, 11, 11]));
+        assert_eq!(dm.stream_irq(0), 9, "CH1 seat");
+        assert_eq!(dm.stream_irq(1), 10, "CH2 seat (grouped)");
+        assert_eq!(dm.stream_irq(3), 11, "CH4 seat (grouped)");
+        // Behavioral: complete a CH2 MEM2MEM transfer; TCIE pends 10.
+        sys.p.nvic.borrow_mut().clear_pending(10);
+        sys.p.nvic.borrow_mut().clear_pending(12);
+        // ch2 (idx1): CCR@0x1C, CNDTR@0x20, CPAR@0x24, CMAR@0x28.
+        d.write(&sys, 0x24, 0x2000_0100);
+        d.write(&sys, 0x28, 0x2000_0200);
+        d.write(&sys, 0x20, 16);
+        let ccr = (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 1) | 1;
+        d.write(&sys, 0x1C, ccr);
+        let _ = sys.take_pending_dma_transfer(0);
+        sys.mark_dma_completed(1, true);
+        d.as_any_mut().downcast_mut::<Dma>().unwrap().flip_stream_target(&sys, 1);
+        assert!(sys.p.nvic.borrow().irq_pending(10), "CH2 TC pends grouped IRQ10");
+        assert!(!sys.p.nvic.borrow().irq_pending(12), "CH2 never pends F4-seat IRQ12");
+        sys.p.nvic.borrow_mut().clear_pending(10);
+        // Drain the global completion atomic for slot 1 (ISR read
+        // latches it) — leaving it set poisons the next test's ISR.
+        let _ = d.read(&sys, 0x00);
+    }
+
     // CIRC: CNDTR reloads from the EN-time value at TC, EN stays set,
     // AND the transfer auto-requeues (no guest CCR rewrite): a second
     // completion follows with identical src/dst/size staged, CNDTR
@@ -873,6 +1229,33 @@ mod gap10_tests {
         assert_eq!(d.read(&sys, 0x14), 8, "second TC reloads NDTR again");
         assert_eq!(sys.pending_dma_count(), 1, "second TC requeues again");
         assert!(sys.dma_check_completion(0), "TCIF latch fires per completion");
+    }
+
+    // F4 stream state is LIVE until TC (silicon): NDTR reads the
+    // programmed count pre-TC and EN stays set until terminal
+    // count, where non-CIRC settles NDTR=0 + EN clear. The old
+    // EN-time zeroing/clearing made NDTR/EN pollers see an instant
+    // false completion (Pybricks prime btstack H4 RX stall:
+    // HCI_Reset replies landed in the buffer but every poll read
+    // "already done" on stale contents). Fails pre-fix on both
+    // pre-TC asserts.
+    #[test]
+    fn f4_ndtr_and_en_live_until_tc() {
+        let (sys, mut d) = stream("DMA1");
+        d.write(&sys, 0x18, 0x4001_3804); // PAR (USART1 DR)
+        d.write(&sys, 0x1C, 0x2000_0200); // M0AR
+        d.write(&sys, 0x14, 8);           // NDTR
+        let cr = (1 << 4) | 1;            // TCIE | EN (DIR=Read, non-CIRC)
+        d.write(&sys, 0x10, cr);
+        assert_eq!(d.read(&sys, 0x14), 8, "NDTR live readback pre-TC");
+        assert_eq!(d.read(&sys, 0x10) & 1, 1, "EN stays set pre-TC");
+        assert_eq!(d.read(&sys, 0x10) & 1, 1, "EN stays set on repeated CR reads pre-TC");
+        assert_eq!(d.read(&sys, 0x14), 8, "NDTR still live on repeated reads pre-TC");
+        let _t = sys.take_pending_dma_transfer(0).expect("staged");
+        sys.mark_dma_completed(0, true);
+        d.as_any_mut().downcast_mut::<Dma>().unwrap().flip_stream_target(&sys, 0);
+        assert_eq!(d.read(&sys, 0x14), 0, "non-CIRC NDTR=0 at TC");
+        assert_eq!(d.read(&sys, 0x10) & 1, 0, "non-CIRC EN clears at TC");
     }
 
     // Completion fan-out ownership through the REAL system map:
@@ -943,7 +1326,14 @@ mod gap10_tests {
         let t = sys.take_pending_dma_transfer(0).expect("staged transfer");
         assert_eq!(t.stream_idx, 12, "DMA2 ch5 -> GLOBAL slot 8+4=12 (DMA1 ch5 would be 4)");
         assert_eq!(t.size, 16, "4 items x 32-bit");
-        assert!(sys.p.nvic.borrow().irq_pending(60), "TCIE pends DMA2 ch5 IRQ60");
+        // Silicon: TCIE pends at terminal count, not at EN (the EN-time
+        // pend this asserted before was the BF spiIrqHandler double-run
+        // defect — see en_write_with_tcie_does_not_pend_until_completion).
+        assert!(!sys.p.nvic.borrow().irq_pending(60), "EN does not pend DMA2 ch5 IRQ60");
+        sys.mark_dma_completed(12, true);
+        assert!(sys.p.nvic.borrow().irq_pending(60), "TC pends DMA2 ch5 IRQ60");
+        sys.p.nvic.borrow_mut().clear_pending(60);
+        let _ = sys.dma_check_completion(12);
         // Past-the-end offsets (would be ch6) are inert.
         d.write(&sys, 0x6C, 0x2000_0300); // ch6 CPAR slot on a 7ch map
         d.write(&sys, 0x78, 0x2000_0400);

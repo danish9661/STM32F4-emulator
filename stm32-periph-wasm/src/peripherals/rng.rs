@@ -79,7 +79,10 @@ impl Default for Rng {
 
 impl Rng {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "RNG" { Some(Box::new(Self::default())) } else { None }
+        // "TRNG" = STM32WB09 spelling of the same block (stm32wb09.svd
+        // TRNG @0x48600000, RNG_CR/SR/VAL regs) — WB05/06/07 spell it
+        // "RNG". Same register map either way.
+        if name == "RNG" || name == "TRNG" { Some(Box::new(Self::default())) } else { None }
     }
 
     /// WB55 layout flip (SVD-content detection in `from_svd`): SR bits

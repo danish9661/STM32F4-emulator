@@ -33,6 +33,15 @@ impl Peripheral for Stir {
                 return;
             }
         }
+        // S5c (rsemu STIR_NS arm, MIT): from Non-secure state (incl.
+        // Secure code reaching STIR_NS through the 0xE002E000 alias,
+        // which presents Non-secure here) only IRQs whose ITNS bit
+        // targets Non-secure may be pended.
+        if crate::system::tz_active() && !crate::system::current_secure()
+            && !sys.p.nvic.borrow().targets_ns(irq)
+        {
+            return;
+        }
         sys.p.nvic.borrow_mut().set_intr_pending(irq);
     }
 }

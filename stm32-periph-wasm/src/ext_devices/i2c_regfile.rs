@@ -13,12 +13,17 @@ pub struct I2cRegFileConfig {
     pub address: u8,
     pub size: usize,
     pub init: Vec<u8>,
+    /// Per-register clear-on-read masks (self-clearing status/reset bits,
+    /// e.g. LSM6DS3TR-C CTRL3 SW_RESET): a read returns the masked bits
+    /// set, then clears them in storage. Empty/short = no masks.
+    pub clear_on_read: Vec<u8>,
 }
 
 pub struct I2cRegFile {
     pub config: I2cRegFileConfig,
     name: String,
     regs: Vec<u8>,
+    clear_on_read: Vec<u8>,
     ptr: usize,
     phase: RegFilePhase,
 }
@@ -32,10 +37,13 @@ impl I2cRegFile {
     pub fn new(config: I2cRegFileConfig) -> Self {
         let mut regs = config.init.clone();
         regs.resize(config.size, 0);
+        let mut clear_on_read = config.clear_on_read.clone();
+        clear_on_read.resize(config.size, 0);
         I2cRegFile {
             config,
             name: String::new(),
             regs,
+            clear_on_read,
             ptr: 0,
             phase: RegFilePhase::Addr,
         }
@@ -65,6 +73,14 @@ impl ExtDevice<(), u8> for I2cRegFile {
     fn read(&mut self, _sys: &System, _addr: ()) -> u8 {
         self.phase = RegFilePhase::Data;
         let v = self.regs.get(self.ptr).copied().unwrap_or(0);
+        // Self-clearing bits: the read observes them set, storage clears.
+        if let Some(&mask) = self.clear_on_read.get(self.ptr) {
+            if mask != 0 {
+                if let Some(r) = self.regs.get_mut(self.ptr) {
+                    *r &= !mask;
+                }
+            }
+        }
         self.ptr = (self.ptr + 1) % self.config.size.max(1);
         v
     }
@@ -95,6 +111,7 @@ mod tests {
             address: 0x68,
             size: 8,
             init: vec![0x11, 0x22, 0x33],
+            clear_on_read: vec![],
         })
     }
 
@@ -122,6 +139,34 @@ mod tests {
         // reads continue from the register after the last write (ptr=3)
         assert_eq!(d.read(&crate::system::test_dummy_system(), ()), 0x00);
         assert_eq!(d.read(&crate::system::test_dummy_system(), ()), 0x00);
+    }
+
+    #[test]
+    fn clear_on_read_bits_self_clear_after_read() {
+        // LSM6DS3TR-C CTRL3 SW_RESET shape: guest writes bit0=1, polls
+        // reset_get until it reads 0. First read observes 1 and clears;
+        // second read observes 0. Non-masked bits survive both reads.
+        let mut d = I2cRegFile::new(I2cRegFileConfig {
+            peripheral: "I2C2".into(),
+            address: 0x6A,
+            size: 0x80,
+            init: vec![],
+            clear_on_read: {
+                let mut m = vec![0u8; 0x80];
+                m[0x12] = 0x01;
+                m
+            },
+        });
+        d.reset();
+        d.write(&crate::system::test_dummy_system(), (), 0x12); // pointer
+        d.write(&crate::system::test_dummy_system(), (), 0x05); // CTRL3 = SW_RESET|BDU
+        d.reset();
+        d.write(&crate::system::test_dummy_system(), (), 0x12);
+        assert_eq!(d.read(&crate::system::test_dummy_system(), ()), 0x05, "first poll sees SW_RESET set");
+        assert_eq!(d.get(0x12), 0x04, "SW_RESET self-cleared in storage, BDU survives");
+        d.reset();
+        d.write(&crate::system::test_dummy_system(), (), 0x12);
+        assert_eq!(d.read(&crate::system::test_dummy_system(), ()), 0x04, "second poll sees reset done");
     }
 
     #[test]

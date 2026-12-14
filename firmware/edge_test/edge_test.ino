@@ -138,7 +138,9 @@ volatile int dma2_irq_fired;
 
 extern "C" void DMA2_Stream0_IRQHandler(void) {
     dma2_irq_fired = 1;
-    DMA2_LIFCR = (1 << 4) | (1 << 3);
+    // Silicon LISR stream-0 field: TCIF=bit5, HTIF=bit4 (RM0090).
+    // Clearing TCIF matters: a level IRQ left asserted re-pends on return.
+    DMA2_LIFCR = (1 << 5) | (1 << 4);
 }
 
 void setup() {
@@ -159,12 +161,13 @@ void setup() {
     CHECK(dma_dst[2] == 0x12345678, "DMA dst[2]");
     CHECK(dma_dst[3] == 0x87654321, "DMA dst[3]");
 
-    CHECK((DMA2_LISR & (1 << 4)) != 0, "DMA TCIF set");
-    CHECK((DMA2_LISR & (1 << 3)) != 0, "DMA HTIF set");
+    // Silicon seats (RM0090): TCIF0=bit5, HTIF0=bit4 of LISR.
+    CHECK((DMA2_LISR & (1 << 5)) != 0, "DMA TCIF set");
+    CHECK((DMA2_LISR & (1 << 4)) != 0, "DMA HTIF set");
+    DMA2_LIFCR = (1 << 5);
+    CHECK((DMA2_LISR & (1 << 5)) == 0, "DMA TCIF cleared by LIFCR");
     DMA2_LIFCR = (1 << 4);
-    CHECK((DMA2_LISR & (1 << 4)) == 0, "DMA TCIF cleared by LIFCR");
-    DMA2_LIFCR = (1 << 3);
-    CHECK((DMA2_LISR & (1 << 3)) == 0, "DMA HTIF cleared by LIFCR");
+    CHECK((DMA2_LISR & (1 << 4)) == 0, "DMA HTIF cleared by LIFCR");
 
     // DMA 16-bit transfer (MSIZE=PSIZE=16-bit via bits 11:10=01, 9:8=01)
     DMA2_S4_PAR  = (uint32_t)&dma_src8[0];

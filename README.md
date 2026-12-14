@@ -1,10 +1,10 @@
-# STM32F4 Emulator (`stm32f4-emu`)
+# STM32-Emu (`stm32-emu`)
 
-[![npm version](https://img.shields.io/npm/v/stm32f4-emu.svg)](https://www.npmjs.com/package/stm32f4-emu)
-[![npm downloads](https://img.shields.io/npm/dm/stm32f4-emu.svg)](https://www.npmjs.com/package/stm32f4-emu)
+[![npm version](https://img.shields.io/npm/v/stm32-emu.svg)](https://www.npmjs.com/package/stm32-emu)
+[![npm downloads](https://img.shields.io/npm/dm/stm32-emu.svg)](https://www.npmjs.com/package/stm32-emu)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/danish9661/STM32F4-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/danish9661/STM32F4-emulator/actions/workflows/ci.yml)
-[![Pages](https://github.com/danish9661/STM32F4-emulator/actions/workflows/pages.yml/badge.svg)](https://github.com/danish9661/STM32F4-emulator/actions/workflows/pages.yml)
+[![CI](https://github.com/danish9661/stm32-emu/actions/workflows/ci.yml/badge.svg)](https://github.com/danish9661/stm32-emu/actions/workflows/ci.yml)
+[![Pages](https://github.com/danish9661/stm32-emu/actions/workflows/pages.yml/badge.svg)](https://github.com/danish9661/stm32-emu/actions/workflows/pages.yml)
 
 > **Status: emulation complete.** All 41 peripheral modules are Detailed
 > (0 Partial), all five board maps verify green (37/37/72/73/59 presets),
@@ -34,7 +34,7 @@ npm package.
 
 The browser demo deploys to GitHub Pages:
 
-**https://danish9661.github.io/STM32F4-emulator/**
+**https://danish9661.github.io/stm32-emu/**
 
 A single console page that starts **idle** — nothing runs until you pick a
 firmware: a preset dropdown with 223 bundled binaries (network demos, a
@@ -105,12 +105,12 @@ node cli.mjs ../../firmware/eth_http/eth_http.bin 10000000 \
 
 ## Use it as a library (npm package)
 
-`npm pack` produces `stm32f4-emu` — the full emulator as a library,
+`npm pack` produces `stm32-emu` — the full emulator as a library,
 with all WASM assets, the SVD register map, and the firmware binaries
 bundled:
 
 ```js
-import { createSTM32F407, createNetSim, FIRMWARES } from 'stm32f4-emu';
+import { createSTM32F407, createNetSim, FIRMWARES } from 'stm32-emu';
 
 const netsim = createNetSim();                        // canned DHCP/TCP/HTTP peer
 const emu = await createSTM32F407({
@@ -254,7 +254,7 @@ firmware .bin ──► Rust WASM CPU (Thumb-2 + NVIC/exceptions)
 │   ├── test_component_*.mjs Component-API tests, one firmware each (npm test)
 │   ├── test_doom_wasm.mjs  Node DOOM boot/menu/gameplay/save test
 │   └── vendor/              Browser WASM build (CPU + peripherals), SVD
-├── index.mjs, package.json  npm package entry (stm32f4-emu)
+├── index.mjs, package.json  npm package entry (stm32-emu)
 ├── mcp/                     MCP server (drive the emulator from an AI agent)
 ├── .github/workflows/       CI (Linux/Windows/macOS test matrix) + Pages deploy
 ├── tools/make_firmware.mjs  Regenerates site/firmware.js from firmware/*/.bin

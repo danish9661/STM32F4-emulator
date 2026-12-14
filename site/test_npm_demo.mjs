@@ -1,6 +1,6 @@
 // npm demo smoke test — the one command a fresh consumer runs.
 // Boots the bundled `blinky` demo through the PUBLISHED entry point
-// (index.mjs, the same import an `npm install stm32f4-emu` user gets),
+// (index.mjs, the same import an `npm install stm32-emu` user gets),
 // asserts the boot banner + LED toggles, prints PASS, exit 0.
 // NOTE: deliberately uses only index.mjs + the MIT/BSD bundle. It never
 // touches demo-only GPL payload (firmware/doom, site/doom*.html/js, WAD).

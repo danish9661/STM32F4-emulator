@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// stm32f4-emu — headless CLI to load and run an STM32F4 firmware image.
+// stm32-emu — headless CLI to load and run an STM32F4 firmware image.
 //
-//   stm32f4-emu <firmware> [--inst N] [--format auto|bin|hex|elf] [--verbose]
+//   stm32-emu <firmware> [--inst N] [--format auto|bin|hex|elf] [--verbose]
 //                   [--lowpower]
 //
 // Loads a .bin/.elf/.hex firmware, boots it in the emulator, and streams the
@@ -23,10 +23,10 @@ const svdFor = (f) => svdCache[f] || (svdCache[f] = readFileSync(resolve(__dirna
 const wasmBytes = new Uint8Array(readFileSync(resolve(__dirname, 'site/vendor/stm32_periph_wasm_bg.wasm')));
 const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8'));
 
-const USAGE = `stm32f4-emu — run an STM32F4 firmware image in the emulator
+const USAGE = `stm32-emu — run an STM32F4 firmware image in the emulator
 
 Usage:
-  stm32f4-emu <firmware> [options]
+  stm32-emu <firmware> [options]
 
 Arguments:
   <firmware>            path to a firmware image (.bin, .elf, or .hex)
@@ -41,9 +41,9 @@ Options:
   -V, --version         show version
 
 Examples:
-  stm32f4-emu build/firmware.bin
-  stm32f4-emu app.elf --inst 5000000 --verbose
-  stm32f4-emu deep_sleep_demo.bin --lowpower
+  stm32-emu build/firmware.bin
+  stm32-emu app.elf --inst 5000000 --verbose
+  stm32-emu deep_sleep_demo.bin --lowpower
 `;
 
 function fail(msg) {
@@ -71,7 +71,7 @@ async function main() {
     for (let i = 0; i < args.length; i++) {
         const a = args[i];
         if (a === '-h' || a === '--help') { process.stdout.write(USAGE); process.exit(0); }
-        if (a === '-V' || a === '--version') { process.stdout.write(`stm32f4-emu ${pkg.version}\n`); process.exit(0); }
+        if (a === '-V' || a === '--version') { process.stdout.write(`stm32-emu ${pkg.version}\n`); process.exit(0); }
         if (a === '-v' || a === '--verbose') { verbose = true; continue; }
         if (a === '-l' || a === '--lowpower') { lowpower = true; continue; }
         if (a === '-n' || a === '--inst') {
@@ -131,6 +131,8 @@ async function main() {
             wasmInit: wasmBytes,
             flash_size: chip.flash_size, ram_size: chip.ram_size,
             chipHint: chip.svd.replace(/\.svd$/, ''),
+            ...(chip.strictCm0 ? { strictCm0: true } : {}),
+            ...(chip.strictCm3 ? { strictCm3: true } : {}),
             extra_mem, lowpower,
         });
     } catch (e) {
@@ -166,6 +168,6 @@ async function main() {
 }
 
 main().catch((e) => {
-    process.stderr.write(`stm32f4-emu: ${e.message}\n`);
+    process.stderr.write(`stm32-emu: ${e.message}\n`);
     process.exit(1);
 });

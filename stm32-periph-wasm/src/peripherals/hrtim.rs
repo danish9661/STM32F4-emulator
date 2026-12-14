@@ -53,15 +53,40 @@
 //!   sets the Common FLTx flag and pends the FLT IRQ. SYSFLT (bit 5)
 //!   never asserts (no system-fault source in the model).
 //!
+//! Capture units (live datapath): CPT1R/CPT2R latch the timer CNT on
+//! the enabled CPTxCR sources — SWCPT (bit 0, software write trigger,
+//! self-clears), UDPCPT (bit 1, at the repetition-expired update
+//! event; latches PER, the end-of-period count) and EXEV1..10CPT
+//! (bits 2..11, external events injected by the harness via
+//! `hrtim_inject_event` — the model has no EEFx pin layer, the same
+//! seam as tim_inject_capture). CPTx flags (ISR bits 7/8) latch and
+//! pend via DIER CPTxIE; CPTxR is read-only on silicon (writes ignored
+//! here too) and DIR (bit 16) reads 0 (up-count only). Cross-timer
+//! capture trigger bits (CPTxCR[31:12]) stay stored: the HAL header
+//! exports no capture-trigger attribution and the SVD blocks do not
+//! cover the destination timer's own events, so the mapping is not
+//! verifiable from in-repo sources — guessing it would be silent
+//! wrongness.
+//!
 //! Documented stores (read-back correct, no datapath):
-//! - Capture units (CPT1R/CPT2R reads return the stored seed, CPT flags
-//!   never fire), chopper (CHPxR), push-pull/single-pulse modes in CR,
-//!   burst mode (BMCR/BMTRG/BMCMPR/BMPER stored; burst counter not run),
-//!   ADC trigger routing (ADCxR/ADCER/ADCUR/ADCPSx), external-event
-//!   filtering (EECRx/EEFxR), DLL calibration (DLLCR; DLLRDY never
-//!   sets), DMA request enables (DIER high bits), burst-DMA update
-//!   registers (BDMUPDR/BDTxUPR/BDMADR), O1STAT/O2STAT/CPPSTAT/
-//!   IPPSTAT/DLYPRT status bits (read 0), synchronization inputs.
+//! - Chopper (CHPxR): CHPFRQ's carrier-frequency table is RM0440-only
+//!   (not in the in-repo SVD/HAL excerpts), so the carrier phase
+//!   cannot be computed honestly; STRTPW/CHPDTY/CHPFRQ store.
+//! - Burst mode (BMCR/BMTRG/BMCMPR/BMPER): the burst counter is
+//!   clocked by BMCLK (timer counters or external-event pins — the
+//!   EEV sources need the absent pin layer) with BMPRSC prescaler
+//!   ratios and BMOM continuous/idle modes; a software-trigger-only
+//!   subset would mis-model BMSTAT/BMPER timing, so stores stand.
+//! - ADC trigger routing (ADCxR/ADCER/ADCUR/ADCPSx): no cross-
+//!   peripheral trigger fabric exists (the DMAMUX-less seam documented
+//!   in mdma.rs); the ADC models cannot be triggered from here.
+//! - Push-pull/single-pulse modes in CR, external-event filtering
+//!   (EECRx/EEFxR — EXEV capture reads the unfiltered event; the
+//!   filter/latch datapath needs the pin layer), DLL calibration
+//!   (DLLCR; DLLRDY never sets), DMA request enables (DIER high bits),
+//!   burst-DMA update registers (BDMUPDR/BDTxUPR/BDMADR),
+//!   O1STAT/O2STAT/CPPSTAT/IPPSTAT/DLYPRT status bits (read 0),
+//!   synchronization inputs.
 //! - Timer counters run independently (each from its own CK_PSCx);
 //!   silicon's master-synchronous period alignment is not modeled.
 //! - Cross-timer events apply at tick-batch granularity: events from
@@ -224,6 +249,32 @@ impl Hrtim {
         let t = &self.timers[x];
         if t.isr & t.dier & 0x7FFF != 0 {
             self.pend(sys, self.irqs[1 + x]);
+        }
+    }
+
+    /// Latch a capture: CPTxR := val, CPTx flag set, IRQ pends when
+    /// DIER.CPTxIE is on (pend_timer's mask covers ISR bits 7/8).
+    fn do_capture(&mut self, sys: &System, x: usize, u: usize, val: u16) {
+        self.timers[x].cpt[u] = val;
+        self.timers[x].isr |= 1 << (7 + u);
+        self.pend_timer(sys, x);
+    }
+
+    /// Harness external event: fire EXEV `ev` (1..=10) on timer `x`.
+    /// Counters advance to the current instruction count first so the
+    /// latched CNT is the live one. Units whose CPTCR has EXEVnCPT
+    /// capture; others ignore it (EEFxR filtering is not modeled —
+    /// see the module doc).
+    pub fn inject_event(&mut self, sys: &System, x: usize, ev: u32) {
+        if x >= TIMER_X || !(1..=10).contains(&ev) {
+            return;
+        }
+        self.tick2(sys);
+        for u in 0..2 {
+            if self.timers[x].cptcr[u] & (1 << (1 + ev)) != 0 {
+                let cnt = self.timers[x].cnt;
+                self.do_capture(sys, x, u, cnt);
+            }
         }
     }
 
@@ -529,6 +580,16 @@ impl Hrtim {
                             self.timers[x].isr |= (1 << 4) | (1 << 6); // REP|UPD
                             self.timers[x].rep_cnt = self.timers[x].rep;
                             tev.push(EvSrc::TimerUpd { t: x });
+                            // UDPCPT: capture at the update event. The
+                            // batch has already advanced past the wrap,
+                            // so the latched value is PER (the
+                            // end-of-period count) — documented.
+                            for u in 0..2 {
+                                if self.timers[x].cptcr[u] & (1 << 1) != 0 {
+                                    let per = self.timers[x].per;
+                                    self.do_capture(sys, x, u, per);
+                                }
+                            }
                         } else {
                             self.timers[x].rep_cnt -= 1;
                         }
@@ -627,8 +688,7 @@ impl Hrtim {
             0x24 => self.timers[x].cmp[1] = (v & 0xFFFF) as u16,
             0x28 => self.timers[x].cmp[2] = (v & 0xFFFF) as u16,
             0x2C => self.timers[x].cmp[3] = (v & 0xFFFF) as u16,
-            0x30 => self.timers[x].cpt[0] = (v & 0xFFFF) as u16,
-            0x34 => self.timers[x].cpt[1] = (v & 0xFFFF) as u16,
+            0x30 | 0x34 => { /* CPT1R/CPT2R are read-only (capture values) */ }
             0x38 => self.timers[x].dt = v,
             0x3C | 0x40 | 0x44 | 0x48 => {
                 let o = if off >= 0x44 { 1 } else { 0 };
@@ -650,8 +710,18 @@ impl Hrtim {
             0x50 => self.timers[x].eef2 = v,
             0x54 => self.timers[x].rstsrc = v,
             0x58 => self.timers[x].chp = v,
-            0x5C => self.timers[x].cptcr[0] = v,
-            0x60 => self.timers[x].cptcr[1] = v,
+            0x5C | 0x60 => {
+                let u = if off == 0x60 { 1 } else { 0 };
+                // SWCPT (bit 0): software capture trigger — captures
+                // now and self-clears in the stored register.
+                let sw = v & 1 != 0;
+                self.timers[x].cptcr[u] = v & !1;
+                if sw {
+                    self.tick2(sys);
+                    let cnt = self.timers[x].cnt;
+                    self.do_capture(sys, x, u, cnt);
+                }
+            }
             0x64 => self.timers[x].outr = v,
             0x68 => {
                 self.timers[x].fltr = v;
@@ -841,6 +911,26 @@ impl Peripheral for Hrtim {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
+}
+
+/// Harness = the EEFx pin: fire external event `ev` (1..=10) on
+/// timer `timer` (0=A..5=F). Capture units with EXEVnCPT enabled
+/// latch CNT (see `Hrtim::inject_event`). No-op when no HRTIM block
+/// is claimed. Returns true iff a capture fired.
+pub fn hrtim_inject_event(sys: &System, timer: u32, ev: u32) -> bool {
+    for slot in &sys.p.peripherals {
+        let mut b = slot.peripheral.borrow_mut();
+        if let Some(h) = b.as_any_mut().downcast_mut::<Hrtim>() {
+            let x = timer as usize;
+            if x >= TIMER_X || !(1..=10).contains(&ev) {
+                return false;
+            }
+            let before = h.timers[x].isr;
+            h.inject_event(sys, x, ev);
+            return h.timers[x].isr & !before & 0x180 != 0;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1034,6 +1124,86 @@ mod tests {
         p.write(&sys, COM + 0x0C, 4, 1); // ICR FLT1C
         assert_eq!(p.read(&sys, COM + 0x08, 4) & 1, 0, "FLT1 cleared via ICR");
         assert_eq!(out(&p, 0, 0), 1, "TA1 restored after fault clears");
+    }
+
+    fn inject(p: &Peripherals, sys: &Rc<System>, t: u32, ev: u32) -> bool {
+        // Scan the LOCAL map like fault() does (the free fn scans
+        // sys.p, whose dummy map has no HRTIM block; the free fn is
+        // pinned end-to-end in site/test_hrtim_capture.mjs).
+        for slot in &p.peripherals {
+            if slot.start == MST {
+                let mut b = slot.peripheral.borrow_mut();
+                let h = b.as_any_mut().downcast_mut::<Hrtim>().unwrap();
+                if (t as usize) >= TIMER_X {
+                    return false;
+                }
+                let before = h.timers[t as usize].isr;
+                h.inject_event(sys, t as usize, ev);
+                return h.timers[t as usize].isr & !before & 0x180 != 0;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn capture_sw_captures_cnt_and_flags() {
+        let p = g474();
+        let sys = test_dummy_system();
+        p.write(&sys, TA + 0x10, 4, 0x1234); // CNTA preset
+        p.write(&sys, TA + 0x0C, 4, 1 << 7); // DIER CPT1IE
+        p.write(&sys, TA + 0x5C, 4, 1); // CPT1ACR SWCPT
+        assert_eq!(p.read(&sys, TA + 0x30, 4), 0x1234, "CPT1A latched CNT");
+        assert_ne!(p.read(&sys, TA + 0x04, 4) & (1 << 7), 0, "CPT1 flag");
+        assert!(sys.p.nvic.borrow().irq_pending(68), "CPT1IE pends TIMA IRQ");
+        assert_eq!(p.read(&sys, TA + 0x5C, 4) & 1, 0, "SWCPT self-clears");
+        // ICR clears the flag (CPT1C bit 7).
+        p.write(&sys, TA + 0x08, 4, 1 << 7);
+        assert_eq!(p.read(&sys, TA + 0x04, 4) & (1 << 7), 0, "CPT1 cleared via ICR");
+    }
+
+    #[test]
+    fn capture_exev_via_harness_inject() {
+        let p = g474();
+        let sys = test_dummy_system();
+        p.write(&sys, TA + 0x00, 4, 1 << 3); // CONT
+        p.write(&sys, TA + 0x14, 4, 999); // PERA
+        p.write(&sys, TA + 0x10, 4, 0x120); // CNTA
+        p.write(&sys, TA + 0x5C, 4, 1 << 4); // CPT1ACR EXEV3CPT (bit 1+3)
+        p.write(&sys, MST + 0x00, 4, 1 << 17); // TACEN
+        adv(&p, &sys, 5);
+        assert!(inject(&p, &sys, 0, 3), "EXEV3 fires a capture");
+        assert_eq!(p.read(&sys, TA + 0x30, 4) & 0xFFFF, 0x125, "CPT1A = live CNT");
+        assert_ne!(p.read(&sys, TA + 0x04, 4) & (1 << 7), 0, "CPT1 flag from EXEV");
+        // EXEV2 is not enabled on this unit: no capture, value kept.
+        p.write(&sys, TA + 0x10, 4, 0x200);
+        assert!(!inject(&p, &sys, 0, 2), "disabled EXEV2 declines");
+        assert_eq!(p.read(&sys, TA + 0x30, 4) & 0xFFFF, 0x125, "value unchanged");
+        assert!(!inject(&p, &sys, 9, 3), "bad timer declines");
+        assert!(!inject(&p, &sys, 0, 11), "bad event declines");
+    }
+
+    #[test]
+    fn capture_upd_latches_period() {
+        let p = g474();
+        let sys = test_dummy_system();
+        p.write(&sys, TA + 0x00, 4, 1 << 3); // CONT
+        p.write(&sys, TA + 0x14, 4, 99); // PERA
+        p.write(&sys, TA + 0x60, 4, 1 << 1); // CPT2ACR UDPCPT
+        p.write(&sys, MST + 0x00, 4, 1 << 17); // TACEN
+        adv(&p, &sys, 100); // one full period -> update event
+        assert_eq!(p.read(&sys, TA + 0x34, 4) & 0xFFFF, 99, "CPT2A = PER at update");
+        assert_ne!(p.read(&sys, TA + 0x04, 4) & (1 << 8), 0, "CPT2 flag from UPD");
+    }
+
+    #[test]
+    fn capture_reg_readonly_dir_clear() {
+        let p = g474();
+        let sys = test_dummy_system();
+        p.write(&sys, TA + 0x10, 4, 0x0777);
+        p.write(&sys, TA + 0x5C, 4, 1); // SWCPT capture
+        assert_eq!(p.read(&sys, TA + 0x30, 4), 0x0777, "captured value, DIR=0");
+        p.write(&sys, TA + 0x30, 4, 0xBEEF); // CPT1R write: read-only reg
+        assert_eq!(p.read(&sys, TA + 0x30, 4), 0x0777, "write ignored");
     }
 
     #[test]

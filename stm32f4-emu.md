@@ -1,7 +1,7 @@
-# stm32f4-emu — hook spec (for emulator agent)
+# stm32-emu — hook spec (for emulator agent)
 
 Our runner: `OpenHW-studio-frontend/src/worker/runners/stm32f4-runner.ts`.
-Engine site: `public/vendor/board-engines/stm32f4-emu/site/{stm32f4.js,emulator.js}`.
+Engine site: `public/vendor/board-engines/stm32-emu/site/{stm32f4.js,emulator.js}`.
 Status: **wedged — needs core-side work**. Firmware faults/stops at the first I2C data write (`millis()` frozen after ~200, reboot loop, zero runner callbacks).
 
 ## What to add / fix

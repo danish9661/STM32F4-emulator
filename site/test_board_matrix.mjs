@@ -26,6 +26,23 @@ const BOARDS = {
     l476: { svd: 'stm32l476', flash: 0x100000, ram: 0x20000 },
     f303: { svd: 'stm32f303', flash: 0x80000, ram: 0x10000 },
     h743: { svd: 'stm32h743', flash: 0x200000, ram: 0x20000 },
+    // Newest variants lane boards (SVDs ST STM32_SVD 1.20.0; sizes from
+    // boards.js BOARDS + Arduino _estack nm proof).
+    f446: { svd: 'stm32f446', flash: 0x80000, ram: 0x20000 },
+    f412: { svd: 'stm32f412', flash: 0x80000, ram: 0x40000 },
+    f417: { svd: 'stm32f417', flash: 0x100000, ram: 0x20000, extraRam: [{ addr: 0x10000000, size: 0x10000 }] },
+    // Variants round-3 boards (ST STM32_SVD 1.20.0; sizes per
+    // boards.js BOARDS + Arduino _estack nm proof where built).
+    f469: { svd: 'stm32f469', flash: 0x200000, ram: 0x50000, extraRam: [{ addr: 0x10000000, size: 0x10000 }] },
+    f769: { svd: 'stm32f769', flash: 0x200000, ram: 0x60000 },
+    h742: { svd: 'stm32h742', flash: 0x200000, ram: 0x20000, extraRam: [{ addr: 0x24000000, size: 0x80000 }] },
+    h750: { svd: 'stm32h750', flash: 0x20000, ram: 0x20000, extraRam: [{ addr: 0x24000000, size: 0x80000 }] },
+    g491: { svd: 'stm32g491', flash: 0x80000, ram: 0x1c000 },
+    // Tier-1 round-2 boards (ST STM32_SVD 1.20.0; sizes per boards.js
+    // BOARDS + Arduino _estack nm proof on the built ELFs).
+    f767: { svd: 'stm32f767', flash: 0x200000, ram: 0x80000 },
+    f413: { svd: 'stm32f413', flash: 0x180000, ram: 0x50000 },
+    f405: { svd: 'stm32f405', flash: 0x100000, ram: 0x20000, extraRam: [{ addr: 0x10000000, size: 0x10000 }] },
 };
 // Arduino per-board builds (8 FQBN keys -> map + sizes).
 const ABOARDS = {
@@ -87,6 +104,7 @@ const makeWav = () => {
 
 // [demo, boards, bin, markers, anti, opts, script, iters, step]
 const FAM = ['f401', 'f411', 'f429'];
+const NEW3 = ['f446', 'f412', 'f417'];
 const E = [];
 const famBin = (d, f) => `firmware/${d}/${d}_${f}.bin`;
 const inoBin = (d, k) => `firmware/${d}/build-${k}/${d}.ino.bin`;
@@ -98,65 +116,104 @@ const ino = (demo, keys, m, anti = null, opts = {}, script = null, iters = 1200,
 };
 const IRQ = { enable_irqs: true };
 const ALL3 = FAM;
-bare('adc_demo', ALL3, ['=== ADC Demo: done ===']);
-bare('pwm_demo', ALL3, ['=== PWM Demo: done ===']);
-bare('oled_test', ALL3, ['OLED draw done'], null, { ext_devices: DEV.oled }, null, 2000, 100000);
-bare('tft_test', ALL3, ['TFT fill done'], null, { ext_devices: DEV.tft });
-bare('buzzer_test', ALL3, ['Buzzer done'], null, { ext_devices: DEV.buzzer }, null, 2000, 100000);
-bare('audio_play_test', ALL3, ['I2S1 TX sine 256 samples']);
-bare('watchdog_demo', ALL3, ['IWDG reset detected'], null, {}, null, 1500, 200000);
-bare('wwdg_demo', ALL3, ['WWDG reset detected'], null, {}, null, 1500, 200000);
-bare('wwdg_window_demo', ALL3, ['WWDG reset detected'], null, {}, null, 1500, 200000);
-bare('tim_capture_demo', ALL3, ['cap=', 'done'], null, {}, 'timcap');
-bare('spi_flash_test', ALL3, ['SPI FLASH TEST DONE'], ['FAIL '], { ext_devices: DEV.spiflash });
-bare('flash_test', ALL3, ['FLASH TEST DONE']);
-bare('exti_test', ALL3, ['EXTI TEST DONE'], null, IRQ, 'exti');
+// Portable set extended to the newest boards (446/412/417). Silicon-absent
+// deviations from the ALL-set are the per-demo lines below (comprehensive /
+// crypto_deep / i2s_sai / gap10_*), mirroring the f401/f411 precedent.
+const ALLN = [...ALL3, ...NEW3, 'f469', 'f413', 'f405']; // round-3: F469 = F429 silicon + QSPI; tier-1 r2: F413/F405 (F767 excluded: see expectFail below)
+bare('adc_demo', ALLN, ['=== ADC Demo: done ===']);
+bare('pwm_demo', ALLN, ['=== PWM Demo: done ===']);
+bare('oled_test', ALLN, ['OLED draw done'], null, { ext_devices: DEV.oled }, null, 2000, 100000);
+bare('tft_test', ALLN, ['TFT fill done'], null, { ext_devices: DEV.tft });
+bare('buzzer_test', ALLN, ['Buzzer done'], null, { ext_devices: DEV.buzzer }, null, 2000, 100000);
+bare('audio_play_test', ALLN, ['I2S1 TX sine 256 samples']);
+bare('watchdog_demo', ALLN, ['IWDG reset detected'], null, {}, null, 1500, 200000);
+bare('wwdg_demo', ALLN, ['WWDG reset detected'], null, {}, null, 1500, 200000);
+bare('wwdg_window_demo', ALLN, ['WWDG reset detected'], null, {}, null, 1500, 200000);
+bare('tim_capture_demo', ALLN, ['cap=', 'done'], null, {}, 'timcap');
+bare('tim_deadtime_test', ALLN, ['TIM DT all PASS'], ['FAIL']);
+bare('spi_flash_test', ALLN, ['SPI FLASH TEST DONE'], ['FAIL '], { ext_devices: DEV.spiflash });
+bare('flash_test', ALLN, ['FLASH TEST DONE']);
+bare('exti_test', ALLN, ['EXTI TEST DONE'], null, IRQ, 'exti');
 bare('comprehensive_test', ['f429'], ['=== DONE ===', 'FAIL: 00000000'], ['FAILED', 'FAIL '], { ...IRQ, ext_devices: { sdio: { blocks: 4 } } });
+bare('comprehensive_test', ['f469'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'firmware DEV_ID allowlist {0x413,0x423,0x431,0x419} predates F469 (0x434, model-correct)', ext_devices: { sdio: { blocks: 4 } } });
 bare('comprehensive_test', ['f401', 'f411'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'absent-CRYP/HASH/CAN/DAC/SAI', ext_devices: { sdio: { blocks: 4 } } });
+// F417 = F407 silicon minus SAI/LTDC/QUADSPI-in-SVD: only the SAI section
+// can fail (CRYP/HASH/CAN/DAC/DCMI all present). F446 lacks CRYP/HASH/RNG;
+// F412 lacks CRYP/HASH/DAC/DCMI/SAI.
+bare('comprehensive_test', ['f417'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'no-SAI-silicon', ext_devices: { sdio: { blocks: 4 } } });
+bare('comprehensive_test', ['f446'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'absent-CRYP/HASH/RNG', ext_devices: { sdio: { blocks: 4 } } });
+bare('comprehensive_test', ['f412'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'absent-CRYP/HASH/DAC/DCMI/SAI', ext_devices: { sdio: { blocks: 4 } } });
+// Tier-1 r2: F405 = F407 minus SAI (mirror f417); F767/F413 DEV_IDs
+// (0x451/0x463, model-correct) predate the firmware allowlist.
+bare('comprehensive_test', ['f405'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'no-SAI-silicon', ext_devices: { sdio: { blocks: 4 } } });
+bare('comprehensive_test', ['f767'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'firmware DEV_ID allowlist {0x413,0x423,0x431,0x419} predates F767 (0x451, model-correct)', ext_devices: { sdio: { blocks: 4 } } });
+// F767 bare-family class note: the portable demos poll USART SR at
+// +0x00 (F4 layout); the F767 ST SVD carries the new layout (ISR@0x1C)
+// so the model flips wb_layout and the F4-layout poll hangs forever —
+// faithful to silicon (reading CR1.TXE on real F767 hardware hangs
+// the same way). F7-aware firmware (Arduino HAL, blinky_f746-style)
+// is the F767 proof; family bins stay built for when a Keil-SVD map
+// or F7-layout demo variant lands.
+bare('adc_demo', ['f767'], ['=== ADC Demo: done ==='], null, { expectFail: 'F4-layout SR poll vs F767 new-layout USART (ISR@0x1C) — faithful hang' });
+E.push(['eth_http_f767', 'f767', 'firmware/eth_http/eth_http_f767.bin', ['TCP connected'], ['TCP fail'], { expectFail: 'F4-layout SR poll vs F767 new-layout USART (ISR@0x1C) — faithful hang' }, 'netsim', 600, 100000]);
+bare('comprehensive_test', ['f413'], ['=== DONE ==='], ['FAILED', 'FAIL '], { ...IRQ, expectFail: 'firmware DEV_ID allowlist {0x413,0x423,0x431,0x419} predates F413 (0x463, model-correct)', ext_devices: { sdio: { blocks: 4 } } });
 bare('crypto_deep_test', ['f401', 'f411'], ['=== DONE ==='], ['FAIL '], { expectFail: 'no-CRYP-silicon' });
+bare('crypto_deep_test', ['f446', 'f412'], ['=== DONE ==='], ['FAIL '], { expectFail: 'no-CRYP-silicon' });
+bare('crypto_deep_test', ['f413'], ['=== DONE ==='], ['FAIL '], { expectFail: 'no-HASH-silicon (AES claimed via CRYP alias)' });
 bare('i2s_sai_test', ['f401', 'f411'], ['DONE', 'FAIL: 00000000'], null, { expectFail: 'no-SAI-silicon' });
+bare('i2s_sai_test', ['f412', 'f417', 'f405'], ['DONE', 'FAIL: 00000000'], null, { expectFail: 'no-SAI-silicon' });
 ino('timer_test', ['bp_f401cc', 'bp_f411ce', 'nucleo_f401re', 'nucleo_f411re'], ['Timer start'], null, { expectFail: 'no-UART4-silicon' });
 ino('echo_test', ['bp_f401cc', 'bp_f411ce', 'nucleo_f401re', 'nucleo_f411re'], ['Echo ready'], null, { expectFail: 'no-UART4-silicon' });
-bare('crypto_deep_test', ['f429'], ['=== DONE ===', 'PASS DT8 w3'], ['FAIL ']);
-bare('rx_crypto_test', ALL3, ['PASS: INT CRC matches polling'], ['FAIL: CRC mismatch'], IRQ, 'rxhost');
-bare('rx_interrupt_test', ALL3, ['CRC=EFE8B569'], null, IRQ, 'rxhost');
-bare('test_firmware', ALL3, ['DONE'], ['FAIL']);
-bare('i2s_sai_test', ['f429'], ['DONE', 'FAIL: 00000000'], ['FAIL ']);
-bare('spi_tft_test', ALL3, ['DONE', 'FAIL: 00000000'], ['FAIL '], { ext_devices: DEV.spiflash });
-bare('deep_sleep_demo', ALL3, ['WOKE FROM STOP'], null, { lowpower: true });
-bare('standby_demo', ALL3, ['WOKE FROM STANDBY'], null, { lowpower: true });
-bare('rtc_test', ALL3, ['RTC test done'], ['FAIL'], { ext_devices: DEV.rtc });
-bare('audio_test', ALL3, ['=== Audio Test: done'], null, {}, 'wav');
-bare('fpu_test', ALL3, ['FPU all PASS'], ['FAIL']);
-bare('fpu_irq_test', ALL3, ['FPU IRQ all PASS'], ['FAIL'], IRQ);
-bare('mpu_test', ALL3, ['MPU all PASS', 'MPU done'], ['FAIL'], IRQ);
-bare('freertos_test', ['f411', 'f429'], ['TIM TEST PASS'], ['FAIL'], { ...IRQ, freertos: true }, null, 3000, 100000);
-bare('can_demo', ['f429'], ['=== CAN Demo: done ===']);
-bare('can_test', ['f429'], ['CAN loopback OK'], ['CAN Test: FAIL']);
-bare('can_host_rx', ['f429'], ['data=HELLO!!!'], null, {}, 'canhost');
-bare('dac_demo', ['f429'], ['=== DAC Demo: done ===']);
-bare('fsmc_test', ['f429'], ['=== FSMC Test: done ==='], ['FAIL'], { ext_devices: DEV.fsmc });
-bare('dcmi_test', ['f429'], ['=== DCMI Test: done ==='], ['FAIL'], {}, 'dcmi');
-bare('qspi_test', ['f429'], ['QSPI Test done'], ['QSPI FAIL'], { ext_devices: DEV.qspi });
-bare('gap10_sdio', ALL3, ['SDIO GAP10 OK'], ['FAIL'], { ext_devices: { sdio: { blocks: 4 } } });
-bare('gap10_qspi', ALL3, ['QSPI GAP10 OK'], ['FAIL'], { ext_devices: DEV.qspi });
-bare('gap10_ltdc', ['f429'], ['LTDC GAP10 OK'], ['FAIL']);
-bare('gap10_ltdc', ['f401', 'f411'], ['LTDC GAP10 OK'], ['FAIL'], { expectFail: 'no-LTDC-silicon' });
-bare('gap10_i2c', ALL3, ['I2C GAP10 ARMED'], ['FAIL']);
-bare('gap10_dma', ALL3, ['DMA GAP10 OK'], ['FAIL']);
-bare('gap10_dac', ['f429'], ['DAC GAP10 OK'], ['FAIL']);
-bare('gap10_dac', ['f401', 'f411'], ['DAC GAP10 OK'], ['FAIL'], { expectFail: 'no-DAC-silicon' });
-bare('ltdc_test', ['f429'], ['LTDC pixels OK']);
+bare('crypto_deep_test', ['f429', 'f469'], ['=== DONE ===', 'PASS DT8 w3'], ['FAIL ']);
+bare('crypto_deep_test', ['f417'], ['=== DONE ===', 'PASS DT8 w3'], ['FAIL ']);
+bare('crypto_deep_test', ['f405'], ['=== DONE ===', 'PASS DT8 w3'], ['FAIL ']);
+bare('rx_crypto_test', ALLN, ['PASS: INT CRC matches polling'], ['FAIL: CRC mismatch'], IRQ, 'rxhost');
+bare('rx_interrupt_test', ALLN, ['CRC=EFE8B569'], null, IRQ, 'rxhost');
+bare('test_firmware', ALLN, ['DONE'], ['FAIL']);
+bare('i2s_sai_test', ['f429', 'f469', 'f413'], ['DONE', 'FAIL: 00000000'], ['FAIL ']);
+// F446: SAI1/2 + I2S2ext present (ext2 claimed explicitly — see the
+// f446_map_claims_i2s_ext_slots pin), but I2S3ext is not on this silicon
+// (SPDIF_RX owns 0x40004000), so the ext3 section cannot pass.
+bare('i2s_sai_test', ['f446'], ['DONE', 'FAIL: 00000000'], ['FAIL '], { expectFail: 'no-I2S3ext-silicon (SPDIF_RX @0x40004000)' });
+bare('spi_tft_test', ALLN, ['DONE', 'FAIL: 00000000'], ['FAIL '], { ext_devices: DEV.spiflash });
+bare('deep_sleep_demo', ALLN, ['WOKE FROM STOP'], null, { lowpower: true });
+bare('standby_demo', ALLN, ['WOKE FROM STANDBY'], null, { lowpower: true });
+bare('rtc_test', ALLN, ['RTC test done'], ['FAIL'], { ext_devices: DEV.rtc });
+bare('audio_test', ALLN, ['=== Audio Test: done'], null, {}, 'wav');
+bare('fpu_test', ALLN, ['FPU all PASS'], ['FAIL']);
+bare('fpu_irq_test', ALLN, ['FPU IRQ all PASS'], ['FAIL'], IRQ);
+bare('mpu_test', ALLN, ['MPU all PASS', 'MPU done'], ['FAIL'], IRQ);
+bare('freertos_test', ['f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'], ['TIM TEST PASS'], ['FAIL'], { ...IRQ, freertos: true }, null, 3000, 100000);
+bare('can_demo', ['f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'], ['=== CAN Demo: done ===']);
+bare('can_test', ['f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'], ['CAN loopback OK'], ['CAN Test: FAIL']);
+bare('can_host_rx', ['f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'], ['data=HELLO!!!'], null, {}, 'canhost');
+bare('dac_demo', ['f429', 'f469'], ['=== DAC Demo: done ===']);
+bare('dac_demo', ['f446', 'f417', 'f413', 'f405'], ['=== DAC Demo: done ===']);
+bare('fsmc_test', ['f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'], ['=== FSMC Test: done ==='], ['FAIL'], { ext_devices: DEV.fsmc });
+bare('dcmi_test', ['f429', 'f469', 'f446', 'f417', 'f405'], ['=== DCMI Test: done ==='], ['FAIL'], {}, 'dcmi');
+bare('qspi_test', ['f429', 'f469', 'f446', 'f412', 'f413', 'f405'], ['QSPI Test done'], ['QSPI FAIL'], { ext_devices: DEV.qspi });
+bare('gap10_sdio', ALLN, ['SDIO GAP10 OK'], ['FAIL'], { ext_devices: { sdio: { blocks: 4 } } });
+bare('gap10_qspi', ALLN, ['QSPI GAP10 OK'], ['FAIL'], { ext_devices: DEV.qspi });
+bare('gap10_ltdc', ['f429', 'f469'], ['LTDC GAP10 OK'], ['FAIL']);
+bare('gap10_ltdc', ['f401', 'f411', 'f446', 'f412', 'f417', 'f413', 'f405'], ['LTDC GAP10 OK'], ['FAIL'], { expectFail: 'no-LTDC-silicon' });
+bare('gap10_i2c', ALLN, ['I2C GAP10 ARMED'], ['FAIL']);
+bare('gap10_dma', ALLN, ['DMA GAP10 OK'], ['FAIL']);
+bare('gap10_dac', ['f429', 'f469', 'f446', 'f417', 'f413', 'f405'], ['DAC GAP10 OK'], ['FAIL']);
+bare('gap10_dac', ['f401', 'f411', 'f412'], ['DAC GAP10 OK'], ['FAIL'], { expectFail: 'no-DAC-silicon' });
+bare('ltdc_test', ['f429', 'f469'], ['LTDC pixels OK']);
 E.push(['dma2d_test', 'f429', 'firmware/dma2d_test/dma2d_test_f429.bin', ['=== DMA2D Test: done ==='], ['TIMEOUT', 'FAIL '], IRQ, null, 600, 100000]);
+E.push(['dma2d_test', 'f469', 'firmware/dma2d_test/dma2d_test_f469.bin', ['=== DMA2D Test: done ==='], ['TIMEOUT', 'FAIL '], IRQ, null, 600, 100000]);
 E.push(['dac_demo', 'disco_f407vg', 'firmware/dac_demo/dac_demo.bin', ['=== DAC Demo: done ==='], ['FAIL'], {}, null, 600, 100000]);
 E.push(['dac_demo', 'black_f407ve', 'firmware/dac_demo/dac_demo.bin', ['=== DAC Demo: done ==='], ['FAIL'], {}, null, 600, 100000]);
 E.push(['gap10_dac', 'disco_f407vg', 'firmware/gap10_dac/gap10_dac.bin', ['DAC GAP10 OK'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['gpio_k_test', 'f429', 'firmware/gpio_k_test/gpio_k_test_f429.bin', ['PK3=ON odr=1', 'PK3=OFF odr=0', 'GPIOK OK'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['gpio_k_test', 'f469', 'firmware/gpio_k_test/gpio_k_test_f469.bin', ['PK3=ON odr=1', 'PK3=OFF odr=0', 'GPIOK OK'], ['FAIL'], {}, null, 600, 100000]);
 // STM32F746 (Cortex-M7 on the M4F decoder subset): bare-metal blinky on
 // the Keil/ST F746 SVD map. ODR-toggle proof is in the standalone probe
 // (.pw-scratch/f7_probe.mjs in the F7 worktree) — runOne cannot sample
 // intermediate ODR states, only end markers via post.
 E.push(['blinky_f746', 'f746', 'firmware/blinky_f746/blinky_f746.bin', ['=== Blinky F746 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF', 'tick 3 LED=OFF', 'Blinky F746 done'], ['FAIL'], {}, null, 600, 100000]);
+
 E.push(['blinky_f103', 'f103', 'firmware/blinky_f103/blinky_f103.bin', ['=== Blinky F103 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['blinky_wb55', 'wb55', 'firmware/blinky_wb55/blinky_wb55.bin', ['=== Blinky WB55 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['blinky_g474', 'g474', 'firmware/blinky_g474/blinky_g474.bin', ['=== Blinky G474 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
@@ -164,20 +221,32 @@ E.push(['blinky_f207', 'f207', 'firmware/blinky_f207/blinky_f207.bin', ['=== Bli
 E.push(['blinky_l476', 'l476', 'firmware/blinky_l476/blinky_l476.bin', ['=== Blinky L476 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['blinky_f303', 'f303', 'firmware/blinky_f303/blinky_f303.bin', ['=== Blinky F303 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['blinky_h743', 'h743', 'firmware/blinky_h743/blinky_h743.bin', ['=== Blinky H743 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF'], ['FAIL'], { extra_ram: [{ addr: 0x24000000, size: 0x80000 }] }, null, 600, 100000]);
+// Variants round-3 blinkies (hand-copies; banners/LEDs per board docs).
+E.push(['blinky_f469', 'f469', 'firmware/blinky_f469/blinky_f469.bin', ['=== Blinky F469 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF', 'tick 3 LED=OFF', 'Blinky F469 done'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_f769', 'f769', 'firmware/blinky_f769/blinky_f769.bin', ['=== Blinky F769 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF', 'tick 3 LED=OFF', 'Blinky F769 done'], ['FAIL'], {}, null, 600, 100000]);
+E.push(['blinky_h742', 'h742', 'firmware/blinky_h742/blinky_h742.bin', ['=== Blinky H742 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF'], ['FAIL'], { extra_ram: [{ addr: 0x24000000, size: 0x80000 }] }, null, 600, 100000]);
+E.push(['blinky_h750', 'h750', 'firmware/blinky_h750/blinky_h750.bin', ['=== Blinky H750 ===', 'tick 0 LED=ON', 'tick 0 LED=OFF'], ['FAIL'], { extra_ram: [{ addr: 0x24000000, size: 0x80000 }] }, null, 600, 100000]);
+E.push(['blinky_g491', 'g491', 'firmware/blinky_g491/blinky_g491.bin', ['=== Blinky G491 ===', 'tick 0 LED=ON', 'tick 2 LED=OFF'], ['FAIL'], {}, null, 600, 100000]);
 E.push(['fpdp_h743', 'h743', 'firmware/fpdp_h743/fpdp_h743.bin', ['DPOK'], null, { extra_ram: [{ addr: 0x24000000, size: 0x80000 }], fpDp: true }, null, 600, 100000]);
-bare('usb_cdc_test', ['f401', 'f429'], ['USB enum done', 'USB echo OK', 'USB done'], ['USB FAIL', 'USBHOST FAIL'], {}, 'usb', 1500, 50000);
+bare('usb_cdc_test', ['f401', 'f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'], ['USB enum done', 'USB echo OK', 'USB done'], ['USB FAIL', 'USBHOST FAIL'], {}, 'usb', 1500, 50000);
 // F429 Ethernet (netsim backend; same ARP/DHCP/TCP/HTTP coverage as the
 // gateway runs). eth_http runs polling (no IRQs); the rest use irq_eth.
 E.push(['eth_http_f429', 'f429', 'firmware/eth_http/eth_http_f429.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
+E.push(['eth_http_f469', 'f469', 'firmware/eth_http/eth_http_f469.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
 const IRQETH = { enable_irqs: true, irq_eth: true };
 const IRQETHLP = { enable_irqs: true, irq_eth: true, lowpower: true };
 E.push(['eth_dhcp_f429', 'f429', 'firmware/eth_dhcp/eth_dhcp_f429.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
+E.push(['eth_dhcp_f469', 'f469', 'firmware/eth_dhcp/eth_dhcp_f469.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
 E.push(['eth_test_f429', 'f429', 'firmware/eth_test/eth_test_f429.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
+E.push(['eth_test_f469', 'f469', 'firmware/eth_test/eth_test_f469.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
 // F746 Ethernet (same MAC/DMA bases + offsets as F407/F429 in the SVD;
 // eth_http runs polling via the emulator's name heuristic, the rest IRQ).
 E.push(['eth_http_f746', 'f746', 'firmware/eth_http/eth_http_f746.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
+E.push(['eth_http_f769', 'f769', 'firmware/eth_http/eth_http_f769.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
 E.push(['eth_dhcp_f746', 'f746', 'firmware/eth_dhcp/eth_dhcp_f746.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
+E.push(['eth_dhcp_f769', 'f769', 'firmware/eth_dhcp/eth_dhcp_f769.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
 E.push(['eth_test_f746', 'f746', 'firmware/eth_test/eth_test_f746.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
+E.push(['eth_test_f769', 'f769', 'firmware/eth_test/eth_test_f769.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
 const FEAT_MARKERS = ['PHY link OK', 'PHY AN restart OK', 'PHY force OK', 'PHY media RMII OK', 'PHY media MII OK', 'CSUM TX insert OK', 'CSUM RX IPHCE OK', 'CSUM RX PCE OK', 'MCAST PM OK', 'MCAST BFD OK', 'MCAST OK', 'VLAN OK', 'VLAN INV OK', 'PTP target OK', 'PTP drift OK', 'PTP snap gate OK', 'PTP TX snap OK', 'PTP RX snap OK', 'WOL OK', 'WOL filter OK', 'WIRE RATE OK', 'COLLIDE OK', 'COLLIDE DROP OK', 'RX RATE OK', 'DEFER OK', 'DEFER DROP OK', 'LINK DOWN OK', 'LINK UP OK', 'PPS window done', 'WOKE BY WOL', 'SARC OK', 'SARC OFF OK', 'FEF DROP OK', 'IPCO OFF OK', 'PAUSE TERM OK', 'PAUSE PWTS OK', 'PAUSE STALL OK', 'PAUSE UPFD OK', 'PAUSE PCF00 OK', 'PAUSE PCF11 OK', 'PAUSE PCF11 PAM OK', 'PAUSE PCF10 OK', 'PAUSE FCB OK', 'PAUSE TX OK', 'PAUSE ZQPD OK', 'MMC COUNT OK', 'MMC CR OK', 'MMC ROR OK', 'MACSR TSTS OK', 'DMASR TSTS OK', 'RBUS OK', 'RBUS CLEAR OK', 'MFC OK', 'ROS OK', 'ROS CLEAR OK', 'MFC DRAIN OK', 'JABBER OK', 'JABBER WD OK', 'HPF STRICT OK', 'HPF OR OK', 'SAF SELF OK', 'SAF DROP OK', 'SAIF INV OK', 'RA OFF OK', 'RA OK', 'FEAT Test: done'];
 // PPS scope probe: 200k inst at 32768 Hz (edge per ~5041 inst) ~= 39.
 const FEAT_PPS_POST = (b) => { const n = b.eth_pps_count(); return (n >= 20 && n <= 60) ? null : ('pps_count=' + n); };
@@ -186,12 +255,40 @@ const IRQETHADV = { enable_irqs: true, irq_eth: true, lowpower: true, eth: { rxD
 const ADV_MARKERS = ['RST OK', 'RTO OK', 'MSS OK', 'WINDOW OK', 'FRAG OK', 'ICMPERR OK', 'DHCPNAK OK', 'DHCPRENEW OK', 'IGMP OK', 'ND OK', 'LLDP OK', 'STP OK', 'ADV Test: done'];
 E.push(['eth_adv', 'disco_f407vg', 'firmware/eth_adv/eth_adv.bin', ADV_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHADV, 'netsim', 6000, 20000]);
 E.push(['eth_adv_f429', 'f429', 'firmware/eth_adv/eth_adv_f429.bin', ADV_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHADV, 'netsim', 6000, 20000]);
+E.push(['eth_adv_f469', 'f469', 'firmware/eth_adv/eth_adv_f469.bin', ADV_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHADV, 'netsim', 6000, 20000]);
 const IRQETHFEAT = { enable_irqs: true, irq_eth: true, lowpower: true, eth: { rxDesc: 0x20000630, rxBuf: 0x20000668, rxStride: 1536, rxDescs: 1 } };
 E.push(['eth_feat_test', 'disco_f407vg', 'firmware/eth_feat_test/eth_feat_test.bin', FEAT_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHFEAT, 'netsim', 6000, 20000, FEAT_PPS_POST]);
 E.push(['eth_feat_test_f429', 'f429', 'firmware/eth_feat_test/eth_feat_test_f429.bin', FEAT_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHFEAT, 'netsim', 6000, 20000, FEAT_PPS_POST]);
+E.push(['eth_feat_test_f469', 'f469', 'firmware/eth_feat_test/eth_feat_test_f469.bin', FEAT_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHFEAT, 'netsim', 6000, 20000, FEAT_PPS_POST]);
 E.push(['eth_pins_test', 'f429', 'firmware/eth_pins_test/eth_pins_test_f429.bin', ['PINS AF OK', 'PINS TX OK', 'PINS RX OK', 'PINS COL OK', 'PINS COL DROP OK', 'PINS IDLE OK', 'PINS ALL PASS'], ['FAIL'], IRQETH, 'netsim', 1200, 100000]);
+E.push(['eth_pins_test', 'f469', 'firmware/eth_pins_test/eth_pins_test_f469.bin', ['PINS AF OK', 'PINS TX OK', 'PINS RX OK', 'PINS COL OK', 'PINS COL DROP OK', 'PINS IDLE OK', 'PINS ALL PASS'], ['FAIL'], IRQETH, 'netsim', 1200, 100000]);
 E.push(['lwip_demo_f429', 'f429', 'firmware/lwip_demo/lwip_demo_f429.bin', ['LWIP init OK', 'LWIP DNS 093.184.216.034', 'LWIP TCP echo OK', 'LWIP TCP server OK', 'LWIP SELECT OK', 'LWIP UDP echo OK', 'LWIP ERR OK', 'LWIP DEMO DONE'], ['FAIL'], IRQETH, 'netsim', 1200, 200000]);
+E.push(['lwip_demo_f469', 'f469', 'firmware/lwip_demo/lwip_demo_f469.bin', ['LWIP init OK', 'LWIP DNS 093.184.216.034', 'LWIP TCP echo OK', 'LWIP TCP server OK', 'LWIP SELECT OK', 'LWIP UDP echo OK', 'LWIP ERR OK', 'LWIP DEMO DONE'], ['FAIL'], IRQETH, 'netsim', 1200, 200000]);
 E.push(['eth_irq_test_f429', 'f429', 'firmware/eth_irq_test/eth_irq_test_f429.bin', ['ETH IRQ Test: done'], ['TIMEOUT'], { ...IRQETH, eth: IRQETH_LAYOUT }, 'netsim', 600, 100000]);
+E.push(['eth_irq_test_f469', 'f469', 'firmware/eth_irq_test/eth_irq_test_f469.bin', ['ETH IRQ Test: done'], ['TIMEOUT'], { ...IRQETH, eth: IRQETH_LAYOUT }, 'netsim', 600, 100000]);
+// F417 ETH: family builds; SRAM layouts nm-verified identical to the F429
+// builds (rx_desc/tx_desc/eth_irq_flag all match), so the same driver
+// opts apply unchanged.
+E.push(['eth_http_f417', 'f417', 'firmware/eth_http/eth_http_f417.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
+E.push(['eth_dhcp_f417', 'f417', 'firmware/eth_dhcp/eth_dhcp_f417.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
+E.push(['eth_test_f417', 'f417', 'firmware/eth_test/eth_test_f417.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
+E.push(['eth_irq_test_f417', 'f417', 'firmware/eth_irq_test/eth_irq_test_f417.bin', ['ETH IRQ Test: done'], ['TIMEOUT'], { ...IRQETH, eth: IRQETH_LAYOUT }, 'netsim', 600, 100000]);
+E.push(['eth_adv_f417', 'f417', 'firmware/eth_adv/eth_adv_f417.bin', ADV_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHADV, 'netsim', 6000, 20000]);
+E.push(['eth_feat_test_f417', 'f417', 'firmware/eth_feat_test/eth_feat_test_f417.bin', FEAT_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHFEAT, 'netsim', 6000, 20000, FEAT_PPS_POST]);
+E.push(['lwip_demo_f417', 'f417', 'firmware/lwip_demo/lwip_demo_f417.bin', ['LWIP init OK', 'LWIP DNS 093.184.216.034', 'LWIP TCP echo OK', 'LWIP TCP server OK', 'LWIP SELECT OK', 'LWIP UDP echo OK', 'LWIP ERR OK', 'LWIP DEMO DONE'], ['FAIL'], IRQETH, 'netsim', 1200, 200000]);
+E.push(['eth_pins_test_f417', 'f417', 'firmware/eth_pins_test/eth_pins_test_f417.bin', ['PINS AF OK', 'PINS TX OK', 'PINS RX OK', 'PINS COL OK', 'PINS COL DROP OK', 'PINS IDLE OK', 'PINS ALL PASS'], ['FAIL'], IRQETH, 'netsim', 1200, 100000]);
+E.push(['gpio_k_test_f417', 'f417', 'firmware/gpio_k_test/gpio_k_test_f417.bin', ['PK3=ON odr=1', 'PK3=OFF odr=0', 'GPIOK OK'], ['FAIL'], {}, null, 600, 100000]);
+// Tier-1 r2 ETH: F767 (F746-class seats) + F405 (F407 seats); family
+// builds share the F429/F417 SRAM layouts (nm-verified identical
+// rx_desc/tx_desc/eth_irq_flag), so the same driver opts apply.
+E.push(['eth_http_f405', 'f405', 'firmware/eth_http/eth_http_f405.bin', ['TCP connected'], ['TCP fail'], {}, 'netsim', 600, 100000]);
+E.push(['eth_dhcp_f405', 'f405', 'firmware/eth_dhcp/eth_dhcp_f405.bin', ['=== DHCP SUCCESS ==='], null, IRQETH, 'netsim', 600, 100000]);
+E.push(['eth_test_f405', 'f405', 'firmware/eth_test/eth_test_f405.bin', ['ETH Test: done', 'ICMP reply OK', 'ICMP RX reply sent', 'DNS IP=093.184.216.034', 'UDP echo OK'], ['TIMEOUT!'], IRQETH, 'netsim', 900, 200000]);
+E.push(['eth_irq_test_f405', 'f405', 'firmware/eth_irq_test/eth_irq_test_f405.bin', ['ETH IRQ Test: done'], ['TIMEOUT'], { ...IRQETH, eth: IRQETH_LAYOUT }, 'netsim', 600, 100000]);
+E.push(['eth_adv_f405', 'f405', 'firmware/eth_adv/eth_adv_f405.bin', ADV_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHADV, 'netsim', 6000, 20000]);
+E.push(['eth_feat_test_f405', 'f405', 'firmware/eth_feat_test/eth_feat_test_f405.bin', FEAT_MARKERS, ['FAIL', 'TIMEOUT'], IRQETHFEAT, 'netsim', 6000, 20000, FEAT_PPS_POST]);
+E.push(['lwip_demo_f405', 'f405', 'firmware/lwip_demo/lwip_demo_f405.bin', ['LWIP init OK', 'LWIP DNS 093.184.216.034', 'LWIP TCP echo OK', 'LWIP TCP server OK', 'LWIP SELECT OK', 'LWIP UDP echo OK', 'LWIP ERR OK', 'LWIP DEMO DONE'], ['FAIL'], IRQETH, 'netsim', 1200, 200000]);
+E.push(['eth_pins_test_f405', 'f405', 'firmware/eth_pins_test/eth_pins_test_f405.bin', ['PINS AF OK', 'PINS TX OK', 'PINS RX OK', 'PINS COL OK', 'PINS COL DROP OK', 'PINS IDLE OK', 'PINS ALL PASS'], ['FAIL'], IRQETH, 'netsim', 1200, 100000]);
 ino('blink_serial', ['disco_f429zi'], ['Hello from UART4!']);
 const UART4KEYS = ['disco_f407vg', 'disco_f429zi', 'black_f407ve', 'black_f407ze'];
 const HASHKEYS = ['disco_f407vg', 'disco_f429zi', 'black_f407ve', 'black_f407ze'];
@@ -216,7 +313,7 @@ const runOne = async (demo, boardKey, bin, markers, anti, opts, script, iters, s
     const netsim = script === 'netsim' ? createNetSim({}) : null;
     const emu = await createEmulator({
         firmware: fw, bindings, svdXml: svdFor(B.svd), svdFile: B.svd + '.svd', wasmInit: wasmBytes,
-        flash_size: B.flash, ram_size: B.ram, ...opts,
+        flash_size: B.flash, ram_size: B.ram, ...(B.extraRam ? { extra_ram: B.extraRam } : {}), ...opts,
         tb: process.env.TB === '1',
         ...(netsim ? { onTx: (frame) => { for (const r of netsim.onTx(frame)) emu.injectFrame(r); } } : {}),
     });

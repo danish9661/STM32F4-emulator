@@ -29,12 +29,52 @@ pub struct Nvic {
     pub systick_cf_cleared_at: u64,
     /// Pending bitmap, halves: bit (16+irq) in pending[bit/128].
     /// Two halves cover IRQ -16..239 (H7 vectors exceed the old u128).
+    /// S4/S5c note: enable/priority of external IRQs stay ABSOLUTE (one
+    /// set); the STATE an external IRQ targets comes from `itns` —
+    /// rsemu's design exactly. The six banked system exceptions
+    /// (HardFault, MemManage, UsageFault, SVCall, PendSV, SysTick) have
+    /// no ITNS bit and, since S5c, split pending/active/priority per
+    /// security state (`ns_pending`/`ns_active`/`ns_priority` below);
+    /// each instance targets its own state.
     pending: [u128; 2],
     in_interrupt: bool,
     enable: [u32; REG_WORDS],
     pending_reg: [u32; REG_WORDS],
     active: [u32; REG_WORDS],
     priority: [u8; IRQ_COUNT],
+    /// NVIC_ITNS (S4, slot offset 0x280 on ARMv8-M): bit set = the IRQ
+    /// targets Non-secure state. Reset 0 (everything Secure, silicon).
+    itns: [u32; REG_WORDS],
+    /// S5c (rsemu `Sys::ns_pending`, MIT): pending bits of the Non-secure
+    /// instances of the six banked system exceptions (HardFault,
+    /// MemManage, UsageFault, SVCall, PendSV, SysTick), by exception
+    /// number (3/4/6/11/14/15). `pending` holds the Secure instances and
+    /// everything not banked; external-IRQ pendings stay absolute
+    /// (their target state comes from `itns`, exactly as rsemu keeps
+    /// them). Live only under the TrustZone tier; with it off the
+    /// routing below degenerates to the single-instance behavior.
+    ns_pending: u32,
+    /// S5c (rsemu `Sys::ns_active`): active bits of the Non-secure
+    /// banked instances, same numbering. The Secure instances' active
+    /// bits live in `sys_active`.
+    ns_active: u32,
+    /// S5c: active bits of the Secure banked instances (incl. exc 3
+    /// HardFault), by exception number. Composed into SHCSR views by
+    /// the SCB model (rsemu `shcsr_view`).
+    sys_active: u32,
+    /// S5c (rsemu `Sys::ns_priority`): priorities of the Non-secure
+    /// instances of the banked exceptions (SHPR1_NS..3_NS), by
+    /// exception number. The Secure instances' bytes stay in the SCB
+    /// model's SHPR words (this tree's pre-S5c home); external-IRQ
+    /// priorities stay the single absolute `priority` array.
+    ns_priority: [u8; 16],
+    /// SysTick fire bank for the other security state (S4): swapped with
+    /// the live fields on every transition (rsemu swaps CSR/RVR/CVR;
+    /// the register file itself banks in systick.rs).
+    systick_period_ns: Option<u32>,
+    last_systick_trigger_ns: u64,
+    systick_countflag_ns: bool,
+    systick_cf_cleared_at_ns: u64,
 }
 
 impl Default for Nvic {
@@ -50,6 +90,15 @@ impl Default for Nvic {
             pending_reg: [0; REG_WORDS],
             active: [0; REG_WORDS],
             priority: [0; IRQ_COUNT],
+            itns: [0; REG_WORDS],
+            ns_pending: 0,
+            ns_active: 0,
+            sys_active: 0,
+            ns_priority: [0; 16],
+            systick_period_ns: None,
+            last_systick_trigger_ns: 0,
+            systick_countflag_ns: false,
+            systick_cf_cleared_at_ns: u64::MAX,
         }
     }
 }
@@ -79,10 +128,154 @@ impl Nvic {
         self.pending[(bit / 128) as usize] &= !(1u128 << (bit % 128));
     }
     fn pend_any(&self) -> bool {
-        self.pending[0] | self.pending[1] != 0
+        self.pending[0] | self.pending[1] != 0 || self.ns_pending != 0
+    }
+
+    /// S5c: exception number (irq+16) of a banked system exception, or
+    /// None. The six banked exceptions are HardFault(3), MemManage(4),
+    /// UsageFault(6), SVCall(11), PendSV(14), SysTick(15) — rsemu
+    /// `BANKED_EXCEPTIONS` (MIT). NMI/BusFault/SecureFault/DebugMon and
+    /// all external IRQs exist once (absolute).
+    pub fn banked_exc_num(irq: i32) -> Option<u32> {
+        match irq {
+            -13 => Some(3),
+            -12 => Some(4),
+            -10 => Some(6),
+            -5 => Some(11),
+            -2 => Some(14),
+            -1 => Some(15),
+            _ => None,
+        }
+    }
+
+    /// S5c: whether `irq` is one of the six banked system exceptions.
+    pub fn is_banked_exc(irq: i32) -> bool {
+        Self::banked_exc_num(irq).is_some()
+    }
+
+    /// S5c: the instance a state-less pend/clear targets under the
+    /// TrustZone tier: the Non-secure instance when the PE is in
+    /// Non-secure state, else the Secure one (rsemu `pend(e, secure)`
+    /// with `secure` = current state). External IRQs are never banked,
+    /// so this reads false for them and the absolute path runs.
+    fn pend_targets_ns(irq: i32) -> bool {
+        Self::is_banked_exc(irq)
+            && crate::system::tz_active()
+            && !crate::system::current_secure()
+    }
+
+    /// S5c: pend (`on`) or clear the given instance of `irq` (DDI 0553
+    /// `SetPending`). For banked exceptions `ns` selects the instance;
+    /// for everything else the absolute pending bit is used.
+    pub fn pend_inst(&mut self, irq: i32, ns: bool, on: bool) {
+        if let Some(exc) = Self::banked_exc_num(irq) {
+            if ns && crate::system::tz_active() {
+                if on {
+                    self.ns_pending |= 1 << exc;
+                } else {
+                    self.ns_pending &= !(1 << exc);
+                }
+            } else if on {
+                self.pend_set(irq);
+            } else {
+                self.pend_clear(irq);
+            }
+        } else if on {
+            self.pend_set(irq);
+            if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
+                self.pending_reg[idx] |= mask;
+            }
+        } else {
+            self.pend_clear(irq);
+            if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
+                self.pending_reg[idx] &= !mask;
+            }
+        }
+        self.publish_any_pending();
+    }
+
+    /// S5c: whether the given instance of `irq` is pending (for banked
+    /// exceptions; the absolute bit for everything else).
+    pub fn irq_pending_inst(&self, irq: i32, ns: bool) -> bool {
+        if ns && crate::system::tz_active() {
+            if let Some(exc) = Self::banked_exc_num(irq) {
+                return self.ns_pending & (1 << exc) != 0;
+            }
+        }
+        self.irq_pending(irq)
+    }
+
+    /// S5c: Non-secure banked-instance pending bitmap (by exception
+    /// number) for the CPU's instance-aware selection.
+    pub fn ns_pending_bits(&self) -> u32 {
+        self.ns_pending
+    }
+
+    /// S5c: mark (`on`) or clear the active bit of one banked instance
+    /// (DDI 0553 `SetActive`); external IRQs use `active` as before.
+    pub fn activate_inst(&mut self, irq: i32, ns: bool, on: bool) {
+        if let Some(exc) = Self::banked_exc_num(irq) {
+            if ns && crate::system::tz_active() {
+                if on {
+                    self.ns_active |= 1 << exc;
+                } else {
+                    self.ns_active &= !(1 << exc);
+                }
+            } else if on {
+                self.sys_active |= 1 << exc;
+            } else {
+                self.sys_active &= !(1 << exc);
+            }
+            return;
+        }
+        // Not banked: the absolute active bitmap (external IABR).
+        if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
+            if on {
+                self.active[idx] |= mask;
+            } else {
+                self.active[idx] &= !mask;
+            }
+        }
+    }
+
+    /// S5c: whether the given banked instance is active.
+    pub fn is_active_inst(&self, irq: i32, ns: bool) -> bool {
+        if let Some(exc) = Self::banked_exc_num(irq) {
+            if ns && crate::system::tz_active() {
+                self.ns_active & (1 << exc) != 0
+            } else {
+                self.sys_active & (1 << exc) != 0
+            }
+        } else {
+            match Self::irq_reg_idx(irq) {
+                Some((idx, mask)) => self.active[idx] & mask != 0,
+                None => false,
+            }
+        }
+    }
+
+    /// S5c: SHPR_NS priority byte of a banked exception (by exception
+    /// number).
+    pub fn ns_priority_byte(&self, exc_num: u32) -> u8 {
+        self.ns_priority.get(exc_num as usize).copied().unwrap_or(0)
+    }
+
+    /// S5c: store an SHPR_NS priority byte (already quantized to the
+    /// implemented top nibble by the SCB write arm).
+    pub fn set_ns_priority(&mut self, exc_num: u32, byte: u8) {
+        if let Some(slot) = self.ns_priority.get_mut(exc_num as usize) {
+            *slot = byte;
+        }
     }
 
     pub fn set_intr_pending(&mut self, irq: i32) {
+        // S5c: banked system exceptions pend the CURRENT state's
+        // instance under TrustZone (a fault/SVC/SysTick raised in NS
+        // state pends the NS instance); everything else is absolute.
+        if Self::pend_targets_ns(irq) {
+            self.pend_inst(irq, true, true);
+            return;
+        }
         if irq < 0 {
             // System exception
             self.pend_set(irq);
@@ -96,6 +289,10 @@ impl Nvic {
     }
 
     pub fn clear_pending(&mut self, irq: i32) {
+        if Self::pend_targets_ns(irq) {
+            self.pend_inst(irq, true, false);
+            return;
+        }
         self.pend_clear(irq);
         if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
             self.pending_reg[idx] &= !mask;
@@ -104,6 +301,9 @@ impl Nvic {
     }
 
     /// Whether the given IRQ is pending (regardless of ISER enablement).
+    /// Banked system exceptions: the SECURE instance (this is the
+    /// pre-S5c meaning other callers were written against); use
+    /// `irq_pending_inst` for the instance-aware query.
     pub fn irq_pending(&self, irq: i32) -> bool {
         let (i, mask) = Self::pend_idx(irq);
         self.pending[i] & mask != 0
@@ -149,6 +349,26 @@ impl Nvic {
         }
     }
 
+    /// S4: whether an external IRQ targets Non-secure state (ITNS bit).
+    /// System exceptions return false here (banked — see field comment).
+    pub fn targets_ns(&self, irq: i32) -> bool {
+        if irq < 0 {
+            return false;
+        }
+        match Self::irq_reg_idx(irq) {
+            Some((idx, mask)) => self.itns[idx] & mask != 0,
+            None => false,
+        }
+    }
+
+    /// S4: exchange the live SysTick fire state with the banked copy.
+    pub fn tz_swap_systick(&mut self) {
+        std::mem::swap(&mut self.systick_period, &mut self.systick_period_ns);
+        std::mem::swap(&mut self.last_systick_trigger, &mut self.last_systick_trigger_ns);
+        std::mem::swap(&mut self.systick_countflag, &mut self.systick_countflag_ns);
+        std::mem::swap(&mut self.systick_cf_cleared_at, &mut self.systick_cf_cleared_at_ns);
+    }
+
     /// Programmed IPR priority byte for an external IRQ (raw as written;
     /// firmware writes its shifted values, ordered consistently).
     pub fn ext_priority(&self, irq: i32) -> u8 {
@@ -160,8 +380,22 @@ impl Nvic {
     }
 
     /// Take one pending exception by IRQ number: clears its pending bit
-    /// and sets ACTIVE (external IRQs, readable via IABR).
+    /// and sets ACTIVE (external IRQs, readable via IABR). Banked system
+    /// exceptions take the SECURE instance (the pre-S5c meaning); use
+    /// `take_pending_inst` for an explicit instance.
     pub fn take_pending_irq(&mut self, irq: i32) {
+        self.take_pending_inst(irq, false);
+    }
+
+    /// S5c: take one pending instance: clears that instance's pending
+    /// bit and sets its ACTIVE bit (banked instances use the
+    /// sys_active/ns_active masks; external IRQs are absolute).
+    pub fn take_pending_inst(&mut self, irq: i32, ns: bool) {
+        if Self::banked_exc_num(irq).is_some() {
+            self.pend_inst(irq, ns, false);
+            self.activate_inst(irq, ns, true);
+            return;
+        }
         self.pend_clear(irq);
         if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
             self.pending_reg[idx] &= !mask;
@@ -170,11 +404,27 @@ impl Nvic {
         self.publish_any_pending();
     }
 
-    /// Clear the ACTIVE bit on exception return (external IRQs).
+    /// Clear the ACTIVE bit on exception return (external IRQs; banked
+    /// system exceptions clear the SECURE instance mask).
     pub fn clear_active(&mut self, irq: i32) {
+        self.clear_active_inst(irq, false);
+    }
+
+    /// S5c: clear the ACTIVE bit of one instance on exception return.
+    pub fn clear_active_inst(&mut self, irq: i32, ns: bool) {
+        if Self::banked_exc_num(irq).is_some() {
+            self.activate_inst(irq, ns, false);
+            return;
+        }
         if let Some((idx, mask)) = Self::irq_reg_idx(irq) {
             self.active[idx] &= !mask;
         }
+    }
+
+    /// Number of external IRQs currently ACTIVE (IABR popcount).
+    /// SCB ICSR RETTOBASE composition reads this.
+    pub fn active_count(&self) -> u32 {
+        self.active.iter().map(|w| w.count_ones()).sum()
     }
 
     /// True iff a pending exception can actually be taken: system exceptions
@@ -208,6 +458,72 @@ impl Nvic {
     pub fn get_pending_vector(&self) -> u32 {
         // Exception vector number (SysTick=15, IRQ0=16, ...); 0 = none.
         self.next_deliverable_pending().unwrap_or(0)
+    }
+
+    /// S5c: ICSR VECTPENDING for one security view (rsemu `icsr_view`'s
+    /// vect_pending): the lowest-numbered deliverable pending exception
+    /// targeting the live state — banked instances of that state plus
+    /// external IRQs whose ITNS bit targets it (Secure-targeted hidden
+    /// from the NS view). Same bit-order approximation as the
+    /// pre-existing single-instance `get_pending_vector`.
+    pub fn get_pending_vector_inst(&self, ns_view: bool) -> u32 {
+        if !crate::system::tz_active() {
+            return if ns_view { 0 } else { self.get_pending_vector() };
+        }
+        let mut best: u32 = 0;
+        let mut consider = |vec: u32| {
+            if vec != 0 && (best == 0 || vec < best) {
+                best = vec;
+            }
+        };
+        if ns_view {
+            let mut bits = self.ns_pending;
+            while bits != 0 {
+                let exc = bits.trailing_zeros();
+                bits &= bits - 1;
+                consider(exc);
+            }
+        } else {
+            for half in 0..2 {
+                let mut pend = self.pending[half];
+                while pend != 0 {
+                    let bit = half as u32 * 128 + pend.trailing_zeros();
+                    pend &= !(1u128 << pend.trailing_zeros());
+                    if bit < IRQ_OFFSET as u32 {
+                        // Secure instances of the banked exceptions and
+                        // the non-banked system exceptions (NMI,
+                        // BusFault, ...) all read in the Secure view.
+                        consider(bit);
+                    } else {
+                        let irq_num = (bit - IRQ_OFFSET as u32) as usize;
+                        let idx = irq_num / 32;
+                        let mask = 1u32 << (irq_num % 32);
+                        if self.enable[idx] & mask != 0 && !self.targets_ns(bit as i32 - IRQ_OFFSET) {
+                            consider(bit);
+                        }
+                    }
+                }
+            }
+        }
+        if ns_view {
+            for half in 0..2 {
+                let mut pend = self.pending[half];
+                while pend != 0 {
+                    let bit = half as u32 * 128 + pend.trailing_zeros();
+                    pend &= !(1u128 << pend.trailing_zeros());
+                    if bit >= IRQ_OFFSET as u32 {
+                        let irq = bit as i32 - IRQ_OFFSET;
+                        let irq_num = irq as usize;
+                        let idx = irq_num / 32;
+                        let mask = 1u32 << (irq_num % 32);
+                        if self.enable[idx] & mask != 0 && self.targets_ns(irq) {
+                            consider(bit);
+                        }
+                    }
+                }
+            }
+        }
+        best
     }
 
     pub fn get_and_clear_next_intr_pending(&mut self) -> Option<i32> {
@@ -272,6 +588,26 @@ impl Nvic {
                 self.set_intr_pending(irq::SYSTICK);
             }
         }
+        // S5c other-state SysTick (rsemu `tick_other_systick`, MIT): the
+        // banked Non-secure SysTick keeps time while Secure runs (and
+        // vice versa — the live fields above are whichever bank is
+        // current, the *_ns fields the other). A wrap pends the NS
+        // instance of SysTick; arbitration (Cpu::select_pending_inst)
+        // considers it whichever state the PE is in.
+        if crate::system::tz_active() {
+            if let Some(period) = self.systick_period_ns {
+                let n = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+                let delta = n.saturating_sub(self.last_systick_trigger_ns);
+                let cycle = period as u64 + 1;
+                if delta >= cycle {
+                    let periods = delta / cycle;
+                    self.last_systick_trigger_ns =
+                        self.last_systick_trigger_ns.saturating_add(periods * cycle);
+                    self.systick_countflag_ns = true;
+                    self.pend_inst(irq::SYSTICK, true, true);
+                }
+            }
+        }
     }
 
     /// Instructions until the next SysTick fire (the fire condition is
@@ -297,32 +633,40 @@ impl Nvic {
 impl Peripheral for Nvic {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+        // S4 NS view (rsemu read_word_tz): Secure-targeted interrupts are
+        // RAZ in every NVIC register from Non-secure state.
+        let ns_view = crate::system::tz_active() && !crate::system::current_secure();
         match offset {
             0x00..=0x1C if offset < 4 * REG_WORDS as u32 => {
                 let i = (offset / 4) as usize;
-                self.enable[i]
+                if ns_view { self.enable[i] & self.itns[i] } else { self.enable[i] }
             }
             0x80..=0x9C if offset < 0x80 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x80) / 4) as usize;
-                self.enable[i]
+                if ns_view { self.enable[i] & self.itns[i] } else { self.enable[i] }
             }
             0x100..=0x11C if offset < 0x100 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x100) / 4) as usize;
-                self.pending_reg[i]
+                if ns_view { self.pending_reg[i] & self.itns[i] } else { self.pending_reg[i] }
             }
             0x180..=0x19C if offset < 0x180 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x180) / 4) as usize;
-                self.pending_reg[i]
+                if ns_view { self.pending_reg[i] & self.itns[i] } else { self.pending_reg[i] }
             }
             0x200..=0x21C if offset < 0x200 + 4 * REG_WORDS as u32 => {
                 // IABR - Active Bit Register
                 let i = ((offset - 0x200) / 4) as usize;
-                self.active[i]
+                if ns_view { self.active[i] & self.itns[i] } else { self.active[i] }
             }
             0x280..=0x29C if offset < 0x280 + 4 * REG_WORDS as u32 => {
-                // IABR alternate alias
                 let i = ((offset - 0x280) / 4) as usize;
-                self.active[i]
+                if crate::system::tz_active() {
+                    // NVIC_ITNS (ARMv8-M offset 0x280): RAZ from NS state.
+                    if ns_view { 0 } else { self.itns[i] }
+                } else {
+                    // IABR alternate alias (pre-S4 behavior, tz off).
+                    self.active[i]
+                }
             }
             0x300..=0x4EF => {
                 // IPR: the model always receives an aligned full word (the
@@ -333,7 +677,7 @@ impl Peripheral for Nvic {
                 let mut w = 0u32;
                 for i in 0..4 {
                     let idx = base + i;
-                    let b = if idx < IRQ_COUNT { self.priority[idx] as u32 } else { 0 };
+                    let b = if idx < IRQ_COUNT && !(ns_view && !self.targets_ns(idx as i32)) { self.priority[idx] as u32 } else { 0 };
                     w |= b << (8 * i);
                 }
                 w
@@ -343,9 +687,21 @@ impl Peripheral for Nvic {
     }
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
+        // S4: Non-secure writes to Secure-targeted interrupts are ignored
+        // (rsemu write_word_tz); masks computed per word below.
+        let ns_view = crate::system::tz_active() && !crate::system::current_secure();
         match offset {
+            0x280..=0x29C if offset < 0x280 + 4 * REG_WORDS as u32 => {
+                // NVIC_ITNS: Secure-writable only (S4); inert with tz off
+                // (the 0x280 window is the IABR alias there, read-only).
+                let i = ((offset - 0x280) / 4) as usize;
+                if crate::system::tz_active() && crate::system::current_secure() {
+                    self.itns[i] = value;
+                }
+            }
             0x00..=0x1C if offset < 4 * REG_WORDS as u32 => {
                 let i = (offset / 4) as usize;
+                let value = if ns_view { value & self.itns[i] } else { value };
                 let was = self.enable[i];
                 self.enable[i] |= value;
                 let newly_enabled = self.enable[i] & !was;
@@ -361,11 +717,13 @@ impl Peripheral for Nvic {
             }
             0x80..=0x9C if offset < 0x80 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x80) / 4) as usize;
+                let value = if ns_view { value & self.itns[i] } else { value };
                 self.enable[i] &= !value;
             }
              0x100..=0x11C if offset < 0x100 + 4 * REG_WORDS as u32 => {
                 // ISPR - Set Pending Register
                 let i = ((offset - 0x100) / 4) as usize;
+                let value = if ns_view { value & self.itns[i] } else { value };
                 let new_pending = value & !self.pending_reg[i];
                 self.pending_reg[i] |= value;
                 for b in 0..32 {
@@ -378,6 +736,7 @@ impl Peripheral for Nvic {
             0x180..=0x19C if offset < 0x180 + 4 * REG_WORDS as u32 => {
                 // ICPR - Clear Pending Register
                 let i = ((offset - 0x180) / 4) as usize;
+                let value = if ns_view { value & self.itns[i] } else { value };
                 let cleared = self.pending_reg[i] & value;
                 self.pending_reg[i] &= !value;
                 for b in 0..32 {
@@ -394,8 +753,18 @@ impl Peripheral for Nvic {
                 let base = (offset - 0x300) as usize;
                 for i in 0..4 {
                     let idx = base + i;
+                    if ns_view && !self.targets_ns(idx as i32) {
+                        continue; // Secure-targeted IPR byte: WI from NS
+                    }
                     if idx < IRQ_COUNT {
-                        self.priority[idx] = ((value >> (8 * i)) & 0xFF) as u8;
+                        // Only the top nibble is implemented (4 priority
+                        // bits, F4/H7 NVIC): low bits read back 0. FreeRTOS
+                        // probes this by writing 0xFF to IPR0 and masking
+                        // its max-syscall threshold with the read-back —
+                        // storing full bytes made the threshold 0x5F
+                        // instead of 0x50 and every FromISR call from a
+                        // priority-5 IRQ asserted (Crazyflie boot wedge).
+                        self.priority[idx] = ((value >> (8 * i)) & 0xF0) as u8;
                     }
                 }
             }
@@ -478,6 +847,24 @@ mod tests {
         assert!(nvic.irq_pending(irq::SYSTICK), "pends at the boundary");
         assert!(nvic.systick_countflag, "COUNTFLAG at the boundary");
         assert_eq!(nvic.last_systick_trigger, n0 + 100, "stamp lands exactly on boundary");
+    }
+
+    /// IPR bytes mask to the implemented top nibble (4 priority bits):
+    /// FreeRTOS writes 0xFF to IPR0 and masks its max-syscall threshold
+    /// with the read-back (0xF0 on F4 silicon). Full-byte storage made
+    /// the threshold 0x5F instead of 0x50, so every FromISR call from a
+    /// priority-5 IRQ asserted — Crazyflie wedged at assertFail
+    /// recursion ~13M instructions into boot.
+    #[test]
+    fn ipr_bytes_mask_to_implemented_bits() {
+        let sys = crate::system::test_dummy_system();
+        let mut nvic = Nvic::default();
+        nvic.write(&sys, 0x300, 0xFFFF_FFFF);
+        assert_eq!(nvic.read(&sys, 0x300), 0xF0F0_F0F0, "IPR0..3 mask to top nibble");
+        assert_eq!(nvic.ext_priority(0), 0xF0);
+        nvic.write(&sys, 0x300, 0x50AF_C33C);
+        assert_eq!(nvic.read(&sys, 0x300), 0x50A0_C030, "low nibbles dropped per byte");
+        assert_eq!(nvic.ext_priority(2), 0xA0);
     }
 
     /// Unarmed SysTick (period None) never pends, however far the

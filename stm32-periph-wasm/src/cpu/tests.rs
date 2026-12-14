@@ -221,6 +221,36 @@ fn exception_svc_roundtrip() {
     assert_eq!(cpu.ipsr, 0, "still in handler mode");
 }
 
+#[test]
+fn svc_via_zero_vtor_alias() {
+    let _g = lock_boot();
+    // Same synthetic image as exception_svc_roundtrip, but VTOR is
+    // zeroed before the SVC (Flipper WB55 SystemInit writes VTOR=0
+    // deliberately): the vector fetch at VTOR=0 must resolve through
+    // the boot flash alias at [0, flash.len()).
+    let mut img = vec![0u8; 0x200];
+    img[0..4].copy_from_slice(&0x20002000u32.to_le_bytes());
+    img[4..8].copy_from_slice(&0x08000100u32.to_le_bytes());
+    img[11 * 4..11 * 4 + 4].copy_from_slice(&0x08000111u32.to_le_bytes());
+    img[0x100] = 0x00;
+    img[0x101] = 0xDF;
+    img[0x102] = 0xFE;
+    img[0x103] = 0xE7;
+    let h: [u8; 16] = [0x02, 0x48, 0x01, 0x68, 0x01, 0x31, 0x01, 0x60, 0x70, 0x47, 0x00, 0xBF, 0x00, 0x01, 0x00, 0x20];
+    img[0x110..0x120].copy_from_slice(&h);
+    img[0x11C..0x120].copy_from_slice(&0x20001000u32.to_le_bytes());
+    let (mut cpu, mut mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    let sys = crate::sys();
+    sys.p.write(sys, 0xE000_ED08, 4, 0);
+    assert_eq!(mem.read32(0xE000_ED08), 0, "VTOR zeroed via model");
+    cpu.run(sys, &mut mem, 10);
+    assert!(cpu.fault.is_none(), "fault: {:?}", cpu.fault);
+    assert_eq!(mem.read32(0x20001000), 1, "SVC handler did not run via alias");
+    assert_eq!(cpu.regs.r[15] & !1, 0x08000102, "did not resume after SVC");
+    assert_eq!(cpu.ipsr, 0, "still in handler mode");
+}
+
 
 #[test]
 fn freertos_tasks_run() {
@@ -728,6 +758,37 @@ fn sxtab16_uxtab16() {    // sxtab16 r0,r1,r2 = fa21 f082: lo = 2+SXTH(4), hi = 
 }
 
 #[test]
+fn extend_rotated_forms() {
+    // FA extend arms key on (o2>>4)&0xF == 8+rot (bits[7:6]=10): every
+    // rotation must decode, not fault. Crazyflie hit uxtb.w r4,r2,ror#24
+    // (fa5f f4b2) in strcmp via eprintf and loud-halted.
+    // uxtb.w r4, r2, ror #24 = fa5f f4b2: Rm ror24 low byte = top byte.
+    let (mut cpu, _) = run_snippet(&[0xFA5F, 0xF4B2], &[(2, 0x1122_3344)]);
+    assert_eq!(cpu.regs.r[4], 0x11);
+    // uxtb.w r4, r2, ror #8 = fa5f f492: byte1 becomes low byte.
+    let (mut cpu, _) = run_snippet(&[0xFA5F, 0xF492], &[(2, 0x1122_3344)]);
+    assert_eq!(cpu.regs.r[4], 0x33);
+    // uxtb.w r4, r2, ror #16 = fa5f f4a2: byte2 becomes low byte.
+    let (mut cpu, _) = run_snippet(&[0xFA5F, 0xF4A2], &[(2, 0x1122_3344)]);
+    assert_eq!(cpu.regs.r[4], 0x22);
+    // sxth.w r0, r1, ror #16 = fa0f f0a1: ror16 = 0x12348000, low16 = 0x8000 -> sign-extended.
+    let (mut cpu, _) = run_snippet(&[0xFA0F, 0xF0A1], &[(1, 0x8000_1234)]);
+    assert_eq!(cpu.regs.r[0], 0xFFFF_8000);
+    // uxtah.w r0, r1, r2, ror #24 = fa11 f0b2: 0x100 + (0xAABBCCDD ror24 & 0xFFFF = 0xDDAA).
+    let (mut cpu, _) = run_snippet(&[0xFA11, 0xF0B2], &[(1, 0x100), (2, 0xAABB_CCDD)]);
+    assert_eq!(cpu.regs.r[0], 0xDEAA);
+    // sxtb.w r0, r1, ror #8 = fa4f f091: byte1 (0x80) sign-extended.
+    let (mut cpu, _) = run_snippet(&[0xFA4F, 0xF091], &[(1, 0x1200_80FF)]);
+    assert_eq!(cpu.regs.r[0], 0xFFFF_FF80);
+    // sxtab16 r0, r1, r2, ror #24 = fa21 f0b2: Rm ror24 = 0x03000400.
+    let (mut cpu, _) = run_snippet(&[0xFA21, 0xF0B2], &[(1, 0x0001_0002), (2, 0x0003_0004)]);
+    assert_eq!(cpu.regs.r[0], 0x0301_0402);
+    // uxtab16 r0, r1, r2, ror #16 = fa31 f0a2.
+    let (mut cpu, _) = run_snippet(&[0xFA31, 0xF0A2], &[(1, 0x0001_0002), (2, 0x00FF_00FE)]);
+    assert_eq!(cpu.regs.r[0], 0x00FF_0101);
+}
+
+#[test]
 fn shift_reg_flag_setting() {
     // lsls.w r0,r1,r2 = fa11 f002.
     let (mut cpu, _) = run_snippet(&[0xFA11, 0xF002], &[(1, 1), (2, 3)]);
@@ -749,6 +810,30 @@ fn shift_reg_flag_setting() {
     let (mut cpu, _) = run_snippet(&[0xFA71, 0xF002], &[(1, 1), (2, 1)]);
     assert_eq!(cpu.regs.r[0], 0x80000000);
     assert_ne!(cpu.regs.xpsr & 0xA0000000, 0); // N=1, C=1
+}
+
+#[test]
+fn logical_shift_carry() {
+    // Logical ops with S take C from the shifter/imm expansion (ARM ARM),
+    // never preserve it. Found booting Klipper F407: its sched.c select
+    // idiom (ands.w Rd,Rn,Rm,asr#32 + it cc/movcc) read a stale C=1 and
+    // the SysTick handler walked the timer list through NULL.
+    // cmp r0,#0 = 2800 (r0=5 -> C=1); ands.w r3,r3,r2,asr#32 = ea13 0322.
+    let (mut cpu, _) = run_snippet(&[0x2800, 0xEA13, 0x0322], &[(0, 5), (2, 0), (3, 0xDEADBEEF)]);
+    assert_eq!(cpu.regs.r[3], 0);
+    assert_eq!(cpu.regs.xpsr & 0x20000000, 0, "ASR#32 of 0 must clear C");
+    // movs.w r4,r2,asr#32 = ea5f 0422, r2<0: sign fill, C=1.
+    let (mut cpu, _) = run_snippet(&[0x2800, 0xEA5F, 0x0422], &[(0, 5), (2, 0x80000000)]);
+    assert_eq!(cpu.regs.r[4], 0xFFFFFFFF);
+    assert_ne!(cpu.regs.xpsr & 0x20000000, 0);
+    // movs.w r6,#0x08000000 = f05f 6600 (rotation imm): bit31=0 -> C=0.
+    let (mut cpu, _) = run_snippet(&[0x2800, 0xF05F, 0x6600], &[(0, 5)]);
+    assert_eq!(cpu.regs.r[6], 0x08000000);
+    assert_eq!(cpu.regs.xpsr & 0x20000000, 0);
+    // movs.w r6,#0x80000000 = f05f 4600: bit31=1 -> C=1.
+    let (mut cpu, _) = run_snippet(&[0x2800, 0xF05F, 0x4600], &[(0, 5)]);
+    assert_eq!(cpu.regs.r[6], 0x80000000);
+    assert_ne!(cpu.regs.xpsr & 0x20000000, 0);
 }
 
 #[test]
@@ -2705,6 +2790,212 @@ fn svc_taken_and_escalated() {
     assert!(cpu2.fault.is_some(), "FAULTMASK-locked SVC must lock up loudly");
 }
 
+fn it_svc_image() -> Vec<u8> {
+    // GAS-assembled (.pw-scratch/arduhunt2/it_svc.s, cortex-m4) at 0x08000100:
+    // thread_code+0x00 (cmp; itet ls; subls; movhi; movls; b.),
+    // irq_handler+0x10 (mrs msp; ldr tramp; str [r0,#24]; bx lr — the
+    // ChibiOS epilogue rewrite), trampoline+0x1a (svc 0; b .),
+    // svc_handler+0x1e (counter++; add sp,#32; bx lr). Pools: +0x2c
+    // trampoline addr, +0x30 svc counter RAM addr.
+    let code: &[u16] = &[
+        0x2005, 0x2202, 0x2803, 0xBF96, 0x1A80, 0x2111, 0x2122, 0xE7FE, // thread
+        0xF3EF, 0x8008, 0x4905, 0x6181, 0x4770, // irq_handler
+        0xDF00, 0xE7FE, // trampoline (+0x1a)
+        0x4804, 0x6801, 0x3101, 0x6001, 0xB008, 0x4770, // svc_handler (+0x1e)
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x0800011D); // others -> trampoline b .
+    }
+    w32(&mut img, 11 * 4, 0x0800011F); // SVC -> svc_handler+0x1e
+    w32(&mut img, 16 * 4, 0x08000111); // IRQ0 -> irq_handler+0x10
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x12C, 0x0800011A); // trampoline (even, like ChibiOS literal)
+    w32(&mut img, 0x130, 0x20001000); // svc counter
+    img
+}
+
+fn it_svc_scenario(prigroup: u32, basepri_at_svc: u32, svc_prio_byte: u32) -> (Cpu, FlatMemory) {
+    let (mut cpu, mut mem) = boot(&it_svc_image());
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 1); // ISER0: enable IRQ0
+    cpu.run(sys, &mut mem, 4); // movs, movs, cmp, itet
+    assert_eq!(cpu.regs.r[15] & !1, 0x08000108, "at subls slot1");
+    mem.write32(0xE000E200, 1); // ISPR0: pend IRQ0 (taken after subls)
+    cpu.run(sys, &mut mem, 1); // subls (slot1, skipped); delivery takes IRQ0
+    cpu.run(sys, &mut mem, 3); // handler: mrs, ldr, str
+    if prigroup != 0 || svc_prio_byte != 0 {
+        mem.write32(0xE000ED0C, 0x05FA0000 | (prigroup << 8)); // AIRCR PRIGROUP
+        mem.write32(0xE000ED1C, svc_prio_byte << 24); // SHPR2 PRI_11 (SVC)
+    }
+    cpu.regs.basepri = basepri_at_svc as u8; // epilogue lock still held at the svc
+    cpu.run(sys, &mut mem, 1); // bx lr -> return to trampoline
+    cpu.run(sys, &mut mem, 200);
+    (cpu, mem)
+}
+
+fn it_svc_asserts(cpu: &Cpu, mem: &FlatMemory) {
+    no_fault(cpu, mem);
+    assert_eq!(mem.read32(0x20001000), 1, "SVC handler ran (exit-from-isr svc taken)");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert_eq!(cpu.regs.r[0], 5, "subls was predicated off (LS false)");
+    assert_eq!(cpu.regs.r[1], 0x11, "movhi slot2 executed after return; movls slot3 predicated off");
+}
+
+#[test]
+fn svc_exit_from_isr_mid_it_block() {
+    // ArduPilot/ChibiOS wedge repro (2026-12-14 hunt): an IRQ taken
+    // mid-IT-block (after slot 1 of `itet ls; subls; movhi; movls`)
+    // whose epilogue rewrites the stacked PC to the svc trampoline.
+    // Silicon resumes the IT block on return: the svc occupies slot 2
+    // (HI, true with the cmp flags C=1,Z=0), the SVC handler discards
+    // its frame and returns, and the thread executes slots 2-3. A core
+    // that predicates the svc OFF (wrong restored slot/cond) NOPs it
+    // into the trampoline's `b .` forever with BASEPRI left locked —
+    // the observed 91M-inst starvation (all threads SLEEPING, SysTick
+    // masked by the never-unlocked BASEPRI=0x30).
+    let _g = lock_boot();
+    let (cpu, mem) = it_svc_scenario(0, 0, 0);
+    it_svc_asserts(&cpu, &mem);
+}
+
+fn it_svc2_image() -> Vec<u8> {
+    // GAS-assembled (.pw-scratch/arduhunt2/it_svc2.s) at 0x08000100: PSP
+    // thread (CONTROL=6), irq_handler+0x1c (mrs psp epilogue rewrite),
+    // trampoline+0x26, svc_handler+0x2a (counter++; psp+=104; bx lr).
+    // Pools: +0x40 psp_top, +0x44 trampoline, +0x48 counter.
+    let code: &[u16] = &[
+        0x480F, 0xF380, 0x8809, 0x2006, 0xF380, 0x8814, 0x2005, 0x2202, 0x2803, 0xBF96, // thread setup+itet
+        0x1A80, 0x2111, 0x2122, 0xE7FE, // subls, movhi, movls, b.
+        0xF3EF, 0x8009, 0x4908, 0x6181, 0x4770, // irq_handler +0x1c
+        0xDF00, 0xE7FE, // trampoline +0x26
+        0x4807, 0x6801, 0x3101, 0x6001, 0xF3EF, 0x8009, 0x3068, 0xF380, 0x8809, 0x4770, // svc_handler +0x2a
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000129); // others -> trampoline b .
+    }
+    w32(&mut img, 11 * 4, 0x0800012B); // SVC -> svc_handler+0x2a
+    w32(&mut img, 16 * 4, 0x0800011D); // IRQ0 -> irq_handler+0x1c
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x140, 0x20003000); // psp_top
+    w32(&mut img, 0x144, 0x08000126); // trampoline
+    w32(&mut img, 0x148, 0x20001000); // svc counter
+    img
+}
+
+#[test]
+fn svc_exit_from_isr_mid_it_block_fp_psp() {
+    // Full guest shape: PSP thread with FPCA (extended lazy frames),
+    // ChibiOS svc discard (PSP += 104).
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&it_svc2_image());
+    let sys = crate::sys();
+    mem.write32(0xE000ED88, 0x00F0_0000); // CPACR CP10+CP11
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 1); // ISER0
+    cpu.run(sys, &mut mem, 8); // ldr,msr psp,movs,msr ctl,movs,movs,cmp,itet
+    assert_eq!(cpu.regs.r[15] & !1, 0x08000114, "at subls slot1");
+    mem.write32(0xE000E200, 1); // pend IRQ0
+    cpu.run(sys, &mut mem, 1); // subls; delivery takes IRQ0 (extended frame)
+    cpu.run(sys, &mut mem, 4); // handler: mrs,ldr,str,bx lr -> trampoline
+    cpu.run(sys, &mut mem, 200);
+    it_svc_asserts(&cpu, &mem);
+}
+
+fn it_svc3_image() -> Vec<u8> {
+    // GAS-assembled (.pw-scratch/arduhunt2/it_svc3.s) at 0x08000100: PSP
+    // thread (CONTROL=6); irq_handler+0x1c crafts an epilogue frame
+    // (PSP-=104, xPSR=0x01000000 at +28, PC=trampoline at +24, bx lr);
+    // trampoline+0x30; svc_handler+0x34 (counter++; psp+=104; bx lr).
+    // Pools: +0x48 psp_top, +0x4c crafted xPSR, +0x50 trampoline,
+    // +0x54 counter.
+    let code: &[u16] = &[
+        0x4811, 0xF380, 0x8809, 0x2006, 0xF380, 0x8814, 0x2005, 0x2202, 0x2803, 0xBF96,
+        0x1A80, 0x2111, 0x2122, 0xE7FE,
+        0xF3EF, 0x8009, 0x3868, 0xF380, 0x8809, 0x4909, 0x61C1, 0x4909, 0x6181, 0x4770,
+        0xDF00, 0xE7FE,
+        0x4807, 0x6801, 0x3101, 0x6001, 0xF3EF, 0x8009, 0x3068, 0xF380, 0x8809, 0x4770,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000133);
+    }
+    w32(&mut img, 11 * 4, 0x08000135); // SVC -> svc_handler+0x34
+    w32(&mut img, 16 * 4, 0x0800011D); // IRQ0 -> irq_handler+0x1c
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x148, 0x20003000);
+    w32(&mut img, 0x14C, 0x01000000);
+    w32(&mut img, 0x150, 0x08000130);
+    w32(&mut img, 0x154, 0x20001000);
+    img
+}
+
+#[test]
+fn svc_exit_from_isr_crafted_epilogue_frame() {
+    // The actual ArduPilot wedge: the epilogue returns through a
+    // CRAFTED frame whose xPSR=0x01000000 (ITSTATE=0, flags=0 by
+    // design). Silicon restores ITSTATE=0 there, so the trampoline
+    // svc executes unpredicated; the SVC handler discards it and
+    // returns through the real frame (ITSTATE=remaining slots).
+    // Restoring the interrupted thread's IT from a side stack instead
+    // predicated the svc off against the crafted zero flags.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&it_svc3_image());
+    let sys = crate::sys();
+    mem.write32(0xE000ED88, 0x00F0_0000);
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 1);
+    cpu.run(sys, &mut mem, 8);
+    assert_eq!(cpu.regs.r[15] & !1, 0x08000114, "at subls slot1");
+    mem.write32(0xE000E200, 1);
+    cpu.run(sys, &mut mem, 1); // subls; delivery takes IRQ0
+    cpu.run(sys, &mut mem, 10); // crafted-frame epilogue + bx lr
+    cpu.run(sys, &mut mem, 200);
+    it_svc_asserts(&cpu, &mem);
+}
+
+#[test]
+fn svc_exit_from_isr_mid_it_block_basepri() {
+    // Guest conditions at the wedging svc: BASEPRI=0x30 still locked by
+    // the epilogue, PRIGROUP=3 (ChibiOS CORTEX_PRIGROUP_INIT = 7-4),
+    // SVC priority byte 0x10 (CORTEX_PRIORITY_SVCALL=1 shifted).
+    let _g = lock_boot();
+    let (cpu, mem) = it_svc_scenario(3, 0x30, 0x10);
+    it_svc_asserts(&cpu, &mem);
+}
+
 #[test]
 fn usagefault_nocp_escalates_past_basepri() {
     // NOCP with USGFAULTENA + low UsageFault priority under BASEPRI must
@@ -3067,6 +3358,149 @@ fn tail_chain_handler_sp_at_frame_base() {
 }
 
 #[test]
+fn tail_chain_same_irq_psp_thread_preserves_regs() {
+    // Crazyflie cf2 shape (§87 open item): a PSP-thread task is interrupted
+    // by IRQ67 (USB); the handler re-pends ITSELF (SOF) and its EXC_RETURN
+    // tail-chains into a second invocation. Thread sentinel regs r0-r3/r12
+    // (stacked basic frame) and r4/r5 must survive BOTH entries/returns —
+    // the guest's word-wise strlen returned -6 after exactly this sequence
+    // (core-trace proven), which no faithful return path can produce.
+    // Blobs GAS-assembled (.pw-scratch/cfeeprom_hunt/asm/repro.s):
+    //   thread: msr psp=0x20001000; msr control=SPSEL; sentinels; b .
+    //   handler: flag[0x20001400] gate -> pend IRQ67 via ISPR1; count++;
+    //            clobber r0-r3/r12; bx lr
+    let _g = lock_boot();
+    let mut img = vec![0u8; 0x400];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000); // MSP
+    w32(&mut img, 0x04, 0x08000181); // reset -> thread blob @0x180
+    w32(&mut img, 0x40 + 67 * 4, 0x08000203); // IRQ67 -> handler blob @0x202 (blob alignment preserved: pool is pc-relative)
+    const BLOB: [u8; 108] = [
+        0x10, 0x48, 0x80, 0xf3, 0x09, 0x88, 0x02, 0x20, 0x80, 0xf3, 0x14, 0x88, 0x0e, 0x48, 0x0f, 0x49,
+        0x0f, 0x4a, 0x10, 0x4b, 0xdf, 0xf8, 0x40, 0xc0, 0x44, 0x24, 0x55, 0x25, 0xfe, 0xe7, 0x0f, 0x48,
+        0x01, 0x68, 0x21, 0xb9, 0x01, 0x21, 0x01, 0x60, 0x0d, 0x4a, 0x08, 0x21, 0x11, 0x60, 0x0d, 0x48,
+        0x01, 0x68, 0x01, 0x31, 0x01, 0x60, 0xee, 0x20, 0xee, 0x21, 0xee, 0x22, 0xee, 0x23, 0xdf, 0xf8,
+        0x28, 0xc0, 0x70, 0x47, 0x00, 0x10, 0x00, 0x20, 0x01, 0xa0, 0xa0, 0xa0, 0x02, 0xb1, 0xb1, 0xb1,
+        0x03, 0xc2, 0xc2, 0xc2, 0x04, 0xd3, 0xd3, 0xd3, 0x05, 0xe4, 0xe4, 0xe4, 0x00, 0x14, 0x00, 0x20,
+        0x08, 0xe2, 0x00, 0xe0, 0x04, 0x14, 0x00, 0x20, 0xad, 0xde, 0xad, 0xde,
+    ];
+    // thread blob = [0..0x1E) + first pool words live inside the 108B block;
+    // handler offset inside BLOB = 0x1E. Split copies keep each pc-relative
+    // pool consistent (offsets are blob-relative in both placements).
+    img[0x180..0x180 + 0x1E].copy_from_slice(&BLOB[0..0x1E]);
+    // thread sentinels pool (BLOB[0x44..0x5C]) must follow the thread code:
+    img[0x180 + 0x44..0x180 + 0x5C].copy_from_slice(&BLOB[0x44..0x5C]);
+    img[0x202..0x202 + (108 - 0x1E)].copy_from_slice(&BLOB[0x1E..]);
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E108, 1 << 3); // ISER2: IRQ67 (bank 2, bit 3)
+    cpu.run(sys, &mut mem, 60); // thread: PSP switch + sentinels + spin
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800019C, "thread at spin (0x180+0x1C)");
+    sys.p.nvic.borrow_mut().set_intr_pending(67);
+    cpu.run(sys, &mut mem, 600);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0x20001400), 1, "handler re-pended itself once");
+    assert_eq!(mem.read32(0x20001404), 2, "handler ran twice (tail-chained)");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert!(cpu.exc_stack.is_empty(), "exc stack drained");
+    assert_eq!(cpu.regs.r[0], 0xA0A0A001, "r0 sentinel survives take+chain+return");
+    assert_eq!(cpu.regs.r[1], 0xB1B1B102, "r1 sentinel survives");
+    assert_eq!(cpu.regs.r[2], 0xC2C2C203, "r2 sentinel survives");
+    assert_eq!(cpu.regs.r[3], 0xD3D3D304, "r3 sentinel survives");
+    assert_eq!(cpu.regs.r[12], 0xE4E4E405, "r12 sentinel survives");
+    assert_eq!(cpu.regs.r[4], 0x44, "r4 survives (handler never saves it)");
+    assert_eq!(cpu.regs.r[5], 0x55, "r5 survives");
+    assert_eq!(cpu.regs.control & 2, 2, "CONTROL.SPSEL still PSP");
+    assert_eq!(cpu.regs.r[13], 0x20001000, "thread PSP restored");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800019C, "thread resumed at spin");
+}
+
+#[test]
+fn tail_chain_x6_psp_thread_preserves_regs() {
+    // Crazyflie trace shape: IRQ67 tail-chains SIX times inside one
+    // strlen (core-trace offsets 21/122/387/587/802/827/963) before the
+    // thread resumes with a corrupted length. ×1 chain is proven clean
+    // (tail_chain_same_irq_psp_thread_preserves_regs); this pins the
+    // repeated-chain + push/pop-handler variant. Handler (GAS blob,
+    // repro6.s): push {r4-r11,lr}; count++; while count<7 pend self via
+    // ISPR2; clobber r0-r6/r12; pop {r4-r11,pc}.
+    let _g = lock_boot();
+    let mut img = vec![0u8; 0x400];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000181);
+    w32(&mut img, 0x40 + 67 * 4, 0x08000203);
+    const BLOB: [u8; 112] = [
+        0x12, 0x48, 0x80, 0xf3, 0x09, 0x88, 0x02, 0x20, 0x80, 0xf3, 0x14, 0x88, 0x10, 0x48, 0x11, 0x49,
+        0x11, 0x4a, 0x12, 0x4b, 0xdf, 0xf8, 0x48, 0xc0, 0x44, 0x24, 0x55, 0x25, 0xfe, 0xe7, 0x2d, 0xe9,
+        0xf0, 0x4f, 0x10, 0x48, 0x01, 0x68, 0x01, 0x31, 0x01, 0x60, 0x07, 0x29, 0x02, 0xd2, 0x0e, 0x4a,
+        0x08, 0x21, 0x11, 0x60, 0xee, 0x24, 0xee, 0x25, 0xee, 0x26, 0xee, 0x20, 0xee, 0x21, 0xee, 0x22,
+        0xee, 0x23, 0xdf, 0xf8, 0x28, 0xc0, 0xbd, 0xe8, 0xf0, 0x8f, 0x00, 0x00, 0x00, 0x10, 0x00, 0x20,
+        0x01, 0xa0, 0xa0, 0xa0, 0x02, 0xb1, 0xb1, 0xb1, 0x03, 0xc2, 0xc2, 0xc2, 0x04, 0xd3, 0xd3, 0xd3,
+        0x05, 0xe4, 0xe4, 0xe4, 0x04, 0x14, 0x00, 0x20, 0x08, 0xe2, 0x00, 0xe0, 0xad, 0xde, 0xad, 0xde,
+    ];
+    img[0x180..0x180 + 0x1E].copy_from_slice(&BLOB[0..0x1E]);
+    img[0x180 + 0x4C..0x180 + 0x64].copy_from_slice(&BLOB[0x4C..0x64]);
+    img[0x202..0x202 + (BLOB.len() - 0x1E)].copy_from_slice(&BLOB[0x1E..]);
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E108, 1 << 3);
+    cpu.run(sys, &mut mem, 60);
+    no_fault(&cpu, &mem);
+    sys.p.nvic.borrow_mut().set_intr_pending(67);
+    cpu.run(sys, &mut mem, 2000);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0x20001404), 7, "handler ran 7x (1 take + 6 chains)");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert!(cpu.exc_stack.is_empty(), "exc stack drained");
+    assert_eq!(cpu.regs.r[0], 0xA0A0A001, "r0 sentinel survives x6 chain");
+    assert_eq!(cpu.regs.r[1], 0xB1B1B102, "r1 sentinel survives");
+    assert_eq!(cpu.regs.r[2], 0xC2C2C203, "r2 sentinel survives");
+    assert_eq!(cpu.regs.r[3], 0xD3D3D304, "r3 sentinel survives");
+    assert_eq!(cpu.regs.r[12], 0xE4E4E405, "r12 sentinel survives");
+    assert_eq!(cpu.regs.r[4], 0x44, "r4 survives");
+    assert_eq!(cpu.regs.r[5], 0x55, "r5 survives");
+    assert_eq!(cpu.regs.control & 2, 2, "CONTROL.SPSEL still PSP");
+    assert_eq!(cpu.regs.r[13], 0x20001000, "thread PSP restored");
+}
+
+#[test]
+fn exception_return_restores_ge_flags() {
+    // Crazyflie cf2 root cause: word-wise strlen computes UADD8 (sets
+    // GE[19:16]) -> IRQ -> SEL consumes GE. The USB handler's thousands
+    // of instructions destroy GE; exception return must restore it from
+    // the stacked xPSR (APSR includes GE). The restore mask was
+    // 0xF8000000 (NZCVQ only), dropping GE -> SEL picked handler-stale
+    // bytes -> strlen returned -6 -> len=-1 CRC march (core-trace
+    // proven: take between uadd8 @0x0800462e and sel @0x08004632).
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 0x1); // ISER0: IRQ0
+    cpu.regs.xpsr |= 0xF0000; // GE = 0b1111 (as after uadd8 carry lanes)
+    cpu.take_exception(sys, &mut mem, 0);
+    // Handler ran its own parallel arithmetic: GE now 0.
+    cpu.regs.xpsr &= !0xF0000;
+    let lr = cpu.regs.r[14];
+    assert!(cpu.exception_return(sys, &mut mem, lr, cpu.regs.r[15] & !1));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert_eq!(
+        cpu.regs.xpsr & 0xF0000,
+        0xF0000,
+        "GE[19:16] restored from stacked xPSR across exception return"
+    );
+}
+
+#[test]
 fn shcsr_active_bits_track_handlers() {
     // SHCSR active bits set on entry, clear on return (PendSV bit 10 here).
     let _g = lock_boot();
@@ -3323,9 +3757,12 @@ fn usersetmpend_gates_unprivileged_pends() {
 
 #[test]
 fn busfault_unmapped_data_access() {
-    // Wild data read (0x0, null deref) takes BusFault with PRECISERR +
-    // BFARVALID + BFAR when BUSFAULTENA is set (vector A), else escalates
-    // to HardFault (vector B). ldr r0,[r1,#0] is 0x6808 (GAS).
+    // Wild data read takes BusFault with PRECISERR + BFARVALID + BFAR
+    // when BUSFAULTENA is set (vector A), else escalates to HardFault
+    // (vector B). ldr r0,[r1,#0] is 0x6808 (GAS). The wild address is
+    // 0x30000000, NOT 0: address 0 is the boot flash alias (mapped
+    // since the Flipper VTOR=0 fix — a null deref reads vector[0] on
+    // silicon booting from user flash, it does not fault).
     let _g = lock_boot();
     let (mut cpu, mut mem) = boot(&irq_test_image(false));
     let sys = crate::sys();
@@ -3333,21 +3770,21 @@ fn busfault_unmapped_data_access() {
     mem.write32(0xE000ED24, 1 << 17); // SHCSR.BUSFAULTENA
     mem.write16(0x20002000, 0x6808); // ldr r0,[r1,#0]
     mem.write16(0x20002002, 0xE7FE);
-    cpu.regs.r[1] = 0;
+    cpu.regs.r[1] = 0x3000_0000;
     cpu.regs.r[15] = 0x20002001;
     cpu.run(sys, &mut mem, 12);
     assert!(cpu.fault.is_none(), "cpu faulted: {:?}", cpu.fault);
     assert_eq!(cpu.ipsr, 0, "BusFault handler returned");
     assert_eq!(mem.read32(0x20001000), 1, "BusFault vector (A) ran");
     assert_eq!(mem.read32(0xE000ED28) & 0x8200, 0x8200, "PRECISERR+BFARVALID");
-    assert_eq!(mem.read32(0xE000ED38), 0, "BFAR is the wild address");
+    assert_eq!(mem.read32(0xE000ED38), 0x3000_0000, "BFAR is the wild address");
 
     let (mut cpu, mut mem) = boot(&irq_test_image(false));
     let sys = crate::sys();
     cpu.deliver_irqs = true;
     mem.write16(0x20002000, 0x6808);
     mem.write16(0x20002002, 0xE7FE);
-    cpu.regs.r[1] = 0;
+    cpu.regs.r[1] = 0x3000_0000;
     cpu.regs.r[15] = 0x20002001;
     cpu.run(sys, &mut mem, 12);
     assert!(cpu.fault.is_none(), "cpu faulted: {:?}", cpu.fault);
@@ -3376,34 +3813,102 @@ fn busfault_unmapped_fetch() {
 }
 
 #[test]
-fn nonbasethrdena_faults_boosted_thread_return() {
-    // CCR.NONBASETHRDENA=1: returning to Thread while BASEPRI-boosted
-    // faults INVPC into UsageFault (vector A); without the bit the same
-    // return succeeds.
+fn nonbasethrdena_zero_faults_nested_thread_return() {
+    // ARM pseudocode (ExceptionReturn): a return to Thread while another
+    // exception is still active faults INVPC only when
+    // CCR.NONBASETHRDENA == 0. (This replaces a pin that asserted the
+    // inverted polarity plus a fabricated BASEPRI-boost condition —
+    // neither exists in the pseudocode.)
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000ED24, 1 << 18); // USGFAULTENA
+    mem.write32(0xE000ED14, 0x200); // CCR: STKALIGN only (bit0 = 0)
+    cpu.take_exception(sys, &mut mem, 0); // A
+    cpu.take_exception(sys, &mut mem, 1); // B nested inside A
+    cpu.regs.r[15] = 0x08000100; // park PC at the main spin (aborted return)
+    assert!(cpu.exception_return(sys, &mut mem, super::EXC_RETURN_MSP, cpu.regs.r[15] & !1));
+    no_fault(&cpu, &mem);
+    cpu.run(sys, &mut mem, 8); // through B's counter store (its 8th insn)
+    no_fault(&cpu, &mem);
+    // UsageFault at the same priority as still-active A cannot preempt:
+    // silicon escalates to HardFault (vector 3 -> B handler, counter
+    // 0x20001004), exactly like the pseudocode's escalation rule.
+    assert_eq!(mem.read32(0x20001004), 1, "HardFault vector (B) ran via escalation");
+    assert_eq!(cpu.ipsr, 3, "escalated into HardFault");
+    assert_ne!(mem.read32(0xE000ED28) & (1 << 18), 0, "INVPC sticky (CFSR bit 18)");
+    assert_eq!(cpu.dbg_invpc_path, 2, "nested-thread-return path");
+    assert_eq!(cpu.dbg_invpc_depth, 1, "one outer entry remained");
+    assert_eq!(cpu.dbg_invpc_outer, 16, "outer = irq0 (+16)");
+}
+
+#[test]
+fn nonbasethrdena_one_allows_nested_thread_return() {
+    // NONBASETHRDENA=1: thread mode may be entered from any level by the
+    // controlled return value — the nested thread return succeeds and
+    // the abandoned outer entries are dropped.
     let _g = lock_boot();
     let (mut cpu, mut mem) = boot(&irq_test_image(false));
     let sys = crate::sys();
     cpu.deliver_irqs = true;
     mem.write32(0xE000ED24, 1 << 18); // USGFAULTENA
     mem.write32(0xE000ED14, 0x201); // CCR: STKALIGN + NONBASETHRDENA
-    cpu.regs.basepri = 0x50; // boosted: thread return must fault
+    cpu.take_exception(sys, &mut mem, 0); // A
+    cpu.take_exception(sys, &mut mem, 1); // B nested inside A
+    assert!(cpu.exception_return(sys, &mut mem, super::EXC_RETURN_MSP, cpu.regs.r[15] & !1));
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0xE000ED28) & (1 << 18), 0, "no INVPC with the bit set");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert_eq!(cpu.exc_depth(), 0, "abandoned outer entries dropped");
+}
+
+#[test]
+fn nonbasethrdena_one_allows_boosted_thread_return() {
+    // The pseudocode has no BASEPRI/PRIMASK boost condition on thread
+    // return: with NONBASETHRDENA=1 a boosted return at base depth
+    // succeeds (thread BASEPRI masking is the feature's purpose).
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000ED24, 1 << 18); // USGFAULTENA
+    mem.write32(0xE000ED14, 0x201); // CCR: STKALIGN + NONBASETHRDENA
+    cpu.regs.basepri = 0x50; // boosted
     cpu.take_exception(sys, &mut mem, 0);
-    cpu.regs.r[15] = 0x08000100; // park PC at the main spin: the aborted
-    // return never ran anything, so without this the replacement fault
-    // would stack (and resume into) handler code.
     let lr = cpu.regs.r[14];
     assert!(cpu.exception_return(sys, &mut mem, lr, cpu.regs.r[15] & !1));
     no_fault(&cpu, &mem);
-    // Boosted return is cancelled (no unstack) and replaced by the fault:
-    // nothing is active anymore, so UsageFault takes fresh and returns.
-    // (The handler itself needs a run to execute; budget covers exactly
-    // one round — the boost persists, so every later return re-faults
-    // the same way, silicon-identical.)
-    cpu.run(sys, &mut mem, 7);
+    assert_eq!(mem.read32(0xE000ED28) & (1 << 18), 0, "no INVPC for a boosted return");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+}
+
+#[test]
+fn tail_chain_crafted_return_uses_frame_stack() {
+    // A taken from a PSP thread (recorded take stack = PSP) returns
+    // through a CRAFTED MSP EXC_RETURN (a context switch loaded the
+    // next task's F9) with IRQ1 ready: tail-chaining must name the
+    // frame's stack (MSP, from the return's own SPSEL), not the
+    // recorded take stack. Pre-fix the chained LR was FD (PSP) and the
+    // chained handler would save against the outgoing task's stack.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 0x3);
+    mem.write32(0xE000E400, 0x000040C0);
+    cpu.regs.control |= 2;
+    cpu.regs.psp = 0x20001400;
+    cpu.regs.r[13] = 0x20001400;
+    cpu.take_exception(sys, &mut mem, 0);
+    assert_eq!(cpu.regs.r[14], super::EXC_RETURN_PSP, "take from PSP thread");
+    sys.p.nvic.borrow_mut().set_intr_pending(1);
+    assert!(cpu.exception_return(sys, &mut mem, super::EXC_RETURN_MSP, cpu.regs.r[15] & !1));
     no_fault(&cpu, &mem);
-    assert_eq!(mem.read32(0x20001000), 1, "UsageFault vector (A) ran");
-    assert_ne!(mem.read32(0xE000ED28) & (1 << 18), 0, "INVPC sticky (CFSR bit 18)");
-    assert_eq!(cpu.ipsr, 6, "re-faulted into UsageFault (boost persists)");
+    assert_eq!(cpu.ipsr, 17, "chained into B");
+    assert_eq!(cpu.regs.r[14], super::EXC_RETURN_MSP, "chained LR names the MSP frame returned through");
+    assert_eq!(cpu.exc_depth(), 1, "one live entry (pop+push)");
+    assert_eq!(cpu.dbg_tail_stack_mismatch, 1, "crafted-stack return counted");
 }
 
 #[test]
@@ -3720,6 +4225,329 @@ fn nested_push_outer_returns_clean() {
     no_fault(&cpu, &mem);
     assert_eq!(mem.read32(0x20001000), 0xA5, "outer handler must resume after nesting");
     assert_eq!(cpu.ipsr, 0, "back in thread mode");
+}
+
+// ---- ArduPilot/ChibiOS FP context-switch repro lane ----
+// GAS-assembled (arm-none-eabi-as -mcpu=cortex-m4 -mfpu=fpv4-sp-d16,
+// .pw-scratch/ardu_fp_asm.s) ChibiOS ARMCMx shapes at VA base 0x08000100:
+// main_setup (PSP=0x20003000, CONTROL=6, spin), handlerA (counter++,
+// bx lr), outerB/innerB (nested FP pair), epilogueC (verbatim
+// __port_irq_epilogue FP path: vmrs fpscr -> lazy-stack trigger,
+// PSP-=104, crafted xPSR/PC/FPSCR, pop{r4,pc} fake return),
+// switch_from_isrC + port_switchC (stmdb/vpush{s16-s31}/str sp/ldr sp/
+// vpop/ldmia{pc}), svc_handlerC (ChibiOS SVC exit: PSP+=104, FPCCR
+// LSPACT bic, bx lr), threadB_entryC (marker + spin).
+const CHIBI_CODE_BASE: u32 = 0x0800_0100;
+fn chibi_fp_image(irq0_off: u32, irq1_off: u32) -> Vec<u8> {
+    // obj offsets (GAS object): main 0x00, handlerA 0x0e, outerB 0x18,
+    // innerB 0x2a, epilogueC 0x30, preempt_stubC 0x74, switch_from_isrC
+    // 0x78, exit_from_isrC 0x88, port_switchC 0x8c, svc_handlerC 0xa4,
+    // threadB_entryC 0xc2, pools 0xcc.
+    let code: &[u16] = &[
+        // main_setup
+        0x4832, 0xF380, 0x8809, 0x2006, 0xF380, 0x8814, 0xE7FE,
+        // handlerA
+        0x4830, 0x6801, 0x3101, 0x6001, 0x4770,
+        // outerB
+        0xB510, 0x482E, 0x2102, 0x6001, 0xEE10, 0x0A10, 0x492C, 0x6008, 0xBD10,
+        // innerB
+        0xEEB7, 0x0A00, 0x4770,
+        // epilogueC
+        0xB510, 0x2330, 0xF383, 0x8811, 0x4B28, 0x685B, 0xF413, 0x6300, 0xD014,
+        0xEEF1, 0x3A10, 0xF3EF, 0x8409, 0x3C68, 0xF04F, 0x7380, 0x61E3, 0x4B23,
+        0x6BDB, 0x6623, 0xF384, 0x8809, 0xF000, 0xF80A, 0xB108, 0x4B20, 0xE000,
+        0x4B20, 0x61A3, 0xBD10, 0x2300, 0xF383, 0x8811, 0xBD10,
+        // preempt_stubC
+        0x2001, 0x4770,
+        // switch_from_isrC (bl encoding is the LINKED form F000 F804 for
+        // offset +8; the .o bytes F7FF FFFE are R_ARM_THM_CALL placeholders)
+        0x481C, 0x6800, 0x491C, 0x6809, 0xF000, 0xF804, 0xDF00, 0xE7FE,
+        // exit_from_isrC
+        0xDF00, 0xE7FE,
+        // port_switchC
+        0xE92D, 0x4FF0, 0xED2D, 0x8A10, 0xF8C1, 0xD00C, 0x68C3, 0x469D,
+        0xECBD, 0x8A10, 0xE8BD, 0x8FF0,
+        // svc_handlerC
+        0xF3EF, 0x8309, 0x490D, 0x6B4A, 0xF022, 0x0201, 0x634A, 0x3368,
+        0xF383, 0x8809, 0x2300, 0xF383, 0x8811, 0x4770,
+        // resumeC (bx lr, unused placeholder kept for layout parity)
+        0x4770,
+        // threadB_entryC: marker + spin (no SVC: the SVC-exit leg needs a
+        // previously-interrupted B frame; switch-back is out of this pair)
+        0x480C, 0x21B1, 0x6001, 0xE7FE,
+    ];
+    let mut img = vec![0u8; 0x400];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    // Vector table: SP (MSP top), reset=main_setup, SVC=svc_handlerC,
+    // IRQ0/IRQ1 per-test, everything else -> main spin.
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, CHIBI_CODE_BASE | 1);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, CHIBI_CODE_BASE | 1);
+    }
+    w32(&mut img, 11 * 4, (CHIBI_CODE_BASE + 0xA4) | 1); // SVC -> svc_handlerC
+    w32(&mut img, 16 * 4, (CHIBI_CODE_BASE + irq0_off) | 1);
+    w32(&mut img, 17 * 4, (CHIBI_CODE_BASE + irq1_off) | 1);
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    // Literal pools at obj 0xcc.. (img 0x1cc), ldr offsets from GAS layout.
+    let pools: &[(usize, u32)] = &[
+        (0x1CC, 0x20003000),              // PSP_A top (main_setup)
+        (0x1D0, 0x20001000),              // handlerA counter
+        (0x1D4, 0xE000E200),              // ISPR0 (outerB pend)
+        (0x1D8, 0x20001004),              // outerB S0-read marker
+        (0x1DC, 0xE000ED00),              // SCB (epilogue ICSR read)
+        (0x1E0, 0xE000EF00),              // FPU (epilogue FPDSCR read)
+        (0x1E4, (CHIBI_CODE_BASE + 0x78) | 1), // switch_from_isrC
+        (0x1E8, (CHIBI_CODE_BASE + 0x88) | 1), // exit_from_isrC
+        (0x1EC, 0x20001020),              // &tcbB_slot
+        (0x1F0, 0x20001024),              // &tcbA_slot
+        (0x1F4, 0x20001008),              // threadB entry marker
+    ];
+    for &(off, v) in pools {
+        w32(&mut img, off, v);
+    }
+    img
+    // (returned as bytes; caller converts via boot())
+}
+
+fn chibi_fp_boot(irq0_off: u32, irq1_off: u32) -> (Cpu, FlatMemory) {
+    let img = chibi_fp_image(irq0_off, irq1_off);
+    let (mut cpu, mut mem) = boot(&img);
+    mem.write32(0xE000ED88, 0x00F0_0000); // CPACR CP10+CP11 full access
+    cpu.deliver_irqs = true;
+    cpu.regs.fpscr = 0;
+    cpu.regs.control |= 4; // FPCA: thread has used the FPU (sticky, read-only)
+    for i in 0..16 {
+        cpu.regs.s[i] = 0xA000_0000 + i as u32;
+    }
+    for j in 0..16 {
+        cpu.regs.s[16 + j] = 0xB000_0000 + j as u32;
+    }
+    // Poison both stacks: a lazy frame's unwritten S slots must never be
+    // mistaken for live thread FP state on the return path.
+    for a in (0x20002E00..0x20003000).step_by(4) {
+        mem.write32(a, 0xBAD0_0000 + (a - 0x20002E00) / 4);
+    }
+    for a in (0x20001F00..0x20002000).step_by(4) {
+        mem.write32(a, 0xBAD0_0000 + (a - 0x20001F00) / 4);
+    }
+    (cpu, mem)
+}
+
+#[test]
+fn fp_lazy_irq_return_preserves_thread_sregs() {
+    // Plain lazy path: thread (PSP+FPCA) takes IRQ0 whose handler touches
+    // NO FPU insn, so LSPACT is still set at return. Silicon: FPSCR only
+    // is restored; S0-S15 stay live. (Defect pinned: exception_return
+    // popped fp_stack — restoring the OUTER factor LSPACT=0 — before
+    // deciding lazy-vs-full, so it full-restored S0-S15 from the never-
+    // written reserved slots: thread FP clobbered with stack garbage.)
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = chibi_fp_boot(0x0E, 0x00); // IRQ0=handlerA
+    let sys = crate::sys();
+    mem.write32(0xE000E100, 0x1); // ISER0 IRQ0
+    cpu.run(sys, &mut mem, 20); // main_setup: PSP + CONTROL(SPSEL|FPCA), spin
+    sys.p.nvic.borrow_mut().set_intr_pending(0);
+    cpu.run(sys, &mut mem, 300);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0x20001000), 1, "handlerA must run exactly once");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert_eq!(cpu.exc_depth(), 0, "exc_stack must be empty after return");
+    assert_eq!(cpu.regs.r[13], 0x20003000, "thread SP (PSP) restored");
+    assert_eq!(cpu.regs.psp, 0x20003000, "PSP bank restored");
+    assert_eq!(cpu.regs.control & 6, 6, "SPSEL|FPCA coherent");
+    for i in 0..16 {
+        assert_eq!(cpu.regs.s[i], 0xA000_0000 + i as u32,
+            "s{i} clobbered by lazy return (reserved-slot garbage?)");
+    }
+}
+
+#[test]
+fn fp_nested_irq_return_preserves_thread_sregs() {
+    // Nested preempt during FP: outer IRQ0 (low prio, no FP use before
+    // preempting) pends inner IRQ1; inner handler clobbers s0 via FP
+    // (completing ITS lazy stacking). Inner return must restore s0 from
+    // the inner frame; outer handler then reads s0 (marker) and returns;
+    // thread s0-s15 must be exact at the end. (Same pop-order defect,
+    // nested arm: inner return saw the OUTER saved LSPACT=1 and skipped
+    // the S restore, leaking the clobber; the outer return then stacked
+    // the clobbered file into the outer frame.)
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = chibi_fp_boot(0x18, 0x2A); // IRQ0=outerB IRQ1=innerB
+    let sys = crate::sys();
+    mem.write32(0xE000E100, 0x3); // ISER0 IRQ0+IRQ1
+    mem.write32(0xE000E400, 0x0000_00C0); // IRQ0 prio low, IRQ1 high
+    cpu.run(sys, &mut mem, 20); // main_setup first (PSP established)
+    sys.p.nvic.borrow_mut().set_intr_pending(0);
+    cpu.run(sys, &mut mem, 400);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert_eq!(cpu.exc_depth(), 0, "exc_stack must be empty after returns");
+    assert_eq!(mem.read32(0x20001004), 0xA000_0000,
+        "outer handler must observe thread s0 restored after inner return");
+    for i in 0..16 {
+        assert_eq!(cpu.regs.s[i], 0xA000_0000 + i as u32,
+            "thread s{i} clobbered across nested FP returns");
+    }
+    assert_eq!(cpu.regs.r[13], 0x20003000, "thread SP (PSP) restored");
+    assert_eq!(cpu.regs.psp, 0x20003000, "PSP bank restored");
+}
+
+#[test]
+fn fp_chibi_epilogue_switch_vpush_vpop() {
+    // The exact ChibiOS manual switch shape: IRQ0 handler is the
+    // __port_irq_epilogue FP path (RETTOBASE -> vmrs triggers lazy
+    // stacking -> PSP-=104 crafted frame -> stacked-PC := 
+    // switch_from_isr -> pop{r4,pc} fake EXC_RETURN), then
+    // __port_switch stmdb/vpush{s16-s31}/save SP/load B SP/vpop/ldmia{pc}
+    // into thread B. Asserts SP coherence, saved-SP exactness, callee-
+    // saved FP preservation across the switch, and no BusFault/fault.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = chibi_fp_boot(0x30, 0x00); // IRQ0=epilogueC
+    let sys = crate::sys();
+    // TCB slots + structs: tcbA @0x20001100, tcbB @0x20001200.
+    mem.write32(0x20001020, 0x20001200); // tcbB_slot -> &tcbB
+    mem.write32(0x20001024, 0x20001100); // tcbA_slot -> &tcbA
+    // Thread B saved context at B_saved = 0x20004000-100: s16-s31 (C
+    // pattern, IA order), then r4-r9,sl,fp=0, pc=threadB_entryC.
+    let b_saved: u32 = 0x20004000 - 100;
+    for j in 0..16 {
+        mem.write32(b_saved + 4 * j, 0xC000_0000 + j as u32);
+    }
+    for k in 0..8 {
+        mem.write32(b_saved + 64 + 4 * k, 0);
+    }
+    mem.write32(b_saved + 64 + 32, (CHIBI_CODE_BASE + 0xC2) | 1); // pc slot (odd: Thumb)
+    mem.write32(0x20001200 + 12, b_saved); // tcbB.sp
+    cpu.regs.r[4] = 0xABC4_0001; // entry-r4 sentinel (epilogue push/pop pin)
+    mem.write32(0xE000E100, 0x1); // ISER0 IRQ0
+    cpu.run(sys, &mut mem, 20); // main_setup first (PSP established)
+    sys.p.nvic.borrow_mut().set_intr_pending(0);
+    // Pumped loop (a single run() may return early at a delivery
+    // boundary); stop once thread B has entered.
+    for _ in 0..50 {
+        cpu.run(sys, &mut mem, 200);
+        if mem.read32(0x20001008) == 0xB1 || cpu.fault.is_some() {
+            break;
+        }
+    }
+    cpu.run(sys, &mut mem, 50);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "thread mode after fake return + switch");
+    assert_eq!(cpu.exc_depth(), 0, "IRQ entry popped by fake return");
+    // (The crafted epilogue frame at frame_A-104 is consumed by the fake
+    // return, then legitimately overwritten by port_switch's save region
+    // frame_A-100..frame_A — same on silicon — so no end-state asserts on
+    // its slots; reaching switch_from_isr/B-entry proves the craft.)
+    let frame_a: u32 = 0x20003000 - 104;
+    // port_switch saved A SP: frame_A -36 (stmdb) -64 (vpush) = -100
+    // (BL pushes nothing — LR is a register; the end-state itself was
+    // 0x20002F34 in the trace).
+    let expect_sp_a = frame_a - 100;
+    assert_eq!(mem.read32(0x20001100 + 12), expect_sp_a,
+        "tcbA.sp must be the exact post-vpush SP");
+    // vpush {s16-s31} is STMDB: ascending from the decremented SP,
+    // so slot j holds s16+j.
+    for j in 0..16u32 {
+        assert_eq!(mem.read32(expect_sp_a + 4 * j), 0xB000_0000 + j,
+            "saved s{} slot wrong", 16 + j);
+    }
+    // Thread B entered, FP callee-saved restored from B's stack.
+    assert_eq!(mem.read32(0x20001008), 0xB1, "thread B entry must run");
+    for j in 0..16 {
+        assert_eq!(cpu.regs.s[16 + j], 0xC000_0000 + j as u32,
+            "B s{} not restored by vpop", 16 + j);
+    }
+    // Handler-banking pin: the epilogue's pushed r4 (at MSP, frame-8 on
+    // the merged-stack bug) must survive the crafted-FPSCR store at
+    // [crafted+96]; port_switch's stmdb saved it at expect_sp_a+64.
+    assert_eq!(mem.read32(expect_sp_a + 64), 0xABC4_0001,
+        "entry r4 corrupted across epilogue craft (handler MSP merged into PSP stack?)");
+    assert_eq!(cpu.regs.msp, 0x20002000,
+        "MSP bank must stay the main-stack top across a PSP-thread entry");
+    assert_eq!(cpu.regs.r[13], 0x20004000, "B thread SP after ldmia");
+    assert_eq!(cpu.regs.psp, 0x20004000, "PSP bank = B SP");
+    assert_eq!(cpu.regs.control & 6, 6, "SPSEL|FPCA coherent on B");
+}
+
+#[test]
+fn fp_chibi_epilogue_nested_preempt_during_craft() {
+    // Extension of the epilogue-switch repro: a higher-priority IRQ1
+    // (FP-clobbering inner handler) preempts the epilogue AFTER
+    // `msr PSP` crafted the fake frame but BEFORE the pop{pc} return.
+    // The nested entry/exit must leave the crafted PSP frame, the
+    // outer lazy-FP state, and the subsequent switch exactly coherent:
+    // same end state as the non-nested epilogue test.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = chibi_fp_boot(0x30, 0x2A); // IRQ0=epilogueC IRQ1=innerB
+    let sys = crate::sys();
+    mem.write32(0x20001020, 0x20001200); // tcbB_slot
+    mem.write32(0x20001024, 0x20001100); // tcbA_slot
+    let b_saved: u32 = 0x20004000 - 100;
+    for j in 0..16 {
+        mem.write32(b_saved + 4 * j, 0xC000_0000 + j as u32);
+    }
+    for k in 0..8 {
+        mem.write32(b_saved + 64 + 4 * k, 0);
+    }
+    mem.write32(b_saved + 64 + 32, (CHIBI_CODE_BASE + 0xC2) | 1);
+    mem.write32(0x20001200 + 12, b_saved);
+    mem.write32(0xE000E100, 0x3); // ISER0 IRQ0+IRQ1
+    mem.write32(0xE000E400, 0x0000_00C0); // IRQ0 low, IRQ1 high
+    cpu.run(sys, &mut mem, 20);
+    sys.p.nvic.borrow_mut().set_intr_pending(0);
+    // Step until the epilogue has crafted PSP and reached the bl to
+    // preempt_stubC (VA 0x0800015C), then pend IRQ1: delivery lands
+    // before the bl executes, mid-craft.
+    let mut saw_inner = false;
+    let mut pended_inner = false;
+    for _ in 0..300 {
+        cpu.run(sys, &mut mem, 1);
+        let pc = cpu.regs.r[15] & !1;
+        if pc == CHIBI_CODE_BASE + 0x2A {
+            saw_inner = true;
+        }
+        if pc == CHIBI_CODE_BASE + 0x5C && !pended_inner {
+            sys.p.nvic.borrow_mut().set_intr_pending(1);
+            pended_inner = true;
+        }
+        if mem.read32(0x20001008) == 0xB1 || cpu.fault.is_some() {
+            break;
+        }
+    }
+    for _ in 0..50 {
+        cpu.run(sys, &mut mem, 200);
+        if mem.read32(0x20001008) == 0xB1 || cpu.fault.is_some() {
+            break;
+        }
+    }
+    cpu.run(sys, &mut mem, 50);
+    no_fault(&cpu, &mem);
+    assert!(pended_inner, "test never reached the mid-craft pend point");
+    assert!(saw_inner, "inner IRQ1 handler never ran");
+    assert_eq!(cpu.ipsr, 0, "thread mode at end");
+    assert_eq!(cpu.exc_depth(), 0, "all entries popped");
+    let frame_a: u32 = 0x20003000 - 104;
+    assert_eq!(mem.read32(0x20001100 + 12), frame_a - 100,
+        "tcbA.sp exact after nested preempt");
+    for j in 0..16u32 {
+        assert_eq!(mem.read32(frame_a - 100 + 4 * j), 0xB000_0000 + j,
+            "saved s{} slot wrong", 16 + j);
+    }
+    assert_eq!(mem.read32(0x20001008), 0xB1, "thread B entered after switch");
+    for j in 0..16 {
+        assert_eq!(cpu.regs.s[16 + j], 0xC000_0000 + j as u32,
+            "B s{} not restored", 16 + j);
+    }
+    assert_eq!(cpu.regs.r[13], 0x20004000, "B SP coherent");
+    assert_eq!(cpu.regs.psp, 0x20004000, "PSP bank coherent");
 }
 
 #[test]
@@ -4735,6 +5563,152 @@ fn ppm_scales_publication_only() {
     assert_eq!(d, n as u64, "ppm 0: published == executed");
 }
 
+// ---- ART stalls on fused paths (interpreter fusions charge the same
+// fetch sequence as unfused execution) ----
+//
+// art_run_ex mirrors art_run with two extra knobs: TB_ACTIVE (stands
+// the stack-counter fusion down for an unfused differential) and
+// m0_strict (stands ALL fusions down; the spin/poll shapes are
+// Thumb-1-only, so strict execution is a faithful unfused oracle).
+// Globals are restored before returning so failures cannot leak.
+fn art_run_ex(
+    code: &[(u32, u16)],
+    start: u32,
+    budget: u32,
+    acr: u32,
+    tb_active: bool,
+    strict: bool,
+    setup: &dyn Fn(&mut Cpu, &mut FlatMemory),
+) -> (u64, u64) {
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    for &(addr, hw) in code {
+        mem.load(&hw.to_le_bytes(), addr);
+    }
+    setup(&mut cpu, &mut mem);
+    let sys = crate::sys();
+    sys.p.write(sys, FLASH_ACR_ADDR, 4, acr);
+    crate::cpu::set_tb_active(tb_active);
+    cpu.m0_strict = strict;
+    cpu.regs.r[15] = start | 1;
+    let before = crate::system::instruction_count();
+    let done = cpu.run(sys, &mut mem, budget);
+    let delta = crate::system::instruction_count() - before;
+    crate::cpu::set_tb_active(false);
+    sys.p.write(sys, FLASH_ACR_ADDR, 4, 0);
+    assert!(cpu.fault.is_none(), "art fused pin faulted: {:?}", cpu.fault);
+    assert_eq!(done, budget, "budget must execute fully");
+    (delta, cpu.regs.r[15] as u64)
+}
+
+#[test]
+fn art_fused_memcntdn_matches_unfused() {
+    use crate::cpu::thumb::FUSED_MEMCOUNT_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    // Loop at 0x08001008: LDR@08 ADDS@0A STR@0C LDR@0E (line L0),
+    // CMP.W@10 BLT@14 (line L1) — the body straddles the 128-bit line.
+    // 10 iterations (3990->4000) + trailing NOP = 61 insts.
+    let code: [(u32, u16); 9] = [
+        (0x0800_1008, 0x9B01), (0x0800_100A, 0x3301), (0x0800_100C, 0x9301),
+        (0x0800_100E, 0x9B01), (0x0800_1010, 0xF5B3), (0x0800_1012, 0x6F7A),
+        (0x0800_1014, 0xDBF8), (0x0800_1016, 0xBF00), (0x0800_1018, 0xE7FE),
+    ];
+    let setup = |cpu: &mut Cpu, mem: &mut FlatMemory| {
+        cpu.regs.r[13] = 0x2000_0100;
+        mem.write32(0x2000_0104, 3990);
+    };
+    // PRFTEN on: one miss per iteration (the L0 re-entry; L1 arrives
+    // prefetched) = 10 x 5 = 50 stalls -> delta 61 + 50.
+    FUSED_MEMCOUNT_FIRES.swap(0, Ordering::Relaxed);
+    let (df, _) = art_run_ex(&code, 0x0800_1008, 61, 0x305, false, false, &setup);
+    assert_eq!(FUSED_MEMCOUNT_FIRES.load(Ordering::Relaxed), 1, "fused: one dispatch");
+    assert_eq!(df, 111, "fused stalls (prefetch on)");
+    FUSED_MEMCOUNT_FIRES.swap(0, Ordering::Relaxed);
+    let (du, _) = art_run_ex(&code, 0x0800_1008, 61, 0x305, true, false, &setup);
+    assert_eq!(FUSED_MEMCOUNT_FIRES.load(Ordering::Relaxed), 0, "unfused via TB_ACTIVE");
+    assert_eq!(du, df, "unfused delta must equal fused delta");
+    // Prefetch off: both lines miss per iteration = 10 x 2 x 5 = 100.
+    let (df, _) = art_run_ex(&code, 0x0800_1008, 61, 0x205, false, false, &setup);
+    let (du, _) = art_run_ex(&code, 0x0800_1008, 61, 0x205, true, false, &setup);
+    assert_eq!(df, 161, "fused stalls (prefetch off)");
+    assert_eq!(du, df, "unfused (prefetch off) must equal fused");
+    // LATENCY=0: bit-identical, zero stalls either way.
+    let (df, _) = art_run_ex(&code, 0x0800_1008, 61, 0, false, false, &setup);
+    assert_eq!(df, 61, "latency 0: no stalls");
+}
+
+#[test]
+fn art_fused_memcpy_bulk_stalls() {
+    use crate::cpu::thumb::{FUSED_MEMCPY_BYTES, FUSED_MEMCPY_FIRES};
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    // newlib loop at 0x08001008: LDRB.W@08 STRB.W@0C (L0), CMP@10
+    // BNE@12 (L1). 5 bytes = 20 insts. Prefetch on: entry L0 miss on
+    // iteration 1 + L0 re-entry miss on iterations 2-5 = 5 x 5 = 25.
+    let code: [(u32, u16); 6] = [
+        (0x0800_1008, 0xF811), (0x0800_100A, 0x4B01), (0x0800_100C, 0xF803),
+        (0x0800_100E, 0x4F01), (0x0800_1010, 0x4291), (0x0800_1012, 0xD1F9),
+    ];
+    let setup = |cpu: &mut Cpu, mem: &mut FlatMemory| {
+        for (i, b) in [0x48u8, 0x45, 0x4C, 0x4C, 0x4F].iter().enumerate() {
+            mem.write8(0x2000_0100 + i as u32, *b);
+        }
+        cpu.regs.r[1] = 0x2000_0100;
+        cpu.regs.r[2] = 0x2000_0105;
+        cpu.regs.r[3] = 0x2000_010F;
+    };
+    FUSED_MEMCPY_FIRES.swap(0, Ordering::Relaxed);
+    FUSED_MEMCPY_BYTES.swap(0, Ordering::Relaxed);
+    let (d, _) = art_run_ex(&code, 0x0800_1008, 20, 0x305, false, false, &setup);
+    assert_eq!(FUSED_MEMCPY_BYTES.load(Ordering::Relaxed), 5, "bulk path moved the bytes");
+    assert_eq!(d, 45, "bulk stalls: 20 inst + 25 (5 misses x LATENCY 5)");
+    let (d, _) = art_run_ex(&code, 0x0800_1008, 20, 0, false, false, &setup);
+    assert_eq!(d, 20, "latency 0: bulk delta == insts");
+}
+
+#[test]
+fn art_fused_spin_poll_match_strict_unfused() {
+    use crate::cpu::thumb::{FUSED_POLL_FIRES, FUSED_SPIN_FIRES};
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    // Spin: NOP@0x0C(L0) SUBS@0x0E(L0) BNE@0x10(L1), r2=2.
+    // Iter1: SUBS L0 miss (+5, next=L1), BNE prefetched free, NOP L0
+    // miss (+5). Iter2: SUBS buffered hit, BNE prefetched free.
+    // 5 insts + 10 stalls = 15. Strict mode is the unfused oracle
+    // (all three insns are Thumb-1).
+    let spin: [(u32, u16); 3] = [
+        (0x0800_100C, 0xBF00), (0x0800_100E, 0x3A01), (0x0800_1010, 0xD1FC),
+    ];
+    let setup_spin = |cpu: &mut Cpu, _mem: &mut FlatMemory| {
+        cpu.regs.r[2] = 2;
+    };
+    FUSED_SPIN_FIRES.swap(0, Ordering::Relaxed);
+    let (df, _) = art_run_ex(&spin, 0x0800_100E, 5, 0x305, false, false, &setup_spin);
+    assert_eq!(FUSED_SPIN_FIRES.load(Ordering::Relaxed), 2, "spin fused both iters");
+    assert_eq!(df, 15, "spin fused stalls");
+    FUSED_SPIN_FIRES.swap(0, Ordering::Relaxed);
+    let (du, _) = art_run_ex(&spin, 0x0800_100E, 5, 0x305, false, true, &setup_spin);
+    assert_eq!(FUSED_SPIN_FIRES.load(Ordering::Relaxed), 0, "spin unfused under strict");
+    assert_eq!(du, df, "spin unfused delta must equal fused");
+    // Poll: LDR@0x0C(L0) LSLS@0x0E(L0) BPL@0x10(L1), word 0 -> taken.
+    // Per iter: L0 entry miss (+5), L1 prefetched free. 6 insts + 10.
+    let poll: [(u32, u16); 3] = [
+        (0x0800_100C, 0x6813), (0x0800_100E, 0x061C), (0x0800_1010, 0xD5FC),
+    ];
+    let setup_poll = |cpu: &mut Cpu, mem: &mut FlatMemory| {
+        mem.write32(0x2000_0100, 0);
+        cpu.regs.r[2] = 0x2000_0100;
+    };
+    FUSED_POLL_FIRES.swap(0, Ordering::Relaxed);
+    let (df, _) = art_run_ex(&poll, 0x0800_100C, 6, 0x305, false, false, &setup_poll);
+    assert_eq!(FUSED_POLL_FIRES.load(Ordering::Relaxed), 2, "poll fused both iters");
+    assert_eq!(df, 16, "poll fused stalls");
+    FUSED_POLL_FIRES.swap(0, Ordering::Relaxed);
+    let (du, _) = art_run_ex(&poll, 0x0800_100C, 6, 0x305, false, true, &setup_poll);
+    assert_eq!(FUSED_POLL_FIRES.load(Ordering::Relaxed), 0, "poll unfused under strict");
+    assert_eq!(du, df, "poll unfused delta must equal fused");
+}
+
 // ---- Cortex-M0+ (ARMv6-M) strict mode pins ----
 //
 // Synthetic flash image: SP=0x20002000, reset configurable (default
@@ -4835,6 +5809,42 @@ fn m0_strict_mrs_msr_carveout() {
 }
 
 #[test]
+fn m0_strict_bl_runs() {
+    let _g = lock_boot();
+    // bl sub (F000 F801 — GAS cortex-m0plus); b.n .; sub: movs r0,#42;
+    // bx lr. BL is DEFINED on ARMv6-M (the only wide branch v6-M has)
+    // — without the carve-out every real M0 firmware HardFaults at
+    // its first call (caught booting Arduino NUCLEO_F072RB, faulting
+    // PC at `bl SystemInit`). BLX-imm stays faulted (v7-M only).
+    let main: [u16; 5] = [0xF000, 0xF801, 0xE7FE, 0x202A, 0x4770];
+    let (mut cpu, mut mem) = m0_boot(&main);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "legal v6-M BL faulted");
+    assert_eq!(cpu.regs.r[0], 42, "BL target did not run");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0104, "did not return to the self-loop");
+}
+
+#[test]
+fn m0_strict_barriers_nop() {
+    let _g = lock_boot();
+    // dsb sy (F3BF 8F4F); dmb sy (F3BF 8F5F); isb sy (F3BF 8F6F);
+    // movs r0,#1; b.n . — GAS cortex-m0plus accepts the barrier
+    // encodings and ST HAL emits __DSB() for F0/G0 (HAL_NVIC_*
+    // calls); ARMv6-M silicon executes them as NOPs. CLREX
+    // (F3BF 8F2F) stays faulted (genuinely v7-M and never emitted).
+    let main: [u16; 8] = [0xF3BF, 0x8F4F, 0xF3BF, 0x8F5F, 0xF3BF, 0x8F6F, 0x2001, 0xE7FE];
+    let (mut cpu, mut mem) = m0_boot(&main);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "v6-M barrier NOP faulted");
+    assert_eq!(cpu.regs.r[0], 1, "execution did not pass the barriers");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_010E);
+}
+
+#[test]
 fn m0_strict_movw_hardfault() {
     let _g = lock_boot();
     // movw r0,#0x1234 (F241 2034 — GAS cortex-m4); b.n .
@@ -4928,6 +5938,130 @@ fn m0_strict_off_movw_runs() {
     assert_eq!(cpu.regs.r[0], 0x1234, "MOVW did not execute with strict off");
     assert_eq!(mem.read32(M0_HF_CTR), 0, "spurious HardFault with strict off");
     assert_eq!(cpu.regs.r[15] & !1, 0x0800_0104);
+}
+
+// ---- Cortex-M3 (ARMv7-M base) strict mode pins ----
+//
+// Same synthetic image/harness as the M0 pins above. m3_strict makes
+// the M4-only surfaces (VFP space, TBB/TBH, DSP-extension multiplies)
+// undefined and routes decoder faults through the UsageFault ladder.
+fn m3_boot(main: &[u16], usg_en: bool) -> (Cpu, FlatMemory) {
+    let img = m0_img(main, 0x0800_0101);
+    let (mut cpu, mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    cpu.m3_strict = true;
+    let sys = crate::sys();
+    let shcsr = sys.p.read(sys, 0xE000ED24, 4);
+    let shcsr = if usg_en { shcsr | (1 << 18) } else { shcsr & !(1 << 18) };
+    sys.p.write(sys, 0xE000ED24, 4, shcsr);
+    (cpu, mem)
+}
+
+#[test]
+fn m3_strict_vadd_usagefault() {
+    let _g = lock_boot();
+    // GAS: vadd.f32 s4,s5,s6 = EE32 2A83. No VFP on Cortex-M3: with
+    // SHCSR.USGFAULTENA set the take is UsageFault, never execution.
+    let main: [u16; 3] = [0xEE32, 0x2A83, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "VFP insn did not take UsageFault under M3 strict");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "VFP insn escalated despite USGFAULTENA");
+    assert_eq!(cpu.regs.s[4], 0, "VFP insn executed under M3 strict");
+}
+
+#[test]
+fn m3_strict_vadd_hardfault_when_usagefault_disabled() {
+    let _g = lock_boot();
+    // USGFAULTENA clear: the same undefined VFP insn escalates to
+    // HardFault (silicon escalation rule), UsageFault stays untouched.
+    let main: [u16; 3] = [0xEE32, 0x2A83, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, false);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_HF_CTR), 1, "VFP insn did not escalate to HardFault");
+    assert_eq!(mem.read32(M0_USG_CTR), 0, "UsageFault taken with USGFAULTENA clear");
+}
+
+#[test]
+fn m3_strict_tbb_usagefault() {
+    let _g = lock_boot();
+    // tbb [pc,r0] = E8D0 F000. Table branch is M4-only.
+    let main: [u16; 3] = [0xE8D0, 0xF000, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "TBB did not take UsageFault under M3 strict");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "TBB escalated despite USGFAULTENA");
+}
+
+#[test]
+fn m3_strict_smlad_usagefault() {
+    let _g = lock_boot();
+    // smlad r0,r1,r2,r3 = FB21 3002 (FB op 2, DSP extension, M4-only).
+    let main: [u16; 3] = [0xFB21, 0x3002, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, true);
+    cpu.regs.r[1] = 3;
+    cpu.regs.r[2] = 4;
+    cpu.regs.r[3] = 5;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "SMLAD did not take UsageFault under M3 strict");
+    // r0 is the handler's own counter-address load, so execution is
+    // excluded by value: SMLAD would have produced 5 + 3*4 + 0 = 17.
+    assert_ne!(cpu.regs.r[0], 17, "SMLAD executed under M3 strict");
+}
+
+#[test]
+fn m3_strict_undef_usagefault() {
+    let _g = lock_boot();
+    // udf #254 (16-bit undefined): M3 strict routes the decoder fault
+    // to UsageFault instead of the M4-profile loud halt.
+    let main: [u16; 2] = [0xDEFE, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "UDF did not take UsageFault under M3 strict");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "UDF escalated despite USGFAULTENA");
+    assert!(cpu.fault.is_none(), "UDF loud-halted instead of taking UsageFault");
+}
+
+#[test]
+fn m3_strict_movw_udiv_run() {
+    let _g = lock_boot();
+    // The wide ARMv7-M space stays legal on M3 (the M0-strict delta):
+    // movw r0,#0x1234 (F241 2034); udiv r3,r1,r2 (FBB1 F3F2); b.n .
+    let main: [u16; 5] = [0xF241, 0x2034, 0xFBB1, 0xF3F2, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, true);
+    cpu.regs.r[1] = 84;
+    cpu.regs.r[2] = 2;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 0x1234, "MOVW did not execute under M3 strict");
+    assert_eq!(cpu.regs.r[3], 42, "UDIV did not execute under M3 strict");
+    assert_eq!(mem.read32(M0_USG_CTR), 0, "M3-legal code took a UsageFault");
+}
+
+#[test]
+fn m3_strict_off_vadd_runs() {
+    let _g = lock_boot();
+    // Mode isolation: the same VFP image executes with strict off
+    // (CPACR full access + seeded S regs, like run_fpu_snippet).
+    let main: [u16; 3] = [0xEE32, 0x2A83, 0xE7FE];
+    let img = m0_img(&main, 0x0800_0101);
+    let (mut cpu, mut mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    assert!(!cpu.m3_strict);
+    mem.write32(0xE000ED88, 0x00F0_0000);
+    cpu.regs.s[5] = f32::to_bits(1.5);
+    cpu.regs.s[6] = f32::to_bits(2.5);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.s[4], f32::to_bits(4.0), "VADD did not execute with M3 strict off");
+    assert_eq!(mem.read32(M0_USG_CTR), 0, "spurious UsageFault with strict off");
 }
 
 // ── Dual-core phase 1 (WB55 CM4 + CM0+): shared FlatMemory, per-core
@@ -5168,4 +6302,1511 @@ fn dualcore_cpu2_m4f_kind_fp_dp2_gate() {
     cpu.cpu2_set_pc_sp(0x0810_0100, 0x2003_0000);
     let n_on = cpu.cpu2_step(10);
     assert!(n_on >= 2, "vadd.f64 with fp_dp2 on must retire, charged {n_on}");
+}
+
+/// STM32N6 HE pin: CPU2 as Cortex-M55 (v8m) with PRIVATE memory.
+/// Guest (GAS armv8.1-m.main, objdump-transcribed above in the lane
+/// scratch): DLS/LE loop fills 4 words at 0x20000100 with 42, writes
+/// DONE=1 at 0x20000128, spins. Asserts: pending v8m2 readback, the
+/// DLS/LE loop runs ONLY with v8m2 on (off: no DONE), CPU2's stores
+/// land in its private copy (cpu2_read32==42/DONE==1) while CPU1's
+/// memory at the same addresses stays 0 — the HP/HE private-TCM law.
+#[test]
+fn dualcore_cpu2_m55_v8m_private_mem() {
+    let _g = lock_boot();
+    let code: [u16; 13] = [
+        0x2004, 0x212A, 0x4A05, 0xF040, 0xE001, 0x6011, 0x3204, 0xF00F,
+        0xC005, 0x4B03, 0x2401, 0x601C, 0xE7FE,
+    ];
+    let pool: [(usize, u32); 2] = [(0x11C, 0x2000_0100), (0x120, 0x2000_0128)];
+
+    // v8m2 OFF: the DLS/LE loop must not complete (loud fault path).
+    let mut cpu = dual_wasmcpu();
+    cpu.load_firmware(&dual_img(&code, &pool), 0x0808_0000);
+    cpu.set_m0_strict2(false);
+    cpu.set_cpu2_private_mem(true);
+    cpu.cpu2_set_pc_sp(0x0808_0100, 0x2003_0000);
+    assert!(!cpu.get_v8m2(), "v8m2 default must be false");
+    cpu.cpu2_step(200);
+    assert_eq!(cpu.cpu2_read32(0x2000_0128), 0,
+        "DLS/LE loop completed with v8m2 off (gate missing)");
+
+    // v8m2 ON + private mem: loop completes into the private copy only.
+    let mut cpu = dual_wasmcpu();
+    cpu.load_firmware(&dual_img(&code, &pool), 0x0808_0000);
+    cpu.set_m0_strict2(false);
+    cpu.set_v8m2(true);
+    assert!(cpu.get_v8m2(), "pending v8m2 must read back before creation");
+    cpu.set_cpu2_private_mem(true);
+    cpu.cpu2_set_pc_sp(0x0808_0100, 0x2003_0000);
+    let n = cpu.cpu2_step(200);
+    assert!(n >= 16, "M55 CPU2 slice too short: {n}");
+    assert_eq!(cpu.cpu2_read32(0x2000_0100), 42, "HE fill word 0 missing in private mem");
+    assert_eq!(cpu.cpu2_read32(0x2000_010C), 42, "HE fill word 3 missing in private mem");
+    assert_eq!(cpu.cpu2_read32(0x2000_0128), 1, "HE DONE missing in private mem");
+    assert_eq!(cpu.read32(0x2000_0100), 0, "HE store leaked into CPU1 memory");
+    assert_eq!(cpu.read32(0x2000_0128), 0, "HE DONE leaked into CPU1 memory");
+    // Live toggle + reset survival (mirrors set_fp_dp2).
+    cpu.set_v8m2(false);
+    assert!(!cpu.get_v8m2(), "live v8m2 clear must read back");
+    cpu.set_v8m2(true);
+    cpu.cpu2_set_pc_sp(0x0808_0100, 0x2003_0000);
+    assert!(cpu.get_v8m2(), "v8m2 must survive cpu2 reset");
+}
+
+// ---- Cortex-M33 (ARMv8-M) NS-subset pins (S0+S1) ----
+//
+// Adapted from rsemu-cpu-arm v8mtests (MIT, Karpeles Lab 2026; see
+// .pw-scratch/rsemu_audit/REPORT.md): same GAS/objdump-verified encodings,
+// transcribed into this tree's synthetic-image idiom (m0_img handlers:
+// HardFault counter @0x20001000, SVC bump+return @0x20001004, BusFault
+// @0x20001008, UsageFault @0x2000100c; SP=0x20002000, main @0x08000100).
+// Tier modelled: ARMv8-M without the Security Extension (rsemu "Absent"):
+// SG=NOP, BXNS/BLXNS + TTA* UNDEFINED, EXC_RETURN S/ES must be 0. TT
+// answers against PMSAv8 regions (S2) — the pins below the S1 block
+// program them; `v8m_tt_reports_region_and_permissions` was reprogrammed
+// from its S1 PMSAv7-bridge shape, expectations unchanged.
+fn v8_boot(main: &[u16], usg_en: bool) -> (Cpu, FlatMemory) {
+    let img = m0_img(main, 0x0800_0101);
+    let (mut cpu, mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    cpu.v8m = true;
+    let sys = crate::sys();
+    let shcsr = sys.p.read(sys, 0xE000ED24, 4);
+    let shcsr = if usg_en { shcsr | (1 << 18) } else { shcsr & !(1 << 18) };
+    sys.p.write(sys, 0xE000ED24, 4, shcsr);
+    (cpu, mem)
+}
+
+#[test]
+fn v8m_sg_is_nop() {
+    let _g = lock_boot();
+    // SG (E97F E97F); movs r0,#1; b.n . — pre-fix SG decoded as an
+    // LDRD-literal and clobbered r14/r9 with pool garbage.
+    let main: [u16; 5] = [0xE97F, 0xE97F, 0x2001, 0xE7FE, 0];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 1, "SG did not retire as a NOP");
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFFD, "SG clobbered LR (LDRD-literal misdecode)");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0106);
+}
+
+#[test]
+fn v8m_bxns_blxns_undefined() {
+    let _g = lock_boot();
+    for raw in [0x470Cu16, 0x478C] {
+        // BXNS r1 / BLXNS r1: UNDEFINED without the Security Extension.
+        let main: [u16; 2] = [raw, 0xE7FE];
+        let (mut cpu, mut mem) = v8_boot(&main, true);
+        cpu.regs.r[1] = 0x0800_0101;
+        let sys = crate::sys();
+        cpu.run(sys, &mut mem, 40);
+        assert_eq!(mem.read32(M0_USG_CTR), 1, "BXNS/BLXNS {raw:#06x} did not take UsageFault");
+        assert_eq!(mem.read32(M0_HF_CTR), 0, "BXNS/BLXNS {raw:#06x} escalated");
+        let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+        assert_ne!(cfsr & (1 << 16), 0, "UFSR.UNDEFINSTR not latched for {raw:#06x}");
+        assert!(cpu.fault.is_none(), "BXNS loud-halted instead of UsageFault");
+    }
+}
+
+#[test]
+fn v8m_tt_reports_region_and_permissions() {
+    let _g = lock_boot();
+    // TT r0,[r1] (E841 F000) and TTT r0,[r1] (E841 F040) share Rd=r0
+    // (rsemu listing encodings), so they run as separate boots against
+    // a privileged-only region: TT sees R/RW, TTT (queried unprivileged)
+    // sees neither, but MRVALID still names the region (the running
+    // code is privileged in both cases).
+    for (op2, want, tag) in [(0xF000u16, 0x000D_0000u32, "TT"), (0xF040, 0x0001_0000, "TTT")] {
+        let main: [u16; 3] = [0xE841, op2, 0xE7FE];
+        let (mut cpu, mut mem) = v8_boot(&main, true);
+        cpu.regs.r[1] = 0x2000_2004;
+        let sys = crate::sys();
+        crate::system::set_v8m_active(true);
+        // PMSAv8 region 0 (S2 replaces the S1 bridge): [0x20002000,
+        // 0x2000201F] AP 00 (privileged RW) — same TT expectations.
+        sys.p.write(sys, 0xE000_ED94, 4, 0x5); // CTRL: ENABLE|PRIVDEFENA
+        sys.p.write(sys, 0xE000_ED98, 4, 0); // RNR=0
+        sys.p.write(sys, 0xE000_ED9C, 4, 0x2000_2000); // RBAR (AP00)
+        sys.p.write(sys, 0xE000_EDA0, 4, 0x2000_2001); // RLAR: limit|ENABLE
+        cpu.run(sys, &mut mem, 10);
+        no_fault(&cpu, &mem);
+        assert_eq!(cpu.regs.r[0], want, "{tag} response wrong");
+    }
+}
+
+#[test]
+fn v8m_tta_undefined_without_security_extension() {
+    let _g = lock_boot();
+    // TTA r0,[r1] (E841 F080): alt-domain query, UNDEFINED in this tier.
+    let main: [u16; 3] = [0xE841, 0xF080, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[1] = 0x2000_2004;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "TTA did not take UsageFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "TTA escalated despite USGFAULTENA");
+}
+
+#[test]
+fn v8m_acqrel_move_data_every_size() {
+    let _g = lock_boot();
+    // STL r0,[r1]; LDA r2,[r1]; STLB r0,[r3]; LDAB r4,[r3];
+    // STLH r0,[r5]; LDAH r6,[r5]; b.n . (rsemu encodings verbatim).
+    let main: [u16; 13] = [
+        0xE8C1, 0x0FAF, 0xE8D1, 0x2FAF, 0xE8C3, 0x0F8F, 0xE8D3, 0x4F8F, 0xE8C5, 0x0F9F,
+        0xE8D5, 0x6F9F, 0xE7FE,
+    ];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[0] = 0x8765_4321;
+    cpu.regs.r[1] = 0x2000_1000;
+    cpu.regs.r[3] = 0x2000_1010;
+    cpu.regs.r[5] = 0x2000_1020;
+    mem.write32(0x2000_1010, 0xFFFF_FFFF);
+    mem.write32(0x2000_1020, 0xFFFF_FFFF);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0x2000_1000), 0x8765_4321, "STL did not store");
+    assert_eq!(cpu.regs.r[2], 0x8765_4321, "LDA did not load");
+    assert_eq!(mem.read32(0x2000_1010), 0xFFFF_FF21, "STLB did not store");
+    assert_eq!(cpu.regs.r[4], 0x21, "LDAB did not zero-extend");
+    assert_eq!(mem.read32(0x2000_1020) & 0xFFFF, 0x4321, "STLH did not store");
+    assert_eq!(cpu.regs.r[6], 0x4321, "LDAH did not load");
+}
+
+#[test]
+fn v8m_acqrel_exclusive_monitor() {
+    let _g = lock_boot();
+    // LDAEX r0,[r1]; STLEX r2,r3,[r1]; STLEX r4,r3,[r1]; b.n .
+    let main: [u16; 7] = [0xE8D1, 0x0FEF, 0xE8C1, 0x3FE2, 0xE8C1, 0x3FE4, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[1] = 0x2000_1000;
+    cpu.regs.r[3] = 9;
+    mem.write32(0x2000_1000, 7);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 7, "LDAEX did not load");
+    assert_eq!(cpu.regs.r[2], 0, "first STLEX must succeed");
+    assert_eq!(cpu.regs.r[4], 1, "second STLEX must fail (monitor clear)");
+    assert_eq!(mem.read32(0x2000_1000), 9, "STLEX did not store");
+}
+
+#[test]
+fn v8m_acqrel_unaligned_faults() {
+    let _g = lock_boot();
+    // LDA r0,[r1] with r1 2-aligned: alignment is mandatory whatever
+    // CCR.UNALIGN_TRP says (rsemu pin shape).
+    let main: [u16; 3] = [0xE8D1, 0x0FAF, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[1] = 0x2000_1002;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "unaligned LDA did not take UsageFault");
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    assert_ne!(cfsr & (1 << 24), 0, "UFSR.UNALIGNED not latched");
+}
+
+#[test]
+fn v8m_msplim_psplim_round_trip() {
+    let _g = lock_boot();
+    // MSR MSPLIM,r0; MSR PSPLIM,r1; MRS r2,MSPLIM; MRS r3,PSPLIM; b.n .
+    let main: [u16; 9] = [0xF380, 0x880A, 0xF381, 0x880B, 0xF3EF, 0x820A, 0xF3EF, 0x830B, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[0] = 0x0000_0807;
+    cpu.regs.r[1] = 0x0000_0C0F;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[2], 0x800, "MSPLIM bits [2:0] are RES0");
+    assert_eq!(cpu.regs.r[3], 0xC08, "PSPLIM bits [2:0] are RES0");
+    assert_eq!((cpu.regs.msplim, cpu.regs.psplim), (0x800, 0xC08));
+}
+
+#[test]
+fn v8m_limits_unprivileged_inert_and_ns_aliases_read_zero() {
+    let _g = lock_boot();
+    // MSR MSPLIM,r0; MRS r2,MSPLIM; MRS r3,MSP_NS; MSR MSP_NS,r0; b.n .
+    let main: [u16; 9] = [0xF380, 0x880A, 0xF3EF, 0x820A, 0xF3EF, 0x8388, 0xF380, 0x8888, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.msplim = 0x400;
+    cpu.regs.control |= 1; // unprivileged Thread
+    cpu.regs.r[0] = 0x800;
+    cpu.regs.r[3] = 0xDEAD;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.msplim, 0x400, "unprivileged MSR MSPLIM wrote");
+    assert_eq!(cpu.regs.r[2], 0, "unprivileged MRS MSPLIM must read 0");
+    assert_eq!(cpu.regs.r[3], 0, "MSP_NS must read 0 without the SE");
+    assert_eq!(cpu.regs.msp, 0x2000_2000, "MSR MSP_NS moved MSP");
+}
+
+#[test]
+fn v8m_stkof_sub_sp_faults_and_leaves_sp() {
+    let _g = lock_boot();
+    // SUB SP,#0x80 (B0A0) with MSPLIM 0x40 below SP.
+    let main: [u16; 2] = [0xB0A0, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.msplim = 0x2000_2000 - 0x40;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "SP write below limit did not take UsageFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "STKOF escalated despite USGFAULTENA");
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    assert_ne!(cfsr & (1 << 20), 0, "UFSR.STKOF (CFSR bit 20) not latched");
+    // The fault frame went where the OLD SP said, at the faulting PC.
+    let (spc, _) = m0_stacked(&mem);
+    assert_eq!(spc, 0x0800_0100, "STKOF not precise at the SUB");
+    // SP itself was not written below the limit: the handler runs on the
+    // fault frame below the old SP, and the SUB never landed.
+    assert_eq!(cpu.regs.r[13], 0x2000_2000 - 32, "handler SP is not the fault frame");
+}
+
+#[test]
+fn v8m_stkof_push_writes_nothing() {
+    let _g = lock_boot();
+    // PUSH {r0-r7,lr} (B5FF): 36 bytes, only 32 above the limit.
+    let main: [u16; 2] = [0xB5FF, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.msplim = 0x2000_2000 - 0x20;
+    for k in 0..10u32 {
+        mem.write32(0x2000_2000 - 40 + k * 4, 0x5E5E_0000 + k);
+    }
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "overflowing PUSH did not take UsageFault");
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    assert_ne!(cfsr & (1 << 20), 0, "UFSR.STKOF not latched for PUSH");
+    // The word below the limit the PUSH would have written is untouched;
+    // the fault frame itself sits at/above the limit.
+    assert_eq!(mem.read32(0x2000_2000 - 36), 0x5E5E_0001, "PUSH wrote below the limit");
+}
+
+#[test]
+fn v8m_entry_overflow_clamps_and_pends_stkof() {
+    let _g = lock_boot();
+    // SVC with MSPLIM 0x10 below SP: entry writes only the frame words
+    // at/above the limit, stops SP there, and pends STKOF.
+    let main: [u16; 2] = [0xDF00, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.msplim = 0x2000_2000 - 0x10;
+    for k in 0..8u32 {
+        mem.write32(0x2000_2000 - 0x20 + k * 4, 0x5E5E_0000 + k);
+    }
+    cpu.regs.r[12] = 0xC12;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 60);
+    // SVC handler ran (bump+return), then the pended STKOF UsageFault
+    // preempted on the way back and its handler spun.
+    assert_eq!(mem.read32(M0_SVC_CTR), 1, "SVC handler did not run");
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "entry STKOF did not pend UsageFault");
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    assert_ne!(cfsr & (1 << 20), 0, "UFSR.STKOF not latched on entry");
+    // Below the limit untouched; at the limit sits stacked R12.
+    assert_eq!(mem.read32(0x2000_2000 - 0x20), 0x5E5E_0000, "entry wrote below the limit");
+    assert_eq!(mem.read32(0x2000_2000 - 0x10), 0xC12, "R12 not at the limit slot");
+}
+
+#[test]
+fn v8m_exc_return_encode_legality() {
+    use super::{decode_exc_return_v8, encode_exc_return_v8};
+    // Absent-tier legal values (S/ES=0, DCRS=1): handler/thread-MSP/
+    // thread-PSP, each with and without the FP frame (bit4 clear).
+    for (h, p, f, want) in [
+        (true, false, false, 0xFFFF_FFB0u32),
+        (false, false, false, 0xFFFF_FFB8),
+        (false, true, false, 0xFFFF_FFBC),
+        (true, false, true, 0xFFFF_FFA0),
+        (false, false, true, 0xFFFF_FFA8),
+        (false, true, true, 0xFFFF_FFAC),
+    ] {
+        assert_eq!(encode_exc_return_v8(h, p, f, false), want);
+        assert_eq!(decode_exc_return_v8(want, false), Some((h, p, f)));
+    }
+    // Handler-on-PSP does not exist; DCRS clear, S/ES set (v7-M values
+    // F1/F9/FD), and reserved-bit violations are all illegal.
+    for bad in [
+        0xFFFF_FFB4u32, // Mode=0 + SPSEL=1
+        0xFFFF_FF98,    // DCRS=0
+        0xFFFF_FFF9,    // v7-M thread MSP (S=ES=1)
+        0xFFFF_FFFD,    // v7-M thread PSP
+        0xFFFF_FFF1,    // v7-M handler
+        0xFFFF_FFB9,    // ES=1 only
+        0xFFFF_FBF8,    // bit 7 clear (prefix broken)
+    ] {
+        assert_eq!(decode_exc_return_v8(bad, false), None, "{bad:#010x} must not decode");
+    }
+}
+
+#[test]
+fn v8m_svc_lr_is_v8_format_and_round_trips() {
+    let _g = lock_boot();
+    let main: [u16; 2] = [0xDF00, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    // Thread-MSP take: LR = 0xFFFFFFB8.
+    cpu.take_exception(sys, &mut mem, -5);
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFB8, "v8 thread-MSP EXC_RETURN wrong");
+    assert_eq!(cpu.ipsr, 11);
+    // Return through it: back to Thread on MSP.
+    let lr = cpu.regs.r[14];
+    assert!(cpu.exception_return(sys, &mut mem, lr, 0x0800_0240));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "v8 return did not reach Thread mode");
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "v8 return did not restore MSP");
+    // Thread-PSP take: LR = 0xFFFFFFBC, FreeRTOS ARM_CM33_NTZ's seed.
+    cpu.regs.control |= 2;
+    cpu.regs.psp = 0x2000_1800;
+    cpu.regs.r[13] = 0x2000_1800;
+    cpu.take_exception(sys, &mut mem, -5);
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFBC, "v8 thread-PSP EXC_RETURN wrong");
+    let lr = cpu.regs.r[14];
+    assert!(cpu.exception_return(sys, &mut mem, lr, 0x0800_0240));
+    assert_eq!(cpu.ipsr, 0);
+    assert_ne!(cpu.regs.control & 2, 0, "SPSEL not restored to PSP");
+    assert_eq!(cpu.regs.r[13], 0x2000_1800, "PSP not restored after return");
+}
+
+#[test]
+fn v8m_v7_exc_return_is_invpc() {
+    let _g = lock_boot();
+    // SVC handler replaced with `bx r0`, r0 = 0xFFFFFFFD (v7-M format):
+    // S and ES set, which an S-less v8-M core must reject as INVPC.
+    let main: [u16; 2] = [0xDF00, 0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    let handler: [u16; 5] = [0x4801, 0x4700, 0xBF00, 0x0000, 0];
+    for (i, w) in handler.iter().enumerate() {
+        img[0x240 + i * 2..0x242 + i * 2].copy_from_slice(&w.to_le_bytes());
+    }
+    img[0x248..0x24C].copy_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
+    let (mut cpu, mut mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    cpu.v8m = true;
+    let sys = crate::sys();
+    let shcsr = sys.p.read(sys, 0xE000ED24, 4);
+    sys.p.write(sys, 0xE000ED24, 4, shcsr | (1 << 18));
+    // The INVPC UsageFault must preempt the SVCall handler it was
+    // raised from: UsageFault priority byte 0x00 (SHPR1[23:16]),
+    // SVCall deprioritised to 0xF0 (SHPR2[31:24] = PRI_11).
+    let shpr1 = sys.p.read(sys, 0xE000ED18, 4);
+    sys.p.write(sys, 0xE000ED18, 4, shpr1 & !0x00FF_0000);
+    let shpr2 = sys.p.read(sys, 0xE000ED1C, 4);
+    sys.p.write(sys, 0xE000ED1C, 4, (shpr2 & !0xFF00_0000) | 0xF000_0000);
+    cpu.run(sys, &mut mem, 60);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "v7 EXC_RETURN did not take INVPC UsageFault");
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    assert_ne!(cfsr & (1 << 18), 0, "UFSR.INVPC not latched");
+}
+
+#[test]
+fn v8m_udf_takes_usagefault_not_loud_halt() {
+    let _g = lock_boot();
+    // udf #254 under v8m: decoder faults ride the UsageFault ladder
+    // (v8-M has UFSR.UNDEFINSTR), never the v7-M loud halt.
+    let main: [u16; 2] = [0xDEFE, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "UDF did not take UsageFault under v8m");
+    assert!(cpu.fault.is_none(), "UDF loud-halted under v8m");
+}
+
+// ---- S2 PMSAv8 + S3 SecureOnly pins ----
+//
+// Transcribed from rsemu-cpu-arm v8mtests (MIT, Karpeles Lab 2026):
+// the_pmsav8_permission_matrix / an_overlap_is_a_memmanage_fault_with_mmfar
+// / tt_reports_the_mpu_region_and_the_permissions (S2) and
+// the_stm32u5_idau_holds_back_bit_28_below_the_external_memories /
+// the_sau_and_idau_combine_as_security_check_says (S3, RP2350 numbers
+// replaced by the STM32U5 IDAU this tree models). Tier note: rsemu's
+// SecureOnly enforces NOTHING (no SecureFault — that is the S4
+// TrustZone tier); `v8m_secure_only_enforces_nothing` pins exactly
+// that instead of inventing an escalation.
+fn v8_secure_boot(main: &[u16], usg_en: bool) -> (Cpu, FlatMemory) {
+    let (mut cpu, mem) = v8_boot(main, usg_en);
+    cpu.secure_only = true;
+    crate::system::set_v8m_active(true);
+    crate::system::set_secure_only_active(true);
+    (cpu, mem)
+}
+
+#[test]
+fn v8m_tt_against_pmsav8_regions() {
+    let _g = lock_boot();
+    // TT r0,[r1]; TTT r2,[r1]; TT r3,[r4] (rsemu encodings).
+    let main: [u16; 7] = [0xE841, 0xF000, 0xE841, 0xF240, 0xE844, 0xF300, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[1] = 0x840;
+    cpu.regs.r[4] = 0x2000;
+    crate::system::set_v8m_active(true);
+    let sys = crate::sys();
+    // PMSAv8 region 2: [0x800,0x8FF] AP10 (privileged read-only).
+    sys.p.write(sys, 0xE000_ED98, 4, 2); // RNR=2
+    sys.p.write(sys, 0xE000_ED9C, 4, 0x800 | (0b10 << 1)); // RBAR
+    sys.p.write(sys, 0xE000_EDA0, 4, 0x8E0 | 1); // RLAR
+    sys.p.write(sys, 0xE000_ED94, 4, 0b101); // CTRL ENABLE|PRIVDEFENA
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    let mrvalid = 1 << 16;
+    let r = 1 << 18;
+    let rw = 1 << 19;
+    assert_eq!(cpu.regs.r[0], 2 | mrvalid | r, "TT vs PMSAv8 region 2");
+    assert_eq!(cpu.regs.r[2], 2 | mrvalid, "TTT asks as unprivileged");
+    assert_eq!(cpu.regs.r[3], r | rw, "background: no MREGION");
+    // MPU off: no region named, everything accessible. (Re-fetch sys:
+    // v8_boot installed a fresh system instance.)
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    cpu.regs.r[1] = 0x840;
+    crate::system::set_v8m_active(true);
+    cpu.run(sys, &mut mem, 10);
+    assert_eq!(cpu.regs.r[0], r | rw, "MPU off TT");
+}
+
+#[test]
+fn v8m_overlap_is_memmanage() {
+    let _g = lock_boot();
+    const MM_CTR: u32 = 0x2000_1010;
+    // LDR r0,[r1]; b.n .-4 (loop) — with a MemManage bump handler
+    // installed (vector 4 @0x220, the m0_img idiom; m0_img leaves it
+    // zero). The loop lets phase 2 re-execute the load at the new r1.
+    let main: [u16; 2] = [0x6808, 0xE7FC];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[4 * 4..4 * 4 + 4].copy_from_slice(&0x0800_0221u32.to_le_bytes());
+    img[0x220..0x230].copy_from_slice(&m0_bump_handler(MM_CTR, false));
+    let (mut cpu, mut mem) = boot(&img);
+    cpu.deliver_irqs = true;
+    cpu.v8m = true;
+    crate::system::set_v8m_active(true);
+    // RAM addresses (rsemu's 0x800 would land in this tree's boot-flash
+    // alias window, where the seed store would not stick).
+    mem.write32(0x2000_0800, 0x0BAD_F00D);
+    let sys = crate::sys();
+    let shcsr = sys.p.read(sys, 0xE000ED24, 4);
+    sys.p.write(sys, 0xE000ED24, 4, shcsr | (1 << 18) | (1 << 16)); // USG+MEM enables
+    // Two AP01 PMSAv8 regions overlapping at [0x20000880,0x200008FF].
+    sys.p.write(sys, 0xE000_ED98, 4, 0);
+    sys.p.write(sys, 0xE000_ED9C, 4, 0x2000_0800 | (0b01 << 1));
+    sys.p.write(sys, 0xE000_EDA0, 4, 0x2000_08E1);
+    sys.p.write(sys, 0xE000_ED98, 4, 1);
+    sys.p.write(sys, 0xE000_ED9C, 4, 0x2000_0880 | (0b01 << 1));
+    sys.p.write(sys, 0xE000_EDA0, 4, 0x2000_09E1);
+    sys.p.write(sys, 0xE000_ED94, 4, 0b101);
+    // Phase 1: region 0 alone permits the load (discriminates the v7
+    // reading, where the RLAR word decodes as an AP=0 RASR and denies).
+    cpu.regs.r[1] = 0x2000_0800;
+    cpu.run(sys, &mut mem, 2);
+    assert_eq!(mem.read32(MM_CTR), 0, "single-region load faulted");
+    assert_eq!(cpu.regs.r[0], 0x0BAD_F00D, "single-region load wrong");
+    // Phase 2: the overlapped address is a MemManage-DACCVIOL fault.
+    cpu.regs.r[1] = 0x2000_08A0;
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(MM_CTR), 1, "overlap did not take MemManage");
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    // MMFSR: DACCVIOL is bit 1 (bit 0 is IACCVIOL), MMARVALID bit 7.
+    assert_eq!(cfsr & 0xFF, 0x82, "MMFSR != DACCVIOL|MMARVALID");
+    assert_eq!(sys.p.read(sys, 0xE000ED34, 4), 0x2000_08A0, "MMFAR wrong");
+}
+
+#[test]
+fn secure_only_sau_window_mmio() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut _cpu, _mem) = v8_secure_boot(&main, true);
+    let sys = crate::sys();
+    // The SAU window (0xE000EDD0..) must be claimed on the F407 SVD
+    // map (the SVD MPU block ends at +0x14; the model claims +0x58).
+    sys.p.write(sys, 0xE000_EDD8, 4, 0); // SAU_RNR=0
+    sys.p.write(sys, 0xE000_EDDC, 4, 0x2000_0000); // SAU_RBAR
+    sys.p.write(sys, 0xE000_EDE0, 4, 0x2000_FFE1); // SAU_RLAR
+    sys.p.write(sys, 0xE000_EDD0, 4, 1); // SAU_CTRL ENABLE
+    assert_eq!(sys.p.read(sys, 0xE000_EDD4, 4), 8, "SAU_TYPE");
+    assert_eq!(sys.p.read(sys, 0xE000_EDD0, 4), 1, "SAU_CTRL readback");
+    assert_eq!(sys.p.read(sys, 0xE000_EDDC, 4), 0x2000_0000, "SAU_RBAR readback");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE0, 4), 0x2000_FFE1, "SAU_RLAR readback");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0, "SFSR reads 0 in SecureOnly");
+}
+
+#[test]
+fn secure_only_tt_security_half() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (cpu, _mem) = v8_secure_boot(&main, true);
+    let sys = crate::sys();
+    let tt = |a: u32| cpu.tt_response(sys, a, false, false);
+    let s = 1 << 22;
+    let ns_rw = (1 << 20) | (1 << 21);
+    let r_rw = (1 << 18) | (1 << 19);
+    // SAU off, ALLNS clear: everything Secure (MPU off -> R|RW).
+    for a in [0x0800_0000u32, 0x2000_0000, 0x4000_0000, 0x6000_0000] {
+        assert_eq!(tt(a), s | r_rw, "{a:#010x} secure by default");
+    }
+    // ALLNS: the STM32U5 IDAU holds back its three Secure aliases.
+    sys.p.write(sys, 0xE000_EDD0, 4, 2);
+    for a in [0x0C00_0000u32, 0x0FFF_FFE0, 0x3000_0000, 0x3803_0000, 0x5000_0000] {
+        assert_eq!(tt(a) & s, s, "{a:#010x} held back by the IDAU");
+    }
+    for a in [0x0000_0000u32, 0x0800_0000, 0x2000_0000, 0x6000_0000] {
+        assert_eq!(tt(a), r_rw | ns_rw, "{a:#010x} non-secure under ALLNS");
+    }
+    // SAU on, region 0 Non-secure over SRAM.
+    sys.p.write(sys, 0xE000_EDD8, 4, 0);
+    sys.p.write(sys, 0xE000_EDDC, 4, 0x2000_0000);
+    sys.p.write(sys, 0xE000_EDE0, 4, 0x2001_FFE1);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    assert_eq!(tt(0x2000_1234), (1 << 17) | r_rw | ns_rw, "SREGION 0 valid, NS");
+    assert_eq!(tt(0x2002_0000), s | r_rw, "outside the region: Secure");
+    // NSC variant (RLAR bit1): Secure and callable, region named.
+    sys.p.write(sys, 0xE000_EDE0, 4, 0x2001_FFE3);
+    assert_eq!(tt(0x2000_1234), (1 << 17) | s | r_rw, "NSC region");
+    // Two regions over one address: Secure, neither named.
+    sys.p.write(sys, 0xE000_EDE0, 4, 0x2001_FFE1);
+    sys.p.write(sys, 0xE000_EDD8, 4, 1);
+    sys.p.write(sys, 0xE000_EDDC, 4, 0x2000_1000);
+    sys.p.write(sys, 0xE000_EDE0, 4, 0x2000_1FE1);
+    assert_eq!(tt(0x2000_1234), s | r_rw, "SAU overlap: unnamed Secure");
+    // Exempt ranges keep the PE's security with no region of either unit.
+    assert_eq!(tt(0xE000_ED00), s | r_rw, "SCS exempt");
+}
+
+#[test]
+fn secure_only_exc_return_tier() {
+    use super::{decode_exc_return_v8, encode_exc_return_v8};
+    // SecureOnly: S|ES set on every entry value (rsemu encode with
+    // secure=true) — numerically the ARMv7-M F1/F9/FD (+FP E1/E9/ED).
+    for (h, p, f, want) in [
+        (true, false, false, 0xFFFF_FFF1u32),
+        (false, false, false, 0xFFFF_FFF9),
+        (false, true, false, 0xFFFF_FFFD),
+        (true, false, true, 0xFFFF_FFE1),
+        (false, false, true, 0xFFFF_FFE9),
+        (false, true, true, 0xFFFF_FFED),
+    ] {
+        assert_eq!(encode_exc_return_v8(h, p, f, true), want);
+        assert_eq!(decode_exc_return_v8(want, true), Some((h, p, f)));
+        assert_eq!(decode_exc_return_v8(want, false), None, "secure value in Absent tier");
+    }
+    // Absent-tier values are illegal under SecureOnly; mixed S/ES are
+    // illegal in both tiers.
+    for bad in [0xFFFF_FFB8u32, 0xFFFF_FFF8, 0xFFFF_FFB9] {
+        assert_eq!(decode_exc_return_v8(bad, true), None, "{bad:#010x} under SecureOnly");
+    }
+    assert_eq!(decode_exc_return_v8(0xFFFF_FFF8, false), None, "S-only in Absent tier");
+    assert_eq!(decode_exc_return_v8(0xFFFF_FFB9, false), None, "ES-only in Absent tier");
+    // The take/return round-trip at CPU level.
+    let _g = lock_boot();
+    let main: [u16; 2] = [0xDF00, 0xE7FE];
+    let (mut cpu, mut mem) = v8_secure_boot(&main, true);
+    let sys = crate::sys();
+    cpu.take_exception(sys, &mut mem, -5);
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFF9, "SecureOnly thread-MSP LR");
+    let lr = cpu.regs.r[14];
+    assert!(cpu.exception_return(sys, &mut mem, lr, 0x0800_0240));
+    assert_eq!(cpu.ipsr, 0, "SecureOnly return did not reach Thread");
+}
+
+#[test]
+fn v8m_secure_only_enforces_nothing() {
+    let _g = lock_boot();
+    // LDR r0,[r1]; b.n . with r1 in ALLNS-Non-secure SRAM: the load
+    // succeeds, no SecureFault exists in this tier (SFSR reads 0).
+    // Regression guard against enforcing attribution early (S4 owns
+    // SecureFault); passes pre-S2 by construction.
+    let main: [u16; 2] = [0x6808, 0xE7FE];
+    let (mut cpu, mut mem) = v8_secure_boot(&main, true);
+    cpu.regs.r[1] = 0x2000_1000;
+    mem.write32(0x2000_1000, 0xCAFE_F00D);
+    let sys = crate::sys();
+    sys.p.write(sys, 0xE000_EDD0, 4, 2); // SAU ALLNS: 0x20000000 is NS
+    cpu.run(sys, &mut mem, 10);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 0xCAFE_F00D, "NS-attributed load was refused");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0, "SFSR nonzero in SecureOnly");
+}
+
+// ---- ARMv8.1-M scalar loop instructions (S7a: DLS/LE/WLS + tail half) ----
+//
+// Encodings clang-verified (-mcpu=cortex-m55, probes in
+// .pw-scratch/heliumspike_s7a/pins.s): dls lr,r2 = F042 E001,
+// dlstp.32 lr,r2 = F022 E001, le/ltp-to-3-insns-back = F00F/F01F C803,
+// wls lr,r3 = F043 C803, wlstp.8 lr,r3 = F003 C803. Semantics per
+// DDI0553 (spec only, rsemu has none): DLS LR:=R[Rn]; LE LR-=1 then
+// branch while LR!=0; DLSTP/WLSTP record the tail datatype, LETP
+// decrements by VLMAX and branches while LR>0 (signed); WLS/WLSTP
+// branch to the label on a zero count before touching LR. The
+// memset word/byte loop shapes from the AE3 HP image are the
+// reference programs (P1/P2 below mirror 0x801b4f5e-0x801b4f6a).
+
+#[test]
+fn v8m_dls_le_scalar_loop_counts_and_exits() {
+    let _g = lock_boot();
+    // movs r2,#5; dls lr,r2; .: adds r0,#1; le lr,. ; b.n .
+    let main: [u16; 7] = [0x2205, 0xF042, 0xE001, 0x3001, 0xF00F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 5, "DLS/LE loop did not run the body 5 times");
+    assert_eq!(cpu.regs.r[14], 0, "LE exit must leave LR==0");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_010C, "loop exit did not fall through to b.n");
+}
+
+#[test]
+fn v8m_dls_lr_self_memset_word_shape() {
+    let _g = lock_boot();
+    // dls lr,lr; .: adds r0,#1; le lr,. ; b.n .
+    // (the AE3 memset word-fill shape: LR precomputed = word count,
+    // here preset register-directly as the guest computation would)
+    let main: [u16; 6] = [0xF04E, 0xE001, 0x3001, 0xF00F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[14] = 3;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 3, "word-fill loop did not run 3 times");
+    assert_eq!(cpu.regs.r[14], 0);
+}
+
+#[test]
+fn v8m_dls_le_one_and_zero_count() {
+    let _g = lock_boot();
+    // count=1: body once, LE decrements to 0 and falls through.
+    let main1: [u16; 7] = [0x2201, 0xF042, 0xE001, 0x3001, 0xF00F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main1, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 1);
+    assert_eq!(cpu.regs.r[14], 0);
+    // count=0: DLS sets LR=0 (no zero guard — memset guards before
+    // DLS); body runs once and LE wraps LR to 0xFFFFFFFF and
+    // branches, exactly per the decrement-then-test pseudocode.
+    let main0: [u16; 7] = [0x2200, 0xF042, 0xE001, 0x3001, 0xF00F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main0, true);
+    cpu.run(sys, &mut mem, 3); // movs, dls, adds
+    assert_eq!(cpu.regs.r[0], 1);
+    assert_eq!(cpu.regs.r[14], 0, "DLS must copy the zero count verbatim");
+    cpu.run(sys, &mut mem, 1); // le: wraps and branches back
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFFF, "LE must decrement before testing");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0106, "LE must branch to the loop body");
+    cpu.run(sys, &mut mem, 2); // adds, le
+    assert_eq!(cpu.regs.r[0], 2);
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFFE);
+}
+
+#[test]
+fn v8m_dls_le_preserve_flags() {
+    let _g = lock_boot();
+    // movs r2,#3; cmp r2,#2 (C=1 only); dls lr,r2; .: nop; le lr,. ; b.n .
+    let main: [u16; 8] = [0x2203, 0x2A02, 0xF042, 0xE001, 0xBF00, 0xF00F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(
+        cpu.regs.xpsr & 0xF000_0000,
+        0x2000_0000,
+        "DLS/LE/NOP loop clobbered NZCV (cmp left C=1)"
+    );
+}
+
+#[test]
+fn v8m_wls_zero_skip_and_count() {
+    let _g = lock_boot();
+    // movs r3,#0; wls lr,r3,Lend; .: adds r0,#1; le lr,. ; Lend: movs r0,#7; b.n .
+    let main0: [u16; 8] = [0x2300, 0xF043, 0xC803, 0x3001, 0xF00F, 0xC803, 0x2007, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main0, true);
+    cpu.regs.r[14] = 0x1234_5678;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 7, "WLS zero count did not skip the body");
+    assert_eq!(cpu.regs.r[14], 0x1234_5678, "WLS zero path must not touch LR");
+    // movs r3,#2; wls lr,r3,Lend; .: adds r0,#1; le lr,. ; Lend: b.n .
+    let main2: [u16; 7] = [0x2302, 0xF043, 0xC803, 0x3001, 0xF00F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main2, true);
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 2, "WLS loop did not run the body twice");
+    assert_eq!(cpu.regs.r[14], 0);
+}
+
+#[test]
+fn v8m_dlstp_letp_tail_counts() {
+    let _g = lock_boot();
+    // movs r2,#10; dlstp.32 lr,r2; .: nop; letp lr,. ; b.n .
+    // VLMAX(.32)=4: 10 -> 6 -> 2 -> -2 (3 iterations, signed exit)
+    let main32: [u16; 7] = [0x220A, 0xF022, 0xE001, 0xBF00, 0xF01F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main32, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFFE, "LETP VLMAX(.32) decrement wrong");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_010C, "LETP did not exit the loop");
+    assert_eq!(cpu.tail_dt, Some(2), "DLSTP did not record datatype .32");
+    // dlstp.8 (VLMAX=16): 10 -> -6 (1 iteration)
+    let main8: [u16; 7] = [0x220A, 0xF002, 0xE001, 0xBF00, 0xF01F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main8, true);
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFFA, "LETP VLMAX(.8) decrement wrong");
+    assert_eq!(cpu.tail_dt, Some(0));
+    // exact multiple: 8 -> 4 -> 0 (2 iterations, LR lands on 0)
+    let mainm: [u16; 7] = [0x2208, 0xF022, 0xE001, 0xBF00, 0xF01F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&mainm, true);
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[14], 0, "LETP exact-multiple exit wrong");
+}
+
+#[test]
+fn v8m_letp_without_dlstp_faults() {
+    let _g = lock_boot();
+    // .: nop; letp lr,. ; b.n .  — no recorded datatype: UNDEFINED
+    // ladder (UsageFault), never a guessed decrement.
+    let main: [u16; 4] = [0xBF00, 0xF01F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    cpu.regs.r[14] = 20;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "LETP without DLSTP did not take UsageFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "LETP escalated to HardFault");
+    assert!(cpu.fault.is_none(), "LETP loud-halted instead of UsageFault");
+    // (LR holds EXC_RETURN after the take — entry overwrites it
+    // legitimately; the counter above is the fault proof.)
+}
+
+#[test]
+fn v8m_wlstp_zero_skip_and_tail() {
+    let _g = lock_boot();
+    // movs r3,#0; wlstp.8 lr,r3,Lend; .: adds r0,#1; letp lr,. ;
+    // Lend: movs r0,#9; b.n .
+    let main0: [u16; 8] = [0x2300, 0xF003, 0xC803, 0x3001, 0xF01F, 0xC803, 0x2009, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main0, true);
+    cpu.regs.r[14] = 0x1234_5678;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 9, "WLSTP zero count did not skip the body");
+    assert_eq!(cpu.regs.r[14], 0x1234_5678, "WLSTP zero path must not touch LR");
+    assert_eq!(cpu.tail_dt, None, "WLSTP zero path must not record a datatype");
+    // movs r3,#20; wlstp.8 lr,r3,Lend; .: adds r0,#1; letp lr,. ; Lend: b.n .
+    // VLMAX(.8)=16: 20 -> 4 -> -12 (2 iterations)
+    let main20: [u16; 7] = [0x2314, 0xF003, 0xC803, 0x3001, 0xF01F, 0xC803, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main20, true);
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 2, "WLSTP tail loop iteration count wrong");
+    assert_eq!(cpu.regs.r[14], 0xFFFF_FFF4, "WLSTP/LETP LR end-state wrong");
+    assert_eq!(cpu.tail_dt, Some(0));
+}
+
+#[test]
+fn v8m_dls_le_off_path_loud_faults() {
+    let _g = lock_boot();
+    // v8m off: DLS keeps its pre-S7a fate (BLX-space fault()).
+    let main: [u16; 7] = [0x2205, 0xF042, 0xE001, 0x3001, 0xF00F, 0xC803, 0xE7FE];
+    let img = m0_img(&main, 0x0800_0101);
+    let (mut cpu, mut mem) = boot(&img);
+    assert!(!cpu.v8m);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 10);
+    assert!(cpu.fault.is_some(), "DLS executed with v8m off");
+    assert_eq!(cpu.fault.map(|f| f.pc), Some(0x0800_0102), "fault must be at the DLS");
+    assert_eq!(cpu.regs.r[0], 0, "loop body ran with v8m off");
+    assert_eq!(cpu.regs.r[2], 5, "movs before the fault must still retire");
+}
+
+#[test]
+fn v8m_loop_insn_encoding_gates() {
+    let _g = lock_boot();
+    // DLS with Rn=15 (F04F E001): UNPREDICTABLE source-PC form —
+    // excluded, keeps the branch-space fault (UsageFault ladder).
+    let main_pc: [u16; 3] = [0xF04F, 0xE001, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main_pc, true);
+    cpu.regs.r[14] = 0x1234_5678;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "DLS Rn=15 did not take UsageFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "DLS Rn=15 escalated to HardFault");
+    // (LR holds EXC_RETURN after the take; the counter is the proof
+    // the encoding faulted instead of executing as DLS.)
+    // LE with even imm11 (F00F C002): not a loop encoding (LLVM
+    // <unknown>; assemblers never emit) — fault before decrement.
+    // Body uses r5 (the fault handler clobbers r0/r1 only).
+    let main_ev: [u16; 7] = [0x2202, 0xF042, 0xE001, 0x3501, 0xF00F, 0xC002, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main_ev, true);
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "even-imm11 LE did not take UsageFault");
+    assert_eq!(cpu.regs.r[5], 1, "body before the faulted LE must run once");
+}
+
+#[test]
+fn v8m_le_in_it_block_skipped_when_false() {
+    let _g = lock_boot();
+    // Hand-encoded (assemblers reject LE in IT — UNPREDICTABLE on
+    // silicon; the engine IT model skips false-predicate insns):
+    // movs r2,#2; cmp r2,#3 (Z=0); dls lr,r2; ite eq; le lr,next; .: b.n .
+    let main: [u16; 8] = [0x2202, 0x2A03, 0xF042, 0xE001, 0xBF0C, 0xF00F, 0xC001, 0xE7FE];
+    let (mut cpu, mut mem) = v8_boot(&main, true);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[14], 2, "false-predicate LE in IT executed");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_010E, "IT else-slot did not run");
+}
+
+// ---- Cortex-M33 TrustZone pins (S4) ----
+//
+// Transcribed/adapted from rsemu-cpu-arm tztests (MIT, Karpeles Lab
+// 2026; see .pw-scratch/rsemu_audit/REPORT.md): bank swap on BXNS,
+// AUVIOL/INVEP/INVTRAN/INVER/INVIS SecureFaults with exact SFSR/SFAR,
+// SG veneer + BLXNS/FNC_RETURN pair, callee-saved frame signature,
+// TTA other-MPU, ITNS hiding/routing, BFHFNMINS routing, PRIS boost,
+// per-state SysTick. Tier: v8m + tz latches (SecureOnly off).
+const M0_SF_CTR: u32 = 0x2000_1010;
+
+fn tz_boot_img(img: &[u8]) -> (Cpu, FlatMemory) {
+    let (mut cpu, mem) = boot(img);
+    cpu.deliver_irqs = true;
+    cpu.v8m = true;
+    cpu.tz = true;
+    crate::system::set_v8m_active(true);
+    crate::system::set_tz_active(true);
+    crate::system::set_current_secure(true);
+    let sys = crate::sys();
+    let shcsr = sys.p.read(sys, 0xE000ED24, 4);
+    // USG|MEM|BUSFAULT|SECUREFAULT enables.
+    sys.p.write(sys, 0xE000ED24, 4, shcsr | (1 << 18) | (1 << 16) | (1 << 17) | (1 << 19));
+    (cpu, mem)
+}
+
+fn tz_boot(main: &[u16]) -> (Cpu, FlatMemory) {
+    let mut img = m0_img(main, 0x0800_0101);
+    img[7 * 4..7 * 4 + 4].copy_from_slice(&0x0800_0301u32.to_le_bytes());
+    img[0x300..0x310].copy_from_slice(&m0_bump_handler(M0_SF_CTR, false));
+    tz_boot_img(&img)
+}
+
+fn sau_region(sys: &crate::system::WasmSystem, n: u32, base: u32, limit: u32, nsc: bool) {
+    // RLAR = limit[31:5] | NSC(bit1) | ENABLE(bit0); the limit's low
+    // bits come from the |0x1F in the match, never from the value.
+    sys.p.write(sys, 0xE000_EDD8, 4, n);
+    sys.p.write(sys, 0xE000_EDDC, 4, base);
+    sys.p.write(sys, 0xE000_EDE0, 4, (limit & !0x1F) | 1 | if nsc { 2 } else { 0 });
+}
+
+#[test]
+fn tz_exc_return_encode_decode() {
+    use super::{decode_exc_return_tz, encode_exc_return_tz, FNC_RETURN, INTEGRITY_SIGNATURE};
+    assert_eq!(FNC_RETURN, 0xFEFF_FFFF);
+    assert_eq!(INTEGRITY_SIGNATURE, 0xFEFA_125B);
+    // (from_handler, from_psp, fp, from_secure, to_secure)
+    for (h, p, f, fs, ts) in [
+        (false, false, false, true, true),
+        (false, true, false, true, false),
+        (true, false, false, false, false),
+        (false, false, true, true, false),
+        (true, false, true, false, true),
+    ] {
+        let v = encode_exc_return_tz(h, p, f, fs, ts);
+        assert_eq!(v >> 7, 0x1FF_FFFF, "prefix {v:#010x}");
+        assert_eq!(decode_exc_return_tz(v), Some((h, p, f, fs, ts, true)), "roundtrip {v:#010x}");
+    }
+    // Secure thread value: S|ES|DCRS set (0xFFFFFFF9-class with FType
+    // for FP); NS->NS: neither. Handler-on-PSP and bit1 are illegal.
+    assert_eq!(encode_exc_return_tz(false, false, false, true, true), 0xFFFF_FFF9);
+    assert_eq!(encode_exc_return_tz(false, false, false, false, false), 0xFFFF_FFB8);
+    assert_eq!(decode_exc_return_tz(0xFFFF_FFB4), None, "handler+PSP illegal");
+    assert_eq!(decode_exc_return_tz(0xFFFF_FFBA), None, "RES0 bit1 illegal");
+    assert_eq!(decode_exc_return_tz(0x0FFF_FFB8), None, "prefix illegal");
+}
+
+#[test]
+fn tz_bank_swap_msp_ns_roundtrip() {
+    let _g = lock_boot();
+    // MSR MSP_NS,r0 (F380 8888); BXNS r1 (470C); b.ns
+    let main: [u16; 4] = [0xF380, 0x8888, 0x470C, 0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[0x140..0x142].copy_from_slice(&0xE7FEu16.to_le_bytes()); // NS spin
+    // BXNS lands at 0x140 (main is only 3 insns: 0x100,0x104,0x108).
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    cpu.regs.r[0] = 0x2000_3000;
+    cpu.regs.r[1] = 0x0800_0140; // even: BranchToNS leaves Secure
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x0800_0140, 0x0800_017F, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1); // SAU ENABLE
+    cpu.run(sys, &mut mem, 12);
+    no_fault(&cpu, &mem);
+    assert!(!cpu.secure, "BXNS did not enter Non-secure state");
+    assert!(!crate::system::current_secure(), "CURRENT_SECURE stale after swap");
+    assert_eq!(cpu.regs.msp, 0x2000_3000, "live MSP is not the MSP_NS bank");
+    assert_eq!(cpu.other.msp, 0x2000_2000, "Secure MSP bank not preserved");
+}
+
+#[test]
+fn tz_auviol_securefault_exact() {
+    let _g = lock_boot();
+    // LDR r0,[r1]; b.ns
+    let main: [u16; 2] = [0x6808, 0xE7FE];
+    let (mut cpu, mut mem) = tz_boot(&main);
+    cpu.regs.r[1] = 0x2000_1800;
+    mem.write32(0x2000_1800, 0x1234_5678);
+    let sys = crate::sys();
+    // SRAM window regionless (= Secure); main flash carved NS so the
+    // NS thread itself can fetch (SAU regions are NS/NSC carve-outs,
+    // never Secure carve-ins — rsemu attribution law).
+    sau_region(sys, 0, 0x0800_0100, 0x0800_017F, false);
+    sau_region(sys, 1, 0x2000_3000, 0x2000_3FFF, false); // NS stack window
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    cpu.other.msp = 0x2000_3800;
+    cpu.switch_security(sys);
+    assert!(!cpu.secure);
+    cpu.run(sys, &mut mem, 30);
+    assert_eq!(mem.read32(M0_SF_CTR), 1, "AUVIOL did not take SecureFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "SecureFault escalated despite SECUREFAULTENA");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0x48, "SFSR != AUVIOL|SFARVALID");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE8, 4), 0x2000_1800, "SFAR wrong");
+    assert!(cpu.secure, "SecureFault not taken to Secure state");
+    assert_eq!(cpu.ipsr, 7, "not in the SecureFault handler");
+}
+
+#[test]
+fn tz_invep_and_invtran_fetches() {
+    let _g = lock_boot();
+    // INVEP: NS BLX into Secure (non-NSC) flash.
+    {
+        let main: [u16; 2] = [0x4788, 0xE7FE]; // BLX r1; b.ns
+        let (mut cpu, mut mem) = tz_boot(&main);
+        cpu.regs.r[1] = 0x0800_0181;
+        let sys = crate::sys();
+        // 0x180 window deliberately regionless: unmatched = Secure.
+        sau_region(sys, 1, 0x0800_0000, 0x0800_017F, false); // NS
+        sau_region(sys, 2, 0x2000_3000, 0x2000_3FFF, false); // NS stack window
+        sys.p.write(sys, 0xE000_EDD0, 4, 1);
+        cpu.other.msp = 0x2000_3800;
+        cpu.switch_security(sys);
+        cpu.run(sys, &mut mem, 20);
+        assert_eq!(mem.read32(M0_SF_CTR), 1, "INVEP fetch did not fault");
+        assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0x01, "SFSR != INVEP");
+        assert!(cpu.secure, "INVEP not taken to Secure");
+    }
+    // INVTRAN: Secure plain branch into NS flash.
+    {
+        let main: [u16; 2] = [0x4788, 0xE7FE];
+        let (mut cpu, mut mem) = tz_boot(&main);
+        cpu.regs.r[1] = 0x0800_0141;
+        let sys = crate::sys();
+        sau_region(sys, 0, 0x0800_0140, 0x0800_017F, false); // NS
+        sys.p.write(sys, 0xE000_EDD0, 4, 1);
+        cpu.run(sys, &mut mem, 20);
+        assert_eq!(mem.read32(M0_SF_CTR), 1, "INVTRAN fetch did not fault");
+        assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0x10, "SFSR != INVTRAN");
+        assert!(cpu.secure, "INVTRAN not taken to Secure");
+    }
+}
+
+#[test]
+fn tz_sg_veneer_and_bxns_return() {
+    let _g = lock_boot();
+    // Main (NS): BLX r1; b.ns. Veneer @0x180: SG; movs r0,#7; BXNS lr.
+    let main: [u16; 2] = [0x4788, 0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[0x180..0x182].copy_from_slice(&0xE97Fu16.to_le_bytes());
+    img[0x182..0x184].copy_from_slice(&0xE97Fu16.to_le_bytes());
+    img[0x184..0x186].copy_from_slice(&0x2007u16.to_le_bytes());
+    img[0x186..0x188].copy_from_slice(&0x4774u16.to_le_bytes()); // BXNS lr
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    cpu.regs.r[1] = 0x0800_0181;
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x0800_0180, 0x0800_01BF, true); // NSC veneer window
+    sau_region(sys, 1, 0x0800_0000, 0x0800_017F, false); // NS code
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    cpu.other.msp = 0x2000_2000;
+    cpu.switch_security(sys);
+    cpu.run(sys, &mut mem, 12);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 7, "Secure veneer body did not run");
+    assert!(!cpu.secure, "BXNS lr did not return to Non-secure");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0102, "did not land back after the BLX");
+}
+
+#[test]
+fn tz_blxns_fnc_return_pair() {
+    let _g = lock_boot();
+    // Main (Secure): BLXNS r1; b.ns. NS code @0x140: movs r0,#9; bx lr.
+    let main: [u16; 2] = [0x478C, 0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[0x140..0x142].copy_from_slice(&0x2009u16.to_le_bytes());
+    img[0x142..0x144].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr -> FNC_RETURN
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    cpu.regs.r[1] = 0x0800_0140; // even: call out of Secure state
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x0800_0140, 0x0800_017F, false); // NS callee
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    cpu.run(sys, &mut mem, 12);
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 9, "NS callee did not run");
+    assert!(cpu.secure, "FNC_RETURN did not re-enter Secure state");
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "stack pair not consumed");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_0102, "did not return after the BLXNS");
+    assert_eq!(mem.read32(0x2000_1FF8), 0x0800_0103, "pushed return address wrong");
+}
+
+#[test]
+fn tz_callee_signature_pass() {
+    let _g = lock_boot();
+    // NS-targeted IRQ0 (ITNS bit0): taking it from Secure thread pushes
+    // the callee frame; the NS handler's return must restore R4-R11.
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes());
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    // SAU: main flash regionless (= Secure); NS flash handlers and NS
+    // SRAM counters carved out (SAU regions are NS/NSC only).
+    sau_region(sys, 1, 0x0800_0200, 0x0800_03FF, false);
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 1); // ITNS0: IRQ0 -> NS
+    sys.p.write(sys, 0xE000_E100, 4, 1); // ISER0: enable IRQ0
+    for i in 0..8u32 {
+        cpu.regs.r[4 + i as usize] = 0xC000_0000 + i;
+    }
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(0);
+    cpu.run(sys, &mut mem, 60);
+    assert_eq!(mem.read32(M0_SVC_CTR), 1, "NS handler did not run");
+    assert!(cpu.secure, "return did not re-enter Secure state");
+    assert_eq!(cpu.ipsr, 0, "not back in Thread mode");
+    for i in 0..8u32 {
+        assert_eq!(cpu.regs.r[4 + i as usize], 0xC000_0000 + i, "R{} clobbered across the NS take", 4 + i);
+    }
+    assert!(cpu.fault.is_none(), "callee return faulted: {:?}", cpu.fault);
+}
+
+#[test]
+fn tz_callee_signature_invis() {
+    let _g = lock_boot();
+    // Same take driven by hand; corrupt the integrity signature on the
+    // Secure stack, then return: INVIS SecureFault, frame untouched.
+    let main: [u16; 1] = [0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[16 * 4..16 * 4 + 4].copy_from_slice(&0x0800_0341u32.to_le_bytes());
+    img[0x340..0x350].copy_from_slice(&m0_bump_handler(M0_SVC_CTR, true));
+    // SecureFault handler in the Secure flash window @0x1C0.
+    img[7 * 4..7 * 4 + 4].copy_from_slice(&0x0800_01C1u32.to_le_bytes());
+    img[0x1C0..0x1D0].copy_from_slice(&m0_bump_handler(M0_SF_CTR, false));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 1, 0x0800_0200, 0x0800_03FF, false);
+    sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    sys.p.write(sys, 0xE000_E380, 4, 1);
+    sys.p.write(sys, 0xE000_E100, 4, 1);
+    cpu.regs.r[4] = 0xABCD_1234;
+    cpu.other.msp = 0x2000_1800; // NS bank MSP in the NS SRAM window (SF frame lands here)
+    cpu.take_exception(sys, &mut mem, 0);
+    assert!(!cpu.secure, "IRQ0 take did not switch to Non-secure");
+    assert_eq!(cpu.regs.r[4], 0, "Secure R4 leaked into the NS handler");
+    let frame = cpu.other.msp;
+    assert_eq!(mem.read32(frame), 0xFEFA_125B, "integrity signature missing/wrong");
+    assert_eq!(mem.read32(frame.wrapping_add(8)), 0xABCD_1234, "R4 not in callee frame");
+    assert_eq!(mem.read32(frame.wrapping_add(12)), 0, "R5 slot wrong");
+    let lr = cpu.regs.r[14];
+    mem.write32(frame, 0xDEAD_BEEF); // damage the signature
+    assert!(cpu.exception_return(sys, &mut mem, lr, 0x0800_0340), "INVIS return path failed");
+    cpu.run(sys, &mut mem, 10);
+    assert_eq!(mem.read32(M0_SF_CTR), 1, "INVIS did not take SecureFault");
+    assert_ne!(sys.p.read(sys, 0xE000_EDE4, 4) & (1 << 1), 0, "SFSR.INVIS not latched");
+}
+
+#[test]
+fn tz_inver_forged_exc_return() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, mut mem) = tz_boot(&main);
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x2000_3000, 0x2000_3FFF, false); // NS stack window
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    cpu.other.msp = 0x2000_3800;
+    cpu.switch_security(sys); // NS thread
+    cpu.take_exception(sys, &mut mem, -5); // SVC in NS state
+    assert!(!cpu.secure);
+    let forged = super::encode_exc_return_tz(false, false, false, false, true);
+    assert!(cpu.exception_return(sys, &mut mem, forged, 0x0800_0100), "INVER path failed");
+    cpu.run(sys, &mut mem, 10);
+    assert_eq!(mem.read32(M0_SF_CTR), 1, "INVER did not take SecureFault");
+    assert_ne!(sys.p.read(sys, 0xE000_EDE4, 4) & (1 << 2), 0, "SFSR.INVER not latched");
+    assert!(cpu.secure, "INVER handler not in Secure state");
+}
+
+#[test]
+fn tz_tta_reports_other_mpu() {
+    let _g = lock_boot();
+    for (op2, tag) in [(0xF000u16, "TT"), (0xF080, "TTA")] {
+        let main: [u16; 3] = [0xE841, op2, 0xE7FE];
+        let (mut cpu, mut mem) = tz_boot(&main);
+        cpu.regs.r[1] = 0x2000_2004;
+        let sys = crate::sys();
+        // Secure MPU region0 AP00 (priv RW) over [0x20002000,0x2000201F].
+        sys.p.write(sys, 0xE000_ED98, 4, 0);
+        sys.p.write(sys, 0xE000_ED9C, 4, 0x2000_2000);
+        sys.p.write(sys, 0xE000_EDA0, 4, 0x2000_2001);
+        sys.p.write(sys, 0xE000_ED94, 4, 0b101); // ENABLE|PRIVDEFENA (stack fetch survives)
+        // NS bank region0 AP10 (priv RO) — programmed through the swap.
+        cpu.other.msp = 0x2000_2000;
+        cpu.switch_security(sys);
+        sys.p.write(sys, 0xE000_ED98, 4, 0);
+        sys.p.write(sys, 0xE000_ED9C, 4, 0x2000_2000 | (0b10 << 1));
+        sys.p.write(sys, 0xE000_EDA0, 4, 0x2000_2001);
+        sys.p.write(sys, 0xE000_ED94, 4, 0b101);
+        cpu.switch_security(sys);
+        crate::system::set_mpu_enabled(true);
+        cpu.run(sys, &mut mem, 10);
+        no_fault(&cpu, &mem);
+        let want = if tag == "TT" {
+            (1 << 16) | (1 << 18) | (1 << 19) | (1 << 22) // MRVALID|R|RW|S
+        } else {
+            (1 << 16) | (1 << 18) | (1 << 22) // MRVALID|R|S (banked RO)
+        };
+        assert_eq!(cpu.regs.r[0], want, "{tag} response wrong");
+    }
+}
+
+#[test]
+fn tz_itns_hides_secure_irq() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, mut mem) = tz_boot(&main);
+    let sys = crate::sys();
+    sys.p.write(sys, 0xE000_E100, 4, 1 << 2); // enable IRQ2 (Secure-targeted)
+    cpu.nvic_cell(sys).borrow_mut().set_intr_pending(2);
+    assert_ne!(sys.p.read(sys, 0xE000_E100, 4) & (1 << 2), 0, "ISER2 hidden in Secure");
+    cpu.switch_security(sys); // -> NS
+    assert_eq!(sys.p.read(sys, 0xE000_E100, 4) & (1 << 2), 0, "ISER2 visible from NS");
+    assert_eq!(sys.p.read(sys, 0xE000_E380, 4), 0, "ITNS reads nonzero from NS");
+    sys.p.write(sys, 0xE000_E380, 4, 1 << 2); // NS write: ignored
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_E380, 4), 0, "NS ITNS write landed");
+    sys.p.write(sys, 0xE000_E380, 4, 1 << 2); // Secure: target NS now
+    cpu.switch_security(sys); // -> NS
+    assert_ne!(sys.p.read(sys, 0xE000_E100, 4) & (1 << 2), 0, "NS-targeted IRQ2 hidden from NS");
+    cpu.nvic_cell(sys).borrow_mut().clear_pending(2);
+}
+
+#[test]
+fn tz_bfhfnmins_routes_busfault() {
+    let _g = lock_boot();
+    for (bfins, want_secure, tag) in [(true, false, "BFHFNMINS=1 -> NS"), (false, true, "BFHFNMINS=0 -> Secure")] {
+        let main: [u16; 2] = [0x6808, 0xE7FE]; // LDR r0,[r1]
+        let (mut cpu, mut mem) = tz_boot(&main);
+        // Wild target: genuinely NS-attributed but unmapped (past the
+        // 1MB test flash array). NOTE: 0x30000000 would be IDAU
+        // Secure-NSC (STM32U5 table) — an NS data access there is an
+        // AUVIOL SecureFault, not a BusFault (S6 candidate B); the
+        // BusFault-routing probe needs an NS-attributed hole.
+        cpu.regs.r[1] = 0x0810_0000;
+        let sys = crate::sys();
+        // SAU: main flash NS, counters + wild target NS; handler flash
+        // NS only in the BFHFNMINS=1 arm (regionless = Secure otherwise).
+        sau_region(sys, 0, 0x0800_0100, 0x0800_017F, false);
+        if bfins {
+            sau_region(sys, 1, 0x0800_0200, 0x0800_02FF, false);
+        }
+        sau_region(sys, 2, 0x2000_1000, 0x2000_1FFF, false);
+        sau_region(sys, 3, 0x0810_0000, 0x0810_01FF, false);
+        sys.p.write(sys, 0xE000_EDD0, 4, 1);
+        let mut aircr = 0x05FA_0000u32;
+        if bfins {
+            aircr |= 1 << 13;
+        }
+        sys.p.write(sys, 0xE000_ED0C, 4, aircr);
+        cpu.other.msp = 0x2000_2000;
+        cpu.switch_security(sys); // NS thread
+        cpu.run(sys, &mut mem, 40);
+        assert_eq!(mem.read32(M0_BF_CTR), 1, "{tag}: BusFault handler did not run");
+        assert_eq!(cpu.secure, want_secure, "{tag}: wrong handler state");
+    }
+}
+
+#[test]
+fn tz_pris_boosts_ns_priority() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, _mem) = tz_boot(&main);
+    let sys = crate::sys();
+    sys.p.write(sys, 0xE000_E380, 4, 1); // IRQ0 -> NS
+    sys.p.write(sys, 0xE000_E400, 4, 0x40 | (0x60 << 8)); // IPR0=0x40 (NS), IPR1=0x60 (Secure)
+    // PRIS off first: raw order (IRQ0 group below IRQ1).
+    assert_eq!(cpu.exc_group(sys, 0), 0x20, "IRQ0 group without PRIS");
+    assert_eq!(cpu.exc_group(sys, 1), 0x30, "IRQ1 group without PRIS");
+    sys.p.write(sys, 0xE000_ED0C, 4, 0x05FA_0000 | (1 << 14)); // PRIS=1
+    assert_eq!(cpu.exc_group(sys, 0), 0x50, "IRQ0 group with PRIS ((0x40>>1)+0x80)>>1");
+    assert_eq!(cpu.exc_group(sys, 1), 0x30, "IRQ1 group moved by PRIS");
+}
+
+#[test]
+fn tz_systick_banks_independent() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, _mem) = tz_boot(&main);
+    let sys = crate::sys();
+    sys.p.write(sys, 0xE000_E014, 4, 999); // Secure RVR
+    sys.p.write(sys, 0xE000_E010, 4, 7); // Secure CSR enable
+    assert_eq!(sys.p.read(sys, 0xE000_E014, 4), 999);
+    assert_eq!(sys.p.nvic.borrow().systick_period, Some(999));
+    cpu.switch_security(sys); // -> NS (fresh bank)
+    assert_eq!(sys.p.read(sys, 0xE000_E014, 4), 0, "NS RVR leaked from Secure");
+    sys.p.write(sys, 0xE000_E014, 4, 49);
+    sys.p.write(sys, 0xE000_E010, 4, 7);
+    assert_eq!(sys.p.nvic.borrow().systick_period, Some(49), "NS period not armed");
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_E014, 4), 999, "Secure RVR clobbered");
+    assert_eq!(sys.p.nvic.borrow().systick_period, Some(999), "Secure period clobbered");
+}
+
+// ---------------------------------------------------------------------
+// S5c residual closure: NS SCS alias routing, banked pendings/
+// priorities, CPACR/FPCCR banking, VLSTM, and the S6-candidate
+// attribution fixes (classes 3+4). rsemu-cpu-arm semantics (MIT).
+// ---------------------------------------------------------------------
+
+#[test]
+fn tz_ns_alias_routes_and_vtor_banks() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, _mem) = tz_boot(&main);
+    let sys = crate::sys();
+    // Secure VTOR via the architected address; NS VTOR via the alias
+    // 0xE002ED08 (Secure code reaching the NS view, rsemu read_ns_alias).
+    sys.p.write(sys, 0xE000_ED08, 4, 0x0800_1000);
+    sys.p.write(sys, 0xE002_ED08, 4, 0x2000_4000);
+    assert_eq!(sys.p.read(sys, 0xE002_ED08, 4), 0x2000_4000, "alias did not reach the NS VTOR bank");
+    assert_eq!(sys.p.read(sys, 0xE000_ED08, 4), 0x0800_1000, "alias write clobbered the Secure VTOR");
+    cpu.switch_security(sys); // -> NS
+    assert_eq!(sys.p.read(sys, 0xE000_ED08, 4), 0x2000_4000, "NS VTOR bank not live in NS state (field swap)");
+    // From NS state the alias itself is RAZ/WI (rsemu write_ppb_tz).
+    assert_eq!(sys.p.read(sys, 0xE002_ED08, 4), 0, "NS-state alias read not RAZ");
+    sys.p.write(sys, 0xE002_ED08, 4, 0x0800_2000);
+    assert_eq!(sys.p.read(sys, 0xE000_ED08, 4), 0x2000_4000, "NS-state alias write not WI");
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_ED08, 4), 0x0800_1000, "Secure VTOR lost across the round-trip");
+}
+
+#[test]
+fn tz_ns_pendsv_takes_ns_instance() {
+    let _g = lock_boot();
+    const S_CTR: u32 = 0x2000_1020;
+    const NS_CTR: u32 = 0x2000_1024;
+    // Secure spin at 0x180; Secure PendSV vector -> bump-spin at 0x2E0;
+    // NS VTOR table at flash+0x400, its PendSV vector -> bump-spin 0x360.
+    let mut img = m0_img(&[0xE7FE], 0x0800_0181);
+    img.resize(0x440, 0);
+    img[0x180..0x182].copy_from_slice(&0xE7FEu16.to_le_bytes());
+    img[14 * 4..14 * 4 + 4].copy_from_slice(&0x0800_02E1u32.to_le_bytes());
+    img[0x2E0..0x2F0].copy_from_slice(&m0_bump_handler(S_CTR, false));
+    img[0x400..0x440].copy_from_slice(&[0u8; 64]);
+    img[0x400 + 14 * 4..0x400 + 14 * 4 + 4].copy_from_slice(&0x0800_0361u32.to_le_bytes());
+    img[0x360..0x370].copy_from_slice(&m0_bump_handler(NS_CTR, false));
+    img[7 * 4..7 * 4 + 4].copy_from_slice(&0x0800_0321u32.to_le_bytes()); // SecureFault probe handler
+    img[0x320..0x330].copy_from_slice(&m0_bump_handler(0x2000_1028, false));
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x0800_0360, 0x0800_037F, false); // NS handler fetchable
+    sau_region(sys, 1, 0x2000_1000, 0x2000_1FFF, false); // handler counters (NS-readable)
+    sys.p.write(sys, 0xE000_EDD0, 4, 1); // SAU ENABLE
+    cpu.other.msp = 0x2000_3800;
+    cpu.switch_security(sys); // -> NS
+    sys.p.write(sys, 0xE000_ED08, 4, 0x0800_0400); // VTOR_NS
+    sys.p.write(sys, 0xE000_ED04, 4, 1 << 28); // ICSR.PENDSVSET (NS instance)
+    assert!(sys.p.nvic.borrow().irq_pending_inst(-2, true), "NS PendSV not pended in the NS instance");
+    assert!(!sys.p.nvic.borrow().irq_pending_inst(-2, false), "NS pend leaked into the Secure instance");
+    cpu.switch_security(sys); // -> Secure thread spins at 0x180
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(NS_CTR), 1, "NS PendSV handler did not run");
+    assert_eq!(mem.read32(S_CTR), 0, "Secure PendSV handler ran instead of the NS instance");
+    assert!(!cpu.secure, "NS PendSV taken in the wrong security state");
+    assert_eq!(cpu.ipsr, 14, "not in the PendSV handler");
+}
+
+#[test]
+fn tz_ns_priority_independent_selection() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, _mem) = tz_boot(&main);
+    let sys = crate::sys();
+    // Secure SHPR3 SysTick byte = 0x40; NS SHPR3_NS SysTick byte = 0x00.
+    sys.p.write(sys, 0xE000_ED20, 4, 0x40 << 24);
+    cpu.switch_security(sys); // -> NS
+    sys.p.write(sys, 0xE000_ED20, 4, 0x00 << 24);
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.sys_priority_byte(sys, 15, false), 0x40, "Secure SysTick priority byte wrong");
+    assert_eq!(sys.p.sys_priority_byte(sys, 15, true), 0x00, "NS SysTick priority byte wrong");
+    // Pend both instances; the NS instance (priority 0) must win.
+    sys.p.nvic.borrow_mut().set_intr_pending(-1);
+    sys.p.nvic.borrow_mut().pend_inst(-1, true, true);
+    assert_eq!(cpu.select_pending_inst(sys), Some((-1, true)), "NS SysTick instance did not win selection");
+    sys.p.nvic.borrow_mut().take_pending_inst(-1, true);
+    assert!(!sys.p.nvic.borrow().irq_pending_inst(-1, true), "NS instance not cleared by its take");
+    assert!(sys.p.nvic.borrow().irq_pending_inst(-1, false), "Secure instance cleared by the NS take");
+    assert_eq!(cpu.select_pending_inst(sys), Some((-1, false)), "Secure SysTick instance not next");
+    sys.p.nvic.borrow_mut().clear_pending(-1);
+}
+
+#[test]
+fn tz_shcsr_per_instance_views() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, _mem) = tz_boot(&main);
+    let sys = crate::sys();
+    cpu.switch_security(sys); // -> NS
+    // SHCSR.MEMPEND (bit13) set from NS state must pend the NS instance.
+    let shcsr = sys.p.read(sys, 0xE000_ED24, 4);
+    sys.p.write(sys, 0xE000_ED24, 4, shcsr | (1 << 13));
+    assert_eq!(sys.p.read(sys, 0xE000_ED24, 4) & (1 << 13), 1 << 13, "NS view lost its MEMPEND");
+    assert!(sys.p.nvic.borrow().irq_pending_inst(-12, true), "NS MemManage not pended");
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_ED24, 4) & (1 << 13), 0, "Secure view shows the NS instance's pend");
+    assert!(!sys.p.nvic.borrow().irq_pending_inst(-12, false), "Secure MemManage pended by the NS write");
+    cpu.switch_security(sys); // -> NS
+    assert_eq!(sys.p.read(sys, 0xE000_ED24, 4) & (1 << 13), 1 << 13, "NS pend lost across the round-trip");
+    sys.p.nvic.borrow_mut().pend_inst(-12, true, false);
+}
+
+#[test]
+fn tz_cpacr_and_fpccr_banking() {
+    let _g = lock_boot();
+    let main: [u16; 1] = [0xE7FE];
+    let (mut cpu, _mem) = tz_boot(&main);
+    let sys = crate::sys();
+    // CPACR: Secure bank CP10 only; NSACR reset 0 -> NS view RAZ/WI.
+    sys.p.write(sys, 0xE000_ED88, 4, 0x0030_0000);
+    assert_eq!(sys.p.read(sys, 0xE000_ED88, 4), 0x0030_0000);
+    sys.p.set_fpu_fpexc_en(false);
+    cpu.switch_security(sys); // -> NS
+    assert_eq!(sys.p.read(sys, 0xE000_ED88, 4), 0, "NS CPACR view not gated by NSACR=0");
+    sys.p.write(sys, 0xE000_ED8C, 4, 0x0C00); // NSACR write from NS: WI
+    assert!(sys.p.fpu_fpexc_en(), "FPEXC.EN shadow leaked across the bank swap");
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_ED8C, 4), 0, "NS write reached NSACR");
+    assert!(!sys.p.fpu_fpexc_en(), "Secure FPEXC.EN shadow lost");
+    sys.p.write(sys, 0xE000_ED8C, 4, 0x0C00); // Secure opens CP10/11 to NS
+    cpu.switch_security(sys); // -> NS
+    sys.p.write(sys, 0xE000_ED88, 4, 0x00F0_0000);
+    assert_eq!(sys.p.read(sys, 0xE000_ED88, 4), 0x00F0_0000, "NS CPACR write under NSACR grant failed");
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_ED88, 4), 0x0030_0000, "NS CPACR write clobbered the Secure bank");
+    // FPCCR/FPCAR banking + TS view rules.
+    sys.p.write(sys, 0xE000_EF34, 4, 0xC400_0000); // ASPEN|LSPEN|TS
+    sys.p.write(sys, 0xE000_EF38, 4, 0x2000_3000);
+    cpu.switch_security(sys); // -> NS
+    let fpccr_ns = sys.p.read(sys, 0xE000_EF34, 4);
+    assert_ne!(fpccr_ns & (1 << 31), 0, "NS FPCCR lost ASPEN");
+    assert_eq!(fpccr_ns & (1 << 26), 0, "TS visible from Non-secure state");
+    assert_eq!(sys.p.read(sys, 0xE000_EF38, 4), 0, "FPCAR leaked across the bank swap");
+    sys.p.write(sys, 0xE000_EF34, 4, 0xC400_0000); // NS attempts TS: WI
+    assert_eq!(sys.p.read(sys, 0xE000_EF34, 4) & (1 << 26), 0, "NS write set TS");
+    sys.p.write(sys, 0xE000_EF38, 4, 0x2000_4000);
+    assert_eq!(sys.p.read(sys, 0xE000_EF38, 4), 0x2000_4000);
+    cpu.switch_security(sys); // -> Secure
+    assert_ne!(sys.p.read(sys, 0xE000_EF34, 4) & (1 << 26), 0, "Secure TS lost");
+    assert_eq!(sys.p.read(sys, 0xE000_EF38, 4), 0x2000_3000, "Secure FPCAR clobbered by the NS bank");
+}
+
+#[test]
+fn tz_vlstm_lazy_frame_roundtrip() {
+    let _g = lock_boot();
+    // PendSV handler: vmov.f32 s0,#1.0 (EEB7 0A00); bx lr.
+    let mut img = m0_img(&[0xE7FE], 0x0800_0101);
+    img[14 * 4..14 * 4 + 4].copy_from_slice(&0x0800_0301u32.to_le_bytes());
+    img[0x300..0x302].copy_from_slice(&0xEEB7u16.to_le_bytes());
+    img[0x302..0x304].copy_from_slice(&0x0A00u16.to_le_bytes());
+    img[0x304..0x306].copy_from_slice(&0x4770u16.to_le_bytes());
+    let (mut cpu, mut mem) = tz_boot_img(&img);
+    let sys = crate::sys();
+    sys.p.write(sys, 0xE000_ED88, 4, 0x00F0_0000); // CPACR full (Secure)
+    sys.p.write(sys, 0xE000_EF34, 4, 0xC400_0000); // FPCCR ASPEN|LSPEN|TS
+    for i in 0..32 {
+        cpu.regs.s[i] = 0x1000 + i as u32;
+    }
+    cpu.regs.fpscr = 0xABCD_1234;
+    cpu.regs.control |= 4; // FPCA: thread context uses the FPU
+    sys.p.write(sys, 0xE000_ED04, 4, 1 << 28); // PENDSVSET
+    for _ in 0..6 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.ipsr == 14 {
+            break;
+        }
+    }
+    assert_eq!(cpu.ipsr, 14, "PendSV not taken");
+    assert!(cpu.secure, "PendSV taken out of Secure state");
+    let frame = 0x2000_2000 - 168;
+    assert_eq!(cpu.regs.r[13], frame, "VLSTM frame is not 168 bytes");
+    assert_eq!(mem.read32(frame + 96), 0xABCD_1234, "FPSCR not at frame+96 in the VLSTM layout");
+    // First handler FPU instruction: lazy push stacks S0-S31, clears live.
+    cpu.run(sys, &mut mem, 1);
+    assert_eq!(cpu.regs.s[0], 0x3F80_0000, "vmov did not execute after the lazy push");
+    assert_eq!(cpu.regs.s[1], 0, "live FP file not cleared after the VLSTM push");
+    assert_eq!(cpu.regs.s[20], 0, "live S16-S31 not cleared after the VLSTM push");
+    assert_eq!(mem.read32(frame + 32), 0x1000, "S0 not stacked by the lazy push");
+    assert_eq!(mem.read32(frame + 104), 0x1010, "S16 not stacked at frame+104");
+    // Return restores the full file.
+    cpu.run(sys, &mut mem, 10);
+    assert_eq!(cpu.ipsr, 0, "PendSV did not return");
+    assert_eq!(cpu.regs.s[0], 0x1000, "S0 not restored");
+    assert_eq!(cpu.regs.s[16], 0x1010, "S16 not restored from the VLSTM frame");
+    assert_eq!(cpu.regs.s[31], 0x101F, "S31 not restored from the VLSTM frame");
+    assert_eq!(cpu.regs.fpscr, 0xABCD_1234, "FPSCR not restored");
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "SP not restored past the VLSTM frame");
+}
+
+#[test]
+fn tz_ns_mpu_register_writes_reach_ns_bank() {
+    // S6 candidate A: NS guest STRs to the banked MPU registers
+    // (ED94 MPU_CTRL) must complete against the NS bank — arch-exempt
+    // SCS addresses never AUVIOL (rsemu sec_data/PPB decode order).
+    let _g = lock_boot();
+    // str r0,[r1]; b.n .  (r1 = 0xE000ED94, r0 = 5 seeded host-side)
+    let main: [u16; 2] = [0x6008, 0xE7FE];
+    let (mut cpu, mut mem) = tz_boot(&main);
+    let sys = crate::sys();
+    sau_region(sys, 0, 0x0800_0100, 0x0800_017F, false);
+    sys.p.write(sys, 0xE000_EDD0, 4, 1); // SAU ENABLE
+    cpu.other.msp = 0x2000_3800;
+    cpu.switch_security(sys); // -> NS
+    cpu.regs.r[1] = 0xE000_ED94;
+    cpu.regs.r[0] = 5;
+    cpu.run(sys, &mut mem, 20);
+    assert_eq!(mem.read32(M0_SF_CTR), 0, "NS MPU-register store took a SecureFault");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0, "SFSR latched on a banked-register store");
+    assert_eq!(sys.p.read(sys, 0xE000_ED94, 4) & 0x7, 5, "NS bank MPU_CTRL did not take the store");
+    cpu.switch_security(sys); // -> Secure
+    assert_eq!(sys.p.read(sys, 0xE000_ED94, 4) & 0x7, 0, "NS MPU_CTRL store leaked into the Secure bank");
+}
+
+#[test]
+fn tz_ns_unmapped_access_is_auviol_not_busfault() {
+    // S6 candidate B: attribution precedes decode — an NS load from
+    // unmapped Secure-attributed space (0x30000000, IDAU NSC) is an
+    // AUVIOL SecureFault with SFAR, never a BusFault.
+    let _g = lock_boot();
+    let main: [u16; 2] = [0x6808, 0xE7FE]; // ldr r0,[r1]; b.n .
+    let (mut cpu, mut mem) = tz_boot(&main);
+    let sys = crate::sys();
+    cpu.regs.r[1] = 0x3000_0000;
+    sau_region(sys, 0, 0x0800_0100, 0x0800_017F, false);
+    sau_region(sys, 1, 0x2000_3000, 0x2000_3FFF, false); // NS stack window
+    sys.p.write(sys, 0xE000_EDD0, 4, 1);
+    cpu.other.msp = 0x2000_3800;
+    cpu.switch_security(sys); // -> NS
+    cpu.run(sys, &mut mem, 30);
+    assert_eq!(mem.read32(M0_SF_CTR), 1, "AUVIOL did not take SecureFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "unmapped NS load escalated to HardFault/BusFault instead");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE4, 4), 0x48, "SFSR != AUVIOL|SFARVALID");
+    assert_eq!(sys.p.read(sys, 0xE000_EDE8, 4), 0x3000_0000, "SFAR wrong");
 }

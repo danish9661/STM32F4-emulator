@@ -143,11 +143,27 @@ impl Qspi {
     }
 
     fn update_status(&mut self) {
-        let level = (self.fifo.len() as u32) & 0x3F;
+        // FLEVEL/FTF are BYTE-based on silicon (SR.FLEVEL[13:8] counts
+        // bytes; FTHRES is a byte threshold): a tail of one word is
+        // level 4 >= FTHRES=3 and must still assert FTF or the guest's
+        // word-drain loop (OpenMV4P qspi_read_cmd_qaddr_qdata) spins
+        // forever with TC latched and 2 words stranded in the FIFO.
+        let level = ((self.fifo.len() as u32) * 4) & 0x3F;
         self.sr = (self.sr & !0x3F00) | (level << 8);
         let thr = ((self.cr >> 8) & 0x1F) as usize;
         let thr = if thr == 0 { 1 } else { thr };
-        if self.fifo.len() >= thr {
+        // FT (SR bit2): read mode asserts at level >= threshold (data
+        // available). Indirect-WRITE mode asserts while the FIFO has
+        // room (level < capacity): HAL/OpenMV write loops poll FTF
+        // before the FIRST DR write of a transfer, at level 0 — the
+        // read rule never asserts there and the guest spins forever
+        // (OpenMV4P qspi_write_cmd_data, 2026-12-13).
+        let ft = if self.xfer_mode == 2 {
+            self.fifo.len() < QSPI_FIFO_WORDS
+        } else {
+            (self.fifo.len() * 4) >= thr
+        };
+        if ft {
             self.sr |= 1 << 2; // FT
         } else {
             self.sr &= !(1 << 2);
@@ -212,7 +228,13 @@ impl Qspi {
         if self.cr & 1 == 0 {
             return; // peripheral not enabled
         }
-        let fmode = (self.ccr >> 28) & 3;
+        // CCR layout per SVD (STM32F746 + STM32H743 agree): FMODE at
+        // [27:26], DMODE at [25:24]. (The old >>28 decode matched
+        // neither silicon layout — OpenMV4P's H7 guest programs
+        // FMODE=01 at [27:26] (CCR=0x05000105) and the model decoded
+        // FMODE=0/indirect-write, so SR TCF never latched and
+        // qspi_read_cmd polled forever.)
+        let fmode = (self.ccr >> 26) & 3;
         let dmode = (self.ccr >> 24) & 3;
         self.sr |= 1 << 5; // BUSY
         self.sr &= !(1 << 1); // clear TC
@@ -443,7 +465,7 @@ mod tests {
         q.write(&sys, 0x00, 1); // CR EN
         q.write(&sys, 0x18, 0x00); // AR = 0
         q.write(&sys, 0x10, 3); // DLR = 3 -> 4 bytes
-        let ccr = (1 << 28) | (1 << 24) | 0xEB; // FMODE read, DMODE 1-line, cmd 0xEB
+        let ccr = (1 << 26) | (1 << 24) | 0xEB; // FMODE read, DMODE 1-line, cmd 0xEB
         q.write(&sys, 0x14, ccr);
         // Silicon completes into the FIFO: TC latches before any DR read.
         let sr = q.read(&sys, 0x08);
@@ -463,7 +485,7 @@ mod tests {
         q.write(&sys, 0x00, 1);
         q.write(&sys, 0x18, 0x00);
         q.write(&sys, 0x10, 3); // 4 bytes
-        let ccr = (0 << 28) | (1 << 24) | 0x02; // FMODE write, DMODE 1-line
+        let ccr = (0 << 26) | (1 << 24) | 0x02; // FMODE write, DMODE 1-line
         q.write(&sys, 0x14, ccr);
         q.write(&sys, 0x20, 0xDD_CC_BB_AA);
         let sr = q.read(&sys, 0x08);
@@ -481,7 +503,7 @@ mod tests {
         q.write(&sys, 0x00, 1);
         q.write(&sys, 0x18, 0x00);
         q.write(&sys, 0x10, 15); // 16 bytes = 4 words
-        let ccr = (1 << 28) | (1 << 24) | 0xEB; // indirect read
+        let ccr = (1 << 26) | (1 << 24) | 0xEB; // indirect read
         q.write(&sys, 0x14, ccr);
         let w0 = q.read(&sys, 0x20);
         let w1 = q.read(&sys, 0x20);
@@ -504,7 +526,7 @@ mod tests {
         let mut q = Qspi::with_flash("QUADSPI_T7", img);
         q.write(&sys, 0x00, 1);
         q.write(&sys, 0x10, 63); // 64 bytes: two FIFO fills
-        q.write(&sys, 0x14, (1 << 28) | (1 << 24) | 0x03);
+        q.write(&sys, 0x14, (1 << 26) | (1 << 24) | 0x03);
         // First poll: FIFO full (8 words), 32 bytes still in flight.
         let sr = q.read(&sys, 0x08);
         assert!(sr & (1 << 5) != 0, "BUSY while in flight");
@@ -529,7 +551,7 @@ mod tests {
         let mut q = Qspi::with_flash("QUADSPI_T5", vec![0u8; 16]);
         q.write(&sys, 0x00, 1);
         q.write(&sys, 0x10, 63); // 64 bytes > FIFO: still in flight after a poll
-        q.write(&sys, 0x14, (1 << 28) | (1 << 24));
+        q.write(&sys, 0x14, (1 << 26) | (1 << 24));
         assert!(q.read(&sys, 0x08) & (1 << 5) != 0, "BUSY set while in flight");
         q.write(&sys, 0x00, 1 | (1 << 1)); // ABORT
         let sr = q.read(&sys, 0x08);
@@ -546,10 +568,69 @@ mod tests {
         let mut q = Qspi::with_flash("QUADSPI_T6", vec![]);
         q.write(&sys, 0x00, 1);
         // FMODE write, DMODE 0 (no data) -> command-only transfer completes
-        q.write(&sys, 0x14, (0 << 28) | 0x06); // WREN
+        q.write(&sys, 0x14, (0 << 26) | 0x06); // WREN
         let sr = q.read(&sys, 0x08);
         assert!(sr & (1 << 1) != 0, "TC set for command-only transfer");
         assert!(sr & (1 << 5) == 0, "BUSY cleared");
+    }
+
+    /// H7 CCR layout pin (OpenMV4P stall, 2026-12-13): the guest's
+    /// qspi_read_cmd programs CCR=0x05000105 (FMODE=01 at [27:26],
+    /// DMODE=01 at [25:24], IMODE=01, INSTR=0x05) with CR=0x311 and
+    /// DLKR=0, then polls SR.TCF before reading DR. The model must
+    /// decode indirect-read and latch TC on the SR poll.
+    #[test]
+    fn h7_ccr_layout_openmv_guest_ccr() {
+        let _l = QSPI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        let mut q = Qspi::with_flash("QUADSPI_H7CCR", vec![0xEF, 0x40, 0x15, 0x00, 0xAA, 0xBB, 0xCC, 0xDD]);
+        q.write(&sys, 0x00, 0x311); // CR as guest (EN + DMAEN/TCIE bits)
+        q.write(&sys, 0x04, 0x180100); // DCR as guest
+        q.write(&sys, 0x0C, 2); // FCR: clear TC (CTCF)
+        q.write(&sys, 0x10, 0); // DLKR = 0 (1 data byte)
+        q.write(&sys, 0x14, 0x0500_0105); // CCR exactly as guest
+        let sr = q.read(&sys, 0x08);
+        assert_ne!(sr & (1 << 1), 0, "TCF latched on poll: SR={sr:#x}");
+        assert_eq!(sr & (1 << 5), 0, "BUSY clear at completion: SR={sr:#x}");
+        let w = q.read(&sys, 0x20);
+        assert_eq!(w & 0xFF, 0xEF, "DR first byte from flash image");
+    }
+
+    /// Indirect-write FTF pin (OpenMV4P qspi_write_cmd_data): the
+    /// guest polls SR.FTF (bit2) BEFORE its first DR write, at FIFO
+    /// level 0. FT must assert in write mode with an empty FIFO, and
+    /// the single DR byte must complete the transfer (TC latch).
+    #[test]
+    fn indirect_write_ftf_asserts_at_empty() {
+        let _l = QSPI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        let mut q = Qspi::with_flash("QUADSPI_WFTF", vec![0u8; 16]);
+        q.write(&sys, 0x00, 0x311); // EN + FTHRES=3 (as guest)
+        q.write(&sys, 0x10, 0); // DLKR=0 (1 byte)
+        q.write(&sys, 0x14, (0 << 26) | (1 << 24) | (1 << 8) | 0x06); // FMODE=write, DMODE=single, IMODE=single, WREN-ish
+        let sr = q.read(&sys, 0x08);
+        assert_ne!(sr & (1 << 2), 0, "FTF asserted at empty write FIFO: SR={sr:#x}");
+        q.write(&sys, 0x20, 0x5A); // single DR byte completes (DLKR=0)
+        let sr = q.read(&sys, 0x08);
+        assert_ne!(sr & (1 << 1), 0, "TC after DR byte: SR={sr:#x}");
+        assert_eq!(q.read_flash_word(0) & 0xFF, 0x5A, "byte landed in flash");
+    }
+
+    /// Byte-level FTF pin (OpenMV4P qaddr_qdata tail): with
+    /// FTHRES=3, a single-word tail (level 4 bytes) must still assert
+    /// FTF so the guest's word-drain loop can pop its last word.
+    #[test]
+    fn read_ftf_byte_level_tail_word() {
+        let _l = QSPI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        let mut q = Qspi::with_flash("QUADSPI_FTFB", vec![0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]);
+        q.write(&sys, 0x00, 0x311); // EN + FTHRES=3 (guest CR)
+        q.write(&sys, 0x10, 3); // DLKR=3 (4 bytes = 1 word tail)
+        q.write(&sys, 0x14, (1 << 26) | (1 << 24) | 0x03);
+        let sr = q.read(&sys, 0x08);
+        assert_ne!(sr & (1 << 2), 0, "FTF asserted for 1-word tail (4B >= thr 3): SR={sr:#x}");
+        assert_eq!((sr >> 8) & 0x3F, 4, "FLEVEL counts bytes");
+        assert_eq!(q.read(&sys, 0x20), 0xDDCC_BBAA, "tail word pops");
     }
 }
 
@@ -567,7 +648,7 @@ mod gap10_tests {
         assert!(!q.mmap_live(), "mmap off before mode switch");
         assert_eq!(q.mmap_read(0), 0xFFFF_FFFF, "window inert before switch");
         q.write(&sys, 0x00, 1); // EN
-        q.write(&sys, 0x14, (3 << 28) | (3 << 24)); // FMODE=mmap, DMODE=quad
+        q.write(&sys, 0x14, (3 << 26) | (3 << 24)); // FMODE=mmap, DMODE=quad
         assert!(q.mmap_live(), "mmap live after FMODE=11");
         assert_eq!(q.mmap_read(0), 0x44332211, "image word 0 LE");
         assert_eq!(q.mmap_read(1), 0x55443322, "unaligned window offset");

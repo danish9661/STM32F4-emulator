@@ -49,8 +49,8 @@
 //     status {text,cls} .. status line updates (same text as page setStatus)
 //     measureResult {id,mips,runs} reply to measure
 //     fault {info} ....... guest fault (faultInfo, for the fault panel)
-import * as bindings from './vendor/stm32_periph_wasm.js?v=124';
-import { createEmulator } from './emulator.js?v=31';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=195';
+import { createEmulator } from './emulator.js?v=56';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
 
@@ -151,7 +151,7 @@ function selfTick() {
 // ── boot ──
 // BOOT_CFG (all cloneable; big buffers transferred):
 // { fw, svdXml, svdFile, flash_size, ram_size, extraMem[{addr,data}],
-//   uartAddr, name, enable_irqs, irq_eth, freertos, lowpower, tb, tb_direct, eth,
+//   uartAddr, name, core2 {bytes,base}|null (H745 CM4), enable_irqs, irq_eth, freertos, lowpower, tb, tb_direct, eth,
 //   ext_devices (minus function handlers; fsmcDevices rebuilt here),
 //   gateway (bool), audioWav, dcmiBig, camPrefeed {w,h,pixels} | null,
 //   useNetsim (bool: false in gateway mode) }
@@ -173,10 +173,14 @@ async function boot(c) {
         svdFile: c.svdFile,
         flash_size: c.flash_size,
         ram_size: c.ram_size,
-        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=124',
+        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=195',
         extra_mem: c.extraMem || [],
         extra_ram: c.extraRam || [],
         fpDp: !!c.fpDp,
+        strictCm3: !!c.strictCm3,
+        v8m: !!c.v8m,
+        tz: !!c.tz,
+        strictCm0: !!c.strictCm0,
         uart_addr: c.uartAddr,
         enable_irqs: !!c.enable_irqs,
         irq_eth: !!c.irq_eth,
@@ -187,6 +191,9 @@ async function boot(c) {
         tb_direct: c.tb_direct === undefined ? null : c.tb_direct,
         flat: !!c.flat,
         tbMinRun: c.tbMinRun,
+        dualCore: !!c.core2,
+        core2Firmware: c.core2 || null,
+        core2Kind: 'm4f',
         eth: c.eth,
         ext_devices: ext,
         onTx: (pkt) => {

@@ -115,6 +115,47 @@ const CHIPS = {
         rng: true, fsmc: true, dma2d: true, qspi: true,
         extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
     },
+    // STM32F446RE (Nucleo-64): 512K/128K @180MHz. Presence read off
+    // STM32F446.svd (ST STM32_SVD 1.20.0). No ETH/LTDC/DMA2D/RNG/CRYP/
+    // HASH silicon; FMPI2C/SPDIF_RX/HDMI_CEC unclaimed (benign-0).
+    // DEV_ID 0x423 ASSUMPTION (RM0390 — see lib.rs init_svd_chip).
+    stm32f446re: {
+        svd: 'stm32f446.svd', flash_size: 0x80000, ram_size: 0x20000,
+        maxClockMHz: 180, label: 'STM32F446RE (512K/128K)', idcode: 0x423,
+        usarts: [1, 2, 3, 4, 5, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: false, gpioBanks: 8, // A-H
+        spi: [1, 2, 3, 4], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: false, hash: false,
+        rng: false, fsmc: true, dma2d: false, qspi: true,
+    },
+    // STM32F412CE (BlackPill): 512K/256K @100MHz. Presence off
+    // STM32F412.svd. No DAC/DCMI/ETH/LTDC/CRYP/HASH silicon; I2C4 in
+    // the SVD is unclaimed (benign-0), so i2c lists modelled [1,2,3].
+    // DEV_ID 0x422 ASSUMPTION (RM0409 — see lib.rs init_svd_chip).
+    stm32f412ce: {
+        svd: 'stm32f412.svd', flash_size: 0x80000, ram_size: 0x40000,
+        maxClockMHz: 100, label: 'STM32F412CE (512K/256K)', idcode: 0x422,
+        usarts: [1, 2, 3, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: false, ltdc: false, gpioBanks: 8, // A-H
+        spi: [1, 2, 3, 4, 5], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [],
+        sdio: true, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: true, fsmc: true, dma2d: false, qspi: true,
+    },
+    // STM32F417IG (generic): 1M/128K+64K CCM @168MHz. Presence off
+    // STM32F417.svd — F407 silicon + GPIOI/J/K; NO LTDC/DMA2D/SAI on
+    // this SVD (unlike the amalgam F407 record above). DEV_ID 0x413
+    // shared with F405/F407 (RM0090). qspi slot registers explicitly
+    // like the F407 record (harmless superset; no QSPI silicon here).
+    stm32f417ig: {
+        svd: 'stm32f417.svd', flash_size: 0x100000, ram_size: 0x20000,
+        maxClockMHz: 168, label: 'STM32F417IG (1M/128K)', idcode: 0x413,
+        usarts: [1, 2, 3, 4, 5, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: false, gpioBanks: 11, // A-K
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: true,
+        extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
+    },
     // STM32F746 (Cortex-M7 @216MHz, 1M/320K). Instance lists derived from
     // the SVD itself; sai:[1]/i2c:[1,2,3] reflect MODELLED instances only
     // (SAI2/I2C4 silicon exists but is unmodelled — benign-0 holes).
@@ -146,8 +187,125 @@ const CHIPS = {
     stm32f103cb: {
         svd: 'stm32f103cb.svd', flash_size: 0x20000, ram_size: 0x5000,
         maxClockMHz: 72, label: 'STM32F103CB (128K/20K)', idcode: 0x410,
+        strictCm3: true, // Cortex-M3 strict profile (no VFP/TBB-TBH/DSP-mul)
         usarts: [1, 2, 3], timers: [1, 2, 3, 4],
         can: [1], dac: false, ltdc: false, gpioBanks: 7, // A-G
+        spi: [1, 2], i2c: [1, 2], uart78: [], i2s: [], sai: [],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: false, fsmc: false, dma2d: false, qspi: false,
+    },
+    // Cortex-M33 (ARMv8-M + TrustZone, S5a): v8m+tz tiers on.
+    // Presence lists read off each chip's ST 1.20.0 SVD (NS spellings;
+    // SEC_* aliases unclaimed). DEV_IDs ASSUMPTION (lib.rs).
+    stm32u575zi: {
+        svd: 'stm32u575.svd', flash_size: 0x200000, ram_size: 0xC0000,
+        maxClockMHz: 160, label: 'STM32U575ZI (2M/768K, CM33 TZ)', idcode: 0x483,
+        v8m: true, tz: true,
+        usarts: [1, 2, 3], timers: [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 9,
+        spi: [1, 2, 3], i2c: [1, 2, 3, 4], uart78: [], i2s: [1, 2], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: false,
+    },
+    stm32u585ai: {
+        svd: 'stm32u585.svd', flash_size: 0x200000, ram_size: 0xC0000,
+        maxClockMHz: 160, label: 'STM32U585AI (2M/768K, CM33 TZ)', idcode: 0x483,
+        v8m: true, tz: true,
+        usarts: [1, 2, 3], timers: [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 9,
+        spi: [1, 2, 3], i2c: [1, 2, 3, 4], uart78: [], i2s: [1, 2], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: false,
+    },
+    stm32h563zi: {
+        svd: 'stm32h563.svd', flash_size: 0x200000, ram_size: 0xA0000,
+        maxClockMHz: 250, label: 'STM32H563ZI (2M/640K, CM33 TZ)', idcode: 0x485,
+        v8m: true, tz: true,
+        usarts: [1, 2, 3, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 9,
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3, 4], uart78: [], i2s: [1, 2], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: false, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: false,
+    },
+    stm32h573: {
+        svd: 'stm32h573.svd', flash_size: 0x200000, ram_size: 0xA0000,
+        maxClockMHz: 250, label: 'STM32H573 (2M/640K, CM33 TZ)', idcode: 0x485,
+        v8m: true, tz: true,
+        usarts: [1, 2, 3, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 9,
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3, 4], uart78: [], i2s: [1, 2], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: false, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: false,
+    },
+    stm32l552ze: {
+        svd: 'stm32l552.svd', flash_size: 0x80000, ram_size: 0x30000,
+        maxClockMHz: 110, label: 'STM32L552ZE (512K/192K, CM33 TZ)', idcode: 0x4B2,
+        v8m: true, tz: true,
+        usarts: [1, 2, 3], timers: [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 8,
+        spi: [1, 2, 3], i2c: [1, 2, 3, 4], uart78: [], i2s: [1, 2], sai: [1, 2],
+        sdio: true, dcmi: false, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: false,
+    },
+    stm32l562: {
+        svd: 'stm32l562.svd', flash_size: 0x80000, ram_size: 0x30000,
+        maxClockMHz: 110, label: 'STM32L562 (512K/192K, CM33 TZ)', idcode: 0x4B2,
+        v8m: true, tz: true,
+        usarts: [1, 2, 3], timers: [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 8,
+        spi: [1, 2, 3], i2c: [1, 2, 3, 4], uart78: [], i2s: [1, 2], sai: [1, 2],
+        sdio: true, dcmi: false, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: false,
+    },
+    // STM32F042F6 (CANtact): Cortex-M0 (ARMv6-M strict), 32K/6K.
+    // Presence off STM32F0x2.svd (shared with F072RB). bxCAN claims
+    // as CAN1; RCC takes the F3 seat flip, DMA1 the F1 channel flip.
+    stm32f042: {
+        svd: 'stm32f0x2.svd', flash_size: 0x8000, ram_size: 0x1800,
+        maxClockMHz: 48, label: 'STM32F042F6 CANtact (32K/6K)', idcode: 0x448,
+        strictCm0: true, // Cortex-M0 strict profile (ARMv6-M; TB off)
+        usarts: [1, 2, 3, 4], timers: [1, 2, 3, 6, 7, 14, 15, 16, 17],
+        can: [1], dac: true, ltdc: false, gpioBanks: 6, // A-F (SVD census)
+        spi: [1, 2], i2c: [1, 2], uart78: [], i2s: [], sai: [],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: false, fsmc: false, dma2d: false, qspi: false,
+    },
+    // STM32F072RB (Nucleo-64): Cortex-M0, 128K/16K @48MHz. Same
+    // F0x2 map as F042 plus the USB FS device block.
+    stm32f072: {
+        svd: 'stm32f0x2.svd', flash_size: 0x20000, ram_size: 0x4000,
+        maxClockMHz: 48, label: 'STM32F072RB (128K/16K)', idcode: 0x448,
+        strictCm0: true,
+        usarts: [1, 2, 3, 4], timers: [1, 2, 3, 6, 7, 14, 15, 16, 17],
+        can: [1], dac: true, ltdc: false, gpioBanks: 6, // A-F (SVD census)
+        spi: [1, 2], i2c: [1, 2], uart78: [], i2s: [], sai: [],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: false, fsmc: false, dma2d: false, qspi: false,
+    },
+    // STM32G071RB (Nucleo-64): Cortex-M0+, 128K/36K silicon
+    // (record carries the Arduino boards.txt 32K cap — see
+    // boards.js). GPIO @0x50000000 (no GPIOE in the SVD census);
+    // RCC G0 flip, DMA1/2 F1-channel flip, LPUART claimed by the
+    // model (facade USART slots stay 1-4; LPUART TX/RX ride the
+    // uart_addr path). DEV_ID 0x460 ASSUMPTION (lib.rs).
+    stm32g071: {
+        svd: 'stm32g071.svd', flash_size: 0x20000, ram_size: 0x8000,
+        maxClockMHz: 64, label: 'STM32G071RB (128K/32K)', idcode: 0x460,
+        strictCm0: true,
+        usarts: [1, 2, 3, 4], timers: [1, 2, 3, 6, 7, 14, 15, 16, 17],
+        can: [], dac: true, ltdc: false, gpioBanks: 6, // A-D,F (no GPIOE)
+        spi: [1, 2], i2c: [1, 2], uart78: [], i2s: [], sai: [],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: false, fsmc: false, dma2d: false, qspi: false,
+    },
+    // STM32F030R8 (Nucleo-64): Cortex-M0, 64K/8K @48MHz. Presence
+    // off STM32F0x0.svd (no CAN/DAC/CEC/TIM2 silicon).
+    stm32f030: {
+        svd: 'stm32f0x0.svd', flash_size: 0x10000, ram_size: 0x2000,
+        maxClockMHz: 48, label: 'STM32F030R8 (64K/8K)', idcode: 0x440,
+        strictCm0: true,
+        usarts: [1, 2, 3, 4, 5, 6], timers: [1, 3, 6, 7, 14, 15, 16, 17],
+        can: [], dac: false, ltdc: false, gpioBanks: 6, // A-D,F (SVD census)
         spi: [1, 2], i2c: [1, 2], uart78: [], i2s: [], sai: [],
         sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
         rng: false, fsmc: false, dma2d: false, qspi: false,
@@ -209,7 +367,9 @@ const CHIPS = {
         spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3, 4], uart78: [7, 8], i2s: [2, 3], sai: [1, 2],
         sdio: true, dcmi: true, crc: true, cryp: false, hash: false,
         rng: true, fsmc: false, dma2d: true, qspi: true,
-        fpDp: true, extraRam: [{ addr: 0x24000000, size: 0x80000 }],
+        // SRAM1+SRAM2 @0x20020000 (CM4 stack home) + AXI SRAM, mirroring
+        // the boards.js record (keep the two in sync).
+        fpDp: true, extraRam: [{ addr: 0x20020000, size: 0x40000 }, { addr: 0x24000000, size: 0x80000 }],
     },
     // STM32G474RE (Nucleo-64): from_svd-only map (G4 bases differ).
     // Presence below = modelled claims (census 2026-12-13): FDCAN/HRTIM/
@@ -222,6 +382,163 @@ const CHIPS = {
         spi: [1, 2, 3, 4], i2c: [1, 2, 3, 4], uart78: [], i2s: [2, 3], sai: [1],
         sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
         rng: true, fsmc: false, dma2d: false, qspi: true,
+    },
+    // STM32F469II (Discovery F469I): F429 record + QUADSPI silicon
+    // (SVD census: F469 = F429 + QUADSPI + DSIHOST, same bases).
+    // Sizes boards.txt-variant boards_entry GENERIC_F469IITX +
+    // ST ldscript (320K RAM + 64K CCM). DEV_ID 0x434 sourced
+    // (stm32f4xx_ll_system.h). DSIHOST unclaimed (benign-0).
+    stm32f469i: {
+        svd: 'stm32f469.svd', flash_size: 0x200000, ram_size: 0x50000,
+        maxClockMHz: 180, label: 'STM32F469I (2M/320K+64K CCM)', idcode: 0x434,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: true,
+        extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
+    },
+    // STM32F769II (Discovery F769I): Cortex-M7, F746-class record at
+    // 2M/384K (boards_entry GENERIC_F769IITX 2097152/393216).
+    // DEV_ID 0x451 sourced (stm32f7xx_ll_system.h F76x/F77x).
+    // Modelled lists mirror F746 (CAN3/I2C4/SAI2 silicon present in
+    // the SVD but unmodelled — benign-0 holes; JPEG claimed).
+    stm32f769i: {
+        svd: 'stm32f769.svd', flash_size: 0x200000, ram_size: 0x60000,
+        maxClockMHz: 216, label: 'STM32F769I (2M/384K)', idcode: 0x451,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: true,
+    },
+    // STM32H742II: SVD peripheral-for-peripheral identical to H743
+    // (122 entries incl. JPEG — census pin), so the H743ZI record
+    // applies verbatim at the same 2M flash. DEV_ID 0x450 sourced.
+    stm32h742ii: {
+        svd: 'stm32h742.svd', flash_size: 0x200000, ram_size: 0x20000,
+        maxClockMHz: 480, label: 'STM32H742II (2M/512K AXI)', idcode: 0x450,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3, 4], uart78: [7, 8], i2s: [2, 3], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: false, hash: false,
+        rng: true, fsmc: false, dma2d: true, qspi: true,
+        fpDp: true, extraRam: [{ addr: 0x24000000, size: 0x80000 }],
+    },
+    // STM32H750VB (WeAct Mini): 128K internal flash only +
+    // 512K AXI SRAM. SVD merges Ethernet into one "ETH" block
+    // (claimed as Mac + DMA fallback — h750 census pin) and carries
+    // CRYP/HASH silicon H743 lacks (both claimed by name).
+    // DEV_ID 0x450 sourced (STM32H7_DEV_ID, stm32h750xx.h).
+    stm32h750vb: {
+        svd: 'stm32h750.svd', flash_size: 0x20000, ram_size: 0x20000,
+        maxClockMHz: 480, label: 'STM32H750VB (128K/512K AXI)', idcode: 0x450,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3, 4], uart78: [7, 8], i2s: [2, 3], sai: [1, 2],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: false, dma2d: true, qspi: true,
+        fpDp: true, extraRam: [{ addr: 0x24000000, size: 0x80000 }],
+    },
+    // STM32G491RE (Nucleo-64): G474-reduced die. Presence = modelled
+    // claims off STM32G491.svd (66 peripherals vs G474's 83: no
+    // FMC/HRTIM/QUADSPI/I2C4/TIM5/ADC4-5/FDCAN2-3 silicon). The
+    // explicit QUADSPI fallback slot registers on this map like
+    // F417 (harmless superset; no QSPI silicon here).
+    // DEV_ID 0x479 ASSUMPTION (see lib.rs init_svd_chip).
+    stm32g491re: {
+        svd: 'stm32g491.svd', flash_size: 0x80000, ram_size: 0x1c000,
+        maxClockMHz: 170, label: 'STM32G491RE (512K/112K)', idcode: 0x479,
+        usarts: [1, 2, 3, 4, 5], timers: [1, 2, 3, 4, 6, 7, 8, 15, 16, 17, 20],
+        can: [], dac: false, ltdc: false, gpioBanks: 7, // A-G
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [1],
+        sdio: false, dcmi: false, crc: true, cryp: false, hash: false,
+        rng: true, fsmc: false, dma2d: false, qspi: true,
+    },
+    // STM32F767ZI (Nucleo-144): Cortex-M7 @216MHz, 2M/512K. Presence
+    // off STM32F767.svd (ST tool; "LTCD"/"Flash" spellings claimed).
+    // i2c lists modelled [1,2,3] (I2C4 silicon, unmodelled — F746
+    // precedent). DEV_ID 0x451 sourced (stm32f7xx_ll_system.h).
+    stm32f767zi: {
+        svd: 'stm32f767.svd', flash_size: 0x200000, ram_size: 0x80000,
+        maxClockMHz: 216, label: 'STM32F767ZI (2M/512K)', idcode: 0x451,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: true,
+    },
+    // STM32F765II (PX4 FMU-v5): Cortex-M7 @216MHz, 2M/512K. Presence
+    // off STM32F765.svd (92 peripherals; F767 minus JPEG/DSI silicon;
+    // FLASH/LTDC/DBG/SPDIF_RX spellings claimed — census pin
+    // f765_map_claims_flash_ltdc_dbg_sdmmc). RAM silicon 512K flat
+    // (DTCM 128K + SRAM1 368K + SRAM2 16K per CMSIS memory map; the
+    // Arduino generic _estack caps at 384K, inside this record).
+    // i2c lists modelled [1,2,3] (I2C4 unmodelled, F767 precedent);
+    // sai lists [1] (SAI2 claimed by the model, F767/F429 precedent).
+    // DEV_ID 0x451 sourced (stm32f7xx_ll_system.h STM32F76xxx note).
+    stm32f765ii: {
+        svd: 'stm32f765.svd', flash_size: 0x200000, ram_size: 0x80000,
+        maxClockMHz: 216, label: 'STM32F765II (2M/512K)', idcode: 0x451,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: true,
+    },
+    // STM32F413ZH (Nucleo-144): Cortex-M4F @100MHz, 1.5M/320K.
+    // Presence off STM32F413.svd. No ETH/LTDC/DCMI silicon. UART9/10
+    // exist in the SVD/model map but have no facade slot (slots are
+    // fixed 1-8) — usarts lists 1-8. DEV_ID 0x463 sourced
+    // (stm32f4xx_ll_system.h).
+    stm32f413zh: {
+        svd: 'stm32f413.svd', flash_size: 0x180000, ram_size: 0x50000,
+        maxClockMHz: 100, label: 'STM32F413ZH (1.5M/320K)', idcode: 0x463,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: false, gpioBanks: 8, // A-H
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
+        sdio: true, dcmi: false, crc: true, cryp: true, hash: false,
+        rng: true, fsmc: true, dma2d: false, qspi: true,
+    },
+    // STM32L432KC (Nucleo-32): Cortex-M4F @80MHz, 256K/64K. Presence
+    // off STM32L432.svd ("SDMMC"/"DFSDM" generic spellings claimed).
+    // gpioBanks 8 = A-H span (SVD banks A-E,H; F/G benign holes).
+    // DEV_ID 0x435 ASSUMPTION (RM0394; OpenOCD DEVID table).
+    stm32l432kc: {
+        svd: 'stm32l432.svd', flash_size: 0x40000, ram_size: 0x10000,
+        maxClockMHz: 80, label: 'STM32L432KC (256K/64K)', idcode: 0x435,
+        usarts: [1, 2, 3, 4], timers: [1, 2, 3, 6, 7, 15, 16, 17],
+        can: [1], dac: true, ltdc: false, gpioBanks: 8, // A-H (SVD: A-E,H)
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [], sai: [1],
+        sdio: true, dcmi: false, crc: true, cryp: true, hash: false,
+        rng: true, fsmc: false, dma2d: false, qspi: true,
+    },
+    // STM32G431KB (Nucleo-32): Cortex-M4F @170MHz, 128K/32K. Presence
+    // off STM32G431.svd (modelled claims; FDCAN/CORDIC/FMAC/UCPD1
+    // unclaimed -> can false honest-to-model, G474 precedent).
+    // DEV_ID 0x468 ASSUMPTION (RM0440; OpenOCD + ST Community).
+    stm32g431kb: {
+        svd: 'stm32g431.svd', flash_size: 0x20000, ram_size: 0x8000,
+        maxClockMHz: 170, label: 'STM32G431KB (128K/32K)', idcode: 0x468,
+        usarts: [1, 2, 3, 4], timers: [1, 2, 3, 4, 6, 7, 8, 15, 16, 17, 20],
+        can: [], dac: true, ltdc: false, gpioBanks: 7, // A-G
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [], sai: [1],
+        sdio: false, dcmi: false, crc: true, cryp: true, hash: false,
+        rng: true, fsmc: false, dma2d: false, qspi: false,
+    },
+    // STM32F405RG: F407 platform minus LTDC/SAI/UART7-8 (presence off
+    // STM32F405.svd). spi lists modelled [1,2,3] — the ST SVD omits
+    // SPI4/5/6 entries (silicon has them; benign-0 holes here).
+    // DEV_ID 0x413 shared with F407/F417 (RM0090, sourced).
+    stm32f405rg: {
+        svd: 'stm32f405.svd', flash_size: 0x100000, ram_size: 0x20000,
+        maxClockMHz: 168, label: 'STM32F405RG (1M/128K)', idcode: 0x413,
+        usarts: [1, 2, 3, 4, 5, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: false, gpioBanks: 11, // A-K
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: true,
+        extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
     },
 };
 
@@ -907,6 +1224,10 @@ export class STM32F4 {
             chipHint: chip.svd.replace(/\.svd$/, ''),
             ...(chip.extraRam ? { extra_ram: chip.extraRam } : {}),
             ...(chip.fpDp ? { fpDp: true } : {}),
+            ...(chip.strictCm3 ? { strictCm3: true } : {}),
+            ...(chip.v8m ? { v8m: true } : {}),
+            ...(chip.tz ? { tz: true } : {}),
+            ...(chip.strictCm0 ? { strictCm0: true } : {}),
             ...(chipSvdXml ? { svdXml: chipSvdXml } : {}),
             ...opts, firmware, ext_devices,
         });
@@ -1312,8 +1633,9 @@ export class STM32F4 {
         return this._bindings.tim_pwm_pulse_us(`TIM${timer}`, ch, clockHz);
     }
     // Complementary (OCxN) pulse width in µs — dead-time-shaped by the
-    // model (raw-CCR probes like Pwm.duty cannot see DTG). Guarded for
-    // older bundles without the export (returns 0).
+    // model (the same DT/MOE shaping Pwm.duty/dutyN in components.js and
+    // the OCx/OCxN GPIO IDR pin levels now apply). Guarded for older
+    // bundles without the export (returns 0).
     timPwmPulseUsN(timer, ch, clockHz) {
         if (!this.chip.timers.includes(timer | 0)) {
             throw new Error(`timPwmPulseUsN: TIM${timer} absent on ${this.chip.key} (SVD census)`);
@@ -1875,6 +2197,9 @@ export class STM32F4 {
             stm32f407: { bank: 3, pin: 12, label: 'PD12' },
             stm32f407ve: { bank: 0, pin: 6, label: 'PA6' },
             stm32f429: { bank: 6, pin: 13, label: 'PG13' },
+            stm32f446re: { bank: 0, pin: 5, label: 'PA5' },
+            stm32f412ce: { bank: 2, pin: 13, label: 'PC13' },
+            stm32f417ig: { bank: 0, pin: 6, label: 'PA6' },
         };
         return map[boardKey] || map.stm32f407;
     }

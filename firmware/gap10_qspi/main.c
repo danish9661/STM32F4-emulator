@@ -44,13 +44,13 @@ int main(void) {
     // when the FIFO drains, and the FIFO drains on DR read).
     QSPI_DLR = 4 - 1;
     QSPI_AR = 0;
-    QSPI_CCR = (1 << 28) | (3 << 24); // FMODE=indirect read, DMODE=quad
+    QSPI_CCR = (1 << 26) | (3 << 24); // FMODE=indirect read [27:26], DMODE=quad [25:24]
     uint32_t indirect = QSPI_DR; // pops the word, completes the transfer
     { int t = 0; while (!(QSPI_SR & (1 << 1)) && t < 1000000) t++; }
     (void)indirect;
 
     // Memory-mapped mode switch.
-    QSPI_CCR = (3 << 28) | (3 << 24); // FMODE=mmap, DMODE=quad
+    QSPI_CCR = (3 << 26) | (3 << 24); // FMODE=mmap [27:26], DMODE=quad [25:24]
     uint32_t w0 = QSPI_MMAP[0];
     uint32_t w1 = QSPI_MMAP[1];
     // The bound image (driver-registered) starts with a known pattern;

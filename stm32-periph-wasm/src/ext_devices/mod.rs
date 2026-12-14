@@ -22,6 +22,12 @@ pub struct SpiDeviceEntry {
     pub cs: Option<(u8, u8)>,
     pub device: Rc<RefCell<dyn ExtDevice<(), u8>>>,
     pub name: String,
+    /// True for protocol taps (`spi_taps`): passive observers. On a
+    /// master transfer they receive every byte broadcast (see
+    /// `Spi::tap_observe`) instead of competing for selection — the
+    /// selected-device slot (MISO source) is exclusive, the tap queue
+    /// is not. False for flashes/SD/regfiles (selected-device peers).
+    pub is_tap: bool,
 }
 
 #[derive(Clone)]
@@ -68,6 +74,7 @@ impl ExtDevices {
                     cs: d.borrow().config.cs.as_ref().map(|s| parse_pin(s)),
                     device: d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>,
                     name: format!("{} spi-flash", peri_name),
+                    is_tap: false,
                 });
             }
         }
@@ -77,6 +84,7 @@ impl ExtDevices {
                     cs: d.borrow().config.cs.as_ref().map(|s| parse_pin(s)),
                     device: d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>,
                     name: format!("{} sd-card", peri_name),
+                    is_tap: false,
                 });
             }
         }
@@ -86,6 +94,7 @@ impl ExtDevices {
                     cs: d.borrow().config.cs.as_ref().map(|s| parse_pin(s)),
                     device: d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>,
                     name: format!("{} spi-regfile", peri_name),
+                    is_tap: false,
                 });
             }
         }
@@ -95,6 +104,7 @@ impl ExtDevices {
                     cs: d.borrow().config.cs.as_ref().map(|s| parse_pin(s)),
                     device: d.clone() as Rc<RefCell<dyn ExtDevice<(), u8>>>,
                     name: format!("{} spi-tap", peri_name),
+                    is_tap: true,
                 });
             }
         }

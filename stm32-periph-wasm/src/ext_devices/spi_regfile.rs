@@ -5,6 +5,14 @@ use super::ExtDevice;
 /// Wire framing discriminator (SpiRegFileConfig::framing).
 pub const FRAMING_MFRC: u8 = 0; // MFRC522/CC1101: addr byte bit7=read
 pub const FRAMING_NRF24: u8 = 1; // nRF24L01+: cmd byte, STATUS-first
+pub const FRAMING_RAMTRON: u8 = 2; // FM25V FRAM: cmd byte + 24-bit addr, RDID 0x9F
+pub const FRAMING_BMI270: u8 = 3; // Bosch BMI270: addr bit7=read + 1 dummy turnaround byte before read data
+
+/// FM25V10-profile RDID response (9 bytes after cmd 0x9F). Bytes [7..8]
+/// are the match key ArduPilot's AP_RAMTRON checks for its 128KB /
+/// 3-address-byte table entry (id 0x24,0x00); bytes [0..1] (0x00,0x04)
+/// and [2..6] zeros match none of its earlier type-1/type-2 entries.
+pub const RAMTRON_RDID: [u8; 9] = [0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x00];
 
 pub struct SpiRegFileConfig {
     pub peripheral: String,
@@ -68,11 +76,38 @@ pub struct SpiRegFile {
     /// end when the width was fully clocked OR on deassert, whichever
     /// the guest does; simplest exact rule: pop at CS deassert).
     rx_pop_pending: bool,
+    // ── RAMTRON (FM25V) mode state ────────────────────────────────────
+    /// Active command byte (0x9F/0x03/0x02/0x06/0x05/0x01).
+    ram_cmd: u8,
+    /// 0 = cmd phase, 1 = address phase, 2 = data phase, 3 = swallow.
+    ram_phase: u8,
+    /// Address accumulator (24-bit, big-endian on the wire).
+    ram_addr: u32,
+    /// Address bytes still expected in phase 1.
+    ram_addr_left: u8,
+    /// RDID/RDSR index within the data phase.
+    ram_ptr: usize,
+    /// Status register (RDSR/WRSR); FRAM has no write-protect by default.
+    ram_status: u8,
+    /// Address bytes per READ/WRITE command (FM25V10 = 3, FM25V02 = 2).
+    /// Default 3 (the FM25V10 profile `RAMTRON_RDID` was built for);
+    /// `set_ramtron_profile` selects another part (PX4 FMUv6x FM25V02A).
+    ram_addr_len: u8,
+    /// RDID data-phase bytes (9 after cmd 0x9F); see `RAMTRON_RDID`.
+    ram_rdid: [u8; 9],
+    // ── BMI270 mode state ───────────────────────────────────────────────
+    /// One dummy turnaround byte still owed on the current read: the
+    /// byte after the addr|0x80 byte returns `status` (silicon content
+    /// undefined, BF discards it) before register data starts.
+    bmi_dummy: bool,
 }
 
 impl SpiRegFile {
     pub fn new(config: SpiRegFileConfig) -> Self {
-        let size = config.size.clamp(1, 128);
+        // RAMTRON memory is a flat byte array (up to 1 MiB for the big
+        // FM25V parts); the register framings stay capped at 128.
+        let max_size = if config.framing == FRAMING_RAMTRON { 1 << 20 } else { 128 };
+        let size = config.size.clamp(1, max_size);
         let mut regs = vec![0u8; size];
         let n = config.init.len().min(size);
         regs[..n].copy_from_slice(&config.init[..n]);
@@ -92,6 +127,15 @@ impl SpiRegFile {
             tx_fifo: VecDeque::new(),
             tx_stage: Vec::new(),
             rx_pop_pending: false,
+            ram_cmd: 0,
+            ram_phase: 0,
+            ram_addr: 0,
+            ram_addr_left: 0,
+            ram_ptr: 0,
+            ram_status: 0,
+            ram_addr_len: 3,
+            ram_rdid: RAMTRON_RDID,
+            bmi_dummy: false,
         }
     }
 
@@ -165,8 +209,93 @@ impl SpiRegFile {
         }
     }
 
+    /// RAMTRON FM25V framing: first byte of a CS assertion is the
+    /// command; READ (0x03) / WRITE (0x02) take an `addr_len`-byte
+    /// big-endian address (profile-dependent, default 3) then stream
+    /// the flat memory image (auto-increment, wrapping at the image
+    /// size); RDID (0x9F) streams the active profile's ID bytes;
+    /// WREN (0x06) is a no-op (FRAM needs no write enable latch);
+    /// RDSR (0x05) / WRSR (0x01) round-trip the status byte. MISO
+    /// during cmd/address phases is 0xFF (guest discards it).
+    fn ramtron_write(&mut self, v: u8) {
+        match self.ram_phase {
+            0 => {
+                self.ram_cmd = v;
+                self.ram_ptr = 0;
+                self.reply.push_back(0xFF);
+                self.ram_phase = match v {
+                    0x9F | 0x05 => 2, // RDID / RDSR: data right away
+                    0x03 | 0x02 => { self.ram_addr = 0; self.ram_addr_left = self.ram_addr_len; 1 }
+                    0x01 => 2,        // WRSR: one data byte
+                    _ => 3,           // WREN and anything else: swallow
+                };
+            }
+            1 => {
+                self.ram_addr = (self.ram_addr << 8) | v as u32;
+                self.reply.push_back(0xFF);
+                self.ram_addr_left -= 1;
+                if self.ram_addr_left == 0 { self.ram_phase = 2; }
+            }
+            2 => {
+                let len = self.regs.len() as u32;
+                match self.ram_cmd {
+                    0x9F => {
+                        let b = self.ram_rdid.get(self.ram_ptr).copied().unwrap_or(0xFF);
+                        self.reply.push_back(b);
+                        self.ram_ptr += 1;
+                    }
+                    0x03 => {
+                        self.reply.push_back(self.regs[(self.ram_addr % len) as usize]);
+                        self.ram_addr = self.ram_addr.wrapping_add(1);
+                    }
+                    0x02 => {
+                        let idx = (self.ram_addr % len) as usize;
+                        if self.ro_mask.get(idx).copied().unwrap_or(0) == 0 {
+                            self.regs[idx] = v;
+                        }
+                        self.reply.push_back(0xFF);
+                        self.ram_addr = self.ram_addr.wrapping_add(1);
+                    }
+                    0x05 => {
+                        let b = if self.ram_ptr == 0 { self.ram_status } else { 0xFF };
+                        self.reply.push_back(b);
+                        self.ram_ptr += 1;
+                    }
+                    0x01 => {
+                        self.ram_status = v;
+                        self.reply.push_back(0xFF);
+                        self.ram_phase = 3;
+                    }
+                    _ => self.reply.push_back(0xFF),
+                }
+            }
+            _ => self.reply.push_back(0xFF),
+        }
+    }
+
     pub fn is_nrf24(&self) -> bool {
         self.config.framing == FRAMING_NRF24
+    }
+
+    pub fn is_ramtron(&self) -> bool {
+        self.config.framing == FRAMING_RAMTRON
+    }
+
+    /// Select the FM25V part profile: address length (2 for <=64KB parts
+    /// like the FM25V02A on PX4 FMUv6x, 3 for FM25V10-class) and the 9
+    /// RDID data bytes (bytes [7..8] are the capacity/part match key
+    /// NuttX ramtron_readid checks: FM25V02A = 0x22/0x08). Short ID
+    /// slices pad with 0xFF; only 2/3 address lengths are honored.
+    pub fn set_ramtron_profile(&mut self, addr_len: u8, rdid: &[u8]) {
+        self.ram_addr_len = if addr_len == 2 { 2 } else { 3 };
+        self.ram_rdid = [0xFF; 9];
+        for (i, b) in rdid.iter().take(9).enumerate() {
+            self.ram_rdid[i] = *b;
+        }
+    }
+
+    pub fn is_bmi270(&self) -> bool {
+        self.config.framing == FRAMING_BMI270
     }
 
     /// Queue an RX payload on `pipe` (0-5): the next R_RX_PAYLOAD pops
@@ -219,10 +348,21 @@ impl ExtDevice<(), u8> for SpiRegFile {
             self.nrf_write(v);
             return;
         }
+        if self.is_ramtron() {
+            self.ramtron_write(v);
+            return;
+        }
         if self.addr_phase {
             self.is_read = v & 0x80 != 0;
             self.ptr = (v & 0x7F) as usize % self.regs.len();
             self.addr_phase = false;
+            // BMI270 reads insert one dummy turnaround byte between
+            // the address byte and the data phase (BF bmi270RegisterRead
+            // discards data[0]); writes stream data immediately.
+            self.bmi_dummy = self.is_bmi270() && self.is_read;
+            self.reply.push_back(self.config.status);
+        } else if self.is_read && self.bmi_dummy {
+            self.bmi_dummy = false;
             self.reply.push_back(self.config.status);
         } else if self.is_read {
             let b = self.regs[self.ptr % self.regs.len()];
@@ -259,8 +399,17 @@ impl ExtDevice<(), u8> for SpiRegFile {
                 self.tx_stage.clear();
                 self.nrf_cmd = 0;
             }
+            if self.is_ramtron() {
+                // Transfer over: next CS assertion starts at the cmd byte.
+                self.ram_cmd = 0;
+                self.ram_phase = 0;
+                self.ram_addr = 0;
+                self.ram_addr_left = 0;
+                self.ram_ptr = 0;
+            }
             // Transfer over: next CS assertion starts at the address byte.
             self.addr_phase = true;
+            self.bmi_dummy = false;
             self.reply.clear();
         }
     }
@@ -428,5 +577,112 @@ mod tests {
             let _ = xfer(&mut dev, &sys, &[0xA0, 0x01]);
         }
         assert_eq!(dev.tx_payloads().len(), 3, "tx fifo capped at silicon depth");
+    }
+
+    fn ramtron_dev(size: usize) -> SpiRegFile {
+        SpiRegFile::new(SpiRegFileConfig {
+            peripheral: "SPI2".into(), cs: Some("PD10".into()), size,
+            init: vec![], status: 0x00, framing: FRAMING_RAMTRON, ro_mask: vec![],
+        })
+    }
+
+    #[test]
+    fn ramtron_rdid_matches_ardupilot_entry8() {
+        // ArduPilot AP_RAMTRON::init reads 9 bytes after 0x9F and matches
+        // buf[7..8] against its table; entry 8 (0x24,0x00, 128KB, 3
+        // address bytes) must be the hit, so the full RDID stream and
+        // the two match bytes are pinned exactly.
+        let mut dev = ramtron_dev(131072);
+        let sys = test_dummy_system();
+        let r = xfer(&mut dev, &sys, &[0x9F, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[0], 0xFF, "cmd phase discarded");
+        assert_eq!(&r[1..10], &RAMTRON_RDID[..], "RDID stream");
+        assert_eq!((RAMTRON_RDID[7], RAMTRON_RDID[8]), (0x24, 0x00), "entry-8 match bytes");
+        // Bytes before the match key must not trip earlier table entries:
+        // type-1 keys are (27,03)/(05,09)/(24,03)/(25,03) at buf[2..3],
+        // type-2 needs buf[0..1]==(62,8c).
+        assert_ne!((RAMTRON_RDID[2], RAMTRON_RDID[3]), (0x27, 0x03));
+        assert_ne!((RAMTRON_RDID[0], RAMTRON_RDID[1]), (0x62, 0x8C));
+    }
+
+    #[test]
+    fn ramtron_write_then_read_24bit() {
+        let mut dev = ramtron_dev(131072);
+        let sys = test_dummy_system();
+        // WREN (separate CS assertion, like AP_HAL write()).
+        let _ = xfer(&mut dev, &sys, &[0x06]);
+        // WRITE "AB" at 0x010000 (24-bit big-endian address).
+        let _ = xfer(&mut dev, &sys, &[0x02, 0x01, 0x00, 0x00, b'A', b'B']);
+        // READ back at 0x010000 and at 0 (untouched).
+        let r = xfer(&mut dev, &sys, &[0x03, 0x01, 0x00, 0x00, 0, 0]);
+        assert_eq!(&r[4..6], &[b'A', b'B']);
+        let r = xfer(&mut dev, &sys, &[0x03, 0x00, 0x00, 0x00, 0]);
+        assert_eq!(r[4], 0x00, "address 0 untouched");
+        // Auto-increment across the boundary the guest chunks at (128B).
+        let mut wr = vec![0x02, 0x00, 0x00, 0x7F];
+        wr.extend(std::iter::repeat(0x5A).take(4));
+        let _ = xfer(&mut dev, &sys, &wr);
+        let r = xfer(&mut dev, &sys, &[0x03, 0x00, 0x00, 0x80, 0, 0, 0]);
+        assert_eq!(&r[4..7], &[0x5A, 0x5A, 0x5A]);
+    }
+
+    #[test]
+    fn ramtron_fm25v02a_profile_rdid_and_2byte_addr() {
+        // PX4 FMUv6x FM25V02A (SPI5): NuttX ramtron_readid clocks 9
+        // bytes after 0x9F and matches bytes [7..8] = (0x22, 0x08);
+        // READ/WRITE carry 2-byte addresses. The FM25V10 default
+        // (0x24/0x00, 3-byte) must not leak into this profile.
+        let mut dev = ramtron_dev(32768);
+        dev.set_ramtron_profile(2, &[0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0xC2, 0x22, 0x08]);
+        let sys = test_dummy_system();
+        let r = xfer(&mut dev, &sys, &[0x9F, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&r[1..10], &[0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0xC2, 0x22, 0x08], "FM25V02A RDID stream");
+        let _ = xfer(&mut dev, &sys, &[0x06]); // WREN, own CS assertion
+        let _ = xfer(&mut dev, &sys, &[0x02, 0x01, 0x02, b'X', b'Y']); // WRITE @0x0102
+        let r = xfer(&mut dev, &sys, &[0x03, 0x01, 0x02, 0, 0]);
+        assert_eq!(&r[3..5], &[b'X', b'Y'], "2-byte-addr readback");
+        let r = xfer(&mut dev, &sys, &[0x03, 0x00, 0x02, 0]);
+        assert_eq!(r[3], 0x00, "0x0002 untouched under 2-byte addressing");
+        assert_eq!(dev.regs()[0x0102], b'X');
+    }
+
+    #[test]
+    fn bmi270_dummy_turnaround_byte_before_read_data() {
+        // Bosch BMI270 SPI reads (BF accgyro_spi_bmi270.c): byte0 =
+        // addr|0x80, byte1 = dummy turnaround (guest reads it into
+        // data[0] and discards; silicon content is undefined, BF
+        // expects 0), data starts at byte2. Writes have NO dummy:
+        // addr byte then data immediately. Pin the exact wire reply
+        // sequence so the MFRC-shaped first-data-byte return (the old
+        // behavior, which made every read land one byte early and
+        // CHIP_ID never match) cannot regress.
+        let mut init = vec![0u8; 128];
+        init[0x00] = 0x24; // CHIP_ID
+        init[0x01] = 0xAB;
+        let mut dev = SpiRegFile::new(SpiRegFileConfig {
+            peripheral: "SPI1".into(), cs: Some("PA4".into()), size: 128,
+            init, status: 0x00, framing: FRAMING_BMI270, ro_mask: vec![],
+        });
+        let sys = test_dummy_system();
+        // Single CHIP_ID read: addr, dummy clock, data.
+        assert_eq!(xfer(&mut dev, &sys, &[0x80, 0x00, 0x00]), vec![0x00, 0x00, 0x24]);
+        // Burst read auto-increments after the dummy.
+        assert_eq!(xfer(&mut dev, &sys, &[0x80, 0x00, 0x00, 0x00]), vec![0x00, 0x00, 0x24, 0xAB]);
+        // Write has no turnaround byte: addr, value lands at once.
+        assert_eq!(xfer(&mut dev, &sys, &[0x10, 0x5A]), vec![0x00, 0x00]);
+        assert_eq!(dev.regs()[0x10], 0x5A, "write data stored without dummy shift");
+        // Read back through the dummy.
+        assert_eq!(xfer(&mut dev, &sys, &[0x90, 0x00, 0x00]), vec![0x00, 0x00, 0x5A]);
+        // CS deassert re-arms: a second single read still skips one dummy.
+        assert_eq!(xfer(&mut dev, &sys, &[0x81, 0x00, 0x00]), vec![0x00, 0x00, 0xAB]);
+    }
+
+    #[test]
+    fn ramtron_status_roundtrip() {
+        let mut dev = ramtron_dev(1024);
+        let sys = test_dummy_system();
+        assert_eq!(xfer(&mut dev, &sys, &[0x05, 0x00]), vec![0xFF, 0x00]);
+        let _ = xfer(&mut dev, &sys, &[0x01, 0x0C]);
+        assert_eq!(xfer(&mut dev, &sys, &[0x05, 0x00]), vec![0xFF, 0x0C]);
     }
 }

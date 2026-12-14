@@ -9,7 +9,7 @@ Nothing in this document is pushed — main session merges/integrates.
 | Repo | Worktree | HEAD |
 |---|---|---|
 | Frontend | `simulator/wt-stm32f4` | `b0e838a8` test(f4): watchdog tightened — 2s sampling, RSS curve log, heap-capped launch |
-| Emulator | `simulator/wt-stm32f4-emu` | `9627ea0` fix(mpu6050): do not gate I2C ACK on powered (wake write deadlock) |
+| Emulator | `simulator/wt-stm32-emu` | `9627ea0` fix(mpu6050): do not gate I2C ACK on powered (wake write deadlock) |
 | Engine | `simulator/wt-stm32f4-eng` | `d468620` docs(f4): FEATURES sha correction (real b6273489 full hash) |
 
 All three trees checkpoint-clean at write time. No vite/chromium/cargo
@@ -39,7 +39,7 @@ Frontend `wt-stm32f4` (since `d9c99591`):
 - `cf765de3` test(f4): bus sketch PC_6 (BLACKPILL compile fix) + servo range + USB/I2C53 trace
 - `b0e838a8` test(f4): watchdog tightened — 2s sampling, RSS curve log, heap-capped launch
 
-Emulator `wt-stm32f4-emu` (since md `9c88bc9`):
+Emulator `wt-stm32-emu` (since md `9c88bc9`):
 
 - `9627ea0` fix(mpu6050): do not gate I2C ACK on powered (wake write deadlock) — **fix itself is proven by code inspection + ADXL precedent; in-app verification pending integration** (vite resolves the main emulator checkout, not this worktree)
 
@@ -51,8 +51,8 @@ Engine `wt-stm32f4-eng` (since master `e357ab0`):
 
 Mirrored engine build in frontend: wasm sha256
 `b6273489eac84c6bd8c0381845f4463274ea4c6aab6842695f80eef40020a328`
-(byte-identical in `src/engines/stm32f4-emu/vendor/`,
-`public/vendor/board-engines/stm32f4-emu/site/vendor/`, `public/wasm/`;
+(byte-identical in `src/engines/stm32-emu/vendor/`,
+`public/vendor/board-engines/stm32-emu/site/vendor/`, `public/wasm/`;
 cargo `system::` tests 4/4). Facade `stm32f4.js` sha256
 `83c4e415086ecdfa9d7208a405c0d59e9d9204564e6ea079f42038574544926b`.
 
@@ -180,7 +180,7 @@ firmware in `firmware/usb_cdc_test`, `firmware/eth_dhcp`.
 - **Variant/usb specs lack the watchdog** (fixture pages, shared browser):
   only `stm32f4-components.spec.js` is isolated+guarded. Variant spec
   helper-level isolation is the follow-up before long variant runs.
-- **Emulator integration gap:** `wt-stm32f4-emu` fixes (I2C defaults
+- **Emulator integration gap:** `wt-stm32-emu` fixes (I2C defaults
   `b427acf`, NeoPixel freq `101e63c`, MPU gate `9627ea0`) are not live in
   the app until main session integrates them (vite resolves the main
   emulator checkout). In-app verdicts for BH1750/SHT31/ADS1115/DS3231/MPU

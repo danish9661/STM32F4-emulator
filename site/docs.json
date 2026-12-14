@@ -40,6 +40,166 @@
   "blurb": "DMA2D/LTDC/Ethernet proofs, 59 presets"
  },
  {
+  "file": "boards/stm32f446re.md",
+  "title": "Board: STM32F446RE",
+  "blurb": "Nucleo-64, FMC/QUADSPI/SAI, no ETH"
+ },
+ {
+  "file": "boards/stm32f412ce.md",
+  "title": "Board: STM32F412CE",
+  "blurb": "BlackPill 256K RAM, CAN/RNG/DFSDM"
+ },
+ {
+  "file": "boards/stm32f417ig.md",
+  "title": "Board: STM32F417IG",
+  "blurb": "F407 + GPIOI/J/K, Ethernet"
+ },
+ {
+  "file": "boards/stm32f469i.md",
+  "title": "Board: STM32F469II",
+  "blurb": "Discovery, F429 + QUADSPI, full family"
+ },
+ {
+  "file": "boards/stm32f769i.md",
+  "title": "Board: STM32F769II",
+  "blurb": "Discovery M7, LTDC/JPEG/Ethernet trio"
+ },
+ {
+  "file": "boards/stm32h742ii.md",
+  "title": "Board: STM32H742II",
+  "blurb": "H743-identical SVD, Arduino proof"
+ },
+ {
+  "file": "boards/stm32h750vb.md",
+  "title": "Board: STM32H750VB",
+  "blurb": "WeAct 128K flash, merged ETH block"
+ },
+ {
+  "file": "boards/stm32g491re.md",
+  "title": "Board: STM32G491RE",
+  "blurb": "G474-reduced Nucleo-64, 112K SRAM"
+ },
+ {
+  "file": "boards/stm32f042.md",
+  "title": "Board: STM32F042 (CANtact)",
+  "blurb": "Cortex-M0 strict, bxCAN loopback proof"
+ },
+ {
+  "file": "boards/stm32f072.md",
+  "title": "Board: STM32F072RB",
+  "blurb": "Nucleo-64 Cortex-M0, F0x2 map"
+ },
+ {
+  "file": "boards/stm32g071.md",
+  "title": "Board: STM32G071RB",
+  "blurb": "Nucleo-64 Cortex-M0+, G0 RCC/DMA flips"
+ },
+ {
+  "file": "boards/stm32f030.md",
+  "title": "Board: STM32F030R8",
+  "blurb": "Nucleo-64 Cortex-M0, F0x0 map"
+ },
+ {
+  "file": "boards/stm32f405rg.md",
+  "title": "Board: STM32F405RG",
+  "blurb": "Generic Betaflight chip, F407 minus LTDC/SAI"
+ },
+ {
+  "file": "boards/stm32f413zh.md",
+  "title": "Board: STM32F413ZH",
+  "blurb": "Nucleo-144, DFSDM1/2, no Ethernet"
+ },
+ {
+  "file": "boards/stm32f767zi.md",
+  "title": "Board: STM32F767ZI",
+  "blurb": "Nucleo-144 M7, Ethernet/LTDC/JPEG"
+ },
+ {
+  "file": "boards/stm32f765ii.md",
+  "title": "Board: STM32F765II",
+  "blurb": "Generic M7, PX4 FMU-v5 target, Ethernet/LTDC"
+ },
+ {
+  "file": "boards/stm32g431kb.md",
+  "title": "Board: STM32G431KB",
+  "blurb": "Nucleo-32 G4 small die"
+ },
+ {
+  "file": "boards/stm32l432kc.md",
+  "title": "Board: STM32L432KC",
+  "blurb": "Nucleo-32 L4 small die, TB-off preset"
+ },
+ {
+  "file": "boards/stm32f103cb.md",
+  "title": "Board: STM32F103CB",
+  "blurb": "Blue Pill F1 pilot, strict_cm3 (stub)"
+ },
+ {
+  "file": "boards/stm32f207.md",
+  "title": "Board: STM32F207VE",
+  "blurb": "Cortex-M3, F4 library carry-over (stub)"
+ },
+ {
+  "file": "boards/stm32f303.md",
+  "title": "Board: STM32F303RE",
+  "blurb": "Mixed-signal Nucleo-64 (stub)"
+ },
+ {
+  "file": "boards/stm32f746.md",
+  "title": "Board: STM32F746ZI",
+  "blurb": "Nucleo-144 M7, LTDC/Ethernet (stub)"
+ },
+ {
+  "file": "boards/stm32g474re.md",
+  "title": "Board: STM32G474RE",
+  "blurb": "Nucleo-64, HRTIM/CORDIC/FMAC (stub)"
+ },
+ {
+  "file": "boards/stm32h743zi.md",
+  "title": "Board: STM32H743ZI",
+  "blurb": "Nucleo-144 M7, DP-FPU (stub)"
+ },
+ {
+  "file": "boards/stm32l476.md",
+  "title": "Board: STM32L476RG",
+  "blurb": "Nucleo-64 L4 (stub)"
+ },
+ {
+  "file": "boards/stm32wb55.md",
+  "title": "Board: STM32WB55RG",
+  "blurb": "Dual-core CM4+CM0+ (stub)"
+ },
+ {
+  "file": "boards/stm32u575zi.md",
+  "title": "Board: STM32U575ZI",
+  "blurb": "Cortex-M33 TZ, GTZC storage"
+ },
+ {
+  "file": "boards/stm32u585ai.md",
+  "title": "Board: STM32U585AI",
+  "blurb": "U575 sibling, CM33 TZ"
+ },
+ {
+  "file": "boards/stm32h563zi.md",
+  "title": "Board: STM32H563ZI",
+  "blurb": "Cortex-M33 TZ, ICACHE/DCACHE storage"
+ },
+ {
+  "file": "boards/stm32h573.md",
+  "title": "Board: STM32H573",
+  "blurb": "H563 sibling, CM33 TZ"
+ },
+ {
+  "file": "boards/stm32l552ze.md",
+  "title": "Board: STM32L552ZE",
+  "blurb": "Cortex-M33 TZ, single GTZC"
+ },
+ {
+  "file": "boards/stm32l562.md",
+  "title": "Board: STM32L562",
+  "blurb": "L552 sibling, CM33 TZ"
+ },
+ {
   "file": "networking.md",
   "title": "Networking / Ethernet",
   "blurb": "Per-board support matrix, bridge + gateway"

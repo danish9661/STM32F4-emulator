@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `stm32f4-emu` are documented here. The format is based
+All notable changes to `stm32-emu` are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/); this project uses
 date-based entries rather than strict SemVer until the first published release.
 
@@ -350,7 +350,7 @@ all 12 gap wasm exports resolve as functions. EXIT 0, no publish performed.
   boots over the packaged `index.mjs` API (banner + `tick 0`), and all 9
   gap-10/IDCODE wasm exports resolve as functions from the packaged vendor
   glue. EXIT 0, no publish performed (`npm publish` remains a maintainer
-  decision — package name `stm32f4-emu` unclaimed check + provenance left
+  decision — package name `stm32-emu` unclaimed check + provenance left
   for release day).
 - Version bumped 1.0.1 → 1.1.0 (new peripherals surface: SDIO CMD24, QSPI
   mmap, LTDC CLUT, I2C slave, DMA FCR/DBM, DAC DMAUDR, per-map IDCODE).
@@ -426,7 +426,7 @@ all 12 gap wasm exports resolve as functions. EXIT 0, no publish performed.
   and pinned batch-8 mock names into all five board pages.
 
 ### Added (1.1.x series — post-1.1.1 unless noted)
-- **`stm32f4-emu` CLI** (`bin`): headless runner that loads a `.bin`/`.elf`/`.hex`
+- **`stm32-emu` CLI** (`bin`): headless runner that loads a `.bin`/`.elf`/`.hex`
   firmware, boots it, and streams the guest UART to stdout. Supports
   `--inst <N>` (instruction budget), `--format auto|bin|hex|elf`,
   `--verbose` (peripheral register trace), `--help`, and `--version`.

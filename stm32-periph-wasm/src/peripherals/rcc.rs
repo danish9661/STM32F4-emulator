@@ -26,6 +26,8 @@ pub struct Rcc {
 
     hse_on_inst: u64,
     pll_on_inst: u64,
+    plli2s_on_inst: u64,
+    pllsai_on_inst: u64,
     lsi_on_inst: u64,
     lse_on_inst: u64,
     /// Harness-injected source failures (see failed()): bit 0 = HSE dead,
@@ -56,7 +58,23 @@ pub struct Rcc {
     /// watchdog bits (WWDGRSTF@26/IWDGRSTF@27 vs WB/F4 @29/@30).
     /// Off = WB/F4 maps, byte-identical.
     l4_layout: bool,
+    /// STM32U5 reseating (stm32u585.svd RCC @0x46020C00; set from SVD
+    /// content by `from_svd` — RCC defining ICSCR1). CR/CFGR1 bit
+    /// positions are WB-identical (wb_read_cr/wb_read_cfgr compose),
+    /// but the SEATS differ: CFGR1@0x1C (WB CIFR), PLL1CFGR@0x28,
+    /// plus ICSCR1-3/CFGR2-3/PLL2-3/DIVR/FRACR verbatim stores. The
+    /// wb flip must NOT fire here (its 0x08 CFGR seat swallows the
+    /// TF-M SystemInit CFGR1 write into read-only CIFR and the SWS
+    /// poll never exits). Off = every other map, byte-identical.
+    u5_layout: bool,
     wb_store: std::collections::HashMap<u32, u32>,
+    /// HSI48 (CRRCR@0x98) present on this wb_layout map (G4/L432 SVDs
+    /// define RCC_CRRCR/CRRCR at 0x98; WB55/L476 define no register
+    /// there). Set from SVD content by `from_svd` alongside the wb
+    /// flip. When set, HSI48RDY@1 composes from HSI48ON@0 on read
+    /// (HAL_RCC_OscConfig's HSI48 branch polls it — verbatim storage
+    /// spun G491RE Arduino boot at its 2-tick timeout, 2026-12-14).
+    has_hsi48: bool,
     /// WB CR bits with no canonical home (MSI group, HSEPRE, HSIASFS),
     /// kept at WB positions for readback.
     wb_cr_hi: u32,
@@ -106,6 +124,25 @@ pub struct Rcc {
     f3_layout: bool,
     f3_cfgr_extra: u32,
     f3_store: std::collections::HashMap<u32, u32>,
+    /// STM32G0 reseating (stm32g071.svd RCC @0x40021000; set from SVD
+    /// content by `from_svd` — RCC_CRRCR present, the G0-unique
+    /// register name). Seats: CR@0x00 ICSCR@0x04 CFGR@0x08 PLLCFGR@0x0C
+    /// CRRCR@0x14 CIER@0x18 CIFR@0x1C CICR@0x20 IOPRSTR@0x24
+    /// AHBRSTR@0x28 APBRSTR1@0x2C APBRSTR2@0x30 IOPENR@0x34
+    /// AHBENR@0x38 APBENR1@0x3C APBENR2@0x40 IOPSMENR@0x44
+    /// AHBSMENR@0x48 APBSMENR1@0x4C APBSMENR2@0x50 CCIPR@0x54
+    /// BDCR@0x5C CSR@0x60. CR bit positions coincide with canonical
+    /// (HSION0/HSIRDY1/HSEON16/HSERDY17/CSSON19/PLLON24/PLLRDY25) so
+    /// CR goes through the canonical path; CFGR SW is 3 bits [2:0]
+    /// with SWS mirroring at [5:3] (canonical cfgr tracks SW low 2
+    /// bits for freq math — HPRE/PPRE positions differ, documented
+    /// approximation). CSR reset flags remap to G0 positions
+    /// (PINRSTF@25 PWRONRSTF@26 SFTRSTF@27 IWDGRSTF@28 WWDGRSTF@29).
+    /// All other seats store verbatim in `g0_store`. Off = F4 map,
+    /// byte-identical.
+    g0_layout: bool,
+    g0_cfgr: u32,
+    g0_store: std::collections::HashMap<u32, u32>,
     /// STM32H743 reseating (stm32h743.svd RCC @0x58024400; set from SVD
     /// content by `from_svd` — PLL1DIVR present, an H7-unique register
     /// name). Seats: CR@0x00, CFGR@0x10, CIER/CIFR/CICR@0x60-0x68,
@@ -151,6 +188,8 @@ impl Default for Rcc {
             csr: 0x0C00_0000,
             hse_on_inst: u64::MAX,
             pll_on_inst: u64::MAX,
+            plli2s_on_inst: u64::MAX,
+            pllsai_on_inst: u64::MAX,
             lsi_on_inst: u64::MAX,
             lse_on_inst: u64::MAX,
             fail_mask: 0,
@@ -165,6 +204,8 @@ impl Default for Rcc {
             sscg: 0, plli2scfgr: 0, pllsai: 0,
             dckcfgr: 0, ckgatenr: 0, dckcfgr2: 0,
             wb_layout: false,
+            u5_layout: false,
+            has_hsi48: false,
             l4_layout: false,
             f1_layout: false,
             hsi_freq: HSI_FREQ,
@@ -173,12 +214,16 @@ impl Default for Rcc {
             f3_layout: false,
             f3_cfgr_extra: 0,
             f3_store: std::collections::HashMap::new(),
+            g0_layout: false,
+            g0_cfgr: 0,
+            g0_store: std::collections::HashMap::new(),
             h7_layout: false,
             h7_store: std::collections::HashMap::new(),
             h7_cr_extra: 0,
             h7_cfgr_extra: 0,
             wb_store: std::collections::HashMap::new(),
-            wb_cr_hi: 0, wb_cfgr_extra: 0,
+            // Silicon CR reset on WB/L4/G4: MSION=1 + MSIRANGE=6 (4 MHz).
+            wb_cr_hi: 0x61, wb_cfgr_extra: 0,
             wb_cier_extra: 0, wb_cifr_extra: 0, wb_bdcr_hi: 0,
         }
     }
@@ -192,6 +237,16 @@ impl Rcc {
     /// WB55 reseating flip (SVD-content detection in `from_svd`).
     pub fn set_wb_layout(&mut self, v: bool) { self.wb_layout = v; }
     pub fn wb_layout(&self) -> bool { self.wb_layout }
+
+    /// STM32U5 reseating flip (SVD-content detection in `from_svd`:
+    /// ICSCR1 present). See the field doc for the seat map.
+    pub fn set_u5_layout(&mut self, v: bool) { self.u5_layout = v; }
+    pub fn u5_layout(&self) -> bool { self.u5_layout }
+
+    /// CRRCR@0x98 HSI48 presence flip (SVD-content detection alongside
+    /// the wb/L4 flips; WB55/L476 maps have no register at 0x98).
+    pub fn set_hsi48_layout(&mut self, v: bool) { self.has_hsi48 = v; }
+    pub fn has_hsi48(&self) -> bool { self.has_hsi48 }
 
     /// STM32L4 reseating flip (SVD-content detection in `from_svd`):
     /// L4 seats ride the WB offset map, so this implies wb_layout.
@@ -225,6 +280,11 @@ impl Rcc {
     }
     pub fn f3_layout(&self) -> bool { self.f3_layout }
 
+    /// STM32G0 reseating flip (SVD-content detection in `from_svd`:
+    /// RCC_CRRCR present).
+    pub fn set_g0_layout(&mut self, v: bool) { self.g0_layout = v; }
+    pub fn g0_layout(&self) -> bool { self.g0_layout }
+
     /// STM32H743 reseating flip (SVD-content detection in `from_svd`:
     /// PLL1DIVR present). See the field doc for the seat table.
     pub fn set_h7_layout(&mut self, v: bool) { self.h7_layout = v; }
@@ -244,6 +304,21 @@ impl Rcc {
             return false;
         }
         self.cr & (1 << 24) != 0 && self.now().wrapping_sub(self.pll_on_inst) > 400
+    }
+
+    /// PLLI2S settle (CR bits 26/27): same read-composed law as PLLRDY.
+    /// F446/F429 HAL_RCCEx_PeriphCLKConfig polls PLLI2SRDY/PLLSAIRDY for
+    /// SAI/I2S clocks — without composition Nucleo-F446RE SystemClock_Config
+    /// deadlocked at the error loop (probe 2026-12-14).
+    fn plli2s_rdy(&self) -> bool {
+        self.cr & (1 << 26) != 0 && self.plli2s_on_inst != u64::MAX
+            && self.now().wrapping_sub(self.plli2s_on_inst) > 400
+    }
+
+    /// PLLSAI settle (CR bits 28/29): see plli2s_rdy.
+    fn pllsai_rdy(&self) -> bool {
+        self.cr & (1 << 28) != 0 && self.pllsai_on_inst != u64::MAX
+            && self.now().wrapping_sub(self.pllsai_on_inst) > 400
     }
 
     /// LSE settle (BDCR.LSERDY@1): on + >500 inst since the 0->1 stamp.
@@ -380,16 +455,22 @@ impl Rcc {
             mco2_src, Self::mco_div(self.cfgr >> 27),
             sysclk,
         );
+        // PCLK1 = SYSCLK / PPRE1 (CFGR[12:10]: 0xx=/1, 100=/2, 101=/4,
+        // 110=/8, 111=/16) — the WWDG counter clock source.
+        let ppre1 = match (self.cfgr >> 10) & 0x7 { 0..=3 => 1u64, 4 => 2, 5 => 4, 6 => 8, _ => 16 };
+        crate::system::pclk1_publish(sysclk / ppre1);
     }
 
     fn build_cr(&mut self) -> u32 {
         // Live ready bits are computed, not stored: HSERDY/PLLRDY reflect
         // the ON bit + settle window, so clearing ON drops RDY at once
         // (silicon behavior — firmware polls RDY to confirm clock loss).
-        let mut cr = self.cr & !((1 << 17) | (1 << 25));
+        let mut cr = self.cr & !((1 << 17) | (1 << 25) | (1 << 27) | (1 << 29));
         cr |= 1 << 1; // HSIRDY always ready
         if self.hse_rdy() { cr |= 1 << 17; }
         if self.pll_rdy() { cr |= 1 << 25; }
+        if self.plli2s_rdy() { cr |= 1 << 27; }
+        if self.pllsai_rdy() { cr |= 1 << 29; }
         cr
     }
 
@@ -535,6 +616,14 @@ impl Rcc {
             self.fail_mask &= !2;
         }
         if old_pllon != 0 && new_pllon == 0 { self.pll_on_inst = u64::MAX; }
+        let old_i2son = self.cr & (1 << 26);
+        let new_i2son = value & (1 << 26);
+        if old_i2son == 0 && new_i2son != 0 { self.plli2s_on_inst = instruction_count(); }
+        if old_i2son != 0 && new_i2son == 0 { self.plli2s_on_inst = u64::MAX; }
+        let old_saion = self.cr & (1 << 28);
+        let new_saion = value & (1 << 28);
+        if old_saion == 0 && new_saion != 0 { self.pllsai_on_inst = instruction_count(); }
+        if old_saion != 0 && new_saion == 0 { self.pllsai_on_inst = u64::MAX; }
         self.cr = value;
     }
 
@@ -547,7 +636,7 @@ impl Rcc {
     /// (MSIRDY mirrors MSION: MSI locks instantly in this model).
     fn wb_read_cr(&mut self) -> u32 {
         let c = self.build_cr();
-        let mut v = self.wb_cr_hi & ((1 << 0) | (1 << 2) | (0xF << 4) | (1 << 11) | (1 << 20));
+        let mut v = self.wb_cr_hi & ((1 << 0) | (1 << 2) | (1 << 3) | (0xF << 4) | (1 << 11) | (1 << 20));
         if self.wb_cr_hi & 1 != 0 { v |= 1 << 1; }                 // MSIRDY
         if c & (1 << 0) != 0 { v |= (1 << 8) | (1 << 9); }          // HSION + HSIKERON
         if c & (1 << 1) != 0 { v |= (1 << 10) | (1 << 12); }        // HSIRDY + HSIKERDY
@@ -562,7 +651,7 @@ impl Rcc {
     }
 
     fn wb_write_cr(&mut self, v: u32) {
-        self.wb_cr_hi = v & ((1 << 0) | (1 << 2) | (0xF << 4) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 20));
+        self.wb_cr_hi = v & ((1 << 0) | (1 << 2) | (1 << 3) | (0xF << 4) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 20));
         let mut canon = self.cr & 0x0000_FFF8; // preserve HSITRIM/HSICAL (no WB seat)
         if v & (1 << 8) != 0 { canon |= 1 << 0; }                   // HSION
         if v & (1 << 16) != 0 { canon |= 1 << 16; }                 // HSEON
@@ -577,7 +666,7 @@ impl Rcc {
         let c = self.cfgr_with_sws();
         let mut v = self.wb_cfgr_extra;
         v |= c & 0x3; // SW
-        v |= (c >> 2) & 0x3 << 2; // SWS
+        v |= ((c >> 2) & 0x3) << 2; // SWS (parens: `&` binds looser than `<<`)
         v |= ((c >> 4) & 0xF) << 4; // HPRE
         v |= ((c >> 10) & 0x7) << 8; // PPRE1
         v |= ((c >> 13) & 0x7) << 11; // PPRE2
@@ -798,6 +887,12 @@ impl Rcc {
             0x1C => self.f3_store_get(offset), // APB1ENR verbatim (seats == F4)
             0x20 => self.build_bdcr(),
             0x24 => self.csr_with_lsi(self.csr) | ((iwdg_reset_flag() as u32) << 29) | ((wwdg_reset_flag() as u32) << 30),
+            0x34 => { // CR2 (F0 only, has_hsi48): HSI48RDY@17 composes from HSI48ON@16
+                let v = self.f3_store_get(offset);
+                if self.has_hsi48 {
+                    (v & !(1 << 17)) | (((v >> 16) & 1) << 17)
+                } else { v }
+            }
             _ => self.f3_store_get(offset), // AHBRSTR/CFGR2/CFGR3 verbatim
         }
     }
@@ -862,6 +957,64 @@ impl Rcc {
             }
             _ => { // AHBRSTR/CFGR2/CFGR3 verbatim
                 self.f3_store.insert(offset, value);
+            }
+        }
+    }
+
+    fn g0_store_get(&self, off: u32) -> u32 { self.g0_store.get(&off).copied().unwrap_or(0) }
+
+    fn g0_read(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x00 => self.build_cr(), // CR positions coincide with canonical
+            0x08 => { // CFGR: SW[2:0] stored, SWS[5:3] mirrors SW (0 on injected failure)
+                let sw = self.g0_cfgr & 0x7;
+                let sws = if self.failed() != 0 { 0 } else { sw };
+                (self.g0_cfgr & !0x3F) | sw | (sws << 3)
+            }
+            0x0C => self.g0_store_get(offset), // PLLCFGR verbatim
+            0x5C => self.build_bdcr(), // BDCR seat (bits coincide with F4)
+            0x60 => { // CSR: LSI live bits + reset flags remapped to G0 seats
+                let c = self.csr_with_lsi(self.csr);
+                let mut v = c & 0x3; // LSION@0 + live LSIRDY@1
+                if c & (1 << 26) != 0 { v |= 1 << 25; } // PINRSTF (canon @26)
+                if c & (1 << 27) != 0 { v |= 1 << 26; } // PWRONRSTF (canon PORRSTF @27)
+                if c & (1 << 28) != 0 { v |= 1 << 27; } // SFTRSTF (canon @28)
+                if iwdg_reset_flag() { v |= 1 << 28; }  // IWDGRSTF (canon @29)
+                if wwdg_reset_flag() { v |= 1 << 29; }  // WWDGRSTF (canon @30)
+                v
+            }
+            _ => self.g0_store_get(offset),
+        }
+    }
+
+    fn g0_write(&mut self, _sys: &System, offset: u32, value: u32) {
+        match offset {
+            0x00 => self.write_cr_canon(value),
+            0x08 => { // CFGR: verbatim store; canonical cfgr tracks SW low 2 bits
+                self.g0_cfgr = value;
+                self.cfgr = (self.cfgr & !0x3) | (value & 0x3);
+                self.publish_mco();
+            }
+            0x0C => { // PLLCFGR verbatim (+ canonical mirror for freq math)
+                self.g0_store.insert(offset, value);
+                self.pllcfgr = value;
+                self.publish_mco();
+            }
+            0x20 => { // CICR: w1c into the CIFR store
+                let cur = self.g0_store_get(0x1C);
+                self.g0_store.insert(0x1C, cur & !value);
+            }
+            0x5C => { // BDCR: LSEON/RTCSEL/RTCEN/BDRST + LSE settle (canon mask)
+                self.bdcr = value & 0x0001_FF1F;
+                self.stamp_lse(value & 1 != 0);
+            }
+            0x60 => { // CSR: LSION + RMVF (bit24) clears reset flags; flags preserved
+                self.csr = (self.csr & 0xFC00_0000) | (value & 1);
+                if value & (1 << 24) != 0 { clear_watchdog_reset_flags(); }
+                self.stamp_lsi(value & 1 != 0);
+            }
+            _ => { // ICSCR/CRRCR/CIER/CIFR/RSTRs/ENRs/SMENRs/CCIPR verbatim
+                self.g0_store.insert(offset, value);
             }
         }
     }
@@ -961,6 +1114,28 @@ impl Rcc {
         }
     }
 
+    /// U5 seats (see u5_layout): CR@0x00 and CFGR1@0x1C reuse the WB
+    /// bit composition; PLL1CFGR@0x28 stores canonical; all else
+    /// verbatim (ICSCR/CFGR2/3/PLL2/3/DIVR/FRACR/enables — canonical
+    /// enable gating is not fed from U5 seats, documented residual).
+    fn u5_read(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x00 => self.wb_read_cr(),
+            0x1C => self.wb_read_cfgr(),
+            0x28 => self.pllcfgr,
+            _ => self.wb_store_get(offset),
+        }
+    }
+
+    fn u5_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            0x00 => self.wb_write_cr(value),
+            0x1C => self.wb_write_cfgr(value),
+            0x28 => { self.pllcfgr = value & 0x7F7F_FFFF; self.publish_mco(); }
+            _ => { self.wb_store.insert(offset, value); }
+        }
+    }
+
     fn wb_read(&mut self, offset: u32) -> u32 {
         match offset {
             0x00 => self.wb_read_cr(),
@@ -1005,8 +1180,8 @@ impl Rcc {
                 }
             }
             0x30 => self.ahb3rstr, // AHB3RSTR verbatim
-            0x38 => { // APB1RSTR1: TIM2@0, I2C1@21, LPTIM1@31 (canon bits same)
-                let mut v = self.apb1rstr & ((1 << 0) | (1 << 21) | (1 << 31));
+            0x38 => { // APB1RSTR1: TIM2@0, SPI2@14, I2C1@21, LPTIM1@31 (canon bits same)
+                let mut v = self.apb1rstr & ((1 << 0) | (1 << 14) | (1 << 21) | (1 << 31));
                 if self.l4_layout { v |= self.wb_store_get(offset); }
                 v
             }
@@ -1033,9 +1208,9 @@ impl Rcc {
                 }
             }
             0x50 => self.wb_store_get(offset), // AHB4ENR (WB) / AHB3ENR (L4) verbatim
-            0x58 => { // APB1ENR1: TIM2@0, RTCAPB@10 store, WWDG@11,
+            0x58 => { // APB1ENR1: TIM2@0, RTCAPB@10 store, WWDG@11, SPI2@14,
                 // USART2-5@17..20 store (G474/WB55 seats), I2C1@21, LPTIM1@31 store
-                let mut v = self.apb1enr & ((1 << 0) | (1 << 11) | (1 << 21));
+                let mut v = self.apb1enr & ((1 << 0) | (1 << 11) | (1 << 14) | (1 << 21));
                 v |= self.wb_store_get(offset) & ((1 << 10) | (0xF << 17) | (1 << 31));
                 if self.l4_layout { v |= self.wb_store_get(offset); }
                 v
@@ -1067,14 +1242,33 @@ impl Rcc {
             }
             // CSR: watchdog reset flags at F4/WB bits 29/30; on L4 they
             // sit at WWDGRSTF@26 / IWDGRSTF@27 (RM0394 RCC_CSR).
+            // MSISRANGE[11:8] mirrors the CR MSIRANGE select (silicon
+            // reset 6): SystemCoreClockUpdate reads the range from CSR
+            // when MSIRGSEL=0 — a 0 here made L432 Arduino compute a
+            // 100 kHz SystemCoreClock, shrinking every HAL tick poll
+            // window 40x below the PLLRDY settle (OscConfig timeout).
             0x94 => {
+                let msirange_mirror = ((self.wb_cr_hi >> 4) & 0xF) << 8;
                 if self.l4_layout {
-                    (self.csr_with_lsi(self.csr) & !((3u32) << 29))
+                    (self.csr_with_lsi(self.csr) & !((3u32) << 29) & !(0xFu32 << 8))
+                        | msirange_mirror
                         | ((iwdg_reset_flag() as u32) << 27)
                         | ((wwdg_reset_flag() as u32) << 26)
                 } else {
-                    self.csr_with_lsi(self.csr) | ((iwdg_reset_flag() as u32) << 29) | ((wwdg_reset_flag() as u32) << 30)
+                    (self.csr_with_lsi(self.csr) & !(0xFu32 << 8))
+                        | msirange_mirror
+                        | ((iwdg_reset_flag() as u32) << 29) | ((wwdg_reset_flag() as u32) << 30)
                 }
+            }
+            // CRRCR (G4/L432 @0x98 only — gated on has_hsi48 so WB55/
+            // L476 maps keep the verbatim/reserved law): HSI48ON@0 and
+            // HSI48CAL@7 store; HSI48RDY@1 composes from ON (immediate,
+            // the wb_read_cr MSIRDY/PLLSAI1RDY precedent).
+            0x98 => {
+                let v = self.wb_store_get(offset);
+                if self.has_hsi48 {
+                    (v & !(1 << 1)) | (((v & 1) as u32) << 1)
+                } else { v }
             }
             _ => self.wb_store_get(offset),
         }
@@ -1120,8 +1314,8 @@ impl Rcc {
                 if self.l4_layout { self.wb_store.insert(offset, value); }
             }
             0x30 => self.ahb3rstr = value,
-            0x38 => { // APB1RSTR1 -> canonical apb1rstr bits 0,21,31
-                let m = (1 << 0) | (1 << 21) | (1 << 31);
+            0x38 => { // APB1RSTR1 -> canonical apb1rstr bits 0,14,21,31
+                let m = (1 << 0) | (1 << 14) | (1 << 21) | (1 << 31);
                 self.apb1rstr = (self.apb1rstr & !m) | (value & m);
                 if self.l4_layout { self.wb_store.insert(offset, value); }
             }
@@ -1153,7 +1347,7 @@ impl Rcc {
                 else { self.ahb2enr &= !(1 << 6); }
             }
             0x58 => { // APB1ENR1
-                let m = (1 << 0) | (1 << 11) | (1 << 21);
+                let m = (1 << 0) | (1 << 11) | (1 << 14) | (1 << 21);
                 self.apb1enr = (self.apb1enr & !m) | (value & m);
                 self.wb_store.insert(offset, if self.l4_layout { value } else { value & ((1 << 10) | (0xF << 17) | (1 << 31)) });
                 // L4-only APB1ENR1 enables whose canon APB1ENR positions
@@ -1200,6 +1394,8 @@ impl Peripheral for Rcc {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
         if self.h7_layout { return self.h7_read(offset); }
+        if self.g0_layout { return self.g0_read(offset); }
+        if self.u5_layout { return self.u5_read(offset); }
         if self.wb_layout { return self.wb_read(offset); }
         if self.f3_layout { return self.f3_read(offset); }
         if self.f1_layout { return self.f1_read(offset); }
@@ -1226,6 +1422,8 @@ impl Peripheral for Rcc {
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         if self.h7_layout { self.h7_write(_sys, offset, value); return; }
+        if self.g0_layout { self.g0_write(_sys, offset, value); return; }
+        if self.u5_layout { self.u5_write(offset, value); return; }
         if self.wb_layout { self.wb_write(_sys, offset, value); return; }
         if self.f3_layout { self.f3_write(_sys, offset, value); return; }
         if self.f1_layout { self.f1_write(_sys, offset, value); return; }
@@ -1385,6 +1583,33 @@ mod tests {
         assert_eq!(rd(&sys, csr) & 3, 0, "LSIRDY drops with LSION");
     }
 
+    // PLLI2SRDY/PLLSAIRDY settle on read like PLLRDY (F446 SystemClock_Config
+    // polls PLLSAIRDY inside HAL_RCCEx_PeriphCLKConfig — Nucleo-F446RE
+    // deadlocked at its error loop before this composition existed).
+    #[test]
+    fn plli2s_pllsai_rdy_settle_on_read() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let sys = setup();
+        wr(&sys, CR, (1 << 26) | (1 << 28)); // PLLI2SON | PLLSAION
+        let v = rd(&sys, CR);
+        assert_ne!(v & (1 << 26), 0, "PLLI2SON set");
+        assert_eq!(v & (1 << 27), 0, "PLLI2SRDY not yet settled");
+        assert_eq!(v & (1 << 29), 0, "PLLSAIRDY not yet settled");
+        INSTRUCTION_COUNT.fetch_add(600, Ordering::Relaxed);
+        let v = rd(&sys, CR);
+        assert_ne!(v & (1 << 27), 0, "PLLI2SRDY settles on read, no rewrite");
+        assert_ne!(v & (1 << 29), 0, "PLLSAIRDY settles on read, no rewrite");
+        wr(&sys, CR, (1 << 26) | (1 << 28)); // RMW rewrite: no restart
+        assert_ne!(rd(&sys, CR) & (1 << 27), 0, "RMW rewrite keeps PLLI2SRDY");
+        wr(&sys, CR, (1 << 28)); // PLLI2SON off
+        let v = rd(&sys, CR);
+        assert_eq!(v & (1 << 27), 0, "PLLI2SRDY drops with PLLI2SON");
+        assert_ne!(v & (1 << 29), 0, "PLLSAIRDY unaffected");
+        wr(&sys, CR, 0);
+        assert_eq!(rd(&sys, CR) & (1 << 29), 0, "PLLSAIRDY drops with PLLSAION");
+    }
+
     // Enabling CSSIE after CSSF latched pends (level condition), and
     // re-enabling HSE does not clear CSSF (only the CIR w1c does).
     #[test]
@@ -1460,6 +1685,41 @@ mod tests {
             "level matches phase law at the sampled count");
     }
 
+    // STM32U5 reseating (SVD @0x46020C00): CFGR1@0x1C (not WB's 0x08
+    // CIFR seat), PLL1CFGR@0x28. TF-M SystemInit sequence: PLL1ON ->
+    // poll PLL1RDY -> CFGR1 SW=PLL -> poll SWS==PLL. Against the wb
+    // flip the CFGR1 write lands in read-only CIFR and SWS never
+    // follows (found by the TF-M end-to-end probe, 2026-12-14).
+    #[test]
+    fn u5_layout_cfgr1_sws_polls() {
+        use std::sync::atomic::Ordering;
+        let sys = setup();
+        for s in sys.p.peripherals.iter() {
+            if s.start == RCCB {
+                if let Some(r) = s.peripheral.borrow_mut().as_any_mut()
+                    .downcast_mut::<Rcc>()
+                {
+                    r.set_u5_layout(true);
+                }
+            }
+        }
+        // PLL1ON (CR bit24) -> PLLRDY (bit25) after the settle window.
+        wr(&sys, RCCB, (1 << 24) | (1 << 8)); // PLLON + HSION
+        for _ in 0..64 {
+            if rd(&sys, RCCB) & (1 << 25) != 0 { break; }
+            crate::system::INSTRUCTION_COUNT.fetch_add(1_000, Ordering::Relaxed);
+        }
+        assert_ne!(rd(&sys, RCCB) & (1 << 25), 0, "PLL1RDY after settle");
+        // CFGR1@0x1C: SW=3 (PLL) -> SWS reads back 3 (bits 3:2).
+        wr(&sys, RCCB + 0x1C, 3);
+        assert_eq!(rd(&sys, RCCB + 0x1C) & 0xC, 3 << 2, "SWS mirrors SW=PLL at U5 seat");
+        // PLL1CFGR@0x28 stores; ICSCR1@0x08 verbatim.
+        wr(&sys, RCCB + 0x28, 0x0101_02FF);
+        assert_eq!(rd(&sys, RCCB + 0x28), 0x0101_02FF, "PLL1CFGR stored");
+        wr(&sys, RCCB + 0x08, 0x0000_00AB);
+        assert_eq!(rd(&sys, RCCB + 0x08), 0x0000_00AB, "ICSCR1 verbatim store");
+    }
+
     // WB55 reseating (SVD @0x58000000): AHB2ENR@0x4C bit1 (GPIOB) lands
     // in canonical ahb1enr and reads back at the WB offset; AHB1ENR
     // DMA1@0 doesn't alias GPIOA; CR HSION@8; CFGR PPRE1@8; CSR RMVF@23.
@@ -1505,12 +1765,30 @@ mod tests {
         wr(&sys, wb + 0x08, (4 << 8) | (1 << 0)); // PPRE1=100 (div2), SW=HSE
         let cfgr = rd(&sys, wb + 0x08);
         assert_eq!((cfgr >> 8) & 7, 4, "WB PPRE1@8 readback");
+        // SWS mirrors SW at WB bits[3:2] (Flipper clock init polls
+        // SWS==0b11 after writing SW=PLL — a precedence bug in the
+        // recomposition forced SWS to 0 and spun it forever).
+        assert_eq!((cfgr >> 2) & 3, 1, "WB SWS mirrors SW=1");
+        wr(&sys, wb + 0x08, 3); // SW=PLL
+        assert_eq!((rd(&sys, wb + 0x08) >> 2) & 3, 3, "WB SWS mirrors SW=3");
+        wr(&sys, wb + 0x08, (4 << 8) | 1); // restore PPRE1=4, SW=HSE
         // CIER: HSERDYIE wb4 stored at WB position on readback
         wr(&sys, wb + 0x18, 1 << 4);
         assert_eq!(rd(&sys, wb + 0x18) & (1 << 4), 1 << 4, "CIER HSERDYIE");
         // APB1ENR1 USART2@17 (G474 seat, store-only): write reads back.
         wr(&sys, wb + 0x58, 1 << 17);
         assert_eq!(rd(&sys, wb + 0x58) & (1 << 17), 1 << 17, "APB1ENR1 USART2EN readback");
+        // APB1ENR1 SPI2EN@14 + APB1RSTR1 SPI2RST@14 (RM0434 seats; canon
+        // bits): Flipper's furi_hal_bus_enable(26) sequence requires the
+        // RSTR bit SET before enable and the ENR bit CLEAR at the check —
+        // both were dropped by the WB masks, so the check crashed the
+        // guest in GuiSrv on first display SPI acquire.
+        wr(&sys, wb + 0x38, 1 << 14); // APB1RSTR1 SPI2RST
+        assert_eq!(rd(&sys, wb + 0x38) & (1 << 14), 1 << 14, "APB1RSTR1 SPI2RST readback");
+        wr(&sys, wb + 0x58, 1 << 14); // APB1ENR1 SPI2EN
+        assert_eq!(rd(&sys, wb + 0x58) & (1 << 14), 1 << 14, "APB1ENR1 SPI2EN readback");
+        wr(&sys, wb + 0x58, 0); // bus_disable clears ENR bit14 (sticks)
+        assert_eq!(rd(&sys, wb + 0x58) & (1 << 14), 0, "APB1ENR1 SPI2EN clears");
         // CSR RMVF@23: write-1 clears watchdog flags, never stores bit23.
         wr(&sys, wb + 0x94, 1 << 23);
         assert_eq!(rd(&sys, wb + 0x94) & (1 << 23), 0, "RMVF@23 not stored");
@@ -1518,6 +1796,72 @@ mod tests {
         set_wb(false);
         assert_eq!(rd(&sys, 0x4002_3830) & (1 << 1), 1 << 1, "F4 AHB1ENR@0x30 GPIOB (canonical)");
         assert_eq!(rd(&sys, 0x4002_3830) & (1 << 21), 1 << 21, "F4 AHB1ENR DMA1EN");
+    }
+
+    // HSI48 CRRCR@0x98 (G4/L432 maps): HSI48RDY@1 composes from
+    // HSI48ON@0 on read when the SVD defines the register
+    // (has_hsi48); verbatim storage spun G491RE/G431KB Arduino boot
+    // in HAL_RCC_OscConfig's HSI48 branch (2-tick timeout -> error
+    // loop). Without the flag (WB55/L476: no register at 0x98) the
+    // seat stays verbatim.
+    #[test]
+    fn wb_hsi48_rdy_composes_on_crrcr() {
+        let sys = setup();
+        let wb = RCCB;
+        let set_flags = |wbv: bool, h48: bool| {
+            for s in sys.p.peripherals.iter() {
+                if let Some(r) = s.peripheral.borrow_mut().as_any_mut().downcast_mut::<Rcc>() {
+                    r.set_wb_layout(wbv);
+                    r.set_hsi48_layout(h48);
+                }
+            }
+        };
+        set_flags(true, true);
+        wr(&sys, wb + 0x98, 1); // HSI48ON
+        let v = rd(&sys, wb + 0x98);
+        assert_ne!(v & 1, 0, "HSI48ON stored");
+        assert_ne!(v & (1 << 1), 0, "HSI48RDY composes from ON");
+        wr(&sys, wb + 0x98, 0x80); // CAL bit7, ON off
+        let v = rd(&sys, wb + 0x98);
+        assert_eq!(v & 1, 0, "HSI48ON clear");
+        assert_eq!(v & (1 << 1), 0, "HSI48RDY drops with ON");
+        assert_ne!(v & 0x80, 0, "HSI48CAL stored verbatim");
+        // No-register maps (WB55/L476): verbatim law preserved.
+        set_flags(true, false);
+        wr(&sys, wb + 0x98, 1);
+        assert_eq!(rd(&sys, wb + 0x98) & (1 << 1), 0,
+            "no CRRCR on this map: RDY seat stays 0");
+    }
+
+    // WB/L4/G4 CR reset + CSR MSISRANGE mirror: silicon resets CR with
+    // MSION=1 + MSIRANGE=6 (4 MHz) and CSR[11:8] mirrors the CR range.
+    // A 0 range made SystemCoreClockUpdate compute 100 kHz on L432,
+    // shrinking HAL tick polls 40x under the PLLRDY settle (Arduino
+    // OscConfig HAL_TIMEOUT). Pin both the reset and the mirror
+    // following a guest MSIRANGE write.
+    #[test]
+    fn wb_cr_reset_msi_range_and_csr_mirror() {
+        let sys = setup();
+        let wb = RCCB;
+        for s in sys.p.peripherals.iter() {
+            if let Some(r) = s.peripheral.borrow_mut().as_any_mut().downcast_mut::<Rcc>() {
+                r.set_wb_layout(true);
+            }
+        }
+        let cr = rd(&sys, wb);
+        assert_ne!(cr & 1, 0, "CR reset MSION=1");
+        assert_ne!(cr & 2, 0, "CR reset MSIRDY=1");
+        assert_eq!((cr >> 4) & 0xF, 6, "CR reset MSIRANGE=6 (4 MHz)");
+        assert_eq!((rd(&sys, wb + 0x94) >> 8) & 0xF, 6, "CSR MSISRANGE reset mirror=6");
+        // Guest selects range 11 via CR (MODIFY_REG shape): CR keeps it
+        // and the CSR mirror follows.
+        let v = rd(&sys, wb);
+        wr(&sys, wb, (v & !0xF0) | (0xB << 4));
+        assert_eq!((rd(&sys, wb) >> 4) & 0xF, 0xB, "CR MSIRANGE stores guest range 11");
+        assert_eq!((rd(&sys, wb + 0x94) >> 8) & 0xF, 0xB, "CSR MSISRANGE mirrors range 11");
+        // MSIRGSEL (bit3) round-trips.
+        wr(&sys, wb, rd(&sys, wb) | (1 << 3));
+        assert_ne!(rd(&sys, wb) & (1 << 3), 0, "CR MSIRGSEL stores");
     }
 
     // STM32L4 reseating (SVD @0x40021000, WB-identical seats): L4-only

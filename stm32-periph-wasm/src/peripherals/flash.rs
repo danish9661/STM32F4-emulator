@@ -92,12 +92,21 @@ pub struct Flash {
     /// the register boundary (CR1 PG1@1/SER1@2/BER1@3/PSIZE1@4-5/
     /// START1@7/SNB1@8-10 compose into canonical cr; SR1 BSY1@0/
     /// EOP1@16/WRPERR1@17/PGSERR1@18 compose out of canonical sr).
-    /// WB55 Flash @0x58004000 is NOT claimed (different map). Off =
-    /// F4/F3 seats, byte-identical.
+    /// Off = F4/F3 seats, byte-identical.
     h7_layout: bool,
     h7_cr1: u32,
     h7_optcr: u32,
     h7_store: std::collections::HashMap<u32, u32>,
+    /// STM32WB55 reseating (stm32wb55xx.svd Flash @0x58004000): ACR@0x00,
+    /// KEYR@0x08, OPTKEYR@0x0C, SR@0x10, CR@0x14, ECCR@0x18, OPTR@0x20,
+    /// PCROP/WRP/IPCCBR/C2ACR/C2SR/C2CR/SFR/SRRVR tail stored verbatim
+    /// in `wb_store`. ACR is real storage — Flipper's clock init writes
+    /// LATENCY=3 and polls it back, which spun forever against the old
+    /// benign hole (reads 0). CR LOCK@31 is live from the latch; START
+    /// latches EOP only (WB erase/program queues are the updater's
+    /// business, not modeled here).
+    wb_layout: bool,
+    wb_store: std::collections::HashMap<u32, u32>,
 }
 
 impl Default for Flash {
@@ -114,13 +123,16 @@ impl Default for Flash {
             f1_layout: false, f1_ar: 0, f1_obr: 0, f1_wrpr: 0, f1_key_step: 0,
             h7_layout: false, h7_cr1: 0, h7_optcr: 0,
             h7_store: std::collections::HashMap::new(),
+            wb_layout: false,
+            wb_store: std::collections::HashMap::new(),
         }
     }
 }
 
 impl Flash {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "FLASH" || name == "FLASH_Trusted" { Some(Box::new(Self::default())) } else { None }
+        // "Flash" = the STM32F767 ST-tool SVD spelling (same block).
+        if name == "FLASH" || name == "FLASH_Trusted" || name == "Flash" { Some(Box::new(Self::default())) } else { None }
     }
 
     /// F1 layout flip (SVD-content detection in `from_svd` — a FLASH
@@ -136,6 +148,8 @@ impl Flash {
     pub fn f1_layout(&self) -> bool { self.f1_layout }
     pub fn set_h7_layout(&mut self, v: bool) { self.h7_layout = v; }
     pub fn h7_layout(&self) -> bool { self.h7_layout }
+    pub fn set_wb_layout(&mut self, v: bool) { self.wb_layout = v; }
+    pub fn wb_layout(&self) -> bool { self.wb_layout }
     /// SVD-content layout flip (mod.rs from_svd): the map's FLASH defines
     /// FLASH_PDKEYR, so this controller speaks the G4 seat map.
     pub fn set_g4_layout(&mut self, g4: bool) {
@@ -616,6 +630,47 @@ impl Flash {
         }
     }
 
+    /// WB55 read layer (RM0434 seats): ACR/KEYR/OPTKEYR/SR canonical
+    /// fields at the WB offsets; CR composes LOCK live from the latch;
+    /// the tail (ECCR..SRRVR) is verbatim storage.
+    fn wb_read(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x00 => self.acr,
+            0x08 => self.keyr,
+            0x0C => self.optkeyr,
+            0x10 => self.sr,
+            0x14 => self.wb_store.get(&0x14).copied().unwrap_or(0)
+                | if self.flash_locked { 1 << 31 } else { 0 },
+            _ => self.wb_store.get(&offset).copied().unwrap_or(0),
+        }
+    }
+
+    fn wb_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            // LATENCY[2:0]|PRFTEN@8|ICEN@9|DCEN@10|RUN_PD@11 (storage:
+            // the LATENCY readback poll is boot-critical).
+            0x00 => self.write_acr(value, 0xF07),
+            0x08 => self.write_keyr(value),
+            0x0C => self.write_optkeyr(value),
+            // SR w1c (EOP@0/WRPERR@4/PGAERR@5 canonical positions).
+            0x10 => { self.sr &= !(value & 0x37); }
+            0x14 => {
+                if value & (1 << 31) != 0 {
+                    self.flash_locked = true;
+                }
+                self.wb_store.insert(0x14, value & !(1 << 31));
+                if value & (1 << 16) != 0 {
+                    // START: WB erase queue unmodeled — latch EOP so a
+                    // poller terminates instead of spinning (boot paths
+                    // never erase; updater lane owns the real queue).
+                    self.sr |= 1;
+                }
+                self.refresh_programming();
+            }
+            _ => { self.wb_store.insert(offset, value); }
+        }
+    }
+
     fn write_cr(&mut self, value: u32) {
         if !self.flash_locked {
             if value & (1 << 16) != 0 && self.sr & (1 << 16) != 0 {
@@ -797,6 +852,7 @@ impl Peripheral for Flash {
     }
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
         if self.h7_layout { return self.h7_read(offset); }
+        if self.wb_layout { return self.wb_read(offset); }
         if self.g4_layout {
             return match offset {
                 0x00 => self.acr,
@@ -850,6 +906,7 @@ impl Peripheral for Flash {
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         if self.h7_layout { self.h7_write(offset, value); return; }
+        if self.wb_layout { self.wb_write(offset, value); return; }
         if self.g4_layout {
             match offset {
                 0x00 => {
@@ -1138,6 +1195,44 @@ mod f1_tests {
         assert_ne!(f.read(&sys, 0x0C) & (1 << 7), 0, "PGSERR on invalid SNB");
         assert_eq!(f.read(&sys, 0x10) & (1 << 16), 0, "STRT self-clears on error");
     }
+    #[test]
+    fn wb_seats_acr_keyr_sr_cr() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Flash::new("FLASH").unwrap();
+        let f = boxed.as_any_mut().downcast_mut::<Flash>().unwrap();
+        f.set_wb_layout(true);
+        assert!(f.wb_layout());
+        // ACR is storage at the WB seat: Flipper clock init writes
+        // LATENCY=3 and polls (acr&7)==3 — the poll must pass (it
+        // spun forever against the old benign hole at 0x58004000).
+        f.write(&sys, 0x00, 3);
+        assert_eq!(f.read(&sys, 0x00) & 7, 3, "ACR LATENCY readback");
+        f.write(&sys, 0x00, 0xF3);
+        assert_eq!(f.read(&sys, 0x00), 0xF3 & 0xF07, "ACR mask");
+        // CR LOCK live at reset; KEYR sequence at the WB seat clears it.
+        assert_ne!(f.read(&sys, 0x14) & (1 << 31), 0, "WB CR LOCK set at reset");
+        f.write(&sys, 0x08, 0x45670123);
+        f.write(&sys, 0x08, 0xCDEF89AB);
+        assert_eq!(f.read(&sys, 0x14) & (1 << 31), 0, "KEYR sequence clears LOCK");
+        // SR w1c at 0x10: START latches EOP, w1c clears it.
+        f.write(&sys, 0x14, 1 << 16);
+        assert_ne!(f.read(&sys, 0x10) & 1, 0, "START latches EOP");
+        f.write(&sys, 0x10, 1);
+        assert_eq!(f.read(&sys, 0x10) & 1, 0, "SR w1c clears EOP");
+        // Tail verbatim storage (OPTR / C2ACR round-trip).
+        f.write(&sys, 0x20, 0xDEADBEEF);
+        assert_eq!(f.read(&sys, 0x20), 0xDEADBEEF, "OPTR verbatim");
+        f.write(&sys, 0x5C, 0x12345678);
+        assert_eq!(f.read(&sys, 0x5C), 0x12345678, "C2ACR verbatim");
+        // Canonical seats unaffected when the flip is off (control).
+        let mut boxed2 = Flash::new("FLASH").unwrap();
+        let g = boxed2.as_any_mut().downcast_mut::<Flash>().unwrap();
+        assert!(!g.wb_layout());
+        g.write(&sys, 0x00, 3);
+        assert_eq!(g.read(&sys, 0x00) & 7, 3, "F4 ACR seat unchanged");
+    }
+
+    #[test]
     fn h7_seats_keyr_cr1_sr1_ccr1() {
         let sys = crate::system::test_dummy_system();
         let mut boxed = Flash::new("FLASH").unwrap();

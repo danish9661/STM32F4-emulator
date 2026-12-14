@@ -2,12 +2,12 @@
 // Preset + custom (.bin/.hex/.elf/.map) firmware loading, Run/Stop/Reset,
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=124';
-import { createEmulator } from './emulator.js?v=31';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=195';
+import { createEmulator } from './emulator.js?v=56';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
-import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=10';
-import { FIRMWARES } from './firmware.js?v=36';
+import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=18';
+import { FIRMWARES } from './firmware.js?v=48';
 import { parseIntelHex, parseElf, parseMap } from './loaders.js';
 import { createRemoteEmulator } from './remote-emu.js';
 
@@ -49,21 +49,31 @@ const PCAP_MAX_FRAMES = 20000;
 let dcmiFed = { big2: false, big3: false };
 let image = null;          // { flash, ram, extraMem, entry, symbols, name, uartAddr }
 
+// H745 dual-core preset: the CM4 bank2 image rides the bundle as its own
+// entry (h745_cm4) and boots as CPU2 via core2Firmware/core2Kind:'m4f'
+// (firmware/h745_cm7 + h745_cm4; marker "H745 HANDSHAKE OK").
+const core2For = (name) => (name === 'h745_dual_test' && FIRMWARES.h745_cm4)
+    ? { bytes: decodeB64(FIRMWARES.h745_cm4.bytes), base: 0x08100000 } : null;
+
 // Firmwares on UART4 (0x40004C00) instead of USART1 (0x40011000).
-const UART4_FIRMWARES = new Set(['echo_test', 'blink_serial', 'blink_serial_disco_f429zi', 'echo_test_black_f407ve', 'echo_test_black_f407ze', 'echo_test_disco_f407vg', 'echo_test_disco_f429zi', 'timer_test_black_f407ve', 'timer_test_black_f407ze', 'timer_test_disco_f407vg', 'timer_test_disco_f429zi']);
+const UART4_FIRMWARES = new Set(['echo_test', 'blink_serial', 'blink_serial_disco_f429zi', 'echo_test_black_f407ve', 'echo_test_black_f407ze', 'echo_test_disco_f407vg', 'echo_test_disco_f429zi', 'timer_test_black_f407ve', 'timer_test_black_f407ze', 'timer_test_disco_f407vg', 'timer_test_disco_f429zi', 'arduino_generic_f405rg', 'arduino_generic_f765ii']);
 // Arduino Nucleo/Discovery-F407 builds Serial on USART2 (0x40004400).
 // (Output capture is global — this only selects the RX-inject target for
 // the Send box.)
-const UART2_FIRMWARES = new Set(['arduino_nucleo_f401re', 'arduino_nucleo_f411re', 'arduino_disco_f407vg']);
-const uartAddrFor = (name) => UART4_FIRMWARES.has(name) ? 0x40004C00 : UART2_FIRMWARES.has(name) ? 0x40004400 : 0x40011000;
+const UART2_FIRMWARES = new Set(['arduino_nucleo_f401re', 'arduino_nucleo_f411re', 'arduino_disco_f407vg', 'arduino_nucleo_f446re', 'arduino_nucleo_l432kc', 'arduino_nucleo_f072rb', 'arduino_nucleo_f030r8', 'arduino_cantact_f042f6']);
+// Nucleo-144 builds Serial on USART3 (0x40004800).
+const UART3_FIRMWARES = new Set(['arduino_nucleo_f767zi', 'arduino_nucleo_f413zh']);
+const uartAddrFor = (name) => UART4_FIRMWARES.has(name) ? 0x40004C00 : UART3_FIRMWARES.has(name) ? 0x40004800 : UART2_FIRMWARES.has(name) ? 0x40004400 : 0x40011000;
 
 // Per-firmware ETH RX descriptor/buffer SRAM addresses (driver injects frames
 // directly into guest memory). Defaults match eth_http (emulator.js E).
 const ETH_RX_MAP = {
     eth_irq_test: { rxDesc: 0x20000050, rxBuf: 0x2000005c },
     eth_irq_test_f429: { rxDesc: 0x20000050, rxBuf: 0x2000005c },
+    eth_irq_test_f417: { rxDesc: 0x20000050, rxBuf: 0x2000005c },
     eth_adv: { rxDesc: 0x20000c40, rxBuf: 0x2000060c },
     eth_adv_f429: { rxDesc: 0x20000c40, rxBuf: 0x2000060c },
+    eth_adv_f417: { rxDesc: 0x20000c40, rxBuf: 0x2000060c },
 };
 
 // Interrupt-driven firmware: the emulator pumps guest IRQ handlers (USART RXNE
@@ -71,15 +81,15 @@ const ETH_RX_MAP = {
 // irq_flag and the guest ETH_IRQHandler would double-process DMASR/rx_desc.
 const IRQ_FIRMWARES = new Set(['rx_interrupt_test', 'rx_interrupt_test_f401', 'rx_interrupt_test_f411', 'rx_interrupt_test_f429', 'rx_crypto_test', 'comprehensive_test', 'comprehensive_test_f429', 'dma2d_test', 'dma2d_test_f429', 'eth_irq_test', 'edge_test', 'periph_test', 'fpu_irq_test', 'mpu_test', 'exti_test', 'freertos_test',
     'arduino_bp_f401cc', 'arduino_bp_f411ce', 'arduino_nucleo_f401re', 'arduino_nucleo_f411re',
-    'arduino_disco_f407vg', 'arduino_disco_f429zi', 'arduino_black_f407ve', 'arduino_black_f407ze', 'exti_test_f401', 'exti_test_f411', 'exti_test_f429', 'rx_crypto_test_f401', 'rx_crypto_test_f411', 'rx_crypto_test_f429', 'freertos_test_f411', 'freertos_test_f429', 'arduino_test_black_f407ve', 'arduino_test_black_f407ze', 'arduino_test_bp_f401cc', 'arduino_test_bp_f411ce', 'arduino_test_disco_f407vg', 'arduino_test_disco_f429zi', 'arduino_test_nucleo_f401re', 'arduino_test_nucleo_f411re', 'blink_serial_disco_f429zi', 'crypto_test_black_f407ve', 'crypto_test_black_f407ze', 'crypto_test_disco_f407vg', 'crypto_test_disco_f429zi', 'echo_test_black_f407ve', 'echo_test_black_f407ze', 'echo_test_disco_f407vg', 'echo_test_disco_f429zi', 'edge_test_black_f407ve', 'edge_test_black_f407ze', 'edge_test_bp_f401cc', 'edge_test_bp_f411ce', 'edge_test_disco_f407vg', 'edge_test_disco_f429zi', 'edge_test_nucleo_f401re', 'edge_test_nucleo_f411re', 'hal_test_black_f407ve', 'hal_test_black_f407ze', 'hal_test_bp_f401cc', 'hal_test_bp_f411ce', 'hal_test_disco_f407vg', 'hal_test_disco_f429zi', 'hal_test_nucleo_f401re', 'hal_test_nucleo_f411re', 'periph_test_black_f407ve', 'periph_test_black_f407ze', 'periph_test_bp_f401cc', 'periph_test_bp_f411ce', 'periph_test_disco_f407vg', 'periph_test_disco_f429zi', 'periph_test_nucleo_f401re', 'periph_test_nucleo_f411re', 'timer_test_black_f407ve', 'timer_test_black_f407ze', 'timer_test_disco_f407vg', 'timer_test_disco_f429zi', 'mpu_test_f401', 'mpu_test_f411', 'mpu_test_f429', 'fpu_irq_test_f401', 'fpu_irq_test_f411', 'fpu_irq_test_f429']);
+    'arduino_disco_f407vg', 'arduino_disco_f429zi', 'arduino_black_f407ve', 'arduino_black_f407ze', 'arduino_nucleo_f446re', 'arduino_bp_f412ce', 'arduino_generic_f417ig', 'exti_test_f401', 'exti_test_f411', 'exti_test_f429', 'rx_crypto_test_f401', 'rx_crypto_test_f411', 'rx_crypto_test_f429', 'freertos_test_f411', 'freertos_test_f429', 'arduino_test_black_f407ve', 'arduino_test_black_f407ze', 'arduino_test_bp_f401cc', 'arduino_test_bp_f411ce', 'arduino_test_disco_f407vg', 'arduino_test_disco_f429zi', 'arduino_test_nucleo_f401re', 'arduino_test_nucleo_f411re', 'blink_serial_disco_f429zi', 'crypto_test_black_f407ve', 'crypto_test_black_f407ze', 'crypto_test_disco_f407vg', 'crypto_test_disco_f429zi', 'echo_test_black_f407ve', 'echo_test_black_f407ze', 'echo_test_disco_f407vg', 'echo_test_disco_f429zi', 'edge_test_black_f407ve', 'edge_test_black_f407ze', 'edge_test_bp_f401cc', 'edge_test_bp_f411ce', 'edge_test_disco_f407vg', 'edge_test_disco_f429zi', 'edge_test_nucleo_f401re', 'edge_test_nucleo_f411re', 'hal_test_black_f407ve', 'hal_test_black_f407ze', 'hal_test_bp_f401cc', 'hal_test_bp_f411ce', 'hal_test_disco_f407vg', 'hal_test_disco_f429zi', 'hal_test_nucleo_f401re', 'hal_test_nucleo_f411re', 'periph_test_black_f407ve', 'periph_test_black_f407ze', 'periph_test_bp_f401cc', 'periph_test_bp_f411ce', 'periph_test_disco_f407vg', 'periph_test_disco_f429zi', 'periph_test_nucleo_f401re', 'periph_test_nucleo_f411re', 'timer_test_black_f407ve', 'timer_test_black_f407ze', 'timer_test_disco_f407vg', 'timer_test_disco_f429zi', 'mpu_test_f401', 'mpu_test_f411', 'mpu_test_f429', 'fpu_irq_test_f401', 'fpu_irq_test_f411', 'fpu_irq_test_f429', 'exti_test_f446', 'exti_test_f412', 'exti_test_f417', 'rx_crypto_test_f446', 'rx_crypto_test_f412', 'rx_crypto_test_f417', 'rx_interrupt_test_f446', 'rx_interrupt_test_f412', 'rx_interrupt_test_f417', 'fpu_irq_test_f446', 'fpu_irq_test_f412', 'fpu_irq_test_f417', 'mpu_test_f446', 'mpu_test_f412', 'mpu_test_f417', 'freertos_test_f446', 'freertos_test_f412', 'freertos_test_f417', 'rx_interrupt_test_f469', 'rx_interrupt_test_f405', 'rx_interrupt_test_f413', 'comprehensive_test_f469', 'comprehensive_test_f405', 'comprehensive_test_f413', 'dma2d_test_f469', 'exti_test_f469', 'exti_test_f405', 'exti_test_f413', 'rx_crypto_test_f469', 'rx_crypto_test_f405', 'rx_crypto_test_f413', 'freertos_test_f469', 'freertos_test_f405', 'freertos_test_f413', 'mpu_test_f469', 'mpu_test_f405', 'mpu_test_f413', 'fpu_irq_test_f469', 'fpu_irq_test_f405', 'fpu_irq_test_f413', 'arduino_nucleo_f767zi', 'arduino_nucleo_f413zh', 'arduino_nucleo_l432kc', 'arduino_nucleo_g431kb', 'arduino_generic_f405rg', 'arduino_generic_f765ii', 'arduino_nucleo_f072rb', 'arduino_nucleo_g071rb', 'arduino_nucleo_f030r8', 'arduino_cantact_f042f6']);
 
 // Interrupt-driven ETH firmware: the guest ETH_IRQHandler (run by the pump)
 // reads DMASR and scans rx_desc itself, so the driver must not write the
 // SRAM irq_flag/rx_frame_idx globals (irq_eth mode in emulator.js).
-const IRQ_ETH_FIRMWARES = new Set(['eth_irq_test', 'eth_dhcp', 'eth_test', 'eth_irq_test_f429', 'eth_dhcp_f429', 'eth_test_f429', 'eth_feat_test', 'eth_feat_test_f429', 'lwip_demo', 'lwip_demo_f429', 'eth_pins_test', 'eth_pins_test_f429', 'eth_adv', 'eth_adv_f429']);
+const IRQ_ETH_FIRMWARES = new Set(['eth_irq_test', 'eth_dhcp', 'eth_test', 'eth_irq_test_f429', 'eth_dhcp_f429', 'eth_test_f429', 'eth_feat_test', 'eth_feat_test_f429', 'lwip_demo', 'lwip_demo_f429', 'eth_pins_test', 'eth_pins_test_f429', 'eth_adv', 'eth_adv_f429', 'eth_irq_test_f417', 'eth_dhcp_f417', 'eth_test_f417', 'eth_feat_test_f417', 'lwip_demo_f417', 'eth_pins_test_f417', 'eth_adv_f417', 'eth_irq_test_f469', 'eth_irq_test_f405', 'eth_dhcp_f469', 'eth_dhcp_f405', 'eth_test_f469', 'eth_test_f405', 'eth_feat_test_f469', 'eth_feat_test_f405', 'lwip_demo_f469', 'lwip_demo_f405', 'eth_pins_test_f469', 'eth_pins_test_f405', 'eth_adv_f469', 'eth_adv_f405', 'eth_dhcp_f769', 'eth_test_f769']);
 
 // FreeRTOS firmware: SVC/PendSV/SysTick delivery (inline in the Rust core).
-const FREERTOS_FIRMWARES = new Set(['freertos_test', 'freertos_test_f411', 'freertos_test_f429']);
+const FREERTOS_FIRMWARES = new Set(['freertos_test', 'freertos_test_f411', 'freertos_test_f429', 'freertos_test_f446', 'freertos_test_f412', 'freertos_test_f417', 'freertos_test_f469', 'freertos_test_f405', 'freertos_test_f413']);
 
 // Firmwares that exercise the WFI/STOP low-power path: the emulator halts the
 // core on WFI and advances the virtual RTC until an alarm/interrupt wakes it.
@@ -176,7 +186,7 @@ const DEVICE_FIRMWARES = {
     // without devices it stalls at --- I2C --- with SR1=0x400 TXE-idle).
     ...(() => {
         const D = {};
-        const fam = (base, dev) => { for (const s of ['f401', 'f411', 'f429']) D[`${base}_${s}`] = dev; };
+        const fam = (base, dev) => { for (const s of ['f401', 'f411', 'f429', 'f446', 'f412', 'f417']) D[`${base}_${s}`] = dev; };
         // Arduino .ino board builds (build-bp/nucleo/disco/black suffixes):
         // same devices as the base preset. Suffix list mirrors the bundle
         // keys in tools/make_firmware.mjs (bp_f401cc, bp_f411ce,
@@ -732,7 +742,7 @@ const bootWorker = async (id) => {
     setStatus('booting (worker)…', 'stop');
     let svdXml = '';
     try {
-        svdXml = await fetch('vendor/' + board.svd + '?v=124').then((r) => r.text());
+        svdXml = await fetch('vendor/' + board.svd + '?v=195').then((r) => r.text());
     } catch (e) { setStatus('boot: SVD fetch failed', 'err'); return false; }
     if (id !== session) return false;
     try { if (emuWorker) emuWorker.terminate(); } catch {}
@@ -755,6 +765,8 @@ const bootWorker = async (id) => {
     const transfers = [];
     const fwBuf = image.flash;
     transfers.push(fwBuf.buffer);
+    const core2 = core2For(image.name);
+    if (core2) transfers.push(core2.bytes.buffer);
     const extraMem = (image.extraMem || []).map((s) => {
         transfers.push(s.data.buffer);
         return { addr: s.addr, data: s.data };
@@ -762,8 +774,8 @@ const bootWorker = async (id) => {
     const cfg = {
         fw: fwBuf, svdXml, svdFile: board.svd,
         flash_size: board.flash_size, ram_size: board.ram_size,
-        extraMem, extraRam: board.extra_ram || [], fpDp: !!board.fp_dp,
-        uartAddr: image.uartAddr, name: image.name,
+        extraMem, extraRam: board.extra_ram || [], fpDp: !!board.fp_dp, strictCm3: !!board.strict_cm3, strictCm0: !!board.strict_cm0, v8m: !!board.v8m, tz: !!board.tz,
+        uartAddr: image.uartAddr, name: image.name, core2,
         enable_irqs: IRQ_FIRMWARES.has(image.name),
         irq_eth: IRQ_ETH_FIRMWARES.has(image.name),
         freertos: FREERTOS_FIRMWARES.has(image.name),
@@ -771,7 +783,11 @@ const bootWorker = async (id) => {
         // Translated blocks are ON by default (shared-memory emission on
         // the web build; ~+30% live on eth_http). ?notb=1 pins the plain
         // interpreter, ?tbmirror=1 the mirror path (A/B/diagnostics).
-        tb: !params.has('notb'),
+        // arduino_nucleo_l432kc pins TB off: its SystemClock_Config
+        // tick-poll (PWR VOSF settle) hangs when the poll loop runs
+        // translated (frozen tick/settle inside one direct run) —
+        // interpreter boot is proven (Node harness + ?notb=1 browser).
+        tb: !params.has('notb') && image.name !== 'arduino_nucleo_l432kc',
         caches: params.has('caches'),
         tb_direct: !params.has('notb') ? !params.has('tbmirror') : null,
         // ?flat=1 runs the whole-program flat translator (A/B gate).
@@ -803,7 +819,7 @@ const bootWorker = async (id) => {
     try { for (const w of WATCH) cfg.probes.push(w.addr >>> 0); } catch {}
     try { for (const t of TRACES) cfg.probes.push(t.addr >>> 0); } catch {}
     try { for (const [, a] of PERIPH_REGS) cfg.probes.push(a >>> 0); } catch {}
-    emuWorker = new Worker('emu-worker.js?v=44', { type: 'module' });
+    emuWorker = new Worker('emu-worker.js?v=77', { type: 'module' });
     emuWorker.onmessage = onWorkerMessage;
     emu = workerAdapter;
     netsim = null; usbhost = null; featHooks = null;
@@ -898,10 +914,10 @@ const boot = async () => {
         if (useWorker) { await bootWorker(id); return; }
         // Board variant per firmware preset (SVD + flash/RAM sizes), honoring
         // the board selector when the preset supports the selected board.
-        // NOTE (VENDOR_V): vendor asset versions (?v=124) must be bumped together
+        // NOTE (VENDOR_V): vendor asset versions (?v=165) must be bumped together
         // after every wasm-pack rebuild, or browsers keep the stale model.
         const { key: boardKey, board } = boardForSelection(image.name, boardSelectEl ? boardSelectEl.value : 'all');
-        const svdXml = await fetch('vendor/' + board.svd + '?v=124').then((r) => r.text());
+        const svdXml = await fetch('vendor/' + board.svd + '?v=195').then((r) => r.text());
         if (id !== session) return;
 
         netsim = gw.connected ? null : createNetSim();
@@ -920,6 +936,7 @@ const boot = async () => {
             ? { collideDone: 0, linkDown: false, linkUp: false } : null;
         gw.tx = 0; gw.rx = 0;
         if (gw.connected) setGwStatus(true, gwLabel());
+        const core2 = core2For(image.name);
         emu = await createEmulator({
             firmware: fw,
             bindings,
@@ -927,10 +944,10 @@ const boot = async () => {
             svdFile: board.svd,
             flash_size: board.flash_size,
             ram_size: board.ram_size,
-            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=124',
+            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=195',
             extra_mem: image.extraMem,
             extra_ram: board.extra_ram || [],
-            fpDp: !!board.fp_dp,
+            fpDp: !!board.fp_dp, strictCm3: !!board.strict_cm3, strictCm0: !!board.strict_cm0, v8m: !!board.v8m, tz: !!board.tz,
             uart_addr: image.uartAddr,
             enable_irqs: IRQ_FIRMWARES.has(image.name),
             irq_eth: IRQ_ETH_FIRMWARES.has(image.name),
@@ -939,11 +956,13 @@ const boot = async () => {
             // Translated blocks are ON by default (shared-memory emission on
             // the web build; ~+30% live on eth_http). ?notb=1 pins the plain
             // interpreter, ?tbmirror=1 the mirror path (A/B/diagnostics).
-            tb: !params.has('notb'),
+            // arduino_nucleo_l432kc pins TB off (see worker cfg above).
+            tb: !params.has('notb') && image.name !== 'arduino_nucleo_l432kc',
         caches: params.has('caches'),
             tb_direct: !params.has('notb') ? !params.has('tbmirror') : null,
             flat: params.has('flat'),
             tbMinRun: params.has('gate') ? Number(params.get('gate')) : undefined,
+            dualCore: !!core2, core2Firmware: core2, core2Kind: 'm4f',
             eth: ETH_RX_MAP[image.name],
             ext_devices: DEVICE_FIRMWARES[image.name],
             onTx: (pkt) => {

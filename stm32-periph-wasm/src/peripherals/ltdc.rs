@@ -141,7 +141,8 @@ impl Ltdc {
 
 impl Ltdc {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "LTDC" { Some(Box::new(Self::default())) } else { None }
+        // "LTCD" = the STM32F767 ST-tool SVD spelling of the same block.
+        if name == "LTDC" || name == "LTCD" { Some(Box::new(Self::default())) } else { None }
     }
 
     fn fire_interrupts(&mut self, sys: &System) {

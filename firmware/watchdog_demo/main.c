@@ -62,7 +62,8 @@ int main(void) {
     }
 
     // Start IWDG: prescaler /8 (PR=1), max reload (0xFFF) -> ~1s timeout
-    // (model: tick = 128 * prescaler instructions; 0xFFF * 1024 ~= 4.2M inst).
+    // (LSI 32kHz: tick = prescaler * SYSCLK/32000 inst; at HSI 16 MHz
+    // 0xFFF * 4000 ~= 16.4M inst).
     IWDG_KR = 0x5555;  // unlock register access
     IWDG_PR = 1;       // /8
     IWDG_RLR = 0xFFF;  // max reload

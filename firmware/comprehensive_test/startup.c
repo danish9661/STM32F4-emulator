@@ -38,7 +38,7 @@ void SPI2_IRQHandler(void) { i2s_fired = 1; }
 void SAI_IRQHandler(void) { sai_fired = 1; }
 void DMA2_Stream0_IRQHandler(void) {
     dma2_fired = 1;
-    *(volatile unsigned int *)0x40026408 = 0x1F; // DMA2 LIFCR clear stream 0
+    *(volatile unsigned int *)0x40026408 = 0x3F; // DMA2 LIFCR clear stream 0 (incl TCIF bit5)
 }
 
 __attribute__((used, section(".vectors")))

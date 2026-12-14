@@ -179,8 +179,16 @@ impl Syscfg {
     }
 
     /// F1 AFIO flip (mod.rs: the map's SVD names an AFIO block).
+    /// Publishing the F1 presence here arms the GPIO-side TIM pad
+    /// resolver (`system::f1_tim_pad_level`); MAPR writes publish the
+    /// remap word alongside the store (atomics only — the IDR read
+    /// path runs under the GPIO slot borrow).
     pub fn set_f1_layout(&mut self, v: bool) {
         self.f1_layout = v;
+        crate::system::afio_f1_set_present(v);
+        if v {
+            crate::system::afio_f1_publish(self.mapr);
+        }
     }
     pub fn f1_layout(&self) -> bool { self.f1_layout }
 
@@ -285,9 +293,17 @@ impl Syscfg {
         if self.f1_layout { (self.mapr >> 24) & 7 } else { 0 }
     }
 
-    /// MAPR remap bits for a peripheral name (F1 repo `afio.rs`
-    /// remap_status; a scope probe here — no pin-routing consumer in
-    /// this tree reads it yet, the SWJ_CFG gate below is the live one).
+    /// MAPR remap field for a peripheral name (bit positions per the
+    /// F103 SVD AFIO_MAPR: CAN_REMAP is [14:13], not the bit22 the
+    /// F1-repo probe used). TIM1-4 fields are LIVE: MAPR writes publish
+    /// the word to `system::afio_f1_publish` and the GPIO IDR resolver
+    /// (`system::f1_tim_pad_level`) routes TIM OCx/OCxN pads by them.
+    /// SPI1/I2C1/USART1-3/CAN1 fields are stored + readable here but
+    /// move no pad — those F1 peripheral models have no pin-level
+    /// routing consumer (bytes are harness/poll driven), so only the
+    /// RM0008 readback is observable. SPI2/CAN2 have no MAPR field on
+    /// F103 (fixed pins) and decline, as do the MAPR2 TIM9-14 fields
+    /// (those timers do not exist on F103CB silicon).
     pub fn remap_status(&self, name: &str) -> Option<u32> {
         if !self.f1_layout { return None; }
         let bits = match name {
@@ -295,11 +311,12 @@ impl Syscfg {
             "I2C1" => (self.mapr >> 1) & 0x1,
             "USART1" => (self.mapr >> 2) & 0x1,
             "USART2" => (self.mapr >> 3) & 0x1,
+            "USART3" => (self.mapr >> 4) & 0x3,
             "TIM1" => (self.mapr >> 6) & 0x3,
             "TIM2" => (self.mapr >> 8) & 0x3,
             "TIM3" => (self.mapr >> 10) & 0x3,
             "TIM4" => (self.mapr >> 12) & 0x1,
-            "CAN" | "CAN1" => (self.mapr >> 22) & 0x1,
+            "CAN" | "CAN1" => (self.mapr >> 13) & 0x3,
             _ => return None,
         };
         Some(bits)
@@ -419,12 +436,21 @@ impl Peripheral for Syscfg {
         if self.f1_layout {
             match offset {
                 0x00 => self.evcr = value & 0xFF,
-                0x04 => self.mapr = value,
+                // MAPR RW mask (RM0008 §9.4.4 / F103 SVD): remap fields
+                // [20:0] + SWJ_CFG [26:24]; bits [23:21] and [31:27]
+                // are reserved and read 0.
+                0x04 => {
+                    self.mapr = value & 0x071F_FFFF;
+                    crate::system::afio_f1_publish(self.mapr);
+                }
                 0x08 => self.exticr[0] = value,
                 0x0C => self.exticr[1] = value,
                 0x10 => self.exticr[2] = value,
                 0x14 => self.exticr[3] = value,
-                0x1C => self.mapr2 = value & 0x07,
+                // MAPR2 RW mask (F103 SVD): TIM9/10/11/13/14_REMAP
+                // [9:5] + FSMC_NADV [10]. (The old 0x07 mask predates
+                // the SVD fields — bits 5..10 never stored.)
+                0x1C => self.mapr2 = value & 0x07E0,
                 _ => {}
             }
             return;
@@ -448,10 +474,11 @@ impl Peripheral for Syscfg {
 mod tests {
     use super::*;
 
-    // AFIO storage (F1 repo afio.rs seats): EVCR masked 0xFF, MAPR full
-    // store (SWJ_CFG at [26:24] decodes), MAPR2 masked 0x07, EXTICR
-    // roundtrip at the shared F4-coincident offsets; F1 port codes
-    // above E decline in line_port.
+    // AFIO storage (RM0008/F103 SVD seats): EVCR masked 0xFF, MAPR
+    // masked to its RW fields [20:0]+[26:24] (SWJ_CFG decodes),
+    // MAPR2 masked [10:5], EXTICR roundtrip at the shared
+    // F4-coincident offsets; F1 port codes above E decline in
+    // line_port.
     #[test]
     fn afio_storage_and_swjc() {
         let sys = crate::system::test_dummy_system();
@@ -459,14 +486,20 @@ mod tests {
         s.set_f1_layout(true);
         s.write(&sys, 0x00, 0x1FF);
         assert_eq!(s.read(&sys, 0x00), 0xFF, "EVCR mask 0xFF");
-        s.write(&sys, 0x04, (0b010 << 24) | (1 << 22) | (3 << 8) | 0b111);
+        s.write(&sys, 0x04, (0b010 << 24) | (1 << 13) | (3 << 8) | (3 << 4) | 0b1111);
         assert_eq!(s.swj_cfg(), 0b010, "SWJ_CFG decode [26:24]");
-        assert_eq!(s.remap_status("CAN1"), Some(1), "CAN remap bit22");
+        // CAN_REMAP is [14:13] per the F103 SVD (the F1-repo probe's
+        // bit22 was wrong and is pinned dead here: bits [23:21] are
+        // reserved and never store).
+        assert_eq!(s.remap_status("CAN1"), Some(1), "CAN remap [14:13]");
         assert_eq!(s.remap_status("TIM2"), Some(3), "TIM2 remap bits9:8");
+        assert_eq!(s.remap_status("USART3"), Some(3), "USART3 remap [5:4]");
         assert_eq!(s.remap_status("I2C1"), Some(1), "I2C1 remap bit1");
         assert_eq!(s.remap_status("SPI2"), None, "unmapped name declines");
-        s.write(&sys, 0x1C, 0xFF);
-        assert_eq!(s.read(&sys, 0x1C), 0x07, "MAPR2 mask 0x07");
+        s.write(&sys, 0x04, 0xFFFF_FFFF);
+        assert_eq!(s.read(&sys, 0x04), 0x071F_FFFF, "MAPR RM0008 RW mask [20:0]+[26:24]");
+        s.write(&sys, 0x1C, 0xFFFF);
+        assert_eq!(s.read(&sys, 0x1C), 0x07E0, "MAPR2 mask [10:5] per F103 SVD");
         s.write(&sys, 0x08, 0x3210);
         assert_eq!(s.line_port(0), Some(0), "EXTI0 <- PA");
         assert_eq!(s.line_port(3), Some(3), "EXTI3 <- PD");

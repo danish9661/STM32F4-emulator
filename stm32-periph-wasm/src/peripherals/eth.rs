@@ -318,6 +318,11 @@ impl EthernetMac {
 impl EthernetMac {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         match name {
+            // H750 SVD merges MAC+MTL+DMA into one "ETH" block
+            // @0x40028000 (size 0x11F0): claim it as the MAC block;
+            // from_svd clamps the slot to the MAC window and the
+            // Ethernet_DMA fallback claims +0x1000 (H745 pattern).
+            "ETH" => Some(Box::new(Self::new_default(BlockType::Mac))),
             "Ethernet_MAC" => Some(Box::new(Self::new_default(BlockType::Mac))),
             "Ethernet_MMC" => Some(Box::new(Self::new_default(BlockType::Mmc))),
             "Ethernet_PTP" => Some(Box::new(Self::new_default(BlockType::Ptp))),

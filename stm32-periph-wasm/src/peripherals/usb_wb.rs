@@ -88,6 +88,11 @@ pub struct UsbWb {
     /// source — wakeup-from-suspend is not modeled (documented).
     hp_irq: i32,
     lp_irq: i32,
+    /// PMA MMIO window offset from the slot base. WB55/G474 silicon
+    /// puts packet RAM at +0x100 inside the register block; F0/F1/F3
+    /// silicon (USB @0x40005C00) puts it in the SEPARATE 512 B block
+    /// at +0x400 (0x40006000) — mod.rs flips this per SVD base.
+    pma_off: u32,
     cntr: u16,
     /// SW-clearable ISTR bits (L1REQ/ESOF/SOF/RESET/SUSP/WKUP/ERR/PMAOVR).
     istr_bits: u16,
@@ -112,6 +117,7 @@ impl Default for UsbWb {
         let mut u = Self {
             hp_irq: USB_WB_HP_IRQ,
             lp_irq: USB_WB_LP_IRQ,
+            pma_off: PMA_MMIO_OFF,
             cntr: 0,
             istr_bits: 0,
             ep_id: 0,
@@ -153,6 +159,14 @@ impl UsbWb {
         self.hp_irq = hp;
         self.lp_irq = lp;
     }
+
+    /// Silicon PMA window offset flip (mod.rs from_svd, base-keyed:
+    /// 0x40005C00 -> +0x400 separate block; WB/G474 keep +0x100).
+    pub fn set_pma_off(&mut self, off: u32) {
+        self.pma_off = off;
+    }
+
+    pub fn pma_off(&self) -> u32 { self.pma_off }
 
     pub fn irqs(&self) -> (i32, i32) { (self.hp_irq, self.lp_irq) }
 
@@ -438,8 +452,8 @@ impl UsbWb {
             0x58 => self.bcdr,
             // SVD descriptor alias window (BTABLE=0 flattening).
             0x52..=0x8E => self.pma16(self.bt_off() + (off as usize - 0x50)),
-            o if o >= PMA_MMIO_OFF && o < PMA_MMIO_OFF + PMA_SIZE as u32 => {
-                self.pma16((o - PMA_MMIO_OFF) as usize)
+            o if o >= self.pma_off && o < self.pma_off + PMA_SIZE as u32 => {
+                self.pma16((o - self.pma_off) as usize)
             }
             _ => 0,
         }
@@ -489,8 +503,8 @@ impl UsbWb {
                 let idx = self.bt_off() + (off as usize - 0x50);
                 self.set_pma16(idx, v);
             }
-            o if o >= PMA_MMIO_OFF && o < PMA_MMIO_OFF + PMA_SIZE as u32 => {
-                self.set_pma16((o - PMA_MMIO_OFF) as usize, v);
+            o if o >= self.pma_off && o < self.pma_off + PMA_SIZE as u32 => {
+                self.set_pma16((o - self.pma_off) as usize, v);
             }
             _ => {}
         }
@@ -621,6 +635,23 @@ mod tests {
         // EP0 RX=VALID/TX=NAK.
         let cur = r16(u, sys, 0x00);
         w16(u, sys, 0x00, (cur & !(3 << 9) & !(3 << 4) & !(3 << 12)) | (1 << 9));
+    }
+
+    #[test]
+    fn f0_pma_window_flips_to_0x400() {
+        let (sys, mut u) = wb();
+        // Default (WB55/G474): PMA16 at +0x100 round-trips.
+        w16(&mut u, &sys, PMA_MMIO_OFF, 0xABCD);
+        assert_eq!(r16(&mut u, &sys, PMA_MMIO_OFF), 0xABCD, "WB PMA window at +0x100");
+        // F0 flip: window moves to +0x400; +0x100 reads 0.
+        u.set_pma_off(0x400);
+        assert_eq!(u.pma_off(), 0x400);
+        assert_eq!(r16(&mut u, &sys, PMA_MMIO_OFF), 0, "old window vacated");
+        w16(&mut u, &sys, 0x400, 0x1234);
+        assert_eq!(r16(&mut u, &sys, 0x400), 0x1234, "F0 PMA window at +0x400");
+        // Descriptor addressing follows the flip (BTABLE=0 layout).
+        w16(&mut u, &sys, 0x400 + 0x02, 7); // COUNT0_TX
+        assert_eq!(u.desc(0, 1), 7, "descriptor read sees flipped PMA");
     }
 
     #[test]

@@ -6,7 +6,7 @@ enum I2cState { Idle, StartSent, AddrSent { is_read: bool }, Active { is_read: b
 
 impl Default for I2cState { fn default() -> Self { I2cState::Idle } }
 
-fn i2c_irqs(name: &str) -> Option<(i32, i32)> {
+pub(crate) fn i2c_irqs(name: &str) -> Option<(i32, i32)> {
     match name {
         "I2C1" => Some((31, 32)),
         "I2C2" => Some((33, 34)),
@@ -57,6 +57,9 @@ pub struct I2c {
     trise: u32,
     state: I2cState,
     sr1_read_with_addr: bool,
+    /// STOPF clear sequence arm (RM0090: STOPF clears by reading SR1
+    /// followed by writing CR1): set on an SR1 read that observes STOPF.
+    sr1_read_with_stopf: bool,
     irq_ev: i32,
     irq_er: i32,
     /// SMBus/PEC engine: running CRC-8 (poly x^8+x^2+x+1, init 0) over
@@ -144,7 +147,7 @@ impl Default for I2c {
             name: String::new(), devices: Vec::new(), active_device: None,
             cr1: 0, cr2: 0, sr1: 0, sr2: 0, dr: 0,
             oar1: 0, oar2: 0, ccr: 0, trise: 2,
-            state: I2cState::Idle, sr1_read_with_addr: false,
+            state: I2cState::Idle, sr1_read_with_addr: false, sr1_read_with_stopf: false,
             irq_ev: 0, irq_er: 0,
             pec_acc: 0,
             arb_lose_next: false,
@@ -188,6 +191,7 @@ impl I2c {
         self.sr1 = 0; self.sr2 = 0; self.dr = 0;
         self.active_device = None; self.state = I2cState::Idle;
         self.sr1_read_with_addr = false;
+        self.sr1_read_with_stopf = false;
         self.smbus_gencall = false;
         self.slave_active = None;
         self.rx_pending = false;
@@ -243,6 +247,12 @@ impl I2c {
         self.smbus_ticks = 0;
         self.slave_active = None;
         self.sr2 &= !SR2_BUSY;
+        // STOPF (RM0090 SR1 bit4): set when a STOP is detected on the
+        // bus at the end of a transaction. HAL EV handlers take their
+        // completion/READY transition in the STOPF case — never setting
+        // it wedges HAL_I2C_Master_*_IT state machines BUSY forever
+        // (Pybricks prime IMU init froze mid-sequence exactly here).
+        self.sr1 |= SR1_STOPF;
     }
 
     /// Own-address match (slave mode): the 7-bit address programmed in
@@ -455,6 +465,14 @@ impl I2c {
             self.sr2 &= !SR2_BUSY;
         }
         self.cr1 &= !(1 << 9);
+        // Silicon clears TC/TCR when STOP is generated (writing CR2.STOP
+        // clears TC; RM0455 I2C "TC ... cleared by hardware when START
+        // or STOP is programmed"). Without this, TC stays latched after
+        // STOPF and level-ish re-pending re-enters the guest ISR forever
+        // (NuttX stm32h7 TC branch re-sends STOP each entry — PX4 FMUv6x
+        // at24c validation read spun STOP events indefinitely, traced).
+        self.wb_tc = false;
+        self.wb_tcr = false;
         crate::system::i2c_tap_push_event(&self.name, 1 << 31);
         was_open
     }
@@ -659,7 +677,29 @@ impl I2c {
                             self.dr = d.read(sys, ()) as u32;
                         }
                     }
-                    self.state = I2cState::AddrSent { is_read };
+                    // WB/new-style master flow (RM0434 master
+                    // transmitter/receiver flowcharts): TXIS/TXE
+                    // assert on address ACK, RXNE on the first
+                    // received byte — there is NO ADDRCF step in
+                    // master mode (ADDRCF clears the slave-mode
+                    // ADDR bit; Flipper's polling driver never
+                    // writes it and stalls forever against an
+                    // ADDRCF-gated TXE). Go straight to Active with
+                    // the buffer flags posted (prefetch above has
+                    // already loaded DR / set rx_pending); a guest
+                    // ADDRCF write afterwards is a harmless no-op
+                    // (activate_addr keeps Active). F4 flow keeps
+                    // the SR2-read ADDR-clear sequence (AddrSent).
+                    if self.wb_layout {
+                        if is_read {
+                            if !self.rx_pending { self.sr1 |= SR1_RXNE; }
+                        } else {
+                            self.sr1 |= SR1_TXE;
+                        }
+                        self.state = I2cState::Active { is_read };
+                    } else {
+                        self.state = I2cState::AddrSent { is_read };
+                    }
                 } else {
                     // No ACK: AF (acknowledge failure, SR1 bit 10)
                     // latches — ARLO (bit 9) is arbitration loss
@@ -774,34 +814,55 @@ impl I2c {
     }
 
     fn fire_wb(&mut self, sys: &System) {
+        // WB-layout pends are deferred by I2C_IRQ_DELAY instructions
+        // (bus time): flags stay instantly visible to polling drivers,
+        // but interrupt delivery lands after the waiting thread has
+        // registered its wait (NuttX sem race otherwise — see system.rs).
+        let _ = sys;
         let isr = self.wb_isr();
         let ie = self.wb_cr1;
         let ev = isr & ((1 << 3) | (1 << 5) | (1 << 6) | (1 << 7)); // ADDR/STOPF/TC/TCR
         let buf = isr & ((1 << 0) | (1 << 1) | (1 << 2)); // TXE/TXIS/RXNE
         let err = isr & ((1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13));
         if ev != 0 && ie & (1 << 6) != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
+            crate::system::i2c_defer_irq(self.irq_ev);
         }
         if ev != 0 && (ie & ((1 << 3) | (1 << 5)) != 0) {
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
+            crate::system::i2c_defer_irq(self.irq_ev);
         }
         if buf != 0 && ie & ((1 << 1) | (1 << 2)) != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
+            crate::system::i2c_defer_irq(self.irq_ev);
         }
         if err != 0 && ie & (1 << 7) != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
+            crate::system::i2c_defer_irq(self.irq_er);
         }
         if isr & (1 << 4) != 0 && ie & (1 << 4) != 0 { // NACKF -> ERR line
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
+            crate::system::i2c_defer_irq(self.irq_er);
         }
     }
 
     /// One master byte moved (TXDR write / RXDR read accounting):
     /// drain the NBYTES counter; at zero latch TC (or TCR under RELOAD)
     /// and AUTOEND-stop. No-op for unlimited (NBYTES=0) transfers.
+    ///
+    /// Buffer-flag lifecycle (silicon): TXIS/TXE clear on TXDR write and
+    /// RXNE clears on RXDR read, so at TC/TCR neither flag reads set.
+    /// Our transfers are synchronous, so TXE re-asserts at once when
+    /// more bytes remain (or the transfer is unlimited); at zero it
+    /// stays clear through the TC wait. Without this the flags stay
+    /// latched and interrupt drivers whose ISR is an else-if chain
+    /// (TXIS before TC — NuttX stm32h7) re-enter the TXIS/RXNE branch
+    /// with dcnt==0 at transfer-complete, mark BAD_STATE and fail
+    /// every transfer with -EIO (PX4 FMUv6x MTD at24c probe, traced;
+    /// pin `wb_txis_rxne_clear_at_tc`).
     fn wb_byte_done(&mut self, sys: &System, is_read: bool) {
         let left = if is_read { &mut self.wb_rx_left } else { &mut self.wb_tx_left };
-        if *left == u32::MAX || *left == 0 { return; }
+        if *left == u32::MAX {
+            if !is_read { self.sr1 |= SR1_TXE; } // unlimited: ready again
+            self.fire_interrupts(sys);
+            return;
+        }
+        if *left == 0 { return; }
         *left -= 1;
         if *left == 0 {
             if self.wb_cr2 & (1 << 24) != 0 { // RELOAD
@@ -813,6 +874,10 @@ impl I2c {
                     self.wb_stopf = true;
                 }
             }
+            if is_read { self.sr1 &= !SR1_RXNE; } // TC wait: no byte buffered
+            // TX: TXE stays cleared (cleared in the TXDR arm).
+        } else if !is_read {
+            self.sr1 |= SR1_TXE; // byte shifted out instantly; next ready
         }
         self.fire_interrupts(sys);
     }
@@ -864,14 +929,30 @@ impl I2c {
                 let nbytes = (value >> 16) & 0xFF;
                 let reload = value & (1 << 24) != 0;
                 // RELOAD re-arms the counter mid-transfer (guest writes
-                // a fresh NBYTES once TCR latched).
-                if reload && value & (1 << 13) == 0 {
+                // a fresh NBYTES once TCR latched). The rearm fires on
+                // ANY START-less CR2 rewrite while TCR is pending —
+                // STM32Cube sequential segments rewrite NBYTES+AUTOEND
+                // with RELOAD cleared (Flipper gauge driver, traced);
+                // the RELOAD bit in the new value only selects
+                // TCR-vs-TC at the next completion.
+                if (reload || self.wb_tcr) && value & (1 << 13) == 0 {
                     if is_read { self.wb_rx_left = if nbytes == 0 { u32::MAX } else { nbytes }; }
                     else { self.wb_tx_left = if nbytes == 0 { u32::MAX } else { nbytes }; }
                     self.wb_tcr = false;
+                    // New segment ready: TXE (write) / RXNE (byte already
+                    // prefetched in DR by the refill) assert again.
+                    if is_read {
+                        if matches!(self.state, I2cState::Active { is_read: true }) { self.sr1 |= SR1_RXNE; }
+                    } else if matches!(self.state, I2cState::Active { is_read: false }) {
+                        self.sr1 |= SR1_TXE;
+                    }
                 }
                 if value & (1 << 14) != 0 { // STOP
-                    if self.gen_stop() { self.wb_stopf = true; }
+                    // STOPF sets after a STOP generated on a busy bus
+                    // (incl. the post-NACK Idle state, where gen_stop
+                    // reports "not open" but BUSY was still latched).
+                    let was_busy = self.sr2 & SR2_BUSY != 0;
+                    if self.gen_stop() || was_busy { self.wb_stopf = true; }
                     self.fire_interrupts(sys);
                 }
                 if value & (1 << 13) != 0 && self.wb_cr1 & 1 != 0 { // START (PE on)
@@ -890,6 +971,26 @@ impl I2c {
                     }
                     self.wb_tc = false;
                     self.wb_tcr = false;
+                    // AUTOEND stop generation at the address phase
+                    // (RM0433): with AUTOEND set the peripheral
+                    // generates STOP by itself when the transfer is
+                    // already complete at address match — a NACKed
+                    // address (NACKF latched by dr_write above) or an
+                    // ACKed address with NBYTES=0 (no data phase).
+                    // STOPF then sets and BUSY drops; without this,
+                    // HAL_I2C_IsDeviceReady's STOPF wait burns its
+                    // full timeout per probed address (OpenMV
+                    // omv_i2c_scan: 112 addrs x 100ms). dr_write's
+                    // NACK path already idled the state machine, so
+                    // gen_stop() may report "not open" — STOPF still
+                    // sets: a STOP was generated on a busy bus.
+                    let autoend = value & (1 << 25) != 0;
+                    let nacked = self.sr1 & SR1_AF != 0;
+                    let acked = self.sr1 & SR1_ADDR != 0;
+                    if autoend && (nacked || (acked && nbytes == 0)) {
+                        self.gen_stop();
+                        self.wb_stopf = true;
+                    }
                     self.fire_interrupts(sys);
                 }
                 // START/STOP are self-clearing on readback.
@@ -925,6 +1026,8 @@ impl I2c {
                 let was = !matches!(self.state, I2cState::Idle);
                 let is_slave_tx = self.slave_active == Some(true);
                 self.dr_write(sys, value);
+                // Silicon clears TXE/TXIS on TXDR write (see wb_byte_done).
+                self.sr1 &= !SR1_TXE;
                 if was && !is_slave_tx { self.wb_byte_done(sys, false); }
             }
             _ => {}
@@ -994,6 +1097,7 @@ impl Peripheral for I2c {
             0x10 => self.dr_read(sys),
             0x14 => {
                 self.sr1_read_with_addr = (self.sr1 & SR1_ADDR) != 0;
+                self.sr1_read_with_stopf = (self.sr1 & SR1_STOPF) != 0;
                 self.sr1
             }
             0x18 => {
@@ -1011,6 +1115,12 @@ impl Peripheral for I2c {
         if self.wb_layout { self.wb_write(sys, offset, value); return; }
         match offset {
             0x00 => {
+                // STOPF clear sequence: an SR1 read observing STOPF arms
+                // the clear; the next CR1 write completes it (RM0090).
+                if self.sr1_read_with_stopf {
+                    self.sr1 &= !SR1_STOPF;
+                    self.sr1_read_with_stopf = false;
+                }
                 let prev_start = self.cr1 & (1 << 8);
                 let prev_pe = self.cr1 & 1;
                 // START/STOP are action bits: a write carrying START or STOP
@@ -1107,6 +1217,8 @@ impl Peripheral for I2c {
     }
 
     fn tick(&mut self, sys: &System) {
+        // Land WB-layout IRQ pends whose bus-time delay has elapsed.
+        crate::system::i2c_drain_due_irqs(sys);
         // Clock-stretch completion: a tap-backed read byte was deferred
         // because the JS fill had not landed at pull time. Once data is
         // queued, complete the byte here (RXNE + the same BTF posture as
@@ -1212,6 +1324,7 @@ mod tests {
                 address: 0x50,
                 size: 16,
                 init: vec![0; 16],
+                clear_on_read: vec![],
             }),
         )));
         crate::system::test_system_with(&ext)
@@ -1302,6 +1415,29 @@ mod tests {
         assert_eq!(sr1 & (1 << 6), 0, "bit6 is RXNE seat: clear on TX path");
         assert_eq!(sr1 & (1 << 5), 0, "bit5 reserved: never set");
         w(&sys, I2C1, 1 | (1 << 9)); // STOP (clean)
+    }
+
+    /// STOPF (SR1 bit4): set on STOP detection at transaction end;
+    /// clears by reading SR1 followed by writing CR1 (RM0090). HAL EV
+    /// handlers take their READY/completion transition in the STOPF
+    /// case — Pybricks prime IMU init wedged BUSY forever without it
+    /// (F4 path never set the bit; only the WB latch existed).
+    #[test]
+    fn stopf_sets_on_stop_and_clears_by_sr1_cr1_sequence() {
+        let sys = system_with_regfile();
+        w(&sys, I2C1, 1); // PE
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0xA0); // addr 0x50 write
+        assert_ne!(r(&sys, I2C1 + 0x14) & (1 << 1), 0, "ADDR set");
+        let _ = r(&sys, I2C1 + 0x14);
+        let _ = r(&sys, I2C1 + 0x18); // SR2 latch -> Active
+        w(&sys, I2C1 + 0x10, 0x5A); // data byte
+        assert_eq!(r(&sys, I2C1 + 0x14) & (1 << 4), 0, "no STOPF mid-transaction");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP
+        assert_ne!(r(&sys, I2C1 + 0x14) & (1 << 4), 0, "STOPF set after STOP");
+        // SR1 read just happened (arms); CR1 write completes the clear.
+        w(&sys, I2C1, 1);
+        assert_eq!(r(&sys, I2C1 + 0x14) & (1 << 4), 0, "STOPF cleared by SR1-read + CR1-write");
     }
 
     /// NACK (AF) followed by STOP must idle the bus: BUSY clears so the
@@ -1518,6 +1654,7 @@ mod tests {
                 address: 0x50,
                 size: 16,
                 init,
+                clear_on_read: vec![],
             }),
         )));
         crate::system::test_system_with(&ext)
@@ -1558,7 +1695,9 @@ mod tests {
         assert_eq!(r(&sys, WB_ISR) & (1 << 6), 0, "no TC after 2/3 bytes");
         w(&sys, WB_TXDR, 0xCD);
         let isr = r(&sys, WB_ISR);
-        assert_ne!(isr & (1 << 6), 0, "TC@6 after 3/3 bytes");
+        // AUTOEND: completion is STOPF only — TC never sets (the STOP
+        // generation clears it; RM0455 AUTOEND mode).
+        assert_eq!(isr & (1 << 6), 0, "no TC in AUTOEND mode");
         assert_ne!(isr & (1 << 5), 0, "AUTOEND raised STOPF");
         assert_eq!(isr & (1 << 15), 0, "BUSY clear after AUTOEND stop");
         // bytes landed in the regfile at 0x10/0x11: read them back (RX pin below shares this system via a fresh read txn)
@@ -1571,6 +1710,186 @@ mod tests {
         assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xAB, "regfile[0x10] landed");
         assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xCD, "regfile[0x11] landed");
         assert_ne!(r(&sys, WB_ISR) & (1 << 6), 0, "RX TC after NBYTES reads");
+    }
+
+    /// Buffer flags clear at TC (silicon): TXIS/TXE clear on TXDR write
+    /// and stay clear through the TC wait; RXNE clears on the last RXDR
+    /// read. Interrupt drivers with an else-if ISR chain (TXIS before
+    /// TC — NuttX stm32h7) otherwise re-enter the TXIS/RXNE branch with
+    /// dcnt==0 at transfer-complete, mark BAD_STATE and fail every
+    /// transfer (PX4 FMUv6x MTD at24c probe: -5 on every retry).
+    #[test]
+    fn wb_txis_rxne_clear_at_tc() {
+        let mut init = vec![0u8; 16];
+        init[0] = 0xAB; init[1] = 0xCD;
+        let sys = system_with_regfile_init(init);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1); // PE
+        // Software-end write of 2 bytes (no AUTOEND): TC ends it.
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (2 << 16));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 1), 0, "TXIS@1 after ACK");
+        w(&sys, WB_TXDR, 0x02); // pointer byte (16-byte regfile: keep clear of the wrap)
+        assert_ne!(r(&sys, WB_ISR) & (1 << 1), 0, "TXIS again after 1/2 bytes");
+        w(&sys, WB_TXDR, 0x55);
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 6), 0, "TC@6 after 2/2 bytes");
+        assert_eq!(isr & (1 << 1), 0, "TXIS clear at TC");
+        assert_eq!(isr & 1, 0, "TXE clear at TC");
+        // Pointer write (ptr=0), then read of 1 byte.
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16));
+        w(&sys, WB_TXDR, 0x00);
+        w(&sys, WB_CR2, 0xA1 | (1 << 10) | (1 << 13) | (1 << 16));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 2), 0, "RXNE@2 after read ACK");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0xAB, "seeded byte read");
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 6), 0, "RX TC after 1/1 bytes");
+        assert_eq!(isr & (1 << 2), 0, "RXNE clear at TC");
+        // STOP generation clears TC (silicon): without it the latched TC
+        // re-pends the EV IRQ forever (guest ISR re-sends STOP per entry).
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        let isr = r(&sys, WB_ISR);
+        assert_eq!(isr & (1 << 6), 0, "TC clear after STOP");
+        assert_ne!(isr & (1 << 5), 0, "STOPF set after STOP");
+    }
+
+    /// WB EV IRQ delivery is deferred by bus time: flags (TXIS) read
+    /// instantly for polling drivers, but the NVIC pend lands only
+    /// after I2C_IRQ_DELAY instructions + a tick drain. Without the
+    /// deferral the synchronous model completes the whole transfer
+    /// before a semaphore-waiting driver thread registers its wait
+    /// (NuttX stm32h7 intstate race — PX4 FMUv6x at24c validation
+    /// timed out on every attempt, traced).
+    #[test]
+    fn wb_irq_pend_deferred_by_bus_time() {
+        let sys = system_with_regfile_init(vec![0; 16]);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1 | (1 << 1)); // PE|TXIE
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16)); // START write 1 byte
+        assert_ne!(r(&sys, WB_ISR) & (1 << 1), 0, "TXIS flag immediate");
+        assert!(!sys.p.nvic.borrow().irq_pending(30), "EV IRQ deferred");
+        let save = crate::system::INSTRUCTION_COUNT
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT
+            .store(save + 4096, std::sync::atomic::Ordering::Relaxed);
+        for s in sys.p.peripherals.iter() {
+            if s.start == I2C1 {
+                s.peripheral.borrow_mut().tick(&sys);
+            }
+        }
+        assert!(sys.p.nvic.borrow().irq_pending(30), "EV IRQ pended after delay+drain");
+        crate::system::INSTRUCTION_COUNT.store(save, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// WB master + I2cEeprom (24LC64T) round-trip in the exact shape the
+    /// NuttX at24c driver uses: one 5-byte write transfer ([addrHi,
+    /// addrLo, d0, d1, d2] — the transfer PX4 FMUv6x MTD loops on),
+    /// STOP, a 2-byte pointer write, STOP, then a 3-byte read transfer.
+    /// Pins data persistence + TC/RXNE flag lifecycle end to end.
+    #[test]
+    fn wb_eeprom_write_read_roundtrip() {
+        use crate::ext_devices::i2c_eeprom::{I2cEeprom, I2cEepromConfig};
+        let mut ext = crate::ext_devices::ExtDevices::default();
+        ext.i2c_eeproms.push(std::rc::Rc::new(std::cell::RefCell::new(
+            I2cEeprom::new(I2cEepromConfig {
+                peripheral: "I2C1".into(), address: 0x51, size: 8192,
+                content: vec![0xFF; 8192],
+            }),
+        )));
+        let sys = crate::system::test_system_with(&ext);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 0xD7); // PE + all ints (NuttX driver mask)
+        // Write [0x01, 0x02, 11, 22, 33] to 0x51, software end.
+        w(&sys, WB_CR2, 0xA2 | (1 << 13) | (5 << 16));
+        for b in [0x01u32, 0x02, 0x11, 0x22, 0x33] { w(&sys, WB_TXDR, b); }
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 6), 0, "TC after 5/5 write bytes");
+        assert_eq!(isr & (1 << 1), 0, "TXIS clear at TC");
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        assert_ne!(r(&sys, WB_ISR) & (1 << 5), 0, "STOPF after STOP");
+        w(&sys, WB_ICR, 1 << 5); // STOPCF
+        // Pointer write [0x01, 0x02] (separate transfer, like at24c_read).
+        w(&sys, WB_CR2, 0xA2 | (1 << 13) | (2 << 16));
+        w(&sys, WB_TXDR, 0x01);
+        w(&sys, WB_TXDR, 0x02);
+        assert_ne!(r(&sys, WB_ISR) & (1 << 6), 0, "TC after pointer write");
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        w(&sys, WB_ICR, 1 << 5); // STOPCF
+        // Read 3 bytes.
+        w(&sys, WB_CR2, 0xA3 | (1 << 10) | (1 << 13) | (3 << 16));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 2), 0, "RXNE@2 on read");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0x11, "byte0 round-trips");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0x22, "byte1 round-trips");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0x33, "byte2 round-trips");
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 6), 0, "RX TC after 3/3");
+        assert_eq!(isr & (1 << 2), 0, "RXNE clear at TC");
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        assert_ne!(r(&sys, WB_ISR) & (1 << 5), 0, "STOPF after read STOP");
+    }
+
+    /// WB master flow per RM0434 flowcharts: TXIS asserts on address
+    /// ACK with NO ADDRCF step (ADDRCF clears the slave-mode ADDR
+    /// bit only). Flipper's polling gauge driver waits TXIS
+    /// directly and never writes ADDRCF — against an ADDRCF-gated
+    /// TXE it timed out every transaction ("Device is not
+    /// responding" retry loop). RXNE likewise on read ACK.
+    #[test]
+    fn wb_master_tx_txis_without_addrcf() {
+        let sys = system_with_regfile_init(vec![0; 16]);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1); // PE
+        // Write txn, NO ADDRCF: TXIS@1 must assert on ACK alone.
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16));
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 1), 0, "TXIS@1 on address ACK (no ADDRCF)");
+        assert_ne!(isr & 1, 0, "TXE@0 on address ACK (no ADDRCF)");
+        w(&sys, WB_TXDR, 0x10); // pointer byte — accepted in AddrSent->Active flow
+        assert_ne!(r(&sys, WB_ISR) & (1 << 6), 0, "TC@6 after 1/1 bytes");
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        // Read txn, NO ADDRCF: RXNE must assert on ACK alone.
+        w(&sys, WB_CR2, 0xA1 | (1 << 10) | (1 << 13) | (1 << 16));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 2), 0, "RXNE@2 on read ACK (no ADDRCF)");
+        let _ = r(&sys, WB_RXDR);
+        assert_ne!(r(&sys, WB_ISR) & (1 << 6), 0, "RX TC after 1/1 reads");
+    }
+
+    /// WB RELOAD continuation (Flipper gauge driver, guest-traced):
+    /// phase 1 writes the register pointer with RELOAD (TCR latches);
+    /// phase 2 rewrites CR2 with a fresh NBYTES + AUTOEND but RELOAD
+    /// CLEARED and no START (same transfer, STM32Cube sequential
+    /// shape). Silicon rearms the byte counter on the TCR-pending
+    /// rewrite — the RELOAD bit in the new value only selects
+    /// TCR-vs-TC at the NEXT completion. Against a RELOAD-gated
+    /// rearm the counter stays 0, TC/STOPF never fire, and the
+    /// driver's STOPF poll burns its timeout ("Device is not
+    /// responding" retry on real Flipper core1).
+    #[test]
+    fn wb_tcr_reload_rearm_without_reload_bit() {
+        let sys = system_with_regfile_init(vec![0; 16]);
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1); // PE
+        // Phase 1: START + NBYTES=1 + RELOAD; ptr byte -> TCR.
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16) | (1 << 24));
+        assert_ne!(r(&sys, WB_ISR) & (1 << 1), 0, "TXIS@1 on ACK");
+        w(&sys, WB_TXDR, 0x00); // regfile pointer
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 7), 0, "TCR@7 after RELOAD phase");
+        assert_eq!(isr & (1 << 6), 0, "no TC in RELOAD phase");
+        // Phase 2: CR2 rewrite NBYTES=2 + AUTOEND, RELOAD clear, no START.
+        w(&sys, WB_CR2, 0xA0 | (2 << 16) | (1 << 25));
+        w(&sys, WB_TXDR, 0x01);
+        assert_eq!(r(&sys, WB_ISR) & (1 << 5), 0, "no early STOPF after 1/2 bytes");
+        w(&sys, WB_TXDR, 0x02);
+        let isr = r(&sys, WB_ISR);
+        assert_eq!(isr & (1 << 6), 0, "no TC in AUTOEND mode (rearmed)");
+        assert_ne!(isr & (1 << 5), 0, "AUTOEND STOPF@5 after rearmed completion");
+        assert_eq!(isr & (1 << 15), 0, "BUSY clear after AUTOEND stop");
+        // Bytes landed as data at regs 0/1 (no re-address): read back.
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 16) | (1 << 25));
+        w(&sys, WB_TXDR, 0x00); // pointer back to 0
+        w(&sys, WB_CR2, 0xA1 | (1 << 10) | (1 << 13) | (2 << 16));
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0x01, "regfile[0] holds phase-2 byte 1");
+        assert_eq!(r(&sys, WB_RXDR) & 0xFF, 0x02, "regfile[1] holds phase-2 byte 2");
     }
 
     /// WB RX from a seeded regfile + NACKF on an unmapped address.
@@ -1593,6 +1912,44 @@ mod tests {
         assert_ne!(r(&sys, WB_ISR) & (1 << 4), 0, "NACKF@4 on invalid address");
         w(&sys, WB_ICR, 1 << 4);
         assert_eq!(r(&sys, WB_ISR) & (1 << 4), 0, "NACKF cleared by ICR");
+    }
+
+    /// WB AUTOEND at the address phase (RM0433): a NACKed address or
+    /// an ACKed address with NBYTES=0 generates STOP by itself —
+    /// STOPF@5 sets and BUSY@15 drops without any TXDR traffic.
+    /// HAL_I2C_IsDeviceReady polls exactly this pair after START;
+    /// OpenMV's omv_i2c_scan probes 112 addresses this way (each
+    /// burned its full 100ms timeout before this fix).
+    #[test]
+    fn wb_autoend_stop_at_address_phase() {
+        let sys = system_with_regfile_init(vec![0u8; 16]); // device @0x50
+        wb_flip(&sys);
+        w(&sys, WB_CR1, 1); // PE
+        // NACK + AUTOEND (0x51 unmapped, NBYTES=0): STOPF + BUSY drop.
+        w(&sys, WB_CR2, 0xA2 | (1 << 13) | (1 << 25));
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 4), 0, "NACKF@4 on unmapped AUTOEND probe");
+        assert_ne!(isr & (1 << 5), 0, "AUTOEND STOPF@5 after NACK");
+        assert_eq!(isr & (1 << 15), 0, "BUSY clear after AUTOEND stop (NACK)");
+        w(&sys, WB_ICR, (1 << 4) | (1 << 5)); // NACKCF|STOPCF
+        assert_eq!(r(&sys, WB_ISR) & 0x30, 0, "NACKF/STOPF cleared by ICR");
+        // ACK + NBYTES=0 + AUTOEND (0x50 present): STOPF, no NACKF.
+        w(&sys, WB_CR2, 0xA0 | (1 << 13) | (1 << 25));
+        let isr = r(&sys, WB_ISR);
+        assert_eq!(isr & (1 << 4), 0, "no NACKF on ACKed probe");
+        assert_ne!(isr & (1 << 5), 0, "AUTOEND STOPF@5 after ACK+NBYTES0");
+        assert_eq!(isr & (1 << 15), 0, "BUSY clear after AUTOEND stop (ACK)");
+        w(&sys, WB_ICR, 1 << 5); // STOPCF
+        // No AUTOEND + NACK: no STOPF, BUSY stays; explicit STOP sets it.
+        w(&sys, WB_CR2, 0xA2 | (1 << 13));
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 4), 0, "NACKF@4 without AUTOEND");
+        assert_eq!(isr & (1 << 5), 0, "no STOPF without AUTOEND");
+        assert_ne!(isr & (1 << 15), 0, "BUSY held without AUTOEND");
+        w(&sys, WB_CR2, 1 << 14); // STOP
+        let isr = r(&sys, WB_ISR);
+        assert_ne!(isr & (1 << 5), 0, "STOPF@5 after explicit STOP post-NACK");
+        assert_eq!(isr & (1 << 15), 0, "BUSY clear after explicit STOP");
     }
 
     /// WB slave mode falls out of the shared engine: OAR1 (OA1EN@15,

@@ -6,6 +6,10 @@ const USART_IRQ_OFFSET: i32 = 37;
 
 fn usart_irq(name: &str) -> Option<i32> {
     match name {
+        // STM32WB0 names its USART1 block plain "USART"
+        // (stm32wb09.svd USART @0x41004000; USART1_IRQn = 8 in
+        // stm32wb09.h). Only WB0 SVDs use the digitless name.
+        "USART" => Some(8),
         "USART1" => Some(37),
         "USART2" => Some(38),
         "USART3" => Some(39),
@@ -17,6 +21,16 @@ fn usart_irq(name: &str) -> Option<i32> {
         // WB55 LPUART1 (SVD IRQ 37; derivedFrom USART1, so the
         // mod.rs wb_layout detection flips its layout like USART1).
         "LPUART1" => Some(37),
+        // STM32G071 LPUART (SVD names the block plain "LPUART";
+        // shares USART3_USART4_LPUART1 = IRQ29 per stm32g071.svd).
+        // The mod.rs USART IRQ override keeps per-map seats exact
+        // where the SVD declares interrupts on the block itself.
+        "LPUART" => Some(29),
+        // STM32F0 USART4/USART5 (F0x2 USART3_4 / F0x0
+        // USART3_4_5_6 = IRQ29, stm32f0x2.svd / stm32f0x0.svd;
+        // F4 maps name these UART4/UART5 instead).
+        "USART4" => Some(29),
+        "USART5" => Some(29),
         _ => None,
     }
 }
@@ -351,6 +365,13 @@ impl Usart {
 
     /// Queued TX length (harness scope probe: how many bytes the guest
     /// emitted — lets a test assert CTSE held bytes back, then released).
+    /// Queued RX byte count (driver DMA-gating probe: a peri->mem DMA
+    /// completion must wait until the guest's NDTR bytes actually
+    /// arrived — phantom-zero completions desync byte-stream parsers).
+    pub fn rx_available(&self) -> u32 {
+        self.rx_buf.len() as u32
+    }
+
     pub fn tx_len(&self) -> usize {
         self.tx_data.len()
     }
@@ -427,6 +448,9 @@ impl Usart {
     pub(crate) fn set_irq(&mut self, irq: i32) {
         self.irq_num = irq;
     }
+
+    /// Current pend line (scope probe for the SVD IRQ-override pin).
+    pub(crate) fn irq(&self) -> i32 { self.irq_num }
 
     /// Current IRQ line (scope probe for the from_svd override pin).
     pub(crate) fn irq_num(&self) -> i32 {
@@ -694,6 +718,24 @@ mod tests {
         (sys, u)
     }
 
+    // RX queue depth probe (driver DMA gate): counts queued bytes,
+    // decrements on DR read — the JS driver holds UART RX DMA
+    // completions until NDTR bytes are actually queued (Pybricks
+    // prime BT HCI desync'd on phantom-zero completions).
+    #[test]
+    fn rx_available_counts_queue() {
+        let (sys, mut boxed) = usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        assert_eq!(u.rx_available(), 0);
+        u.rx_byte(&sys, 0x41);
+        u.rx_byte(&sys, 0x42);
+        u.rx_byte(&sys, 0x43);
+        assert_eq!(u.rx_available(), 3);
+        // Direct field pop mirrors read_dr's queue consumption.
+        assert_eq!(u.rx_buf.remove(0), 0x41);
+        assert_eq!(u.rx_available(), 2);
+    }
+
     // G474 USART IRQ override (mod.rs from_svd, LPTIM pattern): the
     // SVD's interrupt values win over the name defaults — LPUART1
     // pends 91 on G474 (WB seat is 37); USART2 keeps 38 (the G474
@@ -706,6 +748,35 @@ mod tests {
             &crate::ext_devices::ExtDevices::default(),
         );
         for (base, want) in [(0x4000_4400u32, 38), (0x4000_8000u32, 91)] {
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no USART slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let u = b.as_any_mut().downcast_mut::<Usart>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a Usart"));
+            assert_eq!(u.irq_num(), want, "slot {base:#x} IRQ");
+        }
+    }
+
+    // Keil F407 SVD derived-block trap: UART7 (derivedFrom UART4) and
+    // UART8 (derivedFrom UART5) carry interrupt blocks naming the
+    // SOURCE peripheral (52/53). The from_svd override must reject
+    // the inherited values (name mismatch) and keep the silicon
+    // seats 82/83 — applying 52 pends UART7 TX on a vector nobody
+    // enables (PX4 enables IRQ82), wedging console TX forever.
+    #[test]
+    fn f407_uart7_8_irq_not_inherited_from_derived_svd() {
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f407.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        for (base, want) in [
+            (0x4001_1000u32, 37), // USART1
+            (0x4000_4C00u32, 52), // UART4
+            (0x4000_5000u32, 53), // UART5
+            (0x4000_7800u32, 82), // UART7 (SVD says UART4/52 — rejected)
+            (0x4000_7C00u32, 83), // UART8 (SVD says UART5/53 — rejected)
+        ] {
             let slot = p.peripherals.iter().find(|s| s.start == base)
                 .unwrap_or_else(|| panic!("no USART slot at {base:#x}"));
             let mut b = slot.peripheral.borrow_mut();

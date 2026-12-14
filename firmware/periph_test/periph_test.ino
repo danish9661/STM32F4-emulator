@@ -51,7 +51,7 @@ static volatile uint32_t dma_irq_fired;
 
 extern "C" void DMA2_Stream0_IRQHandler(void) {
     dma_irq_fired = 1;
-    DMA2_LIFCR = (1 << 4);
+    DMA2_LIFCR = (1 << 5); // CTCIF0: silicon TCIF0 seat is LIFCR bit5
 }
 
 static void uart_init(void) {
@@ -218,10 +218,11 @@ void setup() {
 
     // 7. DMA LISR status bits
     CHECK(DMA2_LISR != 0, "DMA LISR non-zero after xfer");
-    CHECK(DMA2_LISR & (1 << 4), "DMA LISR TCIF set");
-    CHECK(DMA2_LISR & (1 << 3), "DMA LISR HTIF set");
-    DMA2_LIFCR = (1 << 4);
-    CHECK((DMA2_LISR & (1 << 4)) == 0, "DMA LISR TCIF cleared via LIFCR");
+    // Silicon seats (RM0090): TCIF0=bit5, HTIF0=bit4 of LISR.
+    CHECK(DMA2_LISR & (1 << 5), "DMA LISR TCIF set");
+    CHECK(DMA2_LISR & (1 << 4), "DMA LISR HTIF set");
+    DMA2_LIFCR = (1 << 5);
+    CHECK((DMA2_LISR & (1 << 5)) == 0, "DMA LISR TCIF cleared via LIFCR");
 
     // 8. DMA interrupt test
     dma_irq_fired = 0;
