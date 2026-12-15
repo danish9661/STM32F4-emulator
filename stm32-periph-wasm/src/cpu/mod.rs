@@ -227,6 +227,29 @@ struct SavedFp {
     vpr: u32,
 }
 
+/// Pre-instruction snapshot for precise deferred data faults (S6 class 2):
+/// the run loop copies this before executing an instruction that can latch
+/// a deferred fault (MPU/tz/unalign armed, or a load-class opcode whose
+/// destination must survive a bus fault) and restores it at the loop-top
+/// raise, so the exception frame stacks the FAULTING PC and the pre-load
+/// register values (rsemu `Exec::execute_one` boundary; DDI0553 precise
+/// data faults). Taken only on the armed/load path — the unarmed polling
+/// hot path pays two field stores (`pend_pc`/`pend_ipsr`) and no copy.
+/// Load-multiple instructions are excluded (rsemu binds each register as
+/// it loads and restores only the base — DDI 0403E.b B1.5.10); store
+/// multiples restore (base/SP writeback must not happen on fault).
+#[derive(Clone, Copy)]
+struct PreciseSnap {
+    regs: Regs,
+    it_cond: u8,
+    it_mask: u8,
+    it_n: u8,
+    it_idx: u8,
+    it_pred: bool,
+    excl_addr: Option<u32>,
+    ipsr: u32,
+}
+
 /// One entered exception: the IRQ (for IPSR restore on nested returns and
 /// NVIC active-bit hygiene), the stack its frame went onto, and the frame
 /// size the eventual return must unstack (tail-chain reuses it instead).
@@ -428,6 +451,18 @@ pub struct Cpu {
     /// arm (0 if predication skipped the arm). Lets a probe read the
     /// exact gate/IT state at the wedging svc without cadence change.
     pub dbg_svc_tramp: [u32; 10],
+    /// Precise-deferred-fault snapshot of the LAST executed instruction
+    /// (see PreciseSnap): survives `run()` slice boundaries because the JS
+    /// driver steps in slices and a fault latched at a slice end must
+    /// restore at the next slice's loop-top raise. Cleared on `reset()`
+    /// and when consumed at a raise. `pend_pc`/`pend_ipsr` are set for
+    /// every instruction (the PC rewind is free); the snapshot copy is
+    /// only taken when a fault channel is armed or the opcode is a
+    /// load class.
+    pend_snap: Option<PreciseSnap>,
+    pend_pc: u32,
+    pend_ipsr: u32,
+    pend_valid: bool,
 }
 
 /// Sentinel for "no buffered/prefetched ART line".
@@ -494,6 +529,10 @@ impl Cpu {
             dbg_tail_fp_mismatch: 0,
             dbg_exc_log: Vec::new(),
             dbg_svc_tramp: [0; 10],
+            pend_snap: None,
+            pend_pc: 0,
+            pend_ipsr: 0,
+            pend_valid: false,
         }
     }
     pub fn reset(&mut self, sp: u32, pc: u32) {
@@ -527,6 +566,10 @@ impl Cpu {
         self.dbg_tail_fp_mismatch = 0;
         self.dbg_exc_log.clear();
         self.dbg_svc_tramp = [0; 10];
+        self.pend_snap = None;
+        self.pend_pc = 0;
+        self.pend_ipsr = 0;
+        self.pend_valid = false;
         crate::system::set_cpu_context(true, false);
         crate::system::set_current_ipsr(0);
         // A reboot must not inherit a deferred fault from the old run.
@@ -827,8 +870,14 @@ impl Cpu {
                 // HardFault: Secure -1 (or -3 with BFHFNMINS), NS -1.
                 if !ns_inst && self.tz && sys.p.tz_aircr_bit(sys, 13) { -3 } else { -1 }
             }
-            -9 => -1,  // S4: SecureFault — fixed just under HardFault (v1; see §101)
-            -12 | -11 | -10 | -5 | -4 | -2 | -1 => {
+            -12 | -11 | -10 | -9 | -5 | -4 | -2 | -1 => {
+                // -9 SecureFault joins here (S6 class 9): its priority is
+                // the programmable SHPR1 PRI_7 byte (rsemu `priority_for`
+                // falls through to `priority[7]`, default 0), NOT a fixed
+                // -1. A fixed -1 made every SecureFault preempt the
+                // priority-0 SVC handler in rand053, where rsemu
+                // escalates INVEP to HardFault (0 >= 0). SecureFault is
+                // never banked, so ns_inst is always false for it.
                 sys.p.sys_priority_byte(sys, (irq + 16) as u32, ns_inst) as i32
             }
             _ if irq >= 0 => self.nvic_cell(sys).borrow().ext_priority(irq) as i32,
@@ -991,7 +1040,7 @@ impl Cpu {
             }
         };
         let bits = self.nvic_cell(sys).borrow().pending_bits();
-        for half in 0..2 {
+        for half in 0..bits.len() {
             let mut b = bits[half];
             while b != 0 {
                 let bit = half as i32 * 128 + b.trailing_zeros() as i32;
@@ -1123,12 +1172,21 @@ impl Cpu {
             self.take_exception(sys, mem, -9);
             return;
         }
-        // Escalation: the Secure HardFault (rsemu: a disabled/blocked
-        // SecureFault escalates to Secure state).
-        if !self.secure {
-            self.switch_security(sys);
+        // Escalation: the Secure HardFault (rsemu `resolve`: a
+        // disabled/blocked SecureFault escalates to Secure state).
+        // Do NOT pre-switch (the old code did, landing the frame on the
+        // Secure stack): entry pushes on the CURRENT stack and
+        // `taken` switches after stacking (take_exception_inst's
+        // cross-state finish), so take the Secure instance explicitly
+        // and let that machinery order it (S6 class 9: frame on the
+        // interrupted NS stack, handler SP = Secure MSP).
+        if self.exception_masked_inst(sys, -13, false) {
+            // Even the Secure HardFault is blocked (FAULTMASK): lockup.
+            self.fault = Some(CpuFault { pc: self.regs.r[15] & !1, op1: 0xDEAD, op2: 0, len: 2 });
+            return;
         }
-        self.raise_sync(sys, mem, -13);
+        self.nvic_cell(sys).borrow_mut().take_pending_inst(-13, false);
+        self.take_exception_inst(sys, mem, -13, false);
     }
 
     /// WFI/WFE sleep-entry rule for the thumb decoder (`pub(crate)`): sleep
@@ -1287,9 +1345,24 @@ impl Cpu {
         // guests reading stackedPC-2 (TF-M SPM SVC integrity check)
         // see the opcode byte instead of the SVC imm8.
         wr(mem, basic.wrapping_add(24), self.regs.r[15] & !1);
-        // xPSR with the T-bit set (R0 landed lowest, xPSR highest), plus
-        // the ALIGN pad flag (bit 9) when STKALIGN padded above.
-        let xpsr = self.regs.xpsr | 0x01000000 | if pad != 0 { 0x200 } else { 0 };
+        // Stacked xPSR is the LIVE xPSR (R0 landed lowest, xPSR
+        // highest), plus the ALIGN pad flag (bit 9) when STKALIGN
+        // padded above. Live T is 1 on every entry except INVSTATE
+        // (thumb.rs invstate_fault clears it before raising so the
+        // stacked T=0 silicon shows) — do not force it back here.
+        // The IPSR field is the INTERRUPTED context's exception number
+        // (thread = 0), NOT the incoming exception's and NOT whatever
+        // stale bits regs.xpsr happens to hold (nothing maintains
+        // [8:0] there; self.ipsr is the live register). PushStack
+        // stacks the preempted context whole, then ExceptionTaken
+        // installs the new IPSR (DDI 0403E.b B1.5.6; rsemu exec.rs
+        // entry strips EXCEPTION then ORs the live value back,
+        // tz.rs tz_entry preserves it in retpsr). S6 class 11/a15:
+        // a return-fault entry from a handler must stack that
+        // handler's number (11), and a nested preemption the outer
+        // handler's — regs.xpsr's frozen 0 was wrong for both.
+        let xpsr = (self.regs.xpsr & !0x1FF) | (self.ipsr & 0x1FF)
+            | if pad != 0 { 0x200 } else { 0 };
         wr(mem, basic.wrapping_add(28), xpsr);
         thumb::sync_it_xpsr(self); // handler starts with ITSTATE=0 in live xPSR
         // Handler mode always runs on MSP: see the SP selection at the
@@ -1450,6 +1523,7 @@ impl Cpu {
                 None => {
                     self.note_invpc(1, self.exc_stack.len() as u32, self.exc_stack.last().map(|e| e.irq));
                     Self::latch_invpc(sys);
+                    self.deactivate_returning(sys);
                     self.raise_sync(sys, mem, Self::usage_target(sys));
                     return self.fault.is_none();
                 }
@@ -1460,6 +1534,7 @@ impl Cpu {
                 None => {
                     self.note_invpc(1, self.exc_stack.len() as u32, self.exc_stack.last().map(|e| e.irq));
                     Self::latch_invpc(sys);
+                    self.deactivate_returning(sys);
                     self.raise_sync(sys, mem, Self::usage_target(sys));
                     return self.fault.is_none();
                 }
@@ -1489,7 +1564,31 @@ impl Cpu {
             let cur = self.secure;
             if (!cur || !es_sec) && (!dcrs || es_sec) {
                 sys.p.latch_secure_status(1 << 2, None); // SFSR.INVER
+                self.deactivate_returning(sys);
                 self.raise_secure(sys, mem, 1 << 2, None);
+                return self.fault.is_none();
+            }
+            // S4 ValidateExceptionReturn second arm (rsemu exec/tz.rs:1168,
+            // MIT): the returning exception must be ACTIVE for the state
+            // ES claims (`is_active_for(returning, es)`). A Secure handler
+            // forging ES=Non-secure (DCRS=1, so the INVER gate above does
+            // not fire) is INVPC, not a callee-frame return -- without
+            // this the INVIS pre-check below misreads stacked R0 as the
+            // shield signature and takes SecureFault. Our entry record's
+            // `to_secure` IS the handler's active instance (banked:
+            // per-state active bits; non-banked: taken-to state), so ES
+            // must equal it; no live entry (thread-mode bx lr) is never
+            // active. INVPC goes through the UsageFault ladder AFTER
+            // deactivation, like rsemu `return_fault`: the escalation
+            // compares against the outer/thread execution priority.
+            let not_active = match self.exc_stack.last() {
+                Some(e) => es_sec != e.to_secure,
+                None => true,
+            };
+            if not_active {
+                Self::latch_invpc(sys);
+                self.deactivate_returning(sys);
+                self.raise_sync(sys, mem, Self::usage_target(sys));
                 return self.fault.is_none();
             }
             // S4 callee integrity pre-check (before any pops): a return
@@ -1517,6 +1616,7 @@ impl Cpu {
                 crate::system::set_current_secure(save_sec);
                 if sig != expected {
                     sys.p.latch_secure_status(1 << 1, None); // SFSR.INVIS
+                    self.deactivate_returning(sys);
                     self.raise_secure(sys, mem, 1 << 1, None);
                     return self.fault.is_none();
                 }
@@ -1805,6 +1905,22 @@ impl Cpu {
         let lr = mem.read32(sp.wrapping_add(20));
         let retpc = mem.read32(sp.wrapping_add(24));
         let xpsr = mem.read32(sp.wrapping_add(28));
+        // S4 PopStack IPSR contradiction (rsemu exec/tz.rs:1245, MIT):
+        // the stacked xPSR's IPSR field must agree with the mode the
+        // EXC_RETURN names -- a thread return over a handler frame
+        // (IPSR != 0) or a handler return over a thread frame
+        // (IPSR == 0) is INVPC. The returning entry is already popped
+        // and deactivated above, so the UsageFault ladder escalates
+        // exactly like rsemu `return_fault` (UsageFault under a
+        // thread/prio-256 outer, HardFault under a priority-0 outer).
+        // Gated to the TZ decoder: the v7 path keeps its crafted-frame
+        // returns (ChibiOS epilogue xPSR=0x01000000's are IPSR-consistent,
+        // but v7 silicon has no such check in this tree's model).
+        if tz_on && to_handler == (xpsr & 0x1FF == 0) {
+            Self::latch_invpc(sys);
+            self.raise_sync(sys, mem, Self::usage_target(sys));
+            return self.fault.is_none();
+        }
         // ITSTATE restores from the STACKED xPSR (silicon: EPSR.IT rides
         // the frame; there is no side stack). The it_stack pop above only
         // feeds the tail-chain push bookkeeping — guest-crafted frames
@@ -1938,6 +2054,25 @@ impl Cpu {
         true
     }
 
+    /// Deactivate the returning exception before raising a return fault
+    /// (rsemu `deactivate(returning, es)` ahead of `return_fault`,
+    /// exec/tz.rs:1172): the fault's escalation (`resolve`) compares
+    /// against the POST-deactivate execution priority (outer handler or
+    /// thread 256), not the returning handler's. Without this an INVPC/
+    /// INVER/INVIS raised at a priority-0 handler wrongly escalates to
+    /// HardFault (S6 class 9 pins). The guest frame itself stays on the
+    /// stack untouched (the fault handler stacks above it, as before);
+    /// only the host-side entry/active bookkeeping pops here.
+    fn deactivate_returning(&mut self, sys: &WasmSystem) {
+        if let Some(ret) = self.exc_stack.pop() {
+            let ns = self.tz
+                && crate::peripherals::nvic::Nvic::is_banked_exc(ret.irq)
+                && !ret.to_secure;
+            self.nvic_cell(sys).borrow_mut().clear_active_inst(ret.irq, ns);
+            Self::clear_shcsr_active_inst(sys, ret.irq, ns);
+        }
+    }
+
     /// Abandon an exception return for a fault raised before unstacking
     /// (forged LR, NONBASETHRDENA): the popped entry is already gone, so
     /// the CPU is logically back in thread mode — publish that BEFORE
@@ -1979,8 +2114,11 @@ impl Cpu {
     /// fault it derives (rsemu pend_stkof): UsageFault when enabled,
     /// else HardFault with HFSR.FORCED.
     fn pend_stkof(&self, sys: &WasmSystem, ns_inst: bool) {
-        let cfsr = sys.p.read(sys, 0xE000ED28, 4);
-        sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 20));
+        // S6 CFSR banking: this latch can run AFTER the cross-state
+        // switch (entry complete, line ~1493), so it must target the
+        // interrupted context's bank explicitly (rsemu `derive` runs
+        // pre-switch; `set_cfsr_of(interrupted)` is the same bank).
+        sys.p.tz_latch_cfsr(sys, 1 << 20, ns_inst);
         if sys.p.shcsr_enable_inst(18, ns_inst) {
             self.nvic_cell(sys).borrow_mut().pend_inst(-10, ns_inst, true);
         } else {
@@ -2007,15 +2145,23 @@ impl Cpu {
             // or with `alt` (TTA) the OTHER state's banked MPU at the
             // other state's privilege (privileged_for).
             let secure = self.secure;
-            if let Some(attr) = sys.p.tz_attribution(addr) {
-                if let Some(n) = attr.sregion {
-                    resp |= (n as u32) << 8 | (1 << 17);
-                }
-                if let Some(n) = attr.iregion {
-                    resp |= (n as u32) << 24 | (1 << 23);
-                }
-                if secure && !attr.ns {
-                    resp |= 1 << 22; // S
+            // Security half is Secure-execution only: from Non-secure
+            // state SREGION/SRVALID/IREGION/IRVALID report zero (DDI
+            // 0553 TT_RESP; rsemu `tt_response_tz` gates the whole
+            // attribution half on `secure`). S6 re-run rand130: NS TT
+            // leaked SRVALID|SREGION=1 here while rsemu reported
+            // background R|RW only.
+            if secure {
+                if let Some(attr) = sys.p.tz_attribution(addr) {
+                    if let Some(n) = attr.sregion {
+                        resp |= (n as u32) << 8 | (1 << 17);
+                    }
+                    if let Some(n) = attr.iregion {
+                        resp |= (n as u32) << 24 | (1 << 23);
+                    }
+                    if !attr.ns {
+                        resp |= 1 << 22; // S
+                    }
                 }
             }
             if running_priv || alt {
@@ -2328,9 +2474,13 @@ impl Cpu {
         self.regs.r[15] = handler | 1;
     }
 
-    /// Raise a bus fault: latch BFSR (PRECISERR for data, IACCVIOL for
-    /// fetch) + BFARVALID + BFAR, then route by SHCSR.BUSFAULTENA
-    /// (default escalates to HardFault).
+    /// Raise a bus fault: latch BFSR (PRECISERR for data, IBUSERR for
+    /// fetch), then route by SHCSR.BUSFAULTENA (default escalates to
+    /// HardFault). BFARVALID + BFAR are data-only: a fetch fault sets
+    /// IBUSERR only and does not write BFAR (ARM BFSR table: IBUSERR
+    /// "does not write a fault address to the BFAR", PRECISERR does;
+    /// rsemu `bus_fault` Fetch => far=None). S6 rand168 (BL to
+    /// unmapped: ours was 0x8100, rsemu 0x0100).
     fn raise_bus(&mut self, sys: &WasmSystem, mem: &mut FlatMemory, addr: u32, exec: bool) {
         // ARMv6-M strict: no BusFault vector and no SHCSR.BUSFAULTENA —
         // every bus error is a HardFault, BFSR/BFAR stay zero.
@@ -2338,10 +2488,12 @@ impl Cpu {
             self.raise_sync(sys, mem, -13);
             return;
         }
-        let bfsr = if exec { (1 << 8) | (1 << 15) } else { (1 << 9) | (1 << 15) };
+        let bfsr = if exec { 1 << 8 } else { (1 << 9) | (1 << 15) };
         let cfsr = sys.p.read(sys, 0xE000ED28, 4);
         sys.p.write(sys, 0xE000ED28, 4, cfsr | bfsr);
-        sys.p.write(sys, 0xE000ED38, 4, addr); // BFAR
+        if !exec {
+            sys.p.write(sys, 0xE000ED38, 4, addr); // BFAR (data faults only)
+        }
         // S5c: BUSFAULTENA canonical storage is the Secure SHCSR word
         // (shared view under BFHFNMINS) — consult it directly rather
         // than the live view, which hides the bit from NS when
@@ -2353,6 +2505,35 @@ impl Cpu {
         };
         self.raise_sync(sys, mem, target);
     }
+    /// Whether a fetch at `addr` is refused by permission rather than by
+    /// the bus (S6 §227 class F, rand019/062): the MPU denies it, or the
+    /// default memory map marks it execute-never — the Peripheral span
+    /// 0x40000000-0x5FFFFFFF and everything from 0xA0000000 up are XN in
+    /// the default map even with the MPU off (DDI 0553 `MPUCheck`/
+    /// `DefaultPermissions`; PM0214 Table 19; rsemu `fetch`:
+    /// `mpu_enabled` ? `check_mpu_enabled` : `default_xn` =>
+    /// `mpu_fault(Fetch)`). A matched MPU region with XN clear permits
+    /// the fetch (then any refusal is the bus's), except System space
+    /// (>= 0xE0000000), which no region can make executable.
+    /// ARMv6-M strict keeps the BusFault path (no MemManage vector;
+    /// both routes escalate to HardFault with no latch there).
+    fn fetch_denied_memmanage(&self, sys: &WasmSystem, addr: u32) -> bool {
+        if crate::system::is_mpu_enabled()
+            && sys.p.mpu_check(addr, 2, false, true).is_some()
+        {
+            return true;
+        }
+        let default_xn = (0x4000_0000..0x6000_0000).contains(&addr) || addr >= 0xA000_0000;
+        if !default_xn {
+            return false;
+        }
+        if addr >= 0xE000_0000 {
+            return true;
+        }
+        crate::system::is_mpu_enabled() && sys.p.mpu_tt_region(addr).is_none()
+            || !crate::system::is_mpu_enabled()
+    }
+
     /// SHCSR.MEMFAULTENA clear escalates to HardFault (silicon rule);
     /// priority gating/escalation runs through raise_sync. With delivery
     /// off this is a loud CPU halt like SVC/NOCP. Any stale deferred fault
@@ -2367,14 +2548,85 @@ impl Cpu {
             return;
         }
         let (bits, mar) = if exec {
-            (1 << 0, Some(addr)) // IACCVIOL + MMARVALID
+            // IACCVIOL only: a fetch fault never writes MMFAR and never
+            // sets MMARVALID (PM0214 §4.4.13/DUI 0553A MMFSR table:
+            // "The processor has not written a fault address to the
+            // MMAR"; rsemu `mpu_fault(Fetch)` far=None). S6 §227
+            // class F latch half (rand019/062 fetches).
+            (1 << 0, None)
         } else {
             (1 << 1, Some(addr)) // DACCVIOL + MMARVALID
         };
-        crate::system::latch_memmanage_fault(sys, bits | (1 << 7), mar);
+        // MMARVALID rides only with a written MMFAR (data faults).
+        let bits = if mar.is_some() { bits | (1 << 7) } else { bits };
+        crate::system::latch_memmanage_fault(sys, bits, mar);
         let shcsr = sys.p.read(sys, 0xE000ED24, 4);
         let irq = if shcsr & (1 << 16) != 0 { -12 } else { -13 };
         self.raise_sync(sys, mem, irq);
+    }
+
+    /// Load-class opcode test for the snapshot gate (bus faults can latch
+    /// with every fault channel disarmed — unmapped data — and a precise
+    /// load fault must preserve Rd). Opcode-only (no fetch): 16-bit load
+    /// forms by top bits, wide loads by the F8/E8/EC/ED spaces (some
+    /// stores slip in — a wasted snapshot on the cold path, never a
+    /// missed load). Multi-loads (LDM/POP/LDRD/VLDM) are excluded by
+    /// `multi_load_class` at each call site.
+    fn is_load_class(op: u16, wide: bool) -> bool {
+        if !wide {
+            matches!(op & 0xF800, 0x4800 | 0x6800 | 0x7800 | 0x8800 | 0x9800)
+                || (op & 0xF000) == 0x5000 // LDRSB/LDRSH imm+reg space
+        } else {
+            matches!(op & 0xFE00, 0xF800 | 0xE800 | 0xEC00 | 0xED00)
+        }
+    }
+
+    /// Load-MULTIPLE classifier: a fault part-way binds what loaded
+    /// (rsemu `correct_block_load`, DDI 0403E.b B1.5.10), so the snapshot
+    /// restore must NOT run for these — PC rewind only. Mirrors the
+    /// decoder's arm order (LDREX/STREX/TT nibbles claimed before LDRD).
+    /// First-halfword only — every class above is decided by o1 bits.
+    fn multi_load_class(op: u16, wide: bool) -> bool {
+        if !wide {
+            (op & 0xFE00) == 0xBC00 // POP
+                || ((op & 0xF800) == 0xC800 && op & 0x0800 != 0) // LDMIA (L=1)
+        } else {
+            let o1 = op;
+            // E8/E9 space only: the F8 load/store space shares bits[11:9]
+            // and must not classify as LDM (0xF8B5 ldrh.w caught this).
+            ((o1 & 0xF800) == 0xE800 && (o1 & 0x0E40) == 0x0800 && o1 & 0x0010 != 0) // LDM/POP.W (L=1)
+                || ((o1 & 0xF800) == 0xE800
+                    && (o1 & 0x0E40) == 0x0840
+                    && o1 & 0x0010 != 0
+                    && !matches!(o1 & 0x0FF0, 0x0840 | 0x0850 | 0x08C0 | 0x08D0)) // LDRD
+                || ((o1 & 0xFE00) == 0xEC00 && o1 & 0x0010 != 0) // VLDM/VPOP (L=1)
+        }
+    }
+
+    /// Restore the precise fault boundary recorded for the last executed
+    /// instruction (see PreciseSnap) before a deferred fault raise stacks
+    /// its frame: PC rewinds to the faulting instruction and, when a
+    /// snapshot was taken, registers/IT/exclusive state return to their
+    /// pre-instruction values (a precise load fault leaves Rd untouched;
+    /// a dropped store keeps its dropped-write semantics). Skipped when
+    /// an exception was taken during the instruction (`ipsr` moved) —
+    /// the frame then belongs to that synchronous take, not this latch.
+    /// Consumes the snapshot either way.
+    fn apply_pend_precise(&mut self) {
+        if self.pend_valid && self.ipsr == self.pend_ipsr {
+            if let Some(s) = self.pend_snap.take() {
+                self.regs = s.regs;
+                self.it_cond = s.it_cond;
+                self.it_mask = s.it_mask;
+                self.it_n = s.it_n;
+                self.it_idx = s.it_idx;
+                self.it_pred = s.it_pred;
+                self.excl_addr = s.excl_addr;
+            }
+            self.regs.r[15] = self.pend_pc | 1;
+        }
+        self.pend_snap = None;
+        self.pend_valid = false;
     }
 
     pub fn run(&mut self, sys: &WasmSystem, mem: &mut FlatMemory, budget: u32) -> u32 {
@@ -2393,12 +2645,22 @@ impl Cpu {
             if self.sleeping {
                 break;
             }
+            // Debug halt (host-set between steps, or set by a
+            // breakpoint/watchpoint inside the loop — those break
+            // directly): a halted core runs nothing. Checked at slice
+            // entry only (done==0): on the single-threaded wasm target
+            // the host cannot set it mid-slice, and self-halts break
+            // at their trip points below.
+            if done == 0 && crate::debug_fabric::halted() {
+                break;
+            }
             let trace_on = TRACE_ON.load(Ordering::Relaxed);
             let tb_on = TB_ACTIVE.load(Ordering::Relaxed);
             // Deferred SecureFault (S4, see mem.rs mpu_deny): oldest
             // fault first, ahead of the MPU channel.
             if crate::system::secure_fault_pending() {
                 if let Some((bits, addr)) = crate::system::take_secure_fault() {
+                    self.apply_pend_precise();
                     self.raise_secure(sys, mem, bits, addr);
                     if self.fault.is_some() {
                         break;
@@ -2414,6 +2676,7 @@ impl Cpu {
             // take still test-and-consumes, so semantics are identical.
             if crate::system::mpu_fault_pending() {
                 if let Some((addr, exec)) = crate::system::take_mpu_fault() {
+                    self.apply_pend_precise();
                     self.raise_memmanage(sys, mem, addr, exec);
                     // raise_memmanage either takes an exception (continues
                     // below) or records a loud halt (breaks next check).
@@ -2428,6 +2691,7 @@ impl Cpu {
             // no fault address register, so only presence matters).
             if crate::system::align_fault_pending() {
                 if crate::system::take_align_fault().is_some() {
+                    self.apply_pend_precise();
                     // ARMv6-M strict: no UsageFault vector / UNALIGNED
                     // latch — straight to HardFault. (usage_target's
                     // other callers are 32-bit-only arms the exec32
@@ -2450,9 +2714,17 @@ impl Cpu {
             }
             // Deferred wild access (data path, or a straddling/o2 fetch the
             // pre-check below could not see): raise with the latched class.
+            // A deferred FETCH refusal into default-XN space (or an
+            // MPU-denied fetch) is MemManage, not BusFault (S6 §227
+            // class F; see `fetch_denied_memmanage`).
             if crate::system::bus_fault_pending() {
                 if let Some((addr, exec)) = crate::system::take_bus_fault() {
-                    self.raise_bus(sys, mem, addr, exec);
+                    self.apply_pend_precise();
+                    if exec && self.fetch_denied_memmanage(sys, addr) {
+                        self.raise_memmanage(sys, mem, addr, true);
+                    } else {
+                        self.raise_bus(sys, mem, addr, exec);
+                    }
                     if self.fault.is_some() {
                         break;
                     }
@@ -2464,22 +2736,56 @@ impl Cpu {
             // fetch (guest-RAM read + next block stage/copy) here so
             // read-only poll loops progress without a peripheral
             // store. One relaxed peek in the common case.
-            if crate::system::mdma_link_pending() {
+            if crate::system::mdma_link_pending() || crate::system::gpdma_link_pending()
+                || crate::system::alif_usb_job_pending() {
                 mem.service_sync_dma();
             }
             let pc = self.regs.r[15] & !1;
             if trace_on {
                 TRACE_BUF.lock().unwrap().push(pc);
             }
-            // Precise bus fault on a wild fetch: raise before executing
+            // Precise fault on a wild fetch: raise before executing
             // anything (a deferred dummy-NOP would advance PC and let the
-            // re-fault clobber BFAR).
+            // re-fault clobber BFAR). Class by permission first
+            // (rsemu `fetch_tz` order, MIT): TrustZone attribution
+            // (INVEP/INVTRAN), then MPU/default-map execute permission
+            // (denied => MemManage IACCVIOL, S6 §227 class F), else the
+            // bus refusal is a BusFault IBUSERR.
             if !mem.is_mapped(pc) {
-                self.raise_bus(sys, mem, pc, true);
+                if self.tz && self.v8m {
+                    let sf = sys.p.tz_attribution(pc).and_then(|a| {
+                        if self.secure && a.ns {
+                            Some(1u32 << 4) // INVTRAN
+                        } else if !self.secure && !a.ns && !a.nsc {
+                            Some(1u32 << 0) // INVEP
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(bits) = sf {
+                        self.raise_secure(sys, mem, bits, None);
+                        if self.fault.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if self.fetch_denied_memmanage(sys, pc) {
+                    self.raise_memmanage(sys, mem, pc, true);
+                } else {
+                    self.raise_bus(sys, mem, pc, true);
+                }
                 if self.fault.is_some() {
                     break;
                 }
                 continue;
+            }
+            // Debug breakpoint (host or guest-programmed FPB): halt
+            // BEFORE executing the instruction at pc — the run loop
+            // stops with PC reading the breakpoint address. One
+            // relaxed atomic when disarmed (BP_ARMED gate inside).
+            if crate::debug_fabric::check_breakpoint(pc) {
+                break;
             }
             // ART-lite fetch accounting (interpreter path only): when the
             // fetch crosses into a 128-bit flash line that is neither the
@@ -2516,7 +2822,8 @@ impl Cpu {
             // Precise instruction-fetch XN check (MPU-enabled only; state
             // is clean here so violations raise synchronously, unlike the
             // deferred data path). Covers both halfwords of wide insns.
-            if crate::system::is_mpu_enabled() {
+            let mpu_on = crate::system::is_mpu_enabled();
+            if mpu_on {
                 let bad = sys.p.mpu_check(pc, 2, false, true).is_some()
                     || (l == 4 && sys.p.mpu_check(pc.wrapping_add(2), 2, false, true).is_some());
                 if bad {
@@ -2558,6 +2865,56 @@ impl Cpu {
                     continue;
                 }
             }
+            // GTZC fetch gate (RM0456 §5.4.2, gtzc.rs): SAU fetch
+            // attribution passed above; the MPCBB/TZSC fabric decides
+            // execution permission next. NS fetch from a SEC SRAM
+            // block and S fetch from an NS block are bus errors + flag
+            // (fetch always faults, SRWILADIS or not); unprivileged
+            // fetch from a PRIV block is a bus error with no flag;
+            // fetch from a securable peripheral faults likewise.
+            // Synchronous precise raise at this PC (the dummy fetch
+            // above is discarded, like the XN/SAU arms).
+            if self.tz && self.v8m && crate::system::gtzc_enforcement() {
+                use crate::peripherals::gtzc::GtzcVerdict;
+                if let GtzcVerdict::Fault { flag } =
+                    sys.p.gtzc_judge(pc, l as u32, false, true)
+                {
+                    if let Some((inst, reg, bit)) = flag {
+                        sys.p.gtzc_raise(inst, reg, bit);
+                    }
+                    self.raise_bus(sys, mem, pc, true);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            // Precise-deferred-fault snapshot (S6 class 2): copy the
+            // pre-instruction boundary when a data fault can latch here
+            // (MPU/tz/unalign armed) or the opcode is a load class (bus
+            // faults latch unarmed, and Rd must survive them). Multi-loads
+            // and fused groups keep PC-rewind only (see PreciseSnap). The
+            // unarmed non-load path pays only the `pend_*` stores after
+            // exec — no copy, no extra atomics beyond the ones above.
+            let ipsr_before = self.ipsr;
+            let fault_armed = mpu_on
+                || (self.tz && self.v8m)
+                || crate::system::unalign_trp();
+            let snap_now = fault_armed || Self::is_load_class(op, l == 4);
+            let prec_snap = if snap_now && !Self::multi_load_class(op, l == 4) {
+                Some(PreciseSnap {
+                    regs: self.regs,
+                    it_cond: self.it_cond,
+                    it_mask: self.it_mask,
+                    it_n: self.it_n,
+                    it_idx: self.it_idx,
+                    it_pred: self.it_pred,
+                    excl_addr: self.excl_addr,
+                    ipsr: self.ipsr,
+                })
+            } else {
+                None
+            };
             // Fused hot loops (see thumb::fused_spin/fused_poll/fused_memcpy): multiple
             // members in one dispatch on measured shapes. Bail to the
             // normal path on any mismatch (zero behavioral delta when
@@ -2573,7 +2930,13 @@ impl Cpu {
             // memcpy (wide LDRB/STRB) and delay (BL leaves) are
             // wide-insn shapes, and spin/poll gate with them for one
             // predictable branch instead of five.
-            let fused_n = if self.m0_strict || self.v8m {
+            let fused_n = if self.m0_strict
+                || self.v8m
+                || crate::debug_fabric::fusions_off()
+            {
+                // Debug fabric armed (or single-stepping): fusions
+                // would skip breakpoint PCs / watched accesses and
+                // overrun a 1-instruction step — interpret exactly.
                 0
             } else if (op & 0xF800) == 0x3800
                 && self.it_n == 0
@@ -2631,12 +2994,32 @@ impl Cpu {
                 }
                 break;
             }
+            // Record this instruction's precise boundary for the loop-top
+            // deferred raise (survives slice ends via the Cpu fields).
+            // Fused groups rewind PC only: their internal iterations have
+            // no single pre-state to restore.
+            self.pend_snap = if fused_n == 0 { prec_snap } else { None };
+            self.pend_pc = pc;
+            self.pend_ipsr = ipsr_before;
+            self.pend_valid = true;
             // Fused steps already added done/cycles above; the normal tail
             // (count/bank-sync/cycle) runs only for unfused instructions.
             // The fused members provably leave r13 untouched, so skipping
             // the bank sync is exact, not an optimization shortcut.
             if fused_n == 0 {
                 done += 1;
+            }
+            // Debug watchpoint latched by this instruction's data
+            // accesses (mem.rs entry hooks): halt now — the access
+            // has completed (silicon DWT semantics), PC points at the
+            // next instruction, the trip log holds the access address
+            // and this instruction's PC. Fusions are off while armed,
+            // so done/pc accounting here is exact.
+            if crate::debug_fabric::watch_trip_pending() {
+                if let Some((waddr, wcode)) = crate::debug_fabric::take_watch_trip() {
+                    crate::debug_fabric::trip_watch(waddr, wcode, pc);
+                    break;
+                }
             }
             // Publish the virtual clock for every 16-instruction boundary
             // crossed by this step. The old per-16 check (`done & 15 == 0`)
@@ -2709,7 +3092,17 @@ impl Cpu {
             // is on. Both gates are required: skipping the scan on
             // deliver_off alone still pays select_pending's
             // borrow+walk for every IRQ-driven firmware.
-            let pend_any = self.deliver_irqs && self.nvic_cell(sys).borrow().any_pending();
+            // A deferred data fault latched by this instruction is OLDER
+            // than any pending IRQ: skip delivery so the loop-top raise
+            // stacks the precise frame first (S6 class 2 precedence).
+            // Probes run only under delivery (short-circuit), so polling
+            // firmware pays nothing here.
+            let pend_any = self.deliver_irqs
+                && !crate::system::secure_fault_pending()
+                && !crate::system::mpu_fault_pending()
+                && !crate::system::align_fault_pending()
+                && !crate::system::bus_fault_pending()
+                && self.nvic_cell(sys).borrow().any_pending();
             if pend_any {
                 if let Some((irq, ns_inst)) = self.select_pending_inst(sys) {
                     // Bind first: `if let` would extend the borrow_mut guard

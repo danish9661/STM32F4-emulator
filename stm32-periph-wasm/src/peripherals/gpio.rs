@@ -2,7 +2,10 @@ use regex::Regex;
 use crate::system::System;
 use super::Peripheral;
 
-const NUM_PORTS: usize = 11;
+// 17 ports (A..Q): STM32N657 carries banks N,O,P,Q beyond the
+// F4/H7 A..K set (census pin n657_map_claims_svd_seats panicked
+// "Invalid GPIO port N" before this extension, 2026-12-15).
+const NUM_PORTS: usize = 17;
 
 #[derive(Clone, Copy)]
 pub struct Pin {
@@ -64,7 +67,7 @@ impl Default for GpioPorts {
 impl GpioPorts {
     pub fn port_index(letter: char) -> u8 {
         match letter {
-            'A'..='K' => letter as u8 - b'A',
+            'A'..='Q' => letter as u8 - b'A',
             _ => panic!("Invalid GPIO port {}", letter),
         }
     }
@@ -520,6 +523,7 @@ impl Peripheral for Gpio {
                 0x00 => self.f1_crl,
                 0x04 => self.f1_crh,
                 0x08 => {
+                    sys.advance_timers_for_idr();
                     let port_idr = sys.p.gpio.borrow_mut().read_port_idr(sys, self.port, self.mode, self.pupd);
                     port_idr as u32
                 }
@@ -541,7 +545,10 @@ impl Peripheral for Gpio {
             0x08 => self.ospeed,
             0x0C => self.pupd,
             0x10 => {
-                // IDR - read pin states (with internal pull resolution)
+                // IDR - read pin states (with internal pull resolution).
+                // Advance timers first so TIM pad levels resolved
+                // below are counter-accurate at this read point.
+                sys.advance_timers_for_idr();
                 let port_idr = sys.p.gpio.borrow_mut().read_port_idr(sys, self.port, self.mode, self.pupd);
                 port_idr as u32
             }

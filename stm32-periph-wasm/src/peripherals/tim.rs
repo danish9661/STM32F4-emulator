@@ -18,6 +18,9 @@ fn tim_irq(name: &str) -> Option<i32> {
         // (24 — the same seat the TIM1 model already pends on); TIM20
         // is a third advanced timer (TIM20_UP = 78).
         "TIM15" => Some(24), "TIM20" => Some(78),
+        // STM32N657 TIM18 (SVD interrupt 135; TIM-family override in
+        // mod.rs re-asserts from the map).
+        "TIM18" => Some(135),
         _ => None,
     }
 }
@@ -477,7 +480,9 @@ impl Timer {
     /// every reference transition, in EVERY OC mode (RM0090 dead-time
     /// generator sits behind OCxREF regardless of mode). PWM1/PWM2
     /// compute the distance since the segment rise analytically from
-    /// CNT (edges are CNT-anchored every period); the stateful modes
+    /// CNT (edges are CNT-anchored every period; saturated duties
+    /// CCR=0/CCR>ARR up, CCR>=ARR down never transition and saturate
+    /// the distance); the stateful modes
     /// (active/inactive/toggle-on-match) and force modes use the
     /// exact edge stamps (match arm / publish_pins prev_ref tracking)
     /// in tick_total ticks. DT is in counter ticks (tDTS/PSC+1),
@@ -513,6 +518,23 @@ impl Timer {
             (ccr.saturating_sub(cnt), arr.saturating_sub(cnt))
         } else {
             (arr.saturating_sub(cnt), ccr.saturating_sub(cnt))
+        };
+        // Saturated duties never transition OCxREF (up: CCR==0 or
+        // CCR>ARR; down: CCR>=ARR), so the constant level's rising
+        // edge is infinitely far past — no per-period DT gap may
+        // appear on it. The CNT distances above are exact only
+        // inside the switching range (0<CCR<=ARR up, CCR<ARR down),
+        // where DT>=segment correctly swallows the pulse.
+        let (since_oc, since_ocn) = if !down {
+            match (mode, ccr == 0, ccr > arr) {
+                (6, true, _) | (7, _, true) => (since_oc, u64::MAX),
+                (6, _, true) | (7, true, _) => (u64::MAX, since_ocn),
+                _ => (since_oc, since_ocn),
+            }
+        } else if ccr >= arr {
+            if mode == 6 { (u64::MAX, since_ocn) } else { (since_oc, u64::MAX) }
+        } else {
+            (since_oc, since_ocn)
         };
         (r && since_oc >= dt, !r && since_ocn >= dt)
     }
@@ -914,7 +936,10 @@ impl Peripheral for Timer {
     }
 
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
-        if offset == 0x24 { return self.cnt; }
+        // §24 (restored): CNT reads advance first like every other
+        // register — the live counter value is the silicon-visible
+        // one (DHT22-class guests poll CNT mid-step). The stale
+        // early-return made CNT step-granular.
         self.advance(sys);
         match offset {
             0x00 => self.cr1,
@@ -1337,7 +1362,7 @@ mod advanced_tests {
                 crate::system::INSTRUCTION_COUNT.fetch_add(chunk, Ordering::Relaxed);
                 t.tick(&sys);
             }
-            t.read(&sys, 0x24) // CNT read does not advance (0x24 arm)
+            t.read(&sys, 0x24) // CNT read advances first (§24 live CNT)
         };
         assert_eq!(measure(t, 0, 50, 1), 50, "PSC=0: pass-through");
         assert_eq!(measure(t, 1, 100, 1), 50, "PSC=1: half rate (pre-fix: 100)");
@@ -1809,5 +1834,136 @@ mod pin_tests {
         t.write(&sys, 0x20, 0);
         t.write(&sys, 0x44, 0);
         t.write(&sys, 0x00, 0);
+    }
+
+    // Saturated PWM duties (CCR=0 / CCR>ARR up-counting, CCR>=ARR
+    // down-counting): OCxREF never transitions, so no per-period
+    // dead-time gap may appear on the constant level. The CNT-
+    // distance law is exact only inside the switching range
+    // (0<CCR<=ARR up, CCR<ARR down); at saturation the distance is
+    // unbounded. CNT-positioned (CEN=0 writes publish), like the
+    // pin levels test above. ARR=999, DTG=100, PSC=0 throughout.
+    #[test]
+    fn tim1_pwm_dt_saturated_duty_pin_levels() {
+        let sys = crate::system::test_dummy_system();
+        let w = |addr: u32, v: u32| sys.p.write(&sys, addr, 4, v);
+        let tim1 = 0x4001_0000u32;
+        let gpioa = 0x4002_0000u32;
+        let gpiob = 0x4002_0400u32;
+        let pa8 = |sys: &crate::system::System| (sys.p.read(&sys, gpioa + 0x10, 4) >> 8) & 1;
+        let pb13 = |sys: &crate::system::System| (sys.p.read(&sys, gpiob + 0x10, 4) >> 13) & 1;
+
+        w(gpioa + 0x00, 2 << 16);            // PA8 AF mode
+        w(gpioa + 0x24, 1);                  // PA8 AF1 (TIM1_CH1)
+        w(gpiob + 0x00, 2 << 26);            // PB13 AF mode
+        w(gpiob + 0x24, 1 << 20);            // PB13 AF1 (TIM1_CH1N)
+        w(tim1 + 0x28, 0);                   // PSC
+        w(tim1 + 0x2C, 999);                 // ARR
+        w(tim1 + 0x18, 6 << 4);              // OC1M = PWM1
+        w(tim1 + 0x34, 250);                 // CCR1
+        w(tim1 + 0x20, 0x01 | 0x04);         // CC1E|CC1NE
+        w(tim1 + 0x44, (1 << 15) | 100);     // BDTR: MOE + DTG=100
+        w(tim1 + 0x00, 0);                   // CEN=0: CNT-positioned
+
+        let at = |cnt: u32| {
+            w(tim1 + 0x24, cnt);
+            (pa8(&sys), pb13(&sys))
+        };
+
+        // PWM1 CCR=0: OCxREF constant 0 — OCxN constant 1, no gap at wrap.
+        w(tim1 + 0x34, 0);
+        assert_eq!(at(0), (0, 1), "PWM1 CCR=0: OCxN on at CNT=0");
+        assert_eq!(at(50), (0, 1), "PWM1 CCR=0: OCxN on inside first DT window");
+        assert_eq!(at(500), (0, 1), "PWM1 CCR=0: OCxN on mid-period");
+
+        // PWM1 CCR>ARR: OCxREF constant 1 — OCx constant 1.
+        w(tim1 + 0x34, 1000);
+        assert_eq!(at(0), (1, 0), "PWM1 CCR>ARR: OCx on at CNT=0");
+        assert_eq!(at(50), (1, 0), "PWM1 CCR>ARR: OCx on inside first DT window");
+        assert_eq!(at(999), (1, 0), "PWM1 CCR>ARR: OCx on at CNT=ARR");
+
+        // PWM1 CCR==ARR boundary: real transitions, DT gaps remain.
+        w(tim1 + 0x34, 999);
+        assert_eq!(at(50), (0, 0), "PWM1 CCR==ARR: gap after wrap rise");
+        assert_eq!(at(150), (1, 0), "PWM1 CCR==ARR: narrowed pulse");
+        assert_eq!(at(999), (0, 0), "PWM1 CCR==ARR: falls at CNT==CCR");
+
+        // PWM2 swaps the saturated levels.
+        w(tim1 + 0x18, 7 << 4);
+        w(tim1 + 0x34, 0);
+        assert_eq!(at(0), (1, 0), "PWM2 CCR=0: OCx constant 1");
+        assert_eq!(at(50), (1, 0), "PWM2 CCR=0: no wrap gap");
+        w(tim1 + 0x34, 1000);
+        assert_eq!(at(0), (0, 1), "PWM2 CCR>ARR: OCxN constant 1");
+        assert_eq!(at(50), (0, 1), "PWM2 CCR>ARR: no wrap gap");
+
+        // Down-counting saturation at CCR>=ARR: OCxREF stays set.
+        w(tim1 + 0x18, 6 << 4);
+        w(tim1 + 0x34, 999);
+        w(tim1 + 0x00, 1 << 4);              // DIR=1, CEN=0
+        assert_eq!(at(999), (1, 0), "down PWM1 CCR==ARR: OCx on at reload");
+        assert_eq!(at(950), (1, 0), "down PWM1 CCR==ARR: no gap after reload");
+        w(tim1 + 0x18, 7 << 4);
+        assert_eq!(at(999), (0, 1), "down PWM2 CCR==ARR: OCxN on at reload");
+        assert_eq!(at(950), (0, 1), "down PWM2 CCR==ARR: no gap after reload");
+
+        // Cleanup: undrive everything so the global words go quiet.
+        w(tim1 + 0x20, 0);
+        w(tim1 + 0x44, 0);
+        w(tim1 + 0x00, 0);
+        w(gpioa + 0x00, 0);
+        w(gpiob + 0x00, 0);
+    }
+
+    // GPIO IDR reads advance the timers first (live evaluation, the
+    // §24 pattern for polled model state): pin levels observed via
+    // IDR inside one guest step slice track the counter at the read
+    // point, not the last step-end tick. No tick() call between the
+    // instruction-count advances and the IDR reads — increments stay
+    // <=100 so the advance loop cap never truncates CNT.
+    #[test]
+    fn tim_idr_read_advances_timer_pins() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        let w = |addr: u32, v: u32| sys.p.write(&sys, addr, 4, v);
+        let tim1 = 0x4001_0000u32;
+        let gpioa = 0x4002_0000u32;
+        let gpiob = 0x4002_0400u32;
+        let at = |sys: &crate::system::System| {
+            ((sys.p.read(&sys, gpioa + 0x10, 4) >> 8) & 1,
+             (sys.p.read(&sys, gpiob + 0x10, 4) >> 13) & 1)
+        };
+
+        w(gpioa + 0x00, 2 << 16);
+        w(gpioa + 0x24, 1);
+        w(gpiob + 0x00, 2 << 26);
+        w(gpiob + 0x24, 1 << 20);
+        w(tim1 + 0x28, 0);
+        w(tim1 + 0x2C, 999);
+        w(tim1 + 0x18, 6 << 4);              // OC1M = PWM1
+        w(tim1 + 0x34, 250);                 // CCR1
+        w(tim1 + 0x20, 0x01 | 0x04);         // CC1E|CC1NE
+        w(tim1 + 0x44, (1 << 15) | 100);     // MOE + DTG=100
+        w(tim1 + 0x00, 1);                   // CEN (CNT reset to 0)
+        sys.tick();                          // anchor the timebase
+
+        let bump = |n: u64| {
+            crate::system::INSTRUCTION_COUNT.fetch_add(n, Ordering::Relaxed);
+        };
+        bump(80);
+        assert_eq!(at(&sys), (0, 0), "CNT=80: inside DT gap after wrap rise");
+        bump(80);
+        assert_eq!(at(&sys), (1, 0), "CNT=160: IDR read advanced, OCx on");
+        bump(100);
+        assert_eq!(at(&sys), (0, 0), "CNT=260: inside DT gap after fall");
+        bump(100);
+        assert_eq!(at(&sys), (0, 1), "CNT=360: IDR read advanced, OCxN on");
+
+        // Cleanup.
+        w(tim1 + 0x20, 0);
+        w(tim1 + 0x44, 0);
+        w(tim1 + 0x00, 0);
+        w(gpioa + 0x00, 0);
+        w(gpiob + 0x00, 0);
     }
 }

@@ -813,7 +813,10 @@ mod tests {
         assert_eq!(m.read(&sys, 0x4C), 0x4780, "per-slot storage");
         assert_eq!(m.read(&sys, 0x54), 0, "SFSR reads 0: nothing enforced");
         // Tier off: SAU reads zero and ignores writes (absent tier).
+        // Both tier latches off (a leaked tz_active from an earlier
+        // pin in the battery would also keep the SAU present).
         crate::system::set_secure_only_active(false);
+        crate::system::set_tz_active(false);
         assert_eq!(m.read(&sys, 0x44), 0, "TYPE 0 without SecureOnly");
         m.write(&sys, 0x40, 1);
         assert_eq!(m.read(&sys, 0x40), 0, "writes ignored without SecureOnly");

@@ -153,7 +153,7 @@ int main(void) {
     // SPI2 default registers
     test_val("SPI2 CR1 default", SPI2_CR1, 0x0);
     test_val("SPI2 CR2 default", SPI2_CR2, 0x0);
-    test_val("SPI2 SR default", SPI2_SR, 0x3);
+    test_val("SPI2 SR default", SPI2_SR, 0x2); // SVD resetValue 0x2: TXE=1, RXNE=0
 
     // Configure SPI2 master: BR=div2, CPHA=0, CPOL=0, SSM=1, SSI=1
     SPI2_CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | (2 << 3);
@@ -161,7 +161,7 @@ int main(void) {
     unsigned int cr1_8bit = SPI2_CR1 & 0xF7F;
     test_val("SPI2 CR1 master 8bit", cr1_8bit,
              SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | (2 << 3) | SPI_CR1_SPE);
-    // Verify SR after enable (SR toggles on read; 2nd read gives TXE)
+    // Verify SR after enable (TXE=1 with TX buffer empty, independent of RXNE)
     (void)SPI2_SR;
     test("SPI2 SR TXE after SPE", SPI2_SR & SPI_SR_TXE);
 

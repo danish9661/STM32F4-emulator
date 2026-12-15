@@ -275,9 +275,10 @@ void setup() {
     uint8_t d2 = SPI_DR;
     CHECK(d1 == 0xAA && d2 == 0xBB, "SPI flash device ID");
 
-    // SPI SR toggling
-    CHECK((SPI_SR & 3) != 0, "SPI SR data ready");
-    CHECK((SPI_SR & 3) == 0, "SPI SR toggles");
+    // SPI SR flags are independent (RM0090): TXE=1 (TX buffer empty),
+    // RXNE=0 here (received words drained by the DR reads above).
+    CHECK((SPI_SR & 2) != 0, "SPI SR TXE set");
+    CHECK((SPI_SR & 1) == 0, "SPI SR RXNE clear after DR read");
 
     // SPI 16-bit mode (same dummy-first rule: the 0x9F00 word clocks out
     // dummy,0xEF, so the following word carries 0x40,0x16)

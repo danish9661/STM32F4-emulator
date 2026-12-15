@@ -182,6 +182,11 @@ impl Flash {
     }
     pub fn u5_layout(&self) -> bool { self.u5_layout }
 
+    /// U5-layout word store read (GTZC judge predicate source: the
+    /// §7.5.1 FLASH/FLASH_REG arms read SECWMxR1/SECBBx/PRIVCFGR from
+    /// here — the same u5_store the register dispatch serves).
+    pub(crate) fn u5_word(&self, offset: u32) -> u32 { self.u5_read(offset) }
+
     fn u5_read(&self, offset: u32) -> u32 {
         let idx = (offset / 4) as usize;
         if idx < self.u5_store.len() { self.u5_store[idx] } else { 0 }
@@ -336,13 +341,23 @@ impl Flash {
             Some((FLASH_BASE, FLASH_SIZE))
         } else if self.cr & (1 << 1) != 0 { // SER: sector erase
             let snb = (self.cr >> 3) & 0xF;
-            if sector_range(snb).is_none() {
+            // H7 bank-1 geometry (RM0433): 8 sectors x 128 KB from
+            // FLASH_BASE (SNB1 is 3 bits in CR1, canon-translated here).
+            // The F4 sector_range would queue a 16 KB fill at the wrong
+            // address for H7 SNB>=1 (proven live: BF H743 config sector
+            // erase SNB=1 must target 0x08020000..0x08040000).
+            let range = if self.h7_layout {
+                if snb <= 7 { Some((FLASH_BASE + snb * 0x2_0000, 0x2_0000)) } else { None }
+            } else {
+                sector_range(snb)
+            };
+            if range.is_none() {
                 // No such sector: programming-sequence error, no erase.
                 self.sr |= 1 << 7; // PGSERR
                 self.cr &= !(1 << 16); // clear STRT
                 return;
             }
-            sector_range(snb)
+            range
         } else { None };
         if let Some((start, len)) = range {
             let is_mer = self.cr & (1 << 2) != 0;
@@ -612,6 +627,13 @@ impl Flash {
     fn h7_read_sr1(&self) -> u32 {
         let mut v = 0u32;
         if self.sr & (1 << 16) != 0 { v |= 1 << 0; }
+        // QW1 (wait queue): asserts while a flash operation is pending
+        // (erase queued awaiting the JS confirm, or BSY held). Betaflight's
+        // H7 wait helper polls QW1==0 before programming (proven live:
+        // with QW1 hard-0 the guest programs mid-erase-pending and every
+        // store drops in refresh_programming; silicon's queue flag is
+        // what its erase->program sequence waits on, RM0433 FLASH_SR1).
+        if self.erase_pending || self.sr & (1 << 16) != 0 { v |= 1 << 2; }
         if self.sr & 1 != 0 { v |= 1 << 16; }
         if self.sr & (1 << 4) != 0 { v |= 1 << 17; }
         if self.sr & (1 << 7) != 0 { v |= 1 << 18; }
@@ -1336,6 +1358,32 @@ mod f1_tests {
         g.write(&sys, 0x04, 0x45670123);
         g.write(&sys, 0x04, 0xCDEF89AB);
         assert_eq!(g.read(&sys, 0x10) & (1 << 31), 0, "F4 CR LOCK cleared at canonical seat");
+    }
+
+    // BF H743 config-streamer proof (fail-pre: QW1 read 0 while erase
+    // pending and the queued erase range was the F4 sector map):
+    // SR1.QW1@2 asserts while the sector erase is pending (guest waits
+    // it before programming), the queued fill is the H7 128 KB sector
+    // at 0x08020000 for SNB1=1, and both clear on erase confirm.
+    #[test]
+    fn h7_sr1_qw1_while_erase_pending_and_sector_geometry() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Flash::new("FLASH").unwrap();
+        let f = boxed.as_any_mut().downcast_mut::<Flash>().unwrap();
+        f.set_h7_layout(true);
+        f.write(&sys, 0x04, 0x45670123);
+        f.write(&sys, 0x04, 0xCDEF89AB);
+        assert_eq!(f.read(&sys, 0x10) & (1 << 2), 0, "SR1 QW1 clear at idle");
+        f.write(&sys, 0x0C, (1 << 2) | (1 << 8) | (1 << 7)); // SER1 + SNB1=1 + START1
+        let sr1 = f.read(&sys, 0x10);
+        assert_ne!(sr1 & 1, 0, "SR1 BSY1 while erase pending");
+        assert_ne!(sr1 & (1 << 2), 0, "SR1 QW1 set while erase pending (guest wait)");
+        let q = crate::system::take_flash_erase();
+        assert_eq!(q, Some((0x0802_0000, 0x2_0000)), "H7 sector-1 erase range queued");
+        <Flash as Peripheral>::flash_erase_applied(f);
+        let sr1 = f.read(&sys, 0x10);
+        assert_eq!(sr1 & 1, 0, "SR1 BSY1 dropped after confirm");
+        assert_eq!(sr1 & (1 << 2), 0, "SR1 QW1 dropped after confirm");
     }
     fn g4_flash() -> (std::rc::Rc<crate::system::WasmSystem>, Box<dyn Peripheral>) {
         let sys = crate::system::test_dummy_system();

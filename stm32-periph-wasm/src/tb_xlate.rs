@@ -5904,10 +5904,11 @@ fn emit_flat_block(
         // a loop latch, and calling it nests one wasm frame per iteration
         // until the stack overflows (2026-11-25: 20M steps, stack blowup).
         // Let it fall through to kind 3 (resume at tb_addr) instead; the
-        // driver re-submits with a fresh stack.
-        FlatTerm::Br(t) | FlatTerm::BrCond { target: t, .. }
-            if index_of.contains_key(&t) && t > b.pc =>
-        {
+        // driver re-submits with a fresh stack. BrCond must NOT share this
+        // arm: its forward target call is conditional (emit_cond + if in
+        // the BrCond arm below) — matching it here made every forward
+        // conditional branch unconditional (§230 F1, always-taken CBZ).
+        FlatTerm::Br(t) if index_of.contains_key(&t) && t > b.pc => {
             c.call(base_fn + index_of[&t]);
         }
         FlatTerm::Br(t) => {
@@ -6040,7 +6041,7 @@ pub fn translate_flat(image: &[u8], segs_in: &[u32]) -> Option<FlatOut> {
         // run(pc, budget): ACC = 0; tb_exit = budget; dispatch(pc).
         let mut c = Code::new();
         c.i64_const(0).global_set(ACC_GLOBAL);
-        c.local_get(0).global_set(9); // tb_exit = budget
+        c.local_get(1).global_set(9); // tb_exit = budget
         c.local_get(0).call(2);
         c.end();
         m.code(&c);
@@ -6153,6 +6154,71 @@ mod flat_tests {
                 String::from_utf8_lossy(name)
             );
         }
+    }
+
+    /// Synthetic CBZ/CBNZ image (§230 F1): forward `cbz/cbnz r0,target`
+    /// with fall-through and taken blocks both in-module. The emitted
+    /// terminator MUST contain the register test (`global.get rn;
+    /// i32.eqz` [+ second `i32.eqz` for CBNZ] `; if`) before the edge —
+    /// pre-fix the forward-edge arm matched BrCond unconditionally and
+    /// emitted a bare `call $target`, so CBZ/CBNZ (and every forward
+    /// B.cond) was always taken in flat modules.
+    fn cbz_img(nonzero: bool) -> Vec<u8> {
+        let mut img = vec![0u8; 0x1100];
+        img[0..4].copy_from_slice(&0x20010000u32.to_le_bytes());
+        img[4..8].copy_from_slice(&0x08001001u32.to_le_bytes());
+        let put = |img: &mut Vec<u8>, off: usize, w: u16| {
+            img[off..off + 2].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x1000 movs r0,#1 ; 0x1002 cbz/cbnz r0 -> 0x1010 (off=10 bytes)
+        put(&mut img, 0x1000, 0x2001);
+        let cbz = if nonzero { 0xB900 } else { 0xB100 } | (((10 >> 6) & 1) << 9) | (((10 >> 1) & 0x1F) << 3);
+        put(&mut img, 0x1002, cbz);
+        put(&mut img, 0x1004, 0x200D); // fallthrough movs r0,#13
+        put(&mut img, 0x1006, 0xE006); // b -> 0x1016 ((0x1016-0x100A)>>1 = 6)
+        put(&mut img, 0x1010, 0x200C); // taken movs r0,#12
+        put(&mut img, 0x1012, 0xE000); // b -> 0x1016 (off 0)
+        put(&mut img, 0x1014, 0xBF00);
+        put(&mut img, 0x1016, 0x4901); // ldr r1,[pc,#4]
+        put(&mut img, 0x1018, 0x6008); // str r0,[r1]
+        put(&mut img, 0x101A, 0xE7FE); // b .
+        img[0x101C..0x1020].copy_from_slice(&0x20010004u32.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn flat_cbz_cbnz_emit_rtest_before_forward_edge() {
+        let segs = [0x0800_0000u32, 0x1100, 0x8000_0000, 0x2000_0000, 0x10000, 0x40000];
+        for (nonzero, want) in [
+            (false, &[0x23u8, 0x00, 0x45, 0x04, 0x40][..]),       // CBZ r0: eqz; if
+            (true, &[0x23u8, 0x00, 0x45, 0x45, 0x04, 0x40][..]),  // CBNZ r0: eqz x2; if
+        ] {
+            let out = super::translate_flat(&cbz_img(nonzero), &segs)
+                .expect("synthetic flat module must build");
+            assert!(
+                out.bytes.windows(want.len()).any(|w| w == want),
+                "flat BrCond terminator missing RTEST emission {:?} (nonzero={nonzero})",
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn flat_run_stores_budget_local_into_tb_exit() {
+        // run(pc, budget): tb_exit (global 9) must be loaded from local 1
+        // (budget), NOT local 0 (pc) — §230 S1: with pc stored there the
+        // per-block budget check compared ACC against the pc value and
+        // never fired, so emu.step(1) over-executed under flat.
+        // Encoded run body: i64.const 0; global.set 22; local.get 1;
+        // global.set 9; local.get 0; call 2; end.
+        let segs = [0x0800_0000u32, 0x1100, 0x8000_0000, 0x2000_0000, 0x10000, 0x40000];
+        let out = super::translate_flat(&cbz_img(false), &segs)
+            .expect("synthetic flat module must build");
+        let want: [u8; 11] = [0x42, 0x00, 0x24, 22, 0x20, 0x01, 0x24, 0x09, 0x20, 0x00, 0x10];
+        assert!(
+            out.bytes.windows(want.len()).any(|w| w == want),
+            "flat run() does not store budget (local 1) into tb_exit"
+        );
     }
 
     #[test]

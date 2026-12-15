@@ -348,6 +348,12 @@ pub(crate) const OTP_H7_END: u32 = 0x1FF2_0000;
 /// BFAR 0x1FF0F428 PRECISERR when unmapped.
 pub(crate) const OTP_F7_BASE: u32 = 0x1FF0_F000;
 pub(crate) const OTP_F7_END: u32 = 0x1FF0_F800;
+/// Small-F7 factory OTP/silicon IDs (stm32f722xx.h CMSIS: FLASH_OTP
+/// 0x1FF07800..0x1FF07A0F, UID_BASE 0x1FF07A10, FLASHSIZE 0x1FF07A22,
+/// VREFINT_CAL 0x1FF07A2A, TS_CAL1/2 0x1FF07A2C/E). Betaflight F722
+/// unified precise-BusFaulted at TS_CAL1 (BFAR 0x1FF07A2C) before.
+pub(crate) const OTP_F7S_BASE: u32 = 0x1FF0_7800;
+pub(crate) const OTP_F7S_END: u32 = 0x1FF0_7C00;
 /// H7 backup SRAM (RM0433: 4 KB at 0x38800000, battery-backed domain).
 /// Real writable RAM — PX4 FMUv6x NuttX allocates a heap region here
 /// (ldrh [r4,#6] with r4=0x38800000 PRECISERRed when unmapped). Mapped
@@ -360,12 +366,21 @@ pub(crate) fn is_otp(addr: u32) -> bool {
     (addr >= OTP_BASE && addr < OTP_END)
         || (addr >= OTP_H7_BASE && addr < OTP_H7_END)
         || (addr >= OTP_F7_BASE && addr < OTP_F7_END)
+        || (addr >= OTP_F7S_BASE && addr < OTP_F7S_END)
 }
+/// WB0 OTP window [0x10001800, 0x10001C00): exactly 1 KB (RM0505
+/// Table 20 User OTP 0x10001800-0x10001BFF; DS14210 §3.4.4 last word
+/// 0x10001BFC; SEGGER ST_STM32WB0 OTP bank 0x10001800/1 KB) inside the
+/// WB0 ROM window below the app-flash base (the FLASH_CTRL OTPWRITE
+/// target; see the `wb0_otp` store field).
+pub(crate) const WB0_OTP_BASE: u32 = 0x1000_1800;
+pub(crate) const WB0_OTP_SIZE: usize = 0x400;
 #[inline]
 pub(crate) fn otp_range_lo(addr: u32) -> Option<u32> {
     if addr >= OTP_BASE && addr < OTP_END { Some(OTP_END) }
     else if addr >= OTP_H7_BASE && addr < OTP_H7_END { Some(OTP_H7_END) }
     else if addr >= OTP_F7_BASE && addr < OTP_F7_END { Some(OTP_F7_END) }
+    else if addr >= OTP_F7S_BASE && addr < OTP_F7S_END { Some(OTP_F7S_END) }
     else { None }
 }
 
@@ -385,6 +400,14 @@ pub struct FlatMemory {
     pub flash: Vec<u8>,
     pub ram: Vec<u8>,
     pub extra: Vec<MemRegion>,
+    /// WB0 OTP backing store: the 1 KB OTP area at 0x10001800
+    /// (datasheet/SEGGER KB geometry; erased 0xFF at reset). Only the
+    /// FLASH_CTRL OTPWRITE apply (`flash_program_word`) programs it,
+    /// with NOR semantics and no erase path; guest stores to the
+    /// window drop like the rest of the WB0 ROM window. Consulted by
+    /// reads only under the same app-flash-base gate as
+    /// `is_wb0_rom`, so other maps are untouched.
+    wb0_otp: Vec<u8>,
     pub flash_base: u32,
     pub ram_base: u32,
     /// Boot-alias DATA window below 0x10000: true on F4/WB (no ITCM —
@@ -439,6 +462,7 @@ impl FlatMemory {
                 base: BKPSRAM_H7_BASE,
                 data: vec![0; (BKPSRAM_H7_END - BKPSRAM_H7_BASE) as usize],
             }],
+            wb0_otp: vec![0xFF; WB0_OTP_SIZE],
             flash_base: 0x08000000,
             ram_base: 0x20000000,
             alias_data_low: true,
@@ -460,6 +484,7 @@ impl FlatMemory {
             flash: self.flash.clone(),
             ram: self.ram.clone(),
             extra: self.extra.clone(),
+            wb0_otp: self.wb0_otp.clone(),
             flash_base: self.flash_base,
             ram_base: self.ram_base,
             alias_data_low: self.alias_data_low,
@@ -506,6 +531,17 @@ impl FlatMemory {
     fn is_wb0_rom(&self, addr: u32) -> bool {
         self.flash_base == 0x1004_0000
             && (0x1000_0000..0x1004_0000).contains(&addr)
+    }
+
+    /// Offset into the WB0 OTP store, under the same app-flash-base
+    /// gate as `is_wb0_rom` (the OTP window only exists on WB0 maps).
+    #[inline]
+    fn wb0_otp_off(&self, addr: u32) -> Option<usize> {
+        if self.flash_base != 0x1004_0000 {
+            return None;
+        }
+        let o = addr.wrapping_sub(WB0_OTP_BASE);
+        if (o as usize) < WB0_OTP_SIZE { Some(o as usize) } else { None }
     }
 
     fn in_flash(&self, addr: u32) -> bool {
@@ -912,6 +948,24 @@ impl FlatMemory {
         !crate::system::is_mpu_enabled()
             && !crate::system::unalign_trp()
             && !(crate::system::tz_active() && !crate::system::current_secure())
+            // GTZC enforcement (gtzc.rs §5.4.2): the plain fast path
+            // skips mpu_deny, so it must stand down on GTZC maps in
+            // the TZ tier (Secure->NS-block and unpriv->priv rows
+            // deny in Secure state too, unlike the SAU row above).
+            && !crate::system::gtzc_enforcement()
+    }
+
+    /// CPU-path twin of `fast_plain`: debug watchpoints hook the CPU
+    /// data paths (read8/16/32, write8/16/32, plain_loc fusions), so
+    /// while any watchpoint is armed those paths must take the slow
+    /// arms where the hook lives. The DMA/host bulk paths
+    /// (read_range/write_range) keep plain `fast_plain`: DMA never
+    /// trips core watchpoints (like silicon DWT), and host crossings
+    /// suppress explicitly. One extra relaxed load, only on the
+    /// already-gated fast paths.
+    #[inline]
+    fn fast_plain_cpu(&self) -> bool {
+        self.fast_plain() && !crate::debug_fabric::watch_armed()
     }
 
     /// Byte offset of `[addr, addr+size)` inside flash, or None.
@@ -966,6 +1020,14 @@ impl FlatMemory {
         if end <= self.flash.len() as u64 {
             return Some(off as usize);
         }
+        // ITCM-mode maps (alias_data_low=false: H7, F7): RAM mapped at
+        // low addresses (extra_ram ITCM) owns fetch there — the guest
+        // copies fast code to ITCM and veneer-jumps to it (Betaflight
+        // F722: ldr.w pc,[pc] -> 0x00000A34). Alias fetch would read
+        // flash zeros instead. F4/WB (alias_data_low=true) unchanged.
+        if !self.alias_data_low && addr < self.alias_data_top && self.extra_idx(addr).is_some() {
+            return None;
+        }
         let end = (addr as u64).checked_add(size as u64)?;
         if end <= self.flash.len() as u64 {
             Some(addr as usize)
@@ -1016,7 +1078,7 @@ impl FlatMemory {
     /// the same plain path and therefore still exact (a read cannot have
     /// effects, and no access can leave the validated region).
     pub fn plain_readable(&self, addr: u32, len: u32) -> bool {
-        if !self.fast_plain() || dc_active() {
+        if !self.fast_plain_cpu() || dc_active() {
             // Fused executors read raw memory through plain locations;
             // with the D-cache active that would bypass dirty lines.
             return false;
@@ -1063,7 +1125,7 @@ impl FlatMemory {
     /// list in between (fused runs allocate nothing).
     #[inline]
     pub fn plain_loc(&self, addr: u32, len: u32) -> Option<PlainLoc> {
-        if !self.fast_plain() || dc_active() {
+        if !self.fast_plain_cpu() || dc_active() {
             return None;
         }
         if let Some(o) = self.flash_range(addr, len) {
@@ -1085,7 +1147,7 @@ impl FlatMemory {
     /// erase/program events with their own error arms, never plain).
     #[inline]
     pub fn plain_loc_writable(&self, addr: u32, len: u32) -> Option<PlainLoc> {
-        if !self.fast_plain() || dc_active() {
+        if !self.fast_plain_cpu() || dc_active() {
             return None;
         }
         if let Some(o) = self.ram_range(addr, len) {
@@ -1257,9 +1319,19 @@ impl FlatMemory {
                 return true;
             }
         }
-        // WB0 ROM window: same erased-fill contract, whole-range only.
+        // WB0 ROM window: same erased-fill contract, whole-range only —
+        // with the programmed OTP bytes overlaid where the range
+        // overlaps the OTP store (is_wb0_rom carries the WB0-base gate).
         if self.is_wb0_rom(addr) && (addr as u64) + len as u64 <= 0x1004_0000 {
             out.fill(0xFF);
+            let lo = addr.max(WB0_OTP_BASE);
+            let hi = (addr as u64 + len as u64).min((WB0_OTP_BASE as u64) + WB0_OTP_SIZE as u64);
+            if (lo as u64) < hi {
+                let n = (hi - lo as u64) as usize;
+                let o = (lo - WB0_OTP_BASE) as usize;
+                out[(lo - addr) as usize..(lo - addr) as usize + n]
+                    .copy_from_slice(&self.wb0_otp[o..o + n]);
+            }
             return true;
         }
         false
@@ -1315,6 +1387,33 @@ impl FlatMemory {
                 self.flash[o] = 0xFF;
             }
             a = a.wrapping_add(1);
+        }
+    }
+
+    /// Apply one programmed word with NOR semantics (bits only 1->0),
+    /// clamped to mapped flash. Called by the JS flash driver after
+    /// `take_flash_program` (WB0 FLASH_CTRL WRITE/BURSTWRITE/OTPWRITE),
+    /// then completed with `flash_erase_applied`. Addresses outside the
+    /// mapped flash array drop silently — except the WB0 OTP window,
+    /// which applies to the `wb0_otp` backing store (whole words
+    /// only; a straddling word drops like the flash arm, and there is
+    /// no erase path for OTP).
+    pub fn flash_program_word(&mut self, addr: u32, word: u32) {
+        self.note_write();
+        if let Some(o) = self.flash_off(addr) {
+            if o + 4 <= self.flash.len() {
+                let cur = u32::from_le_bytes([
+                    self.flash[o], self.flash[o + 1], self.flash[o + 2], self.flash[o + 3],
+                ]);
+                self.flash[o..o + 4].copy_from_slice(&(cur & word).to_le_bytes());
+            }
+        } else if let Some(o) = self.wb0_otp_off(addr) {
+            if o + 4 <= self.wb0_otp.len() {
+                let cur = u32::from_le_bytes([
+                    self.wb0_otp[o], self.wb0_otp[o + 1], self.wb0_otp[o + 2], self.wb0_otp[o + 3],
+                ]);
+                self.wb0_otp[o..o + 4].copy_from_slice(&(cur & word).to_le_bytes());
+            }
         }
     }
 
@@ -1383,6 +1482,12 @@ impl FlatMemory {
             self.ram[(addr - self.ram_base) as usize]
         } else if let Some(idx) = self.extra_idx(addr) {
             self.extra[idx].data[(addr - self.extra[idx].base) as usize]
+        } else if let Some(o) = self.wb0_otp_off(addr) {
+            // WB0 OTP backing store (the DMA bus-master view mirrors the
+            // CPU read8/read_range overlay, same flash-base gate via
+            // wb0_otp_off): a DMA source in the OTP window reads the
+            // programmed bytes, erased 0xFF — not the RAM-view 0 below.
+            self.wb0_otp[o]
         } else {
             0
         }
@@ -1423,6 +1528,35 @@ impl FlatMemory {
         if crate::system::mdma_link_pending() {
             crate::sys().drain_mdma_link_fetches_with(|addr, buf| self.read_range(addr, buf));
         }
+        // GPDMA linked-list descriptor fetches (peripherals/gpdma.rs):
+        // same bus-master read_range contract as the MDMA fetch above;
+        // the apply loads channel registers and stages the next block
+        // (included in the budget snapshot below when it is a MemCopy).
+        if crate::system::gpdma_link_pending() {
+            crate::sys().drain_gpdma_link_fetches_with(|addr, buf| self.read_range(addr, buf));
+        }
+        // AE3 mailbox-USB staged jobs (peripherals/alif_usb.rs): the
+        // drain reads/writes guest RAM through the per-byte RAM view
+        // (read_ram_byte/write_ram_byte, no fast_plain gate — the AE3
+        // guest runs with its MPU enabled for cache regions, under
+        // which read_range declines). Descriptors/ring/buffers live
+        // in the 0x08000000 SRAM window the probes map as extra RAM.
+        // CPU1 ONLY: on dual-core AE3 maps CPU2 (HE) runs on a
+        // private-memory clone — draining there would consume the
+        // job into the clone's RAM (proven live: count reg advanced
+        // but ring/setup writes landed in the HE clone while HP
+        // popped zeros). The job stays queued until HP steps.
+        if crate::system::alif_usb_job_pending() && crate::system::current_core() == 0 {
+            crate::sys().drain_alif_usb_jobs(self);
+        }
+        // Alif CSI frame fills (peripherals/alif_csi.rs): CR start writes
+        // stage one fill job each; drain before the pended IRQ345 is
+        // taken so CAM_IRQHandler releases a buffer whose bytes are
+        // already in guest RAM (silicon order). CPU1 only, like the
+        // mailbox-USB drain above (HE runs on a private-memory clone).
+        if crate::system::csi_job_pending() && crate::system::current_core() == 0 {
+            crate::system::drain_csi_frame_jobs(self);
+        }
         // Snapshot budget: only transfers queued at entry drain here.
         // A CIRC completion re-stages its next copy inside
         // mark_dma_completed (dma.rs flip) — draining that inline
@@ -1437,10 +1571,72 @@ impl FlatMemory {
                 Some(t) => t,
                 None => break,
             };
+            // DMA-master GTZC judge (§dmaattr): with enforcement on,
+            // both sides are judged with the stage-time snapshot attrs
+            // (never the drain-time CPU ctx). Denied/silent read ->
+            // zeros; denied/silent write -> dropped; the transfer
+            // still completes (RM0438 Table 12 fn1). Gate is
+            // `gtzc_enforcement()` — zero cost when TZ/GTZC is off.
+            let (rd_ok, wr_ok) = if crate::system::gtzc_enforcement() && t.size > 0 {
+                let rd = crate::sys().p.gtzc_judge_dma_side(
+                    t.src, t.size as u32, false, t.src_secure, t.privileged);
+                let wr = crate::sys().p.gtzc_judge_dma_side(
+                    t.dst, t.size as u32, true, t.dst_secure, t.privileged);
+                (rd == 0, wr == 0)
+            } else {
+                (true, true)
+            };
             // memmove semantics via a temp buffer (src/dst may overlap).
+            // MDMA increment offsets (mdma2): an explicitly programmed
+            // SINC+SINCOS config gathers per-element at the signed
+            // stride instead of the flat stream (truncated to `size`
+            // bytes); the GTZC judge above keeps its contiguous-range
+            // approximation (inert on MDMA's geom-0 maps).
             let mut buf = Vec::with_capacity(t.size);
-            for i in 0..t.size {
-                buf.push(self.read_ram_byte(t.src.wrapping_add(i as u32)));
+            if t.src_burst > 0 {
+                // GPDMA burst/block addressing (fixed-side and/or
+                // 2D): gather per programmed-burst segment, judged
+                // per segment (the legacy range judge above stays
+                // for the contiguous/stride paths).
+                for (addr, len) in crate::peripherals::gpdma::Gpdma::desc_segments(
+                        t.src, t.size as u32, t.src_burst, t.block_src,
+                        t.nblocks, t.sinc, t.sao, t.brsao) {
+                    let ok = !crate::system::gtzc_enforcement()
+                        || crate::sys().p.gtzc_judge_dma_side(
+                            addr, len, false, t.src_secure, t.privileged) == 0;
+                    for i in 0..len {
+                        buf.push(if ok {
+                            self.read_ram_byte(addr.wrapping_add(i))
+                        } else { 0 });
+                    }
+                }
+            } else if t.strided_flags & 1 != 0 {
+                let ew = t.p_size.max(1);
+                let n_elems = t.size.div_ceil(ew);
+                for e in 0..n_elems {
+                    let base = t.src.wrapping_add((t.src_stride * e as i32) as u32);
+                    for i in 0..ew {
+                        buf.push(if rd_ok {
+                            self.read_ram_byte(base.wrapping_add(i as u32))
+                        } else {
+                            0
+                        });
+                    }
+                }
+                buf.truncate(t.size);
+            } else {
+                for i in 0..t.size {
+                    buf.push(if rd_ok {
+                        self.read_ram_byte(t.src.wrapping_add(i as u32))
+                    } else {
+                        0
+                    });
+                }
+            }
+            if t.exch_mode & 1 != 0 {
+                // GPDMA SBX (pre-PAM, mdma.rs sbx_block): swap the
+                // middle bytes of each 4-byte source element.
+                buf = crate::peripherals::mdma::sbx_block(&buf, t.p_size.max(1));
             }
             if t.pack_mode > 0 {
                 // MDMA packet packing (mdma.rs pack_block): p_size is
@@ -1449,12 +1645,97 @@ impl FlatMemory {
                     &buf, t.p_size.max(1), t.d_size.max(1), t.pack_mode,
                 );
             }
-            for (i, b) in buf.iter().enumerate() {
-                self.write_ram_byte(t.dst.wrapping_add(i as u32), *b);
+            if t.endian_mask != 0 {
+                // MDMA endianness exchange per destination element.
+                buf = crate::peripherals::mdma::endian_block(
+                    &buf, t.endian_width.max(1) as usize, t.endian_mask,
+                );
+            }
+            if t.exch_mode & 0xE != 0 {
+                // GPDMA DBX/DHX/DWX (post-PAM): the same byte-position
+                // XOR permute as the MDMA endian exchange, per
+                // destination element (width gates fall out of the
+                // permute guards: DBX needs dst > byte, DHX dst >=
+                // word, DWX dst = double).
+                let dst_elem = if t.pack_mode > 0 { t.d_size.max(1) } else { t.p_size.max(1) };
+                let mask = ((t.exch_mode >> 1) & 1)
+                    | (((t.exch_mode >> 2) & 1) << 1)
+                    | (((t.exch_mode >> 3) & 1) << 2);
+                buf = crate::peripherals::mdma::endian_block(&buf, dst_elem, mask);
+            }
+            if t.src_burst > 0 {
+                // GPDMA descriptor scatter: per-burst segments over
+                // the packed stream, judged per segment.
+                let dst_elem = if t.pack_mode > 0 { t.d_size.max(1) } else { t.p_size.max(1) };
+                let block_dst = crate::peripherals::mdma::pack_dst_len(
+                    t.block_src as usize, t.p_size.max(1), dst_elem, t.pack_mode) as u32;
+                let mut cur = 0usize;
+                for (addr, len) in crate::peripherals::gpdma::Gpdma::desc_segments(
+                        t.dst, buf.len() as u32, t.dst_burst, block_dst,
+                        t.nblocks, t.dinc, t.dao, t.brdao) {
+                    let ok = !crate::system::gtzc_enforcement()
+                        || crate::sys().p.gtzc_judge_dma_side(
+                            addr, len, true, t.dst_secure, t.privileged) == 0;
+                    if ok {
+                        for i in 0..len as usize {
+                            if cur + i < buf.len() {
+                                self.write_ram_byte(addr.wrapping_add(i as u32), buf[cur + i]);
+                            }
+                        }
+                    }
+                    cur += len as usize;
+                }
+            } else if wr_ok {
+                if t.strided_flags & 2 != 0 {
+                    let dw = if t.pack_mode > 0 { t.d_size.max(1) } else { t.p_size.max(1) };
+                    for (j, chunk) in buf.chunks(dw).enumerate() {
+                        let base = t.dst.wrapping_add((t.dst_stride * j as i32) as u32);
+                        for (i, b) in chunk.iter().enumerate() {
+                            self.write_ram_byte(base.wrapping_add(i as u32), *b);
+                        }
+                    }
+                } else {
+                    for (i, b) in buf.iter().enumerate() {
+                        self.write_ram_byte(t.dst.wrapping_add(i as u32), *b);
+                    }
+                }
             }
             crate::sys().mark_dma_completed(t.stream_idx, true);
         }
     }
+}
+
+/// `AlifUsbMem` over the core's FlatMemory (staged AE3 USB jobs,
+/// peripherals/alif_usb.rs): desc reads/copies and ring appends ride
+/// the per-byte RAM view (main RAM + extra regions; flash/unmapped
+/// reads 0 / drops the write, matching the memcopy drain's
+/// bus-master semantics). No fast_plain gate — the AE3 guest runs
+/// with its MPU enabled, under which read_range declines.
+impl crate::peripherals::alif_csi::CsiMem for FlatMemory {
+    fn write(&mut self, addr: u32, data: &[u8]) -> bool {
+        for (i, b) in data.iter().enumerate() {
+            self.write_ram_byte(addr.wrapping_add(i as u32), *b);
+        }
+        true
+    }
+}
+
+impl crate::peripherals::alif_usb::AlifUsbMem for FlatMemory {
+    fn read(&mut self, addr: u32, buf: &mut [u8]) -> bool {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.read_ram_byte(addr.wrapping_add(i as u32));
+        }
+        true
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) -> bool {
+        for (i, b) in data.iter().enumerate() {
+            self.write_ram_byte(addr.wrapping_add(i as u32), *b);
+        }
+        true
+    }
+}
+
+impl FlatMemory {
     /// Fetch one byte without any MPU check (execute permission belongs to
     /// the loop-top XN check). Unmapped bytes pend an execute-class bus
     /// fault (first-wins keeps the lowest faulting address).
@@ -1536,16 +1817,39 @@ impl FlatMemory {
                 }
             }
         }
-        if !crate::system::is_mpu_enabled() {
-            return false;
-        }
-        match crate::sys().p.mpu_check(addr, size, write, false) {
-            Some(_) => {
+        if crate::system::is_mpu_enabled() {
+            if crate::sys().p.mpu_check(addr, size, write, false).is_some() {
                 crate::system::pend_mpu_fault(addr, false);
-                true
+                return true;
             }
-            None => false,
         }
+        // GTZC fabric gate (RM0456 §5.4.2, gtzc.rs): SAU passed above
+        // and the MPU passed — the transaction reaches the fabric,
+        // where MPCBB/TZSC decide. Illegal (security mismatch, data):
+        // swallow with TZIC flag, no fault. Silent (unprivileged ->
+        // privileged data): swallow silently. Fetch verdicts never
+        // reach this data gate (loop-top owns fetch); a Fault here
+        // would be a register-window fetch shape — treat as bus
+        // error on the data channel for completeness.
+        if crate::system::gtzc_enforcement() {
+            use crate::peripherals::gtzc::GtzcVerdict;
+            match crate::sys().p.gtzc_judge(addr, size, write, false) {
+                GtzcVerdict::Pass => {}
+                GtzcVerdict::Silent => return true,
+                GtzcVerdict::Illegal(inst, reg, bit) => {
+                    crate::sys().p.gtzc_raise(inst, reg, bit);
+                    return true;
+                }
+                GtzcVerdict::Fault { flag } => {
+                    if let Some((inst, reg, bit)) = flag {
+                        crate::sys().p.gtzc_raise(inst, reg, bit);
+                    }
+                    crate::system::pend_bus_fault(addr, false);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// S5c candidate B (S6 oracle): attribution precedes address
@@ -1574,6 +1878,7 @@ impl FlatMemory {
 
 impl Memory for FlatMemory {
     fn read8(&self, addr: u32) -> u8 {
+        crate::debug_fabric::watch_check(addr, 1, false);
         if dc_active() && self.cacheable(addr, 1) {
             if self.mpu_deny(addr, 1, false) {
                 return 0;
@@ -1582,7 +1887,7 @@ impl Memory for FlatMemory {
         }
         // Fast path first (flash/RAM only — disjoint from every device
         // window, so no device access can be stolen here).
-        if self.fast_plain() {
+        if self.fast_plain_cpu() {
             if let Some(o) = self.flash_range(addr, 1) {
                 // SAFETY: flash_range validated [o, o+1).
                 return unsafe { *self.flash.get_unchecked(o) };
@@ -1641,6 +1946,13 @@ impl Memory for FlatMemory {
             }
             let r = &self.extra[idx];
             r.data[(addr - r.base) as usize]
+        } else if let Some(o) = self.wb0_otp_off(addr) {
+            // WB0 OTP store (programmed only via flash_program_word):
+            // reads return the programmed bytes, erased as 0xFF.
+            if self.mpu_deny(addr, 1, false) {
+                return 0;
+            }
+            self.wb0_otp[o]
         } else if is_otp(addr) || self.is_wb0_rom(addr) {
             if self.mpu_deny(addr, 1, false) {
                 return 0;
@@ -1703,6 +2015,7 @@ impl Memory for FlatMemory {
         self.mapped(addr)
     }
     fn read16(&self, addr: u32) -> u16 {
+        crate::debug_fabric::watch_check(addr, 2, false);
         if dc_active() && self.cacheable(addr, 2) {
             if self.mpu_deny(addr, 2, false) {
                 return 0;
@@ -1716,7 +2029,7 @@ impl Memory for FlatMemory {
             let hi = self.dc_read_byte(addr.wrapping_add(1)) as u16;
             return lo | (hi << 8);
         }
-        if self.fast_plain() {
+        if self.fast_plain_cpu() {
             if let Some(o) = self.flash_range(addr, 2) {
                 // SAFETY: read16 range-validated [o, o+2).
                 return u16::from_le_bytes(unsafe { Self::get_le_unchecked::<2>(&self.flash, o) });
@@ -1752,6 +2065,13 @@ impl Memory for FlatMemory {
             let off = if reg { addr & 3 } else { 0 };
             return (v >> (8 * off)) as u16;
         }
+        // MPU denial outranks the alignment trap (S6 class 2): a denied
+        // unaligned access takes the MemManage fault only — latching
+        // UNALIGNED too would raise the wrong vector after it. The
+        // per-byte path below re-checks (first-wins latch, same address).
+        if self.mpu_deny(addr, 2, false) {
+            return 0;
+        }
         if self.unaligned_deny(addr, 2) {
             return 0;
         }
@@ -1760,6 +2080,7 @@ impl Memory for FlatMemory {
         lo | (hi << 8)
     }
     fn read32(&self, addr: u32) -> u32 {
+        crate::debug_fabric::watch_check(addr, 4, false);
         if dc_active() && self.cacheable(addr, 4) {
             if self.mpu_deny(addr, 4, false) {
                 return 0;
@@ -1777,7 +2098,7 @@ impl Memory for FlatMemory {
         }
         // Single range check + one LE load replaces four read8 calls
         // (each with its own region walk + MPU probe).
-        if self.fast_plain() {
+        if self.fast_plain_cpu() {
             if let Some(o) = self.flash_range(addr, 4) {
                 // SAFETY: read32 range-validated [o, o+4).
                 return u32::from_le_bytes(unsafe { Self::get_le_unchecked::<4>(&self.flash, o) });
@@ -1795,6 +2116,10 @@ impl Memory for FlatMemory {
             let off = if reg { addr & 3 } else { 0 };
             return v >> (8 * off);
         }
+        // MPU denial outranks the alignment trap (see read16).
+        if self.mpu_deny(addr, 4, false) {
+            return 0;
+        }
         if self.unaligned_deny(addr, 4) {
             return 0;
         }
@@ -1805,6 +2130,7 @@ impl Memory for FlatMemory {
         b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
     fn write8(&mut self, addr: u32, v: u8) {
+        crate::debug_fabric::watch_check(addr, 1, true);
         if dc_active() {
             if self.ram_range(addr, 1).is_some() {
                 if self.mpu_deny(addr, 1, true) {
@@ -1821,7 +2147,7 @@ impl Memory for FlatMemory {
         // Fast path is RAM-only: flash stores need the protection +
         // program-error arms below, so they stay on the slow path (flash
         // writes are erase/program events, never hot).
-        if self.fast_plain() {
+        if self.fast_plain_cpu() {
             if let Some(o) = self.ram_range(addr, 1) {
                 // SAFETY: write8 range-validated [o, o+1).
                 unsafe { *self.ram.get_unchecked_mut(o) = v };
@@ -1881,7 +2207,9 @@ impl Memory for FlatMemory {
         } else if is_otp(addr) || self.is_wb0_rom(addr) {
             // Factory OTP window is read-only here: stores drop (after
             // the MPU gate, so RX-mapped OTP still faults like silicon).
-            // The WB0 ROM window shares the read-only contract.
+            // The WB0 ROM window shares the read-only contract — incl.
+            // the WB0 OTP store, which only the FLASH_CTRL OTPWRITE
+            // apply (`flash_program_word`) programs, never a guest store.
             let _ = self.mpu_deny(addr, 1, true);
         } else {
             // Unmapped store: bad-address latch plus a precise BusFault
@@ -1894,6 +2222,7 @@ impl Memory for FlatMemory {
         }
     }
     fn write16(&mut self, addr: u32, v: u16) {
+        crate::debug_fabric::watch_check(addr, 2, true);
         if dc_active() && self.ram_range(addr, 2).is_some() {
             if self.mpu_deny(addr, 2, true) {
                 return;
@@ -1908,7 +2237,7 @@ impl Memory for FlatMemory {
             self.note_write();
             return;
         }
-        if self.fast_plain() {
+        if self.fast_plain_cpu() {
             if let Some(o) = self.ram_range(addr, 2) {
                 let b = v.to_le_bytes();
                 // SAFETY: write16 range-validated [o, o+2).
@@ -1928,6 +2257,10 @@ impl Memory for FlatMemory {
             self.service_sync_dma();
             return;
         }
+        // MPU denial outranks the alignment trap (see read16).
+        if self.mpu_deny(addr, 2, true) {
+            return;
+        }
         if self.unaligned_deny(addr, 2) {
             return;
         }
@@ -1938,6 +2271,7 @@ impl Memory for FlatMemory {
         self.write8(addr + 1, (v >> 8) as u8);
     }
     fn write32(&mut self, addr: u32, v: u32) {
+        crate::debug_fabric::watch_check(addr, 4, true);
         if dc_active() && self.ram_range(addr, 4).is_some() {
             if self.mpu_deny(addr, 4, true) {
                 return;
@@ -1953,7 +2287,7 @@ impl Memory for FlatMemory {
             self.note_write();
             return;
         }
-        if self.fast_plain() {
+        if self.fast_plain_cpu() {
             if let Some(o) = self.ram_range(addr, 4) {
                 let b = v.to_le_bytes();
                 // SAFETY: write32 range-validated [o, o+4).
@@ -1973,6 +2307,10 @@ impl Memory for FlatMemory {
             }
             crate::sys().p.write(crate::sys(), addr, 4, v);
             self.service_sync_dma();
+            return;
+        }
+        // MPU denial outranks the alignment trap (see read16).
+        if self.mpu_deny(addr, 4, true) {
             return;
         }
         if self.unaligned_deny(addr, 4) {
@@ -2012,6 +2350,79 @@ mod tests {
         let mut buf = [0u8; 8];
         assert!(m.read_range(0x1000_1EF0, &mut buf), "whole-range ROM read");
         assert_eq!(buf, [0xFFu8; 8]);
+    }
+
+    /// WB0 program apply (JS driver side of FLASH_CTRL WRITE): word
+    /// applies land with NOR 1->0 semantics at the WB0 base, a second
+    /// apply can only clear more bits, the erase fill restores 0xFF,
+    /// and words past the mapped array are clamped away.
+    #[test]
+    fn wb0_flash_program_word_is_nor_and_clamped() {
+        let mut m = FlatMemory::new(0x800, 0x10000);
+        m.set_flash_base(0x1004_0000);
+        m.load(&[0xFFu8; 16], 0x1004_0000);
+        m.flash_program_word(0x1004_0000, 0x0F0F_0F0F);
+        assert_eq!(m.read32(0x1004_0000), 0x0F0F_0F0F, "first program lands");
+        m.flash_program_word(0x1004_0000, 0xF0F0_F0F0);
+        assert_eq!(m.read32(0x1004_0000), 0x0000_0000, "NOR: bits only clear");
+        m.flash_program_word(0x1004_0000, 0xFFFF_FFFF);
+        assert_eq!(m.read32(0x1004_0000), 0x0000_0000, "NOR: no 0->1 without erase");
+        m.fill_flash_erase(0x1004_0000, 4);
+        assert_eq!(m.read32(0x1004_0000), 0xFFFF_FFFF, "erase fill restores");
+        // At the array tail: the in-range word lands, a straddling one drops.
+        m.load(&[0xFFu8; 4], 0x1004_0000 + 0x800 - 4);
+        m.flash_program_word(0x1004_0000 + 0x800 - 4, 0x1234_5678);
+        assert_eq!(m.read32(0x1004_0000 + 0x800 - 4), 0x1234_5678, "tail word lands");
+        m.flash_program_word(0x1004_0000 + 0x800 - 2, 0xFFFF_FFFF);
+        assert_eq!(m.read32(0x1004_0000 + 0x800 - 4), 0x1234_5678, "straddling word dropped whole");
+    }
+
+    /// WB0 OTP store: the FLASH_CTRL OTPWRITE apply
+    /// (`flash_program_word` at 0x10001800 + offset) lands NOR in the
+    /// 1 KB backing store and reads back at every width + bulk range;
+    /// guest stores still drop (only the macro programs OTP); words
+    /// straddling/past the store drop whole; the store is gated on
+    /// the WB0 app-flash base like the ROM window; clone_memory
+    /// carries the programmed bytes.
+    #[test]
+    fn wb0_otp_program_applies_nor_and_reads_back() {
+        let mut m = FlatMemory::new(0x800, 0x10000);
+        // Gated off at the default base: a program attempt drops, and
+        // the bytes still read erased once the WB0 base is set.
+        m.flash_program_word(WB0_OTP_BASE, 0xDEAD_BEEF);
+        m.set_flash_base(0x1004_0000);
+        assert_eq!(m.read32(WB0_OTP_BASE), 0xFFFF_FFFF, "OTP gated on WB0 flash base");
+        // Erased at reset; first program lands, second only clears.
+        m.flash_program_word(WB0_OTP_BASE, 0x0F0F_0F0F);
+        assert_eq!(m.read32(WB0_OTP_BASE), 0x0F0F_0F0F, "OTP program lands");
+        m.flash_program_word(WB0_OTP_BASE, 0xF0F0_F0F0);
+        assert_eq!(m.read32(WB0_OTP_BASE), 0, "OTP NOR: bits only clear");
+        m.flash_program_word(WB0_OTP_BASE + 4, 0xCAFE_1234);
+        assert_eq!(m.read8(WB0_OTP_BASE + 4), 0x34, "OTP byte lane");
+        assert_eq!(m.read16(WB0_OTP_BASE + 6), 0xCAFE, "OTP halfword lane");
+        assert_eq!(m.read32(WB0_OTP_BASE + 4), 0xCAFE_1234, "OTP second word");
+        // Guest stores never program OTP (macro-only, like silicon).
+        m.write32(WB0_OTP_BASE + 4, 0xFFFF_FFFF);
+        assert_eq!(m.read32(WB0_OTP_BASE + 4), 0xCAFE_1234, "guest store dropped");
+        // Bulk range: erased fill with the OTP bytes overlaid, incl.
+        // a range straddling the store start.
+        let mut buf = [0u8; 8];
+        assert!(m.read_range(WB0_OTP_BASE - 4, &mut buf), "range straddling OTP start");
+        assert_eq!(&buf[0..4], &[0xFFu8; 4], "pre-OTP bytes erased");
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 0, "OTP word in range");
+        // Tail: last in-store word lands; straddling and past-store
+        // programs drop whole, reads past the store stay erased ROM.
+        let tail = WB0_OTP_BASE + WB0_OTP_SIZE as u32 - 4;
+        m.flash_program_word(tail, 0x1234_5678);
+        assert_eq!(m.read32(tail), 0x1234_5678, "last OTP word lands");
+        m.flash_program_word(tail + 2, 0);
+        assert_eq!(m.read32(tail), 0x1234_5678, "straddling OTP program dropped whole");
+        m.flash_program_word(WB0_OTP_BASE + WB0_OTP_SIZE as u32, 0);
+        assert_eq!(m.read32(WB0_OTP_BASE + WB0_OTP_SIZE as u32), 0xFFFF_FFFF,
+            "past-store program dropped, ROM past OTP reads erased");
+        // The dual-core clone carries the programmed OTP bytes.
+        let m2 = m.clone_memory();
+        assert_eq!(m2.read32(WB0_OTP_BASE + 4), 0xCAFE_1234, "clone carries OTP store");
     }
 
     /// OTP window (Flipper WB55 `furi_hal_version_get_otp_version`
@@ -2059,6 +2470,16 @@ mod tests {
         assert_eq!(m.read32(0x1FF0F428), 0xFFFF_FFFF); // F7 UID word2 (the Zephyr faulting read)
         m.write32(0x1FF0F420, 0xDEAD_BEEF);
         assert_eq!(m.read32(0x1FF0F420), 0xFFFF_FFFF, "F7 OTP stores are ignored");
+        // Small-F7 window (F722/F723/F730/F732/F733 CMSIS: FLASH_OTP
+        // 0x1FF07800..0x1FF07A0F, UID 0x1FF07A10, VREFINT_CAL 0x1FF07A2A,
+        // TS_CAL1/2 0x1FF07A2C/E — Betaflight F722 unified precise-
+        // BusFaulted at TS_CAL1 0x1FF07A2C (BFAR) before):
+        assert!(is_otp(0x1FF07800) && is_otp(0x1FF07A10) && is_otp(0x1FF07A2C) && is_otp(0x1FF07BFF));
+        assert!(!is_otp(0x1FF077FF) && !is_otp(0x1FF07C00));
+        assert!(m.is_mapped(0x1FF07A10) && m.is_mapped(0x1FF07A2C));
+        assert_eq!(m.read16(0x1FF07A2C), 0xFFFF, "small-F7 TS_CAL1 erased");
+        m.write32(0x1FF07A10, 0xDEAD_BEEF);
+        assert_eq!(m.read32(0x1FF07A10), 0xFFFF_FFFF, "small-F7 OTP stores are ignored");
     }
 
     /// H7 BKPSRAM window (PX4 FMUv6x: NuttX heap chunk header `ldrh
@@ -2187,8 +2608,9 @@ mod tests {
         m.write32(0x3_FFF0, 0xDEAD_BEEF);
         assert_eq!(m.read32(0x3_FFF0), 0xDEAD_BEEF, "ITCM stack store hit the flash alias");
         assert!(m.flash_range(0x3_FFF0, 4).is_none());
-        assert_eq!(m.flash_range_fetch(0x10, 2), Some(0x10));
-        assert_eq!(m.fetch16(0x0C), 0xEEEE);
+        assert_eq!(m.flash_range_fetch(0x10, 2), None, "mapped ITCM shadows the boot alias for fetch");
+        m.write16(0x0C, 0xBEEF);
+        assert_eq!(m.fetch16(0x0C), 0xBEEF, "ITCM copy fetches from RAM, not the flash alias (BF F722 veneers)");
     }
 
     /// Boot alias (Flipper WB55): main flash is mapped a second time at

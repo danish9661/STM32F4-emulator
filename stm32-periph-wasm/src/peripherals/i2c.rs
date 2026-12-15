@@ -14,6 +14,11 @@ pub(crate) fn i2c_irqs(name: &str) -> Option<(i32, i32)> {
         // F746 I2C4 (stm32f746.svd: I2C4_EV=95, I2C4_ER=96). F4 maps have
         // no I2C4 peripheral, so this only claims the slot on F746 maps.
         "I2C4" => Some((95, 96)),
+        // FMPI2C (F446/F413 @0x40006000): FMPI2C1_EV/ER = 95/96 in both
+        // CMSIS headers (stm32f446xx.h / stm32f413xx.h). The F413 SVD's
+        // lone interrupt entry (76) is a misfile (same class as its
+        // DFSDM2/LPTIM entries); the CMSIS pair seats the vectors.
+        "FMPI2C" => Some((95, 96)),
         _ => None,
     }
 }
@@ -105,6 +110,17 @@ pub struct I2c {
     /// in exactly this spot) and tick() completes the byte once data
     /// arrives. Cleared on STOP/START/reset.
     rx_pending: bool,
+    /// Master-transmitter BTF lag: a DR write posts TXE at once (byte
+    /// accepted into the shift register) but BTF only a peripheral
+    /// tick later (tick() TX arm, the RX lag-BTF mirror) — silicon
+    /// sets BTF a byte-time after TXE, and IRQ drivers that test BTF
+    /// before TXE in their event handler (Crazyflie's i2cdrv)
+    /// complete the transfer on a premature BTF and never send the
+    /// payload byte. Posting on the SR1-read edge was tried first
+    /// (hunt-6 A2 follow-up): every handler entry's SR1 read re-posted
+    /// BTF which the next DR write cleared again, so the BTF branch
+    /// never fired and the guest looped — the tick is the byte-time.
+    btf_lag: bool,
     /// New-style (WB55/L4/F7) register layer (stm32wb55xx.svd I2C1;
     /// set_wb_layout from `from_svd` on TIMINGR+ISR presence). The
     /// transfer engine underneath (state machine, ExtDevices routing,
@@ -158,6 +174,7 @@ impl Default for I2c {
             slave_tx: std::collections::VecDeque::new(),
             slave_active: None,
             rx_pending: false,
+            btf_lag: false,
             wb_layout: false,
             wb_cr1: 0, wb_cr2: 0,
             timingr: 0, timeoutr: 0,
@@ -171,7 +188,11 @@ impl Default for I2c {
 
 impl I2c {
     pub fn new(name: &str, ext_devices: &ExtDevices) -> Option<Box<dyn Peripheral>> {
-        if !name.starts_with("I2C") { return None; }
+        // FMPI2C (F446/F413 fast-mode-plus instance) speaks the same
+        // new-layout register map (CR1/CR2/OAR/TIMINGR/TIMEOUTR/ISR…,
+        // SVD-verified identical offsets) — claim it here; the
+        // wb_layout flip lands via the mod.rs TIMINGR+ISR detection.
+        if !name.starts_with("I2C") && name != "FMPI2C" { return None; }
         let (irq_ev, irq_er) = i2c_irqs(name)?;
         let devices = ext_devices.find_i2c_devices(name);
         Some(Box::new(Self { name: name.to_string(), devices, irq_ev, irq_er, ..Default::default() }))
@@ -195,6 +216,7 @@ impl I2c {
         self.smbus_gencall = false;
         self.slave_active = None;
         self.rx_pending = false;
+        self.btf_lag = false;
         self.wb_stopf = false; self.wb_tc = false; self.wb_tcr = false;
         self.wb_tx_left = u32::MAX; self.wb_rx_left = u32::MAX;
         self.wb_addcode = 0;
@@ -465,6 +487,7 @@ impl I2c {
             self.sr2 &= !SR2_BUSY;
         }
         self.cr1 &= !(1 << 9);
+        self.btf_lag = false; // STOP: no byte-time remains to lag into
         // Silicon clears TC/TCR when STOP is generated (writing CR2.STOP
         // clears TC; RM0455 I2C "TC ... cleared by hardware when START
         // or STOP is programmed"). Without this, TC stays latched after
@@ -698,6 +721,22 @@ impl I2c {
                         }
                         self.state = I2cState::Active { is_read };
                     } else {
+                        // Silicon: the shift register empties as ADDR
+                        // sets on ACK, so TxE (write) / first-byte RxNE
+                        // (read, unless a tap byte is clock-stretched
+                        // pending) coexist with ADDR in the same SR1
+                        // capture. SPL-style combined-event checks
+                        // (SR1|SR2 snapshot vs ADDR+buf+MSL+BUSY+TRA
+                        // mask) can never pass if the buf flag waits
+                        // for the SR2-read activation below, which is
+                        // the very read that clears ADDR (iNav F405
+                        // I2C state machine mask 0x70082 timed out
+                        // forever). activate_addr re-asserts both.
+                        if is_read {
+                            if !self.rx_pending { self.sr1 |= SR1_RXNE; }
+                        } else {
+                            self.sr1 |= SR1_TXE;
+                        }
                         self.state = I2cState::AddrSent { is_read };
                     }
                 } else {
@@ -748,7 +787,8 @@ impl I2c {
                     if self.cr1 & (1 << 5) != 0 {
                         self.pec_feed(value as u8);
                     }
-                    self.sr1 |= SR1_TXE | SR1_BTF;
+                    self.sr1 = (self.sr1 | SR1_TXE) & !SR1_BTF;
+                    self.btf_lag = true;
                     self.fire_interrupts(sys);
                     return;
                 }
@@ -764,15 +804,16 @@ impl I2c {
                 if self.cr1 & (1 << 5) != 0 {
                     self.pec_feed(value as u8);
                 }
-                // TXE: DR accepted the byte. BTF alongside it: the
-                // model has no shift-register delay, so the byte is
-                // transfer-complete the instant it lands in the tap
-                // queue — this is what unblocks both HAL flows (the
-                // IT BTF handler generates STOP + READY on the last
-                // byte; the blocking flow waits BTF before STOP)
-                // and manual `while(!BTF)` spins. TXE-first guests
-                // are unaffected (TXE is still set with it).
-                self.sr1 |= SR1_TXE | SR1_BTF;
+                // TXE: DR accepted the byte (it moved to the shift
+                // register). BTF lags a peripheral tick (byte-time,
+                // tick() TX arm): posting both atomically let
+                // BTF-first IRQ handlers (Crazyflie i2cdrv: BTF branch
+                // tested before TXE) complete a write transfer after
+                // the register-pointer byte and never send the
+                // payload. A fresh DR write clears BTF again (byte
+                // queued behind the shift byte) and re-arms the lag.
+                self.sr1 = (self.sr1 | SR1_TXE) & !SR1_BTF;
+                self.btf_lag = true;
                 self.fire_interrupts(sys);
             }
             _ => {}
@@ -1168,6 +1209,7 @@ impl Peripheral for I2c {
                 }
             }
             0x04 => {
+                let prev_cr2 = self.cr2;
                 self.cr2 = value & 0x07FF;
                 // Level-sensitive IRQ lines: silicon pends the event/
                 // buffer/error IRQ whenever flag AND enable are set,
@@ -1195,8 +1237,26 @@ impl Peripheral for I2c {
                 // (BTF wait with BUF freshly disabled) are unaffected.
                 if (self.sr2 & SR2_BUSY) == 0 {
                     self.sr1 &= !(SR1_TXE | SR1_RXNE | SR1_BTF);
+                    self.btf_lag = false;
                 }
                 self.fire_interrupts(sys);
+                // Level-line drop: a BUF-disable (CR2 bit10 1->0) with
+                // no EVT/ERR flag live deasserts the EV line — a TXE
+                // pend latched by the just-sent byte must not survive
+                // into a spurious handler entry. Silicon TXE re-asserts
+                // a byte-time after the DR write, by which time the
+                // handler has usually disabled BUF (Crazyflie i2cdrv
+                // disables BUF at TX count==size; the model's instant
+                // pend otherwise re-enters the TXE branch, which sends
+                // buf[size] garbage into the next register). Re-enable
+                // re-pends via the fire above (level re-evaluation).
+                let buf_fell = (prev_cr2 >> 10) & 1 == 1 && self.cr2 & (1 << 10) == 0;
+                if buf_fell
+                    && (self.sr1 & (SR1_SB | SR1_ADDR | SR1_BTF | SR1_STOPF)) == 0
+                    && (self.sr1 & (SR1_BERR | SR1_ARLO | SR1_AF | SR1_OVR)) == 0
+                {
+                    sys.p.nvic.borrow_mut().clear_pending(self.irq_ev);
+                }
             }
             0x08 => self.oar1 = value,
             0x0C => self.oar2 = value,
@@ -1285,6 +1345,21 @@ impl Peripheral for I2c {
             self.sr1 |= SR1_BTF;
             self.fire_interrupts(sys);
         }
+        // Master-transmitter lag BTF (TX mirror of the RX arm above):
+        // dr_write posted TXE and set btf_lag; one peripheral tick of
+        // byte-time later the shift register has drained — post BTF
+        // if the transfer is still open. Handler entries inside the
+        // same step observed TXE-only snapshots (payload branch
+        // reachable); the BTF branch fires from the next step on.
+        if self.btf_lag
+            && matches!(self.state, I2cState::Active { is_read: false })
+            && (self.sr2 & SR2_BUSY) != 0
+            && !crate::peripherals::dbgmcu::dbgmcu_frozen(sys, &self.name)
+        {
+            self.btf_lag = false;
+            self.sr1 |= SR1_BTF;
+            self.fire_interrupts(sys);
+        }
         // SMBus timeout: while SMBUS mode is on (CR1 bit 1), a transaction
         // held in Active with SCL effectively stuck latches TIMEOUT (SR1
         // bit 14). The model has no SCL line to watch, so the harness arms
@@ -1325,6 +1400,7 @@ mod tests {
                 size: 16,
                 init: vec![0; 16],
                 clear_on_read: vec![],
+                ptr_bytes: 1,
             }),
         )));
         crate::system::test_system_with(&ext)
@@ -1407,13 +1483,140 @@ mod tests {
         let sr1 = r(&sys, I2C1 + 0x14);
         assert_ne!(sr1 & (1 << 7), 0, "TXE at bit7 after ADDR clear");
         assert_eq!(sr1 & ((1 << 6) | (1 << 2)), 0, "no RXNE/BTF before first byte");
-        // Data write: TXE stays, BTF (bit2) joins; stale seats stay clear.
+        // Data write: TXE at once; BTF (bit2) lags a peripheral tick
+        // (silicon byte-time: DR→shift posts TXE, shift empty posts
+        // BTF). Same-step snapshots see TXE-only; after one tick BTF
+        // joins. Stale seats stay clear throughout.
         w(&sys, I2C1 + 0x10, 0x5A);
         let sr1 = r(&sys, I2C1 + 0x14);
         assert_ne!(sr1 & (1 << 7), 0, "TXE at bit7 after data write");
-        assert_ne!(sr1 & (1 << 2), 0, "BTF at bit2 after data write");
+        assert_eq!(sr1 & (1 << 2), 0, "BTF lags a tick behind TXE (silicon byte-time)");
+        sys.p.peripherals.iter().for_each(|s| {
+            if s.start == I2C1 { s.peripheral.borrow_mut().tick(&sys); }
+        });
+        let sr1 = r(&sys, I2C1 + 0x14);
+        assert_ne!(sr1 & (1 << 2), 0, "BTF at bit2 after one tick");
         assert_eq!(sr1 & (1 << 6), 0, "bit6 is RXNE seat: clear on TX path");
         assert_eq!(sr1 & (1 << 5), 0, "bit5 reserved: never set");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP (clean)
+    }
+
+    /// Crazyflie i2cdrv TX sequencing (cf2 guest, hunt-6 A2 follow-up):
+    /// the EV ISR tests BTF before TXE in its event decode, so the
+    /// payload byte is sent only if the SR1 snapshot taken at the
+    /// TXE event after the register-pointer byte shows BTF=0 (silicon:
+    /// pointer still in the shift register). Atomic TXE|BTF posting
+    /// made the BTF branch complete the transfer after the pointer
+    /// byte — payload never sent, config writes silently lost
+    /// (gyro self-test measured -100% forever, EEPROM format failed).
+    #[test]
+    fn tx_btf_lags_txe_so_btf_first_isr_sends_payload() {
+        let sys = system_with_regfile();
+        w(&sys, I2C1, 1); // PE
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0xA0); // addr 0x50 write
+        assert_ne!(r(&sys, I2C1 + 0x14) & (1 << 1), 0, "ADDR set");
+        let _ = r(&sys, I2C1 + 0x14);
+        let _ = r(&sys, I2C1 + 0x18); // SR2 latch -> Active
+        // TXE event #1 (posted at ACK): pointer byte goes out.
+        let sr1 = r(&sys, I2C1 + 0x14);
+        assert_ne!(sr1 & (1 << 7), 0, "TXE for pointer byte");
+        assert_eq!(sr1 & (1 << 2), 0, "no BTF before pointer byte");
+        w(&sys, I2C1 + 0x10, 0x05); // register pointer
+        // TXE event #2: snapshot must show TXE=1 with BTF=0 — the
+        // BTF-first branch must NOT fire here or payload is lost.
+        let sr1 = r(&sys, I2C1 + 0x14);
+        assert_ne!(sr1 & (1 << 7), 0, "TXE for payload byte");
+        assert_eq!(sr1 & (1 << 2), 0, "BTF lags: payload branch reachable");
+        w(&sys, I2C1 + 0x10, 0xAB); // payload
+        // Completion: same-step snapshot still TXE-only; BTF posts
+        // one peripheral tick (byte-time) later.
+        let sr1 = r(&sys, I2C1 + 0x14);
+        assert_eq!(sr1 & (1 << 2), 0, "no BTF in the payload's own step");
+        sys.p.peripherals.iter().for_each(|s| {
+            if s.start == I2C1 { s.peripheral.borrow_mut().tick(&sys); }
+        });
+        let sr1 = r(&sys, I2C1 + 0x14);
+        assert_ne!(sr1 & (1 << 2), 0, "BTF after one tick");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP
+        // Read back reg 0x05 over the bus: payload landed.
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0xA0); // addr write
+        let _ = r(&sys, I2C1 + 0x14);
+        let _ = r(&sys, I2C1 + 0x18);
+        w(&sys, I2C1 + 0x10, 0x05); // pointer = 5
+        w(&sys, I2C1, 1 | (1 << 8)); // repeated START
+        w(&sys, I2C1 + 0x10, 0xA1); // addr read
+        let _ = r(&sys, I2C1 + 0x14);
+        let _ = r(&sys, I2C1 + 0x18);
+        assert_eq!(r(&sys, I2C1 + 0x10) & 0xFF, 0xAB, "payload byte landed at reg 5");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP
+    }
+
+    /// BUF-disable drops a TXE-only EV pend (level-line semantics):
+    /// Crazyflie's i2cdrv disables I2C_IT_BUF in its TXE handler when
+    /// the byte count completes; silicon TXE re-asserts a byte-time
+    /// after the DR write, i.e. after the disable, so no spurious
+    /// entry occurs. The model's instant TXE pend at the DR write
+    /// otherwise survives the disable and re-enters the TXE branch,
+    /// which sends buf[size] garbage into the next register.
+    #[test]
+    fn buf_disable_drops_txe_only_ev_pend() {
+        let sys = system_with_regfile();
+        let ev_pending = |sys: &std::rc::Rc<crate::system::System>| sys.p.nvic.borrow().irq_pending(31);
+        w(&sys, I2C1, 1); // PE
+        w(&sys, I2C1 + 0x04, (1 << 10) | (1 << 9)); // CR2: BUF+EVT enable
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0xA0); // addr 0x50 write
+        let _ = r(&sys, I2C1 + 0x14);
+        let _ = r(&sys, I2C1 + 0x18); // activate
+        assert!(ev_pending(&sys), "TXE pended EV at ACK");
+        sys.p.nvic.borrow_mut().clear_pending(31); // handler entry consumes it
+        w(&sys, I2C1 + 0x10, 0x05); // pointer byte -> TXE re-pends
+        assert!(ev_pending(&sys), "TXE pended EV after pointer byte");
+        sys.p.nvic.borrow_mut().clear_pending(31); // TXE handler entry
+        w(&sys, I2C1 + 0x10, 0xAB); // payload byte -> TXE re-pends instantly
+        assert!(ev_pending(&sys), "TXE re-pended at payload DR write");
+        // Handler finishes the count and disables BUF (EVT stays on):
+        // level line drops, pend must clear (no EVT/ERR flag live).
+        w(&sys, I2C1 + 0x04, 1 << 9);
+        assert!(!ev_pending(&sys), "BUF disable dropped the TXE-only pend");
+        // Re-enabling BUF re-pends level-wise (TXE flag still set).
+        w(&sys, I2C1 + 0x04, (1 << 10) | (1 << 9));
+        assert!(ev_pending(&sys), "BUF re-enable re-pends level-wise");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP (clean)
+    }
+
+    /// Combined-event snapshot at address ACK (silicon): the shift
+    /// register empties as ADDR sets, so TxE (write) / RxNE (read,
+    /// first byte prefetched) coexist with ADDR in the same SR1
+    /// capture — SPL-style drivers check `(SR1|SR2<<16) & mask` for
+    /// ADDR+TxE+MSL+BUSY+TRA in ONE snapshot (iNav MATEKF405 I2C
+    /// state machine: mask 0x70082). Gating TxE/RxNE on the SR2-read
+    /// activation made that snapshot unsatisfiable (ADDR clears on
+    /// the SR2 read that sets TxE) and the guest timed out forever.
+    #[test]
+    fn addr_and_buf_flags_coexist_at_ack_for_combined_event_check() {
+        // Write direction: ADDR + TxE in the pre-SR2-read capture.
+        let sys = system_with_regfile();
+        w(&sys, I2C1, 1); // PE
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0xA0); // addr 0x50 write -> ACK
+        let sr1 = r(&sys, I2C1 + 0x14); // capture before SR2 activation
+        assert_ne!(sr1 & (1 << 1), 0, "ADDR set at ACK (write)");
+        assert_ne!(sr1 & (1 << 7), 0, "TXE already set at ACK (write)");
+        let sr2 = r(&sys, I2C1 + 0x18);
+        assert_eq!(sr2 & 0x7, 0x7, "MSL+BUSY+TRA with ADDR in combined snapshot (write)");
+        w(&sys, I2C1, 1 | (1 << 9)); // STOP (clean)
+        // Read direction: ADDR + RxNE in the pre-SR2-read capture.
+        let sys = system_with_regfile();
+        w(&sys, I2C1, 1); // PE
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0xA1); // addr 0x50 read -> ACK
+        let sr1 = r(&sys, I2C1 + 0x14);
+        assert_ne!(sr1 & (1 << 1), 0, "ADDR set at ACK (read)");
+        assert_ne!(sr1 & (1 << 6), 0, "RXNE already set at ACK (read)");
+        let _ = r(&sys, I2C1 + 0x18);
         w(&sys, I2C1, 1 | (1 << 9)); // STOP (clean)
     }
 
@@ -1655,6 +1858,7 @@ mod tests {
                 size: 16,
                 init,
                 clear_on_read: vec![],
+                ptr_bytes: 1,
             }),
         )));
         crate::system::test_system_with(&ext)

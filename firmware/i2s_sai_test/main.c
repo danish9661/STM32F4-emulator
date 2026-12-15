@@ -125,7 +125,7 @@ int main(void) {
     SPI2_CR1 = 0xF7;
     test_val("SPI2_CR1 write 0xF7", SPI2_CR1, 0xF7);
     // SR default
-    test_val("SPI2_SR default", SPI2_SR, 0x3);
+    test_val("SPI2_SR default", SPI2_SR, 0x2); // SVD resetValue 0x2: TXE=1, RXNE=0
 
     // CRCPR, RXCRCR, TXCRCR
     SPI2_CRCPR = 0xABCD;
@@ -162,7 +162,7 @@ int main(void) {
     }
     uart_puts("\r\n");
 
-    // SR toggles on each read; 2nd read gives TXE state
+    // TXE is set whenever the TX buffer is empty (independent of RXNE)
     (void)SPI2_SR;
     test("SPI2 SR TXE after DR", SPI2_SR & 0x2);
 

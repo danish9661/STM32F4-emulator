@@ -71,8 +71,8 @@ const DMA_LISR_BASES: [u32; 4] = [0, 6, 16, 22];
 impl Dma {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         // NOTE: prefix match would also swallow "DMA2D" (the Chrom-ART
-        // engine, a separate model) and panic below in stream_irq — match
-        // the real controllers exactly. "DMA" alone = STM32WB0's single
+        // engine, a separate model) — match the real controllers
+        // exactly. "DMA" alone = STM32WB0's single
         // controller (stm32wb09.svd DMA @0x48700000, F1 channel map,
         // 8 channels — see f1_channels).
         if name == "DMA1" || name == "DMA2" || name == "DMA" {
@@ -109,7 +109,15 @@ impl Dma {
                 7 => 70,
                 s => 56 + s as i32,
             },
-            _ => panic!("Unknown DMA controller: {}", self.name),
+            // No formula seat exists (WB0's single "DMA" controller
+            // without a parsed seat table, or any future name): -1 =
+            // "no IRQ" — the DMA_STREAM_IRQ sentinel mark_dma_completed
+            // already guards with `irq >= 0`. EN must never panic on
+            // ANY map; the transfer still stages/completes and the
+            // ISR flags latch, only the TC pend is absent. Real WB0
+            // maps pend IRQ17 via the SVD-parsed table above (mod.rs
+            // dma_f1_seats: the lone "DMA"=17 entry seats all channels).
+            _ => -1,
         }
     }
 
@@ -177,13 +185,17 @@ impl Dma {
     /// (stream state was live from EN until this moment).
     pub fn flip_stream_target(&mut self, sys: &System, slot: usize) {
         let (owner, stream_idx) = if slot < 8 {
+            // Slot-0 base hosts DMA1 — and WB0's single controller,
+            // named plain "DMA" in stm32wb09/wb05.svd (dma_global_slot
+            // already bases it at 0). Without the "DMA" arm the WB0
+            // controller never settled EN/CNDTR or CIRC-requeued.
             ("DMA1", slot)
         } else if slot < 16 {
             ("DMA2", slot - 8)
         } else {
             return;
         };
-        if self.name != owner {
+        if self.name != owner && !(slot < 8 && self.name == "DMA") {
             return;
         }
         if self.f1_layout {
@@ -548,6 +560,19 @@ impl Stream {
         // PINC: F4 bit 9 (bit 10 is MINC); F1 bit 6 (bit 7 is MINC).
         let pinc = if f1 { self.cr & (1 << 6) != 0 } else { (self.cr >> 9) & 1 != 0 };
         let p_size = Self::dma_size(if f1 { (self.cr >> 8) & 0b11 } else { (self.cr >> 11) & 0b11 });
+        // Master security snapshot (system.rs DmaTransfer). L5 (geom 3,
+        // F1 layout): CCR SECM(17)/SSEC(18)/DSEC(19)/PRIV(20) per
+        // RM0438 Table 12/13 — effective side security is SECM-gated.
+        // Every other map: F4 silicon has no seats, so the staging CPU
+        // context is inherited (judge inert on geom-0 maps).
+        let (src_secure, dst_secure, privileged) = if f1 && sys.p.gtzc_geom == 3 {
+            let secm = self.cr & (1 << 17) != 0;
+            (secm && self.cr & (1 << 18) != 0,
+             secm && self.cr & (1 << 19) != 0,
+             self.cr & (1 << 20) != 0)
+        } else {
+            crate::system::inherit_dma_attrs()
+        };
         let xfer = DmaTransfer {
             direction: dma_dir,
             // Global completion slot (DMA2 streams 8..16): the JS/core
@@ -562,6 +587,10 @@ impl Stream {
             pinc,
             p_size,
             d_size: 0, pack_mode: 0, // F4 DMA has no packet packing
+            src_stride: 0, dst_stride: 0, strided_flags: 0, endian_mask: 0, endian_width: 0,
+            exch_mode: 0, src_burst: 0, dst_burst: 0, sao: 0, dao: 0, brsao: 0, brdao: 0,
+            block_src: 0, nblocks: 0, sinc: false, dinc: false,
+            src_secure, dst_secure, privileged,
         };
         // ADC-DR pacing record (system.rs mark_dma_completed gate):
         // element count = bytes / PSIZE for peripheral-read streams.
@@ -618,8 +647,9 @@ impl Stream {
     fn check_fifo_error(&mut self, sys: &System, irq: i32) -> bool {
         if self.fifo_error() {
             self.status |= 1; // FEIF
-            if (self.cr >> 2) & 1 != 0 {
+            if (self.cr >> 2) & 1 != 0 && irq >= 0 {
                 // TEIE covers transfer errors incl. FIFO error.
+                // (irq < 0 = unseated channel: flags latch, no pend.)
                 sys.p.nvic.borrow_mut().set_intr_pending(irq);
             }
             return true;
@@ -632,8 +662,11 @@ impl Stream {
             0x0000 if f1 => {
                 // F1 CCR: only bits 14:0 are implemented (EN, TCIE,
                 // HTIE, TEIE, DIR, CIRC, PINC, MINC, PSIZE, MSIZE,
-                // PL, MEM2MEM); reserved bits read 0.
-                value &= 0x7FFF;
+                // PL, MEM2MEM); reserved bits read 0. L5 (geom 3) adds
+                // SECM(17)/SSEC(18)/DSEC(19)/PRIV(20) (RM0438 CCR field
+                // map on stm32l552.svd) — kept so the stage-time
+                // snapshot in do_xfer can decode them.
+                value &= if sys.p.gtzc_geom == 3 { 0x1E7FFF } else { 0x7FFF };
                 // Stage only on the EN 0->1 edge: silicon ignores an
                 // EN=1 write while the stream is already enabled (no
                 // NDTR reload, no restart). Re-staging on every EN=1
@@ -697,7 +730,7 @@ impl Stream {
                     // with no completion, then TEIF).
                     if value & (1 << 18) != 0 && !self.fifo_mode() {
                         self.status |= DMA_TEIF;
-                        if (value >> 2) & 1 != 0 {
+                        if (value >> 2) & 1 != 0 && irq >= 0 {
                             sys.p.nvic.borrow_mut().set_intr_pending(irq);
                         }
                         return;
@@ -850,6 +883,53 @@ mod gap10_tests {
         let _t = sys.take_pending_dma_transfer(0).expect("requeued");
         sys.mark_dma_completed(8, true);
         assert!(sys.dma_check_completion(8), "TCIF latches once staged samples fill the buffer");
+    }
+
+    // The ADC-DR pacing gate must cover every family's DR seat, not only
+    // the F4 classic ones (0x4001204C/214C/224C): SVD census of the 41
+    // vendor maps gives new-layout DR@+0x40 seats on H7 (ADC1 0x40022040,
+    // ADC2 0x40022140, ADC3 0x58026040), U5/H5/L5 (0x42028040/0x42028140),
+    // F3/G4 (0x50000040...), L4/WB55 (0x50040040...), F0/G0 (0x40012440),
+    // F1 ADC2/3 (0x4001284C/0x40013C4C). Unpaced, the JS driver latches
+    // TCIF every chunk (ArduPilot Pixhawk6X/H743 cad100: AnalogIn ADC
+    // callback starved all threads, no console in 400M inst).
+    #[test]
+    fn adc_dr_pacing_gate_covers_all_family_dr_seats() {
+        let (sys, mut d) = stream("DMA2");
+        let b = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+        let seats = [
+            0x40022040u32, // H7 ADC1 (also N657 ADC1)
+            0x40022140,    // H7 ADC2
+            0x58026040,    // H7 ADC3
+            0x42028040,    // U5/H5/L5 ADC1
+            0x42028140,    // U5/H5/L5 ADC2
+            0x50000040,    // F3/G4 ADC1
+            0x50040040,    // L4/WB55 ADC1
+            0x40012440,    // F0/G0 ADC
+            0x4001284C,    // F1 ADC2
+            0x40013C4C,    // F1 ADC3
+        ];
+        for &par in &seats {
+            while !crate::system::adc_take_dma().is_empty() {}
+            b.streams[0].par = par;
+            b.streams[0].m0ar = 0x2000_0000;
+            b.streams[0].ndtr = 4;
+            b.streams[0].cr = (1 << 8) | (1 << 10) | (1 << 2); // CIRC | PSIZE=01<<10 | TCIE
+            b.streams[0].write("DMA2", &sys, 0, 0x0000, b.streams[0].cr | 1, 56 + 0, false);
+            let _t = sys.take_pending_dma_transfer(0).expect("staged");
+            sys.mark_dma_completed(8, true);
+            assert!(
+                !sys.dma_check_completion(8),
+                "ADC DR seat {par:#010x} must pace on staged samples (no TCIF yet)"
+            );
+            for _ in 0..4 { crate::system::adc_stage_dma(0x800); }
+            let _t = sys.take_pending_dma_transfer(0).expect("requeued");
+            sys.mark_dma_completed(8, true);
+            assert!(
+                sys.dma_check_completion(8),
+                "ADC DR seat {par:#010x} completes once staged samples fill the buffer"
+            );
+        }
     }
 
     // TCIE pends at terminal count, never at EN. An EN-time pend made
@@ -1011,6 +1091,10 @@ mod gap10_tests {
             direction: DmaDir::Read, stream_idx: 14, dma_name: "DMA2".to_string(),
             src: 0x4001_2C80, dst: 0x2000_4640, size: 512,
             peri_addr: 0x4001_2C80, peripheral: true, pinc: false, p_size: 4, d_size: 0, pack_mode: 0,
+            src_stride: 0, dst_stride: 0, strided_flags: 0, endian_mask: 0, endian_width: 0,
+            exch_mode: 0, src_burst: 0, dst_burst: 0, sao: 0, dao: 0, brsao: 0, brdao: 0,
+            block_src: 0, nblocks: 0, sinc: false, dinc: false,
+            src_secure: true, dst_secure: true, privileged: true,
         };
         sys.queue_dma_transfer(sdio_xfer);
         assert_eq!(sys.pending_dma_count(), 0, "SDIO FIFO DMA deferred while DPSM idle");
@@ -1028,6 +1112,10 @@ mod gap10_tests {
             direction: DmaDir::Read, stream_idx: 14, dma_name: "DMA2".to_string(),
             src: 0x4001_1004, dst: 0x2000_4640, size: 8,
             peri_addr: 0x4001_1004, peripheral: true, pinc: false, p_size: 4, d_size: 0, pack_mode: 0,
+            src_stride: 0, dst_stride: 0, strided_flags: 0, endian_mask: 0, endian_width: 0,
+            exch_mode: 0, src_burst: 0, dst_burst: 0, sao: 0, dao: 0, brsao: 0, brdao: 0,
+            block_src: 0, nblocks: 0, sinc: false, dinc: false,
+            src_secure: true, dst_secure: true, privileged: true,
         });
         assert_eq!(sys.pending_dma_count(), 1, "non-SDIO DMA stages immediately");
         let _ = sys.take_pending_dma_transfer(0);
@@ -1443,5 +1531,81 @@ mod gap10_tests {
         let t = sys.take_pending_dma_transfer(0).expect("staged transfer");
         assert_eq!((t.src, t.dst, t.size), (0x2000_0100, 0x2000_0200, 16));
         assert_eq!(b.read(&sys, 0xA8), 0x21, "CSELR survives staging on the L476 slot");
+    }
+
+    // WB0 single controller ("DMA", stm32wb09/wb05.svd @0x48700000,
+    // 8 F1 channels, ONE shared vector DMA=17): seated MEM2MEM TC
+    // pends IRQ17 and settles (EN clear, CNDTR=0); CIRC on ch2
+    // reloads + requeues. Fail-pre: stream_irq panics on "DMA" at EN.
+    #[test]
+    fn wb0_dma_seated_irq17_tc_settle_and_circ() {
+        let sys = test_dummy_system();
+        let mut d = Dma::new("DMA").unwrap();
+        {
+            let dm = d.as_any_mut().downcast_mut::<Dma>().unwrap();
+            dm.set_f1_layout(true);
+            dm.set_f1_seats([17; 8]);
+            assert_eq!(dm.stream_irq(0), 17, "WB0 ch1 seat = shared DMA vector");
+            assert_eq!(dm.stream_irq(7), 17, "WB0 ch8 seat = shared DMA vector");
+        }
+        sys.p.nvic.borrow_mut().clear_pending(17);
+        // ch1 MEM2MEM (CCR@0x08 CNDTR@0x0C CPAR@0x10 CMAR@0x14).
+        d.write(&sys, 0x10, 0x2000_0100);
+        d.write(&sys, 0x14, 0x2000_0200);
+        d.write(&sys, 0x0C, 16);
+        let ccr = (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 1) | 1;
+        d.write(&sys, 0x08, ccr);
+        let t = sys.take_pending_dma_transfer(0).expect("WB0 ch1 staged at EN");
+        assert_eq!(t.direction, crate::system::DmaDir::MemCopy);
+        assert_eq!((t.dma_name.as_str(), t.stream_idx), ("DMA", 0), "WB0 global slot 0");
+        assert_eq!((t.src, t.dst, t.size), (0x2000_0100, 0x2000_0200, 64));
+        sys.mark_dma_completed(0, true);
+        d.as_any_mut().downcast_mut::<Dma>().unwrap().flip_stream_target(&sys, 0);
+        assert!(sys.p.nvic.borrow().irq_pending(17), "WB0 TC pends shared IRQ17");
+        assert_eq!(d.read(&sys, 0x0C), 0, "WB0 non-CIRC CNDTR=0 at TC");
+        assert_eq!(d.read(&sys, 0x08) & 1, 0, "WB0 EN cleared at TC (slot-0 owner settle)");
+        assert_eq!(d.read(&sys, 0x00) & 0xF, 0x7, "WB0 ISR ch1 = GIF|TCIF|HTIF");
+        sys.p.nvic.borrow_mut().clear_pending(17);
+        // ch2 CIRC (CCR@0x1C CNDTR@0x20 CPAR@0x24 CMAR@0x28): reload +
+        // auto-requeue with no guest rewrite.
+        d.write(&sys, 0x24, 0x2000_0100);
+        d.write(&sys, 0x28, 0x2000_0200);
+        d.write(&sys, 0x20, 8);
+        let ccr2 = (1 << 14) | (1 << 5) | (2 << 10) | (2 << 8) | (1 << 1) | 1;
+        d.write(&sys, 0x1C, ccr2); // MEM2MEM|CIRC|32b|TCIE|EN
+        let t2a = sys.take_pending_dma_transfer(0).expect("WB0 ch2 staged at EN");
+        assert_eq!(t2a.stream_idx, 1, "WB0 ch2 global slot 1");
+        sys.mark_dma_completed(1, true);
+        d.as_any_mut().downcast_mut::<Dma>().unwrap().flip_stream_target(&sys, 1);
+        assert!(sys.p.nvic.borrow().irq_pending(17), "WB0 CIRC TC pends IRQ17");
+        assert_eq!(d.read(&sys, 0x20), 8, "WB0 CIRC CNDTR reloads at TC");
+        assert_eq!(d.read(&sys, 0x1C) & 1, 1, "WB0 CIRC keeps EN set");
+        assert_eq!(sys.pending_dma_count(), 1, "WB0 CIRC auto-requeues at TC");
+        let _t2 = sys.take_pending_dma_transfer(0).expect("WB0 CIRC requeued stage");
+        sys.p.nvic.borrow_mut().clear_pending(17);
+        let _ = d.read(&sys, 0x00); // drain slot-1 completion latch
+    }
+
+    // Unseated "DMA" (no SVD seat table parsed): EN must degrade
+    // fault-free — transfer still stages/completes, no IRQ pends
+    // (seat -1 = none), settle still runs. Fail-pre: panic at EN.
+    #[test]
+    fn wb0_dma_unseated_en_degrades_without_panic() {
+        let sys = test_dummy_system();
+        let mut d = Dma::new("DMA").unwrap();
+        d.as_any_mut().downcast_mut::<Dma>().unwrap().set_f1_layout(true);
+        sys.p.nvic.borrow_mut().clear_pending(17);
+        d.write(&sys, 0x10, 0x2000_0100);
+        d.write(&sys, 0x14, 0x2000_0200);
+        d.write(&sys, 0x0C, 4);
+        let ccr = (1 << 14) | (2 << 10) | (2 << 8) | (1 << 1) | 1;
+        d.write(&sys, 0x08, ccr); // must not panic on the unseated seat lookup
+        let t = sys.take_pending_dma_transfer(0).expect("unseated WB0 still stages");
+        assert_eq!((t.src, t.dst, t.size), (0x2000_0100, 0x2000_0200, 16));
+        sys.mark_dma_completed(0, true);
+        d.as_any_mut().downcast_mut::<Dma>().unwrap().flip_stream_target(&sys, 0);
+        assert!(!sys.p.nvic.borrow().irq_pending(17), "unseated seat pends nothing");
+        assert_eq!(d.read(&sys, 0x0C), 0, "unseated settle: CNDTR=0 at TC");
+        assert_eq!(d.read(&sys, 0x00) & 0xF, 0x7, "unseated ISR flags still latch");
     }
 }

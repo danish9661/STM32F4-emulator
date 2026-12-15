@@ -1,8190 +1,4288 @@
-> **FIRST**: Read `HANDOVER.md` at the repo root — flat-translation pilot state, OOM/crash rules, and the exact next steps (2026-11-25). Everything in this file is secondary until that is done.
-
-# AGENTS.md
-
-## 0. Working agreement (added 2026-09-06, at user request)
-
-- **Never end a turn on a bare launch.** Every background job must be an
-  end-to-end detached chain (`setsid nohup ... &` + log file) that runs to
-  a verdict file without intermediate turns: build → run → analyze →
-  branch, all inside one script.
-- **Stay on-turn with chained blocking waits** (`sleep ~110` + check,
-  repeat in the same turn, inside the ~120 s tool timeout) instead of
-  ending the turn while a result is minutes away.
-- **Scratch lives in `.pw-scratch/`** (repo-local; /tmp is quota-starved).
-  Delete PNGs/scratch that is no longer needed; keep logs + scripts.
-- **Do not touch the user's background processes** (esp32 emu etc.) and
-  never `pkill` without asking first (a stray pkill pattern once killed
-  the tool call itself).
-- **One refresh per shipped fix only**: bump `?v=` on every edited
-  served file (doom.js, worker, app.js, firmware.js) so a single
-  hard-refresh always reaches the current build; record the number in
-  `__doomVer`.
-- **Vendor assets have their own `?v=`** (`VENDOR_V`, in app.js/doom.js/
-  doom-worker.js for `vendor/*.js`, `*.wasm`, `*.svd`): bump all of them
-  together after every `wasm-pack` rebuild, or browsers keep the stale
-  model (the wasm URL does NOT inherit the JS import's query — both need
-  explicit versions, wired via the `wasmUrl` opt in `createEmulator`).
-- **Small tasks don't queue** (user directive 2026-12-13): if a task is
-  short (≲2–3 min — filtered cargo tests, single spec/probe, matrix
-  single entry, light rebuilds; thin-LTO builds are NOT RAM-heavy), run
-  it DIRECTLY — do not wait in the heavy-gate queue; queue waits were
-  delaying the project. The gate still serializes long soaks, full
-  suites, and pace/RAM measurement windows (concurrency corrupts those
-  numbers).
-
-This file is the working knowledge base for this repository. It documents the
-architecture, build steps, how to run the various tests, the current state of
-the webserver/network emulation effort, and exactly what is left to do.
-
-It is meant to be read by both humans and AI coding agents so that a new session
-can pick up where the last one left off without re-deriving everything.
-
----
-
-## 1. Project overview
-
-This repo emulates an **STM32F407** microcontroller. The core ideas:
-
-- A **Rust CPU core** (`stm32-periph-wasm/src/cpu/`, Cortex-M4 Thumb-2
-  interpreter compiled to WASM) executes the firmware instructions with
-  exact inline exception entry/return (NVIC, SysTick, SVC/PendSV, WFI).
-  (Unicorn 2.1.4 was the original core and the differential-test oracle;
-  it was removed in §23 after bit-identical parity was proven.)
-- A **peripheral model** written in Rust, compiled to WASM with
-  `wasm-bindgen` (`stm32_periph_wasm_bg.wasm`), simulates the on-chip
-  peripherals (RCC, USART, GPIO, DMA, ETH, TIM, NVIC, etc.).
-- The two are connected by **direct model calls**: peripheral accesses call
-  straight into the WASM model (single width-correct call per access).
-- A **gateway / test driver** (JS) steps the core, drains UART output,
-  injects network packets, and services the ETH TX/RX protocol.
-
-Native (non-WASM) build: a full SDL emulator (`stm32-emulator.exe`) also exists
-in `src/`. The WASM peripheral model is the one used for headless testing.
-
----
-
-## 2. Repository layout
-
-```
-stm32-emulator-main/
-├── src/                    Native Rust emulator (SDL app, not the headless path)
-├── stm32-periph-wasm/      The WASM peripheral model crate
-│   ├── src/                Rust sources
-│   │   ├── lib.rs          wasm_bindgen exports (periph_read/write, tick, eth_*, ...)
-│   │   ├── system.rs       System state, UART buffer, ETH_TX_POLL/RX_POLL/DONE atomics
-│   │   ├── peripherals/    mod.rs, eth.rs, usart.rs, rcc.rs, dma.rs, nvic.rs, ...
-│   └── pkg/                Compiled JS bindings + gateway CLI
-│       ├── stm32_periph_wasm.js / _bg.wasm / .d.ts   built bindings
-│       ├── cli.mjs                                    Gateway CLI (Rust core)
-│       └── test_*.mjs, trace_*.mjs, cmp_speed*.mjs    Test drivers (see §5)
-├── webserver/              The target firmware (Arduino sketch)
-│   ├── webserver.ino       Source (DHCP + TCP + HTTP server)
-│   └── build/              webserver.bin / .elf / .map
-├── hardware/monox/stm32f407.svd  SVD XML used to build the register map (also mirrored in site/vendor/)
-└── know.md                 Older notes (peripheral audit table, build snippets)
-```
-
----
-
-## 3. Build
-
-### 3.1 Rebuild the WASM peripheral model
-
-```powershell
-cd stm32-periph-wasm
-wasm-pack build --release        # wasm-pack 0.14.0 is installed
-```
-
-This regenerates `pkg/stm32_periph_wasm.js`, `pkg/stm32_periph_wasm_bg.wasm`,
-etc. (wasm-bindgen must be compatible with the Rust/wasm-bindgen versions in
-`Cargo.toml`.)
-
-### 3.2 Build the firmware (Arduino)
-
-```powershell
-arduino-cli compile --fqbn "STMicroelectronics:stm32:GenF4:pnum=GENERIC_F407VGTX" `
-  "C:\...\webserver" --output-dir "C:\...\webserver\build"
-```
-
-The F4 toolchain is at
-`C:\Users\Danish\AppData\Local\Arduino15\packages\STMicroelectronics\tools\xpack-arm-none-eabi-gcc\14.2.1-1.1\arm-none-eabi\bin\` and includes
-`objdump.exe` / `nm.exe` for disassembly and symbol lookup.
-
-### 3.3 Native emulator
-
-```powershell
-cd stm32-emulator-main
-cargo build --release
-```
-
----
-
-## 4. Core architecture (headless test path)
-
-A minimal test (`test_webserver_net.mjs`) does the following:
-
-1. Load `unicorn_arm.cjs` and `stm32_periph_wasm.js`, `init_svd()` with the SVD XML.
-2. `uc.mem_map` FLASH (0x08000000), SRAM (0x20000000), full peripheral space
-   (0x40000000, 0x70000000), and system space (0xE0000000, 0x1000000).
-3. Write the firmware binary at 0x08000000; read SP/PC from the vector table
-   (0x08000000 / 0x08000004) and set `SP` and `PC|1` (Thumb bit).
-4. Register `HOOK_MEM_READ` / `HOOK_MEM_WRITE` over narrow MMIO ranges (see
-   the `ranges` array in the test). Each read calls `periph_read(addr,size)`
-   and writes the value back into memory so the guest sees it. Each write calls
-   `periph_write(addr,size,value)`.
-5. Register `HOOK_BLOCK` that calls `periph.tick()` (advances timers/state).
-6. Loop `uc.emu_start(curPc|1, 0, 0, STEP)` (stepped execution), draining
-   `get_uart_output()` and injecting network packets when the UART log reaches
-   expected milestones.
-
-### Hook ranges used
-
-```js
-[0x40000000,0x40007fff], [0x40011000,0x400117ff], [0x40020000,0x400223ff],
-[0x40023800,0x40023bff], [0x40023c00,0x40024fff], [0x40026400,0x40026fff],
-[0x40028000,0x400293ff], [0xe000e010,0xe000e020], [0xe000e100,0xe000e500],
-[0xe000ed00,0xe000ef00]
-```
-
-- 0x40011000  = USART1 (SR at +0, DR at +4; SR always returns 0xC0 = TXE|TC).
-- 0x40028000  = Ethernet MAC (MACMIIAR +0x14, MACMIIDR +0x18).
-- 0x40029000  = Ethernet DMA (DMABMR +0, DMATPDR +0x04, DMARPDR +0x08,
-  DMARDLAR +0x0C, DMATDLAR +0x10, DMASR +0x14, DMAOMR +0x18, DMAIER +0x1C).
-- 0xE000E100+ = NVIC ISER/ICER/etc., 0xE000ED00 = SCB.
-
-### The ETH poll/done protocol (Rust model <-> JS driver)
-
-The Rust `eth.rs` + `system.rs` use three atomics:
-
-- `ETH_TX_POLL` + `ETH_TX_DESC_ADDR` — set by the model when the guest writes
-  DMATPDR (firmware wants to transmit).
-- `ETH_RX_POLL` + `ETH_RX_DESC_ADDR` — set when the guest writes DMARPDR.
-- `ETH_DONE` — set via `eth_tx_done()` / `eth_rx_done()`; the model's read of
-  DMASR returns TS/RS bits reflecting done status.
-
-JS-visible exports (see `stm32_periph_wasm.d.ts`):
-
-- `eth_is_tx_poll()`, `eth_get_tx_desc_addr()`, `eth_clear_tx_poll()`
-- `eth_is_rx_poll()`, `eth_get_rx_desc_addr()`, `eth_clear_rx_poll()`
-- `eth_tx_done()`, `eth_rx_done()`, `eth_signal_rx_poll(desc_addr)`
-
-The reference gateway `cli.mjs` uses batch execution (`maxBatch`, default
-20000 — capped below the §7 wedge threshold) with a code hook calling
-`tick_n(delta)`, and `uc.emu_stop()` when TX/RX/DMA is pending or an
-interrupt is pending; it then services TX/RX and resumes.
-
----
-
-## 5. Test drivers in `pkg/`
-
-> **Peripheral test reference:** `site/PERIPHERAL_TESTS.md` documents what
-> every peripheral test (site/test_*.mjs) does, its expected UART output
-> markers, and pass conditions.
-
-| File | Purpose |
-|---|---|
-| `test_webserver_net.mjs` | **Main target.** Boots webserver firmware, injects DHCP Offer/Ack + TCP SYN/ACK + HTTP GET, expects to capture the 3 HTTP response TX packets. Currently stalls (see §7). |
-| `test_webserver.mjs`, `test_webserver2.mjs` | Earlier webserver boot tests. |
-| `test_hang.mjs` | Pre-populated (no-hook) instruction-count sweep: `emu_start(..., n)` for n = 1000..200000. Confirms where raw execution stops returning. |
-| `bench_batch.mjs` | Batch-execution throughput + stall check (BATCH=20000). |
-| `cli.mjs` | Reference gateway (config/YAML based, batch exec, ETH servicing, watchdog, interrupts). |
-| `trace_*.mjs`, `trace2.mjs`, `trace_precise.mjs`, `trace_addrs*.mjs` | PC / address tracing helpers. |
-| `cmp_speed*.mjs` | Throughput comparisons of execution strategies. |
-| `minimal_test.mjs`, `test_esm.mjs`, `test_require.cjs` | Sanity checks for the bindings. (The Unicorn-era `test_unicorn.cjs`/`test_svd_run.cjs` were removed in §23.) |
-
-### How to run the main test
-
-```powershell
-cd stm32-periph-wasm\pkg
-node test_webserver_net.mjs
-```
-
-Notes:
-- Redirect output to a file when debugging (`*> out.txt`) and inspect it — the
-  pipe/console path can hide buffered output on kill.
-- `writeSync(1, ...)` from `node:fs` flushes immediately and is the reliable way
-  to observe progress when a run hangs and gets killed.
-- The in-script timeout is 120s; the shell timeout in this environment defaults
-  to 120s too, so pass a larger `-TimeoutSeconds` when expecting long runs.
-
----
-
-## 6. Webserver firmware facts
-
-### Expected full boot UART log
-
-```
-\r\n=== Web Server ===\r\n
-ETH clock ON\r\n
-DMA reset\r\n
-MAC RE+TE\r\n
-MAC addr set\r\n
-link up\r\n
-DMA ST+SR\r\n
-RX descriptors ready\r\n
-Ready\r\n
-DHCP Discover\r\n
-Wait DHCP Offer\r\n
-Offer IP=<a.b.c.d>\r\n
-DHCP Ack IP=<a.b.c.d> OK\r\n
-(Arp...?) 
-TCP fl=.. port=..\r\n SYN-ACK\r\n Client ACK\r\n
-REQ:...\r\n  -> then 3 HTTP response TX packets
-Done\r\n
-```
-
-### Firmware global addresses (from `nm` on webserver.elf)
-
-```
-SRV_SEQ          0x20000000
-CLIENT_CONNECTED 0x20000008
-CLIENT_PORT      0x2000000c
-CLIENT_MAC       0x20000010
-CLIENT_IP        0x20000018
-MY_IP            0x20000020
-RX_FRAME_IDX     0x20000024
-RX_FRAME_LEN     0x20000028
-ETH_IRQ_FLAG     0x2000002c
-TX_DESC          0x20000030   (tx_desc[0][0]=flags|len, [1]=data ptr)
-RX_DESC          0x20000040   (rx_desc[i][0], rx_desc[i][1]=rx_buf[i])
-TX_PKT           0x20000060   (tx_pkt buffer)
-RX_BUF           0x20000660   (rx_buf[0])
-RX_BUF_SIZE      1536
-```
-
-Reset vector: SP=0x20020000, reset PC=0x08000185 (Thumb). The reset handler
-zeroes .bss (0x20000008..0x20001e60), copies .data, then calls `main`.
-
-### How the firmware drives the NIC
-
-- `eth_send_packet(data,len)` (webserver.ino:84):
-  `tx_desc[0][0]=0x80000000|(1<<28)|(1<<27)|(len&0x3FFF); tx_desc[0][1]=data;`
-  then `DMATDLAR=tx_desc; DMATPDR=1;` then polls
-  `eth_irq_flag & 1` up to 5,000,000 iterations (bit 0 = TX done), clears it and
-  returns 1 on success, 0 on timeout.
-- `eth_recv_packet(buf,len)` (webserver.ino:92): polls `eth_irq_flag & 2`
-  (bit 1 = RX event); on hit, returns `rx_buf[rx_frame_idx]` /
-  `rx_frame_len`, re-arms `rx_desc[i][0]=0x80000000|ETH_MAX_PKT`, writes
-  DMARPDR=1.
-- `ETH_IRQHandler` (webserver.ino:103): reads DMASR; bit 0 (TS) sets
-  `eth_irq_flag|=1`, bit 6 (RS) sets `eth_irq_flag|=2`, and scans rx_desc to
-  find a CPU-owned frame for rx_frame_idx/rx_frame_len.
-- Firmware polls `eth_irq_flag` in **SRAM**, not DMASR, for TX/RX completion.
-  So the JS driver can drive progress by writing `ETH_IRQ_FLAG` in guest SRAM
-  directly (see §8), which is the approach in `test_webserver_net.mjs`.
-
-### Firmware boot / link-up
-
-- `eth_init()` (webserver.ino:70): RCC AHB1ENR ETHMAC bit 25 -> "ETH clock ON",
-  DMABMR|=1 + delay_ms(2) -> "DMA reset", MACCR RE|TE, MACA0HR/LR -> "MAC addr
-  set", then up to 100 iterations of `eth_phy_read(0,1)&0x4` (link) with
-  `delay_ms(10)` between tries -> "link up", DMAOMR ST|SR -> "DMA ST+SR".
-- `eth_phy_read` (webserver.ino:64): writes MACMIIAR (MBUSY set) and polls
-  MACMIIAR bit 0 until the model clears it, then returns MACMIIDR. The Rust
-  model must clear MBUSY on write (fixed in `eth.rs`, ~line 197-209).
-- `delay_ms(n)` (webserver.ino:62) is an inlined nop loop: 4000 nops per ms.
-
----
-
-## 7. CURRENT STATE: the hang (what we know)
-
-> **STATUS (2026-08-10): the wedge does NOT reproduce on Node 22.22 (V8).**
-> Fresh characterization with the exact repro paths — pure nop loops, firmware
-> boot, mem hooks, no hooks, theory-café matrix in /tmp/opencode/wedge*.cjs,
-> hang2.cjs, soak.cjs — shows count-based `emu_start` returning cleanly at
-> n = 1000..1,000,000 both with and without memory hooks. Real cli.mjs soaks
-> with `MAX_BATCH=500000` (303 no-gateway rounds + 2000+ gateway rounds,
-> 150M instructions) complete without a single wedge; comprehensive_test
-> (ISR pump) at MAX_BATCH=500000 also clean. The ONE guaranteed instance
-> killer that is still reproducible is passing the **timeout argument** to
-> `emu_start` (aborts with `qemu_thread_create: Not supported`, machine left
-> unusable) — nothing in the repo passes it.
-> Ruling: the old wedge was build/env-specific (likely an older Node/V8 WASM
-> engine bug in the same Unicorn 2.1.4 build; the vendored `unicorn_arm.cjs`
-> is byte-compatible with the official AlexAltea/unicorn.js v2.1.4 arm
-> release — no newer build exists). `cli.mjs` default `maxBatch` raised
-> 20000 → 200000 (env `MAX_BATCH`); measured ~2.96–3.2 MIPS (100M in 33.8s,
-> 150M in 46.3s) vs ~2.1 MIPS at the old cap. History below is preserved
-> for context.
-
-### Symptom
-
-`uc.emu_start(...)` fails to return. It is reproducible and tied to a fixed
-point in the firmware's early execution, NOT to a specific step count, NOT to
-the hook mem-write pattern.
-
-### Evidence collected this session
-
-1. **Tiny steps (STEP=3) progress through boot** then stall:
-   UART reaches `"...DMA reset\r\nMAC RE+TE\r\nMAC addr"` (≈64 chars), PC stops
-   at 0x80001d4 (USART_DR store in `uart_putchar`). After that, no progress
-   markers for 45s.
-2. **STEP=100** (the original test): no output at all in 60s — first
-   `emu_start` doesn't return. (In an earlier session the same file *did* reach
-   `"DHCP Dis"` then stall — i.e. non-deterministic between runs.)
-3. **Batch exec (BATCH=20000)**: batch 0 returns (20ms), batch 1 hangs.
-4. **No-hook, pre-populated register memory** (`test_hang.mjs` / inline sweep):
-   `emu_start(..., n)` returns cleanly for n = 1000..30000 (PC lands at
-   0x8000b28-0x8000b2c = the delay_ms loop), then **hangs for n=40000+**.
-5. Using Unicorn's built-in timeout (microseconds arg) aborts with
-   `Aborted(). Build with -sASSERTIONS for more info` and
-   `qemu: qemu_thread_create: Not supported` — the timeout path in this WASM
-   build is broken, and the machine is left unusable afterwards.
-
-### Interpretation
-
-- The hang reproduces **without any JS hooks**, so it is not the
-  `uc.mem_write`-inside-read-hook pattern.
-- It occurs at a **fixed instruction budget (~35-40k instructions)**,
-  regardless of how the budget is sliced (3, 100, 20000 instructions per call).
-  The firmware is in/near `setup()`'s `delay_ms(2)` (PC 0x8000b28..0x8000b2c,
-  pure nops) and the following eth_init/MAC phase.
-- This points to a bug/limitation in this particular **Unicorn 2.1.4 WASM
-  build**: something about translating/executing that region (e.g. a large
-  translation cache, a specific Thumb block, or an internal TCG state) wedges
-  the WASM instance. The broken timeout path (`qemu_thread_create: Not
-  supported`) is strong evidence the WASM port is incomplete.
-- **2026-08-09: confirmed the wedge is instruction-count-per-call based, not
-  region-based.** Under cli.mjs, an empty-RX-queue recv-wait spin (guest
-  polling `eth_irq_flag` in SRAM) runs the full `emu_start` budget with no
-  stop condition firing; a 500000-inst batch wedges the instance
-  permanently (mid-soak, at ~90-150 rounds). The same soak with
-  `maxBatch=20000` completes 600+ rounds cleanly. Fix: cli.mjs caps the
-  main-loop and ISR-pump batch budgets at 20000 (env `MAX_BATCH`).
-
-### Options already tried
-
-- Stepped execution (STEP 3/10/100/500/5000) — stalls at same point.
-- Continuous execution with pre-populated registers (no hooks) — stalls at
-  ~40k instructions.
-- Batch execution (20000/step) — batch 1 stalls.
-- Unicorn built-in timeout — aborts (broken in this build).
-- `uc.close()` after a wedged run — throws "memory access out of bounds".
-
-### Options not yet fully explored
-
-- **Block-stepping**: drive execution one basic block at a time via
-  `HOOK_BLOCK` + `uc.emu_stop()` — obsolete since the wedge no longer
-  reproduces on Node 22.22 (any `emu_start` budget returns; see STATUS).
-- **Fresh Unicorn build**: the WASM port may be the problem; try a newer/native
-  (Node addon) Unicorn, or recompile with assertions to locate the abort.
-  Checked 2026-08-10: the vendored build IS the current release — the
-  official unicorn.js v2.1.4 arm bundle (2026-06-19) is byte-comparable;
-  no newer unicorn.js exists.
-- **Reduce firmware code path**: build a minimal firmware that exercises the
-  same region to isolate whether a specific instruction sequence (e.g. the
-  `mov.w r3,#8000` + nop loop, or a Thumb-2 wide instruction) triggers it.
-- **Check WASM heap growth**: `uc.mem_read`/`mem_write` malloc/free per call;
-  heap growth mid-run is a suspect for the wedge (Emscripten `_resize_heap`).
-
----
-
-## 8. NEXT PHASE — what is left to do
-
-> **SUPERSEDED (2026-08-12):** this Windows-era plan (webserver.ino +
-> `test_webserver_net.mjs`) is historical. The Linux port (§10) achieved the
-> same goal through the gateway path: `cli.mjs` + `openhw-gw` (real gVisor
-> stack) runs `eth_http` through DHCP → TCP → HTTP end-to-end, verified by
-> `scripts/verify_ethernet.sh` and 100M-instruction soaks (§10). The
-> `webserver/` dir and `test_webserver_net.mjs` do not exist in this repo.
-> The text below is kept for context only.
-
-### Goal
-Get the webserver firmware to complete: DHCP Discover -> Offer -> Request ->
-Ack -> TCP handshake -> HTTP GET -> 3-chunk HTTP response emitted over UART/TX,
-and captured by the test.
-
-### Execution-strategy fix (blocker, do first)
-1. Try block-stepping via `HOOK_BLOCK` + `uc.emu_stop()` (cli.mjs pattern) and
-   see if it runs past the 40k-instruction wedge.
-2. If not, try a different Unicorn build (newer wasm, or native binding), or
-   reproduce with a trimmed firmware to pinpoint the offending instruction.
-3. When a reliable stepping mode is found, re-validate full boot UART output.
-
-### Network flow implementation (after the blocker)
-Once execution is reliable, finish `test_webserver_net.mjs`:
-
-1. **TX short-circuit**: on DMATPDR write (0x40029004), call
-   `periph.eth_tx_done()` + `periph.eth_clear_tx_poll()` and set guest SRAM
-   `ETH_IRQ_FLAG |= 1` (bit 0 = TX done) so `eth_send_packet`'s 5M-iteration
-   poll exits immediately. Capture the outgoing packet from the TX descriptor
-   (`tx_desc[0][0]&0x3FFF` = len, `tx_desc[0][1]` = data pointer, read via
-   `r32`/`uc.mem_read`) and log it (needed to learn the DHCP XID/server IP the
-   firmware uses).
-2. **RX injection** (already scaffolded in `injectPacket`): write the Ethernet
-   frame into `RX_BUF + idx*1536`, set `rx_desc[idx][0] = (len&0x3fff)<<16`
-   (CPU owns, length), set `RX_FRAME_IDX`/`RX_FRAME_LEN`, then
-   `ETH_IRQ_FLAG |= 2`. Keep a single RX descriptor index since the firmware's
-   `ETH_IRQHandler` is never invoked (no real interrupts delivered).
-3. **DHCP sequence**: inject Offer (msgType=2) when UART shows
-   "Wait DHCP Offer"; inject Ack (msgType=5) when UART shows "Offer IP=".
-   Match the DHCP XID (firmware uses fixed `dhcp_xid = 0x87654321`).
-4. **TCP handshake + HTTP** (already scaffolded): SYN when UART shows
-   "Waiting for client", ACK when UART shows "SYN-ACK", GET+FIN when UART shows
-   "REQ:". Track the client's seq/ack so the firmware's `srv_seq`/`srv_ack`
-   bookkeeping stays consistent.
-5. **Capture response**: the firmware splits the HTTP response into 3 TCP
-   frames; each `eth_send_packet` TX must be captured from the TX descriptor.
-   Stop when 3 chunks collected or UART shows "Done\r\n".
-6. Optionally call `periph.eth_rx_done()` / `eth_signal_rx_poll(...)` to keep
-   the Rust model's DMASR state consistent (currently not strictly needed since
-   the firmware polls `eth_irq_flag` in SRAM).
-
-### Validation checklist
-- Full boot UART matches §6 exactly.
-- All 5 injections fire in order (offer, ack, syn, tcpAck, get) — each prints an
-  `[INJECT ...]` line.
-- HTTP response text contains `HTTP/1.0 200 OK` and `Hello from STM32F407`
-  (see the assertions at the end of `test_webserver_net.mjs`).
-
----
-
-## 9. Gotchas / lessons learned
-
-- The shell kills runs at its timeout; node buffers stdout on kill. Use
-  `writeSync(1, ...)` for anything you must see, and redirect to a file.
-- `uc.mem_write`/`mem_read` accept `BigInt` addresses in this binding; passing
-  the hook-provided address directly works.
-- Register reads from the reset vector: PC must be OR'd with 1 (Thumb). SP and
-  PC come from 0x08000000/0x08000004.
-- `periph_read` may return `undefined` for some addresses; guard before
-  `mem_write`.
-- Never start emu from a hardcoded 0x08000190 — that's mid-bss-loop. Use the
-  reset vector value (0x08000185).
-- **FreeRTOS interrupt pump: task-context `portYIELD()` mid-`str` PC.** In
-  `site/emulator.js` `processInterrupts`, a task that yields via a `PENDSVSET`
-  write to `0xE000ED04` is stopped by `memWriteHook` **mid-`str`**, so
-  `uc.reg_read_i32(PC)` is the **store's own address**, not the next
-  instruction. The exception frame must save the **following** instruction's
-  address (advanced by `thumbInstLen`), matching real Cortex-M (exceptions are
-  taken *after* the instruction completes). Saving the frozen PC makes the
-  resumed task re-execute the `str PENDSVSET`, re-pend PendSV, and — for the
-  highest-priority task — deadlock the whole scheduler (`TASK1`/`TASK2`/SysTick
-  never run). The `icsrYieldPc`/`deliveringIsr` plumbing in
-  `processInterrupts`/`memWriteHook` enforces this; never "simplify" it back.
-  (Unicorn-era mechanism, removed with Unicorn in §23: the Rust core takes
-  exceptions inline *after* the store completes, so the hazard cannot occur —
-  but the regression test below still guards the stacking.)
-  Regression test: `site/probe_freertos.mjs` (wired into `npm test`); the
-  firmware is `freertos_test/` (TIM3 ISR → `xSemaphoreGiveFromISR(xTimSem)` →
-  `vHighTask` pends on the semaphore). `vHighTask` **arms TIM3 itself** (it owns
-  the peripheral that gates its wakeup, so it does not depend on another task
-  arming the timer). The probe is intentionally quiet: it prints only a final
-  summary plus `PROBE PASS`/`PROBE FAIL`, and stops early once every success
-  marker is observed — all earlier `[DIAG]`/`[MODELDUMP]`/`[syms]`/`[parse]`/
-  `[N]` debug output was removed.
-- **The "huge MMIO hook range breaks TIM3" diagnosis was wrong.** TIM3 (and
-  other APB1 peripherals at 0x4000xxxx) ARE correctly hooked by the single
-  `[0x40000000,0xB0000000]`+`[0xE0000000,0xE1000000]` range used for BOTH
-  `mmap` and `hook_add` in `site/emulator.js`. The FreeRTOS scheduler deadlock
-  was purely the context-switch PC bug above, not the hook range. Keep the
-  single huge range — a prior split into per-region `periphHookRanges`/
-  `periphMapRanges` dropped EXTI/SYSCFG/DBGMCU and regressed `test_exti`/
-  `test_dma`/`test_rx_interrupt`.
-- **Deeper FreeRTOS coverage is NOT needed (decision 2026-08-22).**
-  `probe_freertos.mjs` already exercises all three context-switch entry
-  points the interrupt pump handles: **task-context yield** (`vHighTask`'s
-  `xSemaphoreTake` block → resume), **ISR-context yield** (`TIM3_IRQHandler`
-  `xSemaphoreGiveFromISR` + `portYIELD_FROM_ISR`), and **SysTick-context
-  yield** (`vTaskDelay` expiry unblocks TASK1/TASK2 via the SysTick ISR's
-  own PendSV path) — plus **preemption** (HIGH/TASK1/TASK2/IDLE all
-  observed) and a **binary-semaphore give-from-ISR**. That guards the
-  specific emulator defect (mid-`str` exception-return PC). Deeper
-  primitives (inter-task queues, mutex/priority-inheritance, task deletion,
-  a second concurrent ISR) would mostly test *guest* FreeRTOS library code
-  on the emulated CPU, not new emulator behavior, and add firmware/
-  maintenance cost for marginal protection. Revisit only if `processInterrupts`
-  is reworked or a real FreeRTOS app using those primitives is targeted.
-  Recorded in `docs/progress-and-future.md` (FreeRTOS to-do).
-- After a wedged emu_start, the instance is unusable; re-create the uc and
-  re-init rather than trying to recover.
-- The step throughput degrades sharply over long runs (translation cache
-  growth); prefer short runs and checkpointing to one long run.
-- **2026-08-15: sequential `createEmulator()` instances in one process now
-  work** (this reverses the 2026-08-14 "one firmware per process" rule).
-  Two causes, both fixed: (1) `SYS` in `lib.rs` was a `OnceLock`, so every
-  `init()` after the first was silently dropped and instance 2 ran on
-  instance 1's peripheral tree — it is now an `AtomicPtr` to a leaked
-  `Box`; (2) `system.rs` globals accumulated across instances —
-  `createEmulator()` now calls `reset_state()` before registering devices.
-  Regression test: `site/test_multi_instance.mjs` (three orderings of
-  blinky/rtc/buzzer plus a 7-instance run), in `npm test`.
-  Two things to keep in mind when touching this:
-  - Call **exactly one** of `init_svd()` / `init()` per instance. Both
-    install a system and the last wins, so `init()` after `init_svd()`
-    silently replaces the SVD map with the hardcoded one. Under the old
-    `OnceLock` that was a harmless no-op, and `emulator.js` did exactly
-    that — which is why the first attempt at this fix looked like it
-    regressed `test_exti`/`test_audio`. Those two remain the canaries.
-  - Instances are still not safe **concurrently**: one active system per
-    process, and a new `init` detaches the old. Close before re-creating.
-
----
-
-## 10. Linux port (updated 2026-08-08) — this machine
-
-Windows/AGENTS-doc paths above no longer apply on this Linux box. Current
-facts:
-
-### Toolchain (all installed)
-- Rust + `wasm32-unknown-unknown`, `wasm-pack` 0.14.0 (`~/.local/bin`).
-- Arduino core `STMicroelectronics:stm32` 3.0.0 (installed via arduino-cli;
-  provides the xpack-arm-none-eabi-gcc toolchain below).
-- Go toolchain (used to build the gateway).
-
-### Build commands
-
-```bash
-# WASM peripheral model — MUST use --target nodejs (default bundler emits ESM
-# that require() can't load on Node 22)
-cd stm32-periph-wasm && wasm-pack build --release --target nodejs
-
-# Firmware (bare-metal Makefile; toolchain from Arduino core).
-# NOTE: the Makefiles use `TOOLCHAIN ?=` — the env-var override above works,
-# and the committed eth_*.bin can be STALE relative to the .ino (the old
-# eth_dhcp.bin was built from an older source: it read rx_frame_len from
-# rdes0 bits [13:0] instead of [29:16], so DHCP Offer RX silently failed).
-# Rebuild + re-verify after any .ino change:
-TOOLCHAIN="$HOME/.arduino15/packages/STMicroelectronics/tools/xpack-arm-none-eabi-gcc/14.2.1-1.1/bin/arm-none-eabi-" \
-  make -C firmware/eth_http   # also eth_dhcp, eth_test (all firmware lives in firmware/)
-# Configs for all three exist: eth_http/config.yaml, eth_dhcp/config.yaml,
-# eth_test/config.yaml (each sets its own `load:` firmware in the ROM region;
-# in config mode the positional firmware arg is IGNORED).
-
-# Gateway binary (sources are in openhw-local-gateway/; binary NOT committed)
-cd openhw-local-gateway && go build -mod=vendor -o openhw-gw .
-```
-
-### Running the end-to-end test (proven working on Linux)
-
-```bash
-# 1) local HTTP server the NAT forwards to (127.0.0.1:8092) — REQUIRED.
-#    If it is down, the gVisor replies RST-ACK and the firmware prints
-#    "TCP fl=14" (0x14 = ACK|RST) instead of the normal "TCP fl=12" SYN-ACK.
-node /tmp/opencode/http_server.js &
-
-# 2) run emulator + gateway in one shot
-cd stm32-periph-wasm/pkg
-node cli.mjs ../../eth_http/eth_http.bin 10000000 --gateway --config=../../eth_http/config.yaml
-#   RX_HEX=1 same command dumps the first 64 B of each injected RX frame
-```
-
-All three ethernet firmwares pass: eth_http (44+ rounds, 0 TCP fail),
-eth_dhcp (repeated DHCP SUCCESS), eth_test (TX completed, "ETH Test: done").
-
-### Gateway CLI ported to the Rust core (2026-09-08) — read this first
-`stm32-periph-wasm/pkg/cli.mjs` was rewritten onto `createEmulator`
-(Rust CPU, no Unicorn): config/region/patch parsing, the gateway WS +
-spawn/restart logic, and the round markers are unchanged, but stepping,
-TX capture (`onTx`), RX injection (`injectFrame`), and IRQ delivery are
-the shared driver's. The batch/codeHook/ISR-pump machinery below in this
-section (§10 Multi-round, XPSR, Throughput) describes the OLD Unicorn CLI
-and is kept as history — the mechanisms no longer exist.
-- Driver mode is per firmware: `eth_http` runs **polling mode**
-  (`enable_irqs:false`, driver-owned SRAM flags + idx rotation — the proven
-  browser-gateway path), everything else runs **irq_eth mode** (guest ISR
-  owns flags, like the old pump CLI). Reason: the guest ISR's first-match
-  descriptor scan starves an older-indexed frame whenever a newer frame
-  reuses d0 — at Rust-core speed the HTTP body lost to the FIN every run
-  (`=== HTTP 000b ===`); polling mode completes 130b rounds deterministically.
-  Heuristic is a name match on the firmware path (`eth_http`); override by
-  editing the `pollingEth` line in pkg/cli.mjs.
-- Validated on a fresh gateway: eth_http 3× `=== HTTP 130b ===` + body,
-  eth_dhcp `=== DHCP SUCCESS ===`, eth_test `ETH Test: done`, all EXIT 0.
-- Debug: `DBG_TX=1` (TX len + first 48 B), `RX_HEX=1`, `DBG_RX=1`.
-- Note: `scripts/verify_ethernet.sh` passes `"../$name/$name.bin"` (repo-root
-  relative), which only resolves if run with the firmware dirs next to
-  `pkg/` — pass explicit `../../eth_http/eth_http.bin`-style paths instead.
-
-### Regression script
-`scripts/verify_ethernet.sh [max_inst]` runs all three firmwares and
-asserts the success markers (TCP connected / DHCP SUCCESS / ETH Test:
-done) plus 0 `TCP fail` for eth_http. Starts the 127.0.0.1:8092 HTTP
-server itself if it isn't up. Exit 0 = all pass.
-
-Expected round-1 UART: `=== HTTP ... ===` → DHCP Discover/Offer/Ack →
-`TCP 010.150.211.085:8092` → `TCP SYN` → `TCP fl=12` (SYN-ACK) →
-`TCP connected` → `Hello from openhw HTTP server` (the HTTP/1.1 200 body)
-→ `TCP FIN` → `!CONN` → loop restart, DHCP renews OK.
-
-### Multi-round support (fixed in cli.mjs)
-The Go (gVisor-tap-vsock) gateway keeps a TCP session alive briefly after the
-firmware FINs and may retransmit old server data at a new src port after the
-firmware restarts (firmware prints `TCP fl=18` for those and ignores them).
-Historically cli.mjs **auto-restarted the gateway** when a round-end marker
-(`=== HTTP ... ===`) was seen in streamed UART, before the next round's DHCP
-Discover went out.
-
-**2026-08-09: per-round restart is now OFF by default** (opt-in via
-`GW_RESTART=1`). gVisor opens a fresh session per connection and the firmware
-skips stale `fl=18` frames, so consecutive rounds work at full speed without
-any restart. Verified 100M-instruction soak: **604 TCP connected, 0 TCP
-fail, 0 `fl=18`, 0 timeouts, 47.9s (~12.6 rounds/s)** — beats the old
-586-round/78s restart-mode record. The old restart mode measured ~1.3
-rounds/s (each kill+spawn+reconnect costs ~0.7s). When `GW_RESTART=1`, the
-restart is **deferred to the next-round TX** (the first frame after the
-`=== HTTP` marker — usually the DHCP Request): restarting on the UART marker
-alone was racy (the round-2 DHCP Discover could already be TX'd into the
-dying gateway, and the firmware never retransmits the Discover → permanent
-"Wait DHCP Offer" stall).
-
-Legacy fixes that made consecutive rounds work (still in place):
-1. **WS connect race**: the 1.5s dial timeout could fire while the gateway's
-   HTTP upgrade was still completing, creating a dead second connection that
-   stole the DHCP reply path. Now: 4s dial timeout + 600ms retry spacing.
-2. **Round-boundary batching**: once `!CONN` is seen, batches drop to 1500
-   instructions so the round-2 DHCP TX is processed after the restart, not
-   into the dying gateway.
-3. **RX queue wipe**: `restartGateway` used to clear `gwRxQueue`, destroying
-   the round-2 DHCP Offer that had already arrived on the old connection.
-   The queue now survives restarts (DHCP replies are stateless; stale TCP
-   frames are filtered by the firmware's `fl!=0x12` check).
-
-Verified: 200M-instruction run completes 3+ consecutive clean rounds
-(DHCP → `fl=12` → HTTP body → `!CONN` → next round), each with its own
-fresh gateway. `DBG_TX=1` / `DBG_RX=1` env flags add TX/RX frame traces.
-Note: in `--connect` mode (external gateway) `restartGateway` cannot kill
-the gateway process; instead cli.mjs sends a `RESET` control message
-(WebSocket text frame) and reconnects. The gateway tears down the room,
-closes the pipe, and nils its shared gVisor stack (`globalVN`), so the
-next connection builds a fresh session table. Verified 2026-08-08: two
-consecutive 15M-instruction `--connect` runs against the SAME gateway
-process (the second running into 74 stale sessions from the first):
-74/77 TCP connected, **0 TCP fail, 0 SYN-ACK timeouts** both runs
-(150 `RESET requested` lines in the gateway log). `globalVN` is guarded
-by `globalVNMutex` (handleProxy reads it under RLock) to avoid a nil-deref
-race with the reset. Note: a stale gVisor stack is abandoned, not freed —
-idle goroutines linger until the gateway exits (acceptable for `--connect`).
-
-Connect-mode soak (2026-08-08, `SOAK_STATS=1`): two consecutive 100M-
-instruction `--connect` runs against the SAME gateway process
-(**1055 TCP rounds total**, 526 + 529 connected, **0 TCP fail, 0 SYN-ACK
-timeouts**, 525 RESETs logged in run 1's gateway session). RSS ~193MB at
-end of each run — the abandoned-stack leak stays bounded per run and does
-not accumulate across runs (each RESET nils globalVN, so memory resets
-with the room).
-
-Full 200M soak (2026-08-08, `SOAK_STATS=1`): 200,000,151 instructions in
-870.8 s, **1012 TCP connections, 0 TCP fail, 0 SYN-ACK timeouts**. RSS
-grew linearly 153→214 MB (~0.06 MB/round; not runaway, but not a
-plateau — ~4 MB/min if a future run needs memory hygiene). First fully
-completed 200M run; earlier 320 s/250 s `timeout` attempts were killed
-mid-run, which is why soaks were incomplete before. Run command:
-`SOAK_STATS=1 node cli.mjs ../eth_http/eth_http.bin 200000000 --gateway --config=../../eth_http/config.yaml`
-(~14.5 min wall time; budget 20 min in the shell).
-
-### XPSR restore fix (2026-08-08) — TCP fail after ISR pump
-~1 round in ~2 failed at the ACK send with `TCP fail`, and `DBG_FLAG`
-showed the ISR correctly OR-ing `eth_irq_flag`=1, yet the guest never
-re-polled at 0x8001008. Root cause: `processInterrupts` (cli.mjs) saves
-r0-r3/r12/lr/pc/sp + XPSR into a 32-byte frame at `savedAt-32`, runs the
-guest `ETH_IRQHandler` (which aborts at the unsupported `bx lr`
-EXC_RETURN), then restores — but the restore **omitted XPSR**. The
-aborted ISR leaves its own condition flags; the guest resumes at
-`0x8001004: beq.w 0x8001306` (the TX countdown's "exhausted → TCP fail"
-branch) and that `beq` reads the stale Z flag from the ISR, jumping to
-the fail path even though the countdown r3 was still ~5M.
-
-Fix (cli.mjs):
-```js
-// Restore context from where we saved it (handlers may modify SP)
-const savedFrame = uc.mem_read(BigInt(savedAt - 32), 32);
-const savedSv = new DataView(savedFrame.buffer, savedFrame.byteOffset, savedFrame.byteLength);
-uc.reg_write_i32(Module.ARM_REG_XPSR, savedSv.getUint32(0, true));
-// ... then r0-r3, r12, lr, pc|1, sp
-```
-After the fix: 45 consecutive rounds with **0 TCP fail** (previously ~1
-per round). The pattern to remember: any restore of a saved guest
-context must include APSR/XPSR if the resume PC is a condition-code-
-sensitive instruction. (Diagnosis used `DBG_FLAG=1` + `DBG_IRQF=1`:
-`[FLAG] wr 0x20000620 = 1 pc=0x80009bc` shows the ISR flag landing while
-`[IRQF] after-ISR r3=0x4 pc=0x-8` shows the machine left mid-abort.)
-
-### Throughput work (2026-08-08) — 1.0 → 1.25 MIPS, +48% rounds/s
-Measured on 20M-instruction `--connect` runs (eth_http, fresh gateway):
-
-| Config | Steps | Rounds | Wall | MIPS | rounds/s |
-|---|---|---|---|---|---|
-| Baseline (old cli.mjs) | ~2600 | 101 | ~20.0s | ~1.00 | 5.05 |
-| TICK_EVERY=1000 (no poll split) | 1939 | 67 | 11.05s | 1.81 | 6.06 |
-| TICK_EVERY=5000 (no poll split) | 2473 | 95 | 13.9–14.14s | 1.44 | 6.8 |
-| **POLL_EVERY=1000 + TICK_EVERY=5000 (final)** | **3061** | **118** | **15.8–16.0s** | **1.25** | **7.46** |
-
-Final config reproducible: 118 rounds, 0 TCP fail, 0 timeouts (two runs).
-
-100M soak with final config (2026-08-08, `SOAK_STATS=1`, fresh gateway):
-**586 TCP connected, 0 TCP fail, 0 SYN-ACK timeouts** in 78.29 s (≈1.28
-MIPS, 7.48 rounds/s) — up from the pre-speed 2x100M soak (526+529 rounds,
-~1.0 MIPS). A repeat soak on a gateway polluted with 300+ stale sessions
-failed at the first SYN with `TCP fl=10` + recv-wait stall (the documented
-environmental flake) — restart the gateway (`kill <pid>`, relaunch
-`openhw-gw -port 5070`) before long soaks.
-
-**2026-08-09 update** (wedge fix + no-restart default, see §7): the same
-100M soak now runs **604 TCP connected, 0 TCP fail, 0 `fl=18`, 0 timeouts
-in 47.9s (~12.6 rounds/s)** with per-round restart OFF. The old restart-mode
-figures above (7.48 rounds/s at ~1.3 MIPS) predate the `maxBatch=20000`
-cap; restart-mode today measures ~1.27 rounds/s (each kill+spawn+reconnect
-≈ 0.7s), so it is only for pathological stale-session cases (`GW_RESTART=1`).
-
-Changes that produced it:
-- **`tick_n(delta)` export in Rust** (`src/lib.rs`): `INSTRUCTION_COUNT.fetch_add(delta)` + `sys().tick()`. Safe to batch because timers are instruction-count-delta driven (`elapsed_ticks = (now-last_tick)/prescaler`) and eth.rs consumes `eth_take_done()` atomics. WASM rebuilt with `wasm-pack build --release --target nodejs`.
-- **codeHook (cli.mjs)** does only `instCount++` per instruction plus the queue-stop, and batches the expensive WASM calls:
-  - every `TICK_EVERY=5000` inst: `tick_n(5000)`, watchdog check, `has_pending_interrupt()` → stop.
-  - every `POLL_EVERY=1000` inst: `dma_get_pending_count() > 0 || eth_is_tx_poll()` → stop.
-  - every instruction (cheap, all-JS): `gwRxQueue.length > 0 && eth_is_rx_poll()` → stop (prompt RX injection).
-- **smallBatch flip-back**: `smallBatch=true` on `!CONN` (round boundary, 1500-inst batches while the gateway restarts) flips back to `maxBatch=20000` when a UART chunk contains `Offer IP=` (DHCP re-established).
-- **maxBatch=200000 default** (env `MAX_BATCH` override): 10x the old 20k
-  cap (raised 2026-08-10 — the wedge no longer reproduces on Node 22.22;
-  soaks at 500k batches are clean, see §7). A dead/unreachable gateway now
-  just burns bigger batches in the DHCP wait instead of hanging.
-- Removed the second main-loop `tick()` after processEth; removed unused `gwRestartWarned`.
-
-Two failures along the way (both avoided in the final design):
-1. **Unconditional queue-stop deadlock**: `if (gwRxQueue.length > 0) emu_stop()` froze the guest at 0x8000902 (recv-loop, 2 inst/step). Injection requires `eth_is_rx_poll()` armed (guest re-arms DMARPDR every 1024 loop iterations ≈ 9k inst at pc=0x800090c, `.ino` line 103), and processEth clears the poll at empty-queue boundaries — so a stop without the poll armed stalls forever. Queue-stop must AND `eth_is_rx_poll()`.
-2. **Sticky RX poll** (clear only on delivery, else re-signal): 1 round / 163.74s regression (stall at PC=0x8000954 after "RESPONSE:"). Reverted to clear-always.
-
-Gotchas: with `maxBatch=500000` and only-conditional stops, a dead/unreachable gateway (ws dial timeout, stale `WebSocket timeout` in the log) burns the whole budget in the DHCP wait with ~40-500k-inst batches and 0 rounds — always verify the gateway is listening (`ss -tlnp | grep <port>`) before trusting a 0-round result. The 95-round run from the intermediate config is NOT a code regression — it was a dead gateway. The `maxBatch=20000` cap (2026-08-09) makes even that case safe: empty-queue recv-waits now wedge-free (see §7).
-
-### CAN bus peer / arbitration (2026-08-10)
-The CAN model is now a real two-node bus (CAN1 + CAN2) instead of a
-register file that completes TX instantly:
-
-- **Staging**: a TXRQ mailbox write (TIR bit 0, not in init mode) pushes a
-  `CanFrame` onto a global staged queue in `system.rs`
-  (`CAN_STAGED` + `can_stage_tx`/`can_take_staged`/`can_restage`). TSR gets
-  TXRQ + CODE bits at stage; TXOK/TME/RQCP are deferred to arbitration.
-- **Arbitration**: `Can::arbitrate_bus(sys)` runs at every
-  `WasmSystem::tick` (after peripheral ticks): lowest arbitration ID wins
-  (ties: lower node, then mailbox index; single staged frame wins alone —
-  so single-node TX behavior is unchanged). Winner's node gets
-  `complete_tx` (TXOK bit 8+i, TME bit 16+i, RQCP bits 31/27/23). Losers
-  are re-staged and complete on the next free round. TXRQ bits stay set
-  (historic observable behavior; comprehensive_test checks TSR bit 0).
-- **Delivery**: the winning frame broadcasts to EVERY node (including the
-  transmitter — real CAN self-ACK traffic) whose filter banks pass it;
-  under BTR bit 30 (LBKM loopback) it goes only to the sender. RX FIFO
-  selection per FFA1R; 3 mailboxes per FIFO at the real addresses
-  (0x1B0/0x1C0/0x1D0 FIFO0, 0x1E0/0x1F0/0x200 FIFO1 — `rx: [Mailbox; 6]`),
-  FMP++/FULL/FOVR semantics; RFOM write-1 releases (FMP--, FULL cleared).
-- **Filters**: 28 global banks (CAN2 maps local bank i to global 14+i via
-  `filter_off`; the fm1r/fs1r/ffa1r/fa1r registers store bits shifted by
-  `filter_off` and read back shifted). Mask/list modes, 32/16-bit scale
-  (16-bit = two standard-frame entries), masks in bank word 2b+1.
-- **Fixes along the way**: the minimal (no-SVD) register list in
-  `Peripherals::new_wasm` was missing CAN1/CAN2 entirely — added, so CAN
-  firmware works in browser/`new_wasm` builds too; RF0R/RF1R writes no
-  longer clobber FMP/FULL/FOVR (only RTOM/bit4 and RFOM/bit5 are writable,
-  matching the real w1c semantics).
-- **`can_test/` firmware** (`make -C can_test`, polling — no interrupts):
-  phase 1 BTR-LBKM loopback TX id 0x123 "CANLOOP!" verified end-to-end
-  (id + payload constant check), phase 2 stages 0x200 (CAN2) and 0x300
-  (CAN1) back-to-back and asserts both nodes drain 2 frames each and both
-  TME bits set. `node site/test_can.mjs` asserts the full log.
-- **Unit tests** (`can.rs` tests, 4): lowest-ID wins + broadcast +
-  loser-retry, loopback self-delivery only, filter-gated delivery (mask
-  mode), FIFO fill to 3 + FOVR + RFOM release.
-- IRQ side effects preserved: TMEIE fires on TME bits 16..18 (plus legacy
-  CODE bits 24..26 at stage time); RX FMPIE0/1 fire per FIFO; CAN2 base
-  63 (TX=63, RX0=64, RX1=65, SCE=66). comprehensive_test's CAN1 section
-  (TME0 + IRQ19 ISR) still passes.
-
-### Changes committed with this port
-- `eth_http/eth_http.ino`: TCP src port now randomized per connect attempt
-  (`49152 + ((tcp_attempt++*7) + port) % 2048`) — avoids stale-frame
-  collisions between rounds.
-- `stm32-periph-wasm/pkg/cli.mjs`: gateway path via `GW_PATH` env or
-  repo-relative `openhw-local-gateway/openhw-gw`; `RX_HEX=1` frame dump.
-- `stm32-periph-wasm/pkg/test_svd_run.cjs`: repo-relative firmware/SVD
-  paths, `PROT_ALL` (the `PERM_ALL` from the docs doesn't exist).
-- `stm32-periph-wasm/Cargo.toml`: added `[workspace]` so wasm-pack/cargo
-  work from that dir.
-- `openhw-local-gateway/`: fully tracked (sources + vendored deps) after
-  removing its nested `.git`; the built `openhw-gw` binary, gw logs, and
-  `*.bak` are ignored.
-
-### Notes / gotchas on Linux
-- The AGENTS.md §7 execution wedge WAS reproduced under cli.mjs (2026-08-09):
-  an empty-RX-queue recv-wait spin with no stop condition firing makes one
-  `emu_start` batch run 40k+ instructions, wedging the Unicorn WASM instance.
-  Fixed by capping `maxBatch` at 20000 (env `MAX_BATCH` override); the
-  pump's ISR `emu_start` is likewise capped. On Node 22.22 the cap is
-  unnecessary (see §7 STATUS); the default is now 200000.
-- The repo's `webserver/` dir and `pkg/test_webserver_net.mjs` don't exist
-  here; `eth_http` is the actual web-client firmware used for verification.
-- Node buffers stdout: redirect to a file for long runs. The in-script
-  timeout is 120 s; raise it for slow runs (10M instructions ≈ 5.6 s).
-
----
-
-## 11. Browser demo + npm package (2026-08-09) — site/ and publishable library
-
-### In-browser demo (`site/`)
-- `site/index.html` + `site/app.js`: **single-page console**. Dark terminal
-  UI: UART terminal, preset dropdown (eth_http/eth_dhcp/eth_test/blinky,
-  `?fw=<name>` URL param), custom firmware upload (`.bin`, Intel `.hex`,
-  `.elf` — RAM segments preloaded via `extra_mem`, symbols from symtab —
-  and `.map` files for symbols only), Run/Stop/Reset buttons (Reset sends
-  the gateway `RESET` control message when connected), a **gateway URL**
-  field (WebSocket to openhw-gw `/api/network-gateway`; when connected all
-  TX frames go to the real gVisor stack and RX frames are injected from it;
-  otherwise netsim is the fallback), live GPIO pin grid for banks A–E
-  (MODER/ODR/IDR read every frame via `read32`), key peripheral registers
-  (ETH DMASR/MACCR, USART1 SR, RCC AHB1ENR), and a packet viewer.
-- Serve with `python3 -m http.server 8123 --directory site` (SVD + wasm are
-  fetched at runtime — file:// won't work). Browser build of the peripheral
-  model lives in `site/vendor/` (`wasm-pack build --release --target web
-  --out-dir ../site/vendor`); the Node build stays in `stm32-periph-wasm/pkg`.
-  (Before §23 there were two copies of the vendored Unicorn module here —
-  `unicorn_arm.js` (browser IIFE -> global `MUnicorn`) vs `unicorn_arm.cjs`
-  (require); both deleted.)
-- `site/loaders.js`: `parseIntelHex`, `parseElf` (PT_LOAD segments split
-  into flash/RAM + `extra_mem` preload list + symtab symbols), `parseMap`.
-  Verified: hex/elf boot the blinky firmware through `createEmulator`.
-- `site/emulator.js` is the **universal factory** (no imports — caller passes
-  bindings/unicorn/svdXml/firmware): memory hooks over the whole peripheral
-  space, codeHook with `tick_n` batching (TICK_EVERY=5000) + poll checks
-  (POLL_EVERY=1000), TX capture + RX injection, optional `extra_mem`
-  preload, and no interrupt pump (the firmware polls `eth_irq_flag` in SRAM;
-  the driver writes bits 0/2 directly).
-- `site/netsim.js`: canned DHCP Offer/Ack + TCP SYN-ACK + HTTP response
-  (141B, fl=0x19) + bare ACK; no real stack. `site/test_flow.mjs` is the Node
-  harness that asserts the whole flow (boot, DHCP, TCP connected, HTTP body,
-  !CONN, >= 2 rounds) — `node site/test_flow.mjs`, PASS on exit 0.
-- Gateway protocol (same as cli.mjs `--connect`): WS `ws://host:port/api/network-gateway`,
-  binary frames = raw Ethernet both directions, text `RESET` = clear gVisor
-  session. Browser smoke (CDP): /tmp/opencode/gw_smoke.mjs — connects,
-  resets, asserts DHCP→TCP→HTTP through the real stack (passed: 3 rounds).
-  Note: GitHub Pages is https, which blocks plain `ws://` — gateway mode
-  needs the page served over http://.
-
-### Non-ethernet demo (`blinky/` + `?fw=blinky`) — 2026-08-09
-- `blinky/` is a bare-metal firmware with **no ETH/DMA/interrupts**: UART
-  banner + `tick N LED=ON/OFF` prints + PA5 toggling every 100 ms via
-  `GPIOA_MODER`/`GPIOA_ODR`. Built with the same Makefile pattern as
-  `eth_test/` (startup.c `_start` does NOT zero .bss — keep globals static-
-  initialized or explicit). Boot it in the console page with `?fw=blinky`;
-  the GPIO panel's PA5 pin is read live from the emulated ODR
-  (`read32(0x40020014) & 0x20`) every rAF — proves the peripheral model
-  round-trips GPIO writes.
-- `site/test_blinky.mjs` asserts boot banner + `tick 0/1` prints + ≥2 ODR
-  toggles (~10M inst, 1.4 s). CDP smoke: /tmp/opencode/blinky_smoke.mjs
-  (single-page console with `?fw=blinky`; chrome on port 9223).
-- Gotcha: `delay_ms(n)` here is the `4000 nops/ms` convention — each
-  `delay_ms(100)` is ~2.4M emulated instructions (6 inst/iter), so a full
-  tick is ~5M inst (~2 s wall at 2.5 MIPS). Don't expect real-time blink
-  rates in the emulator.
-
-### The HTTP 000b bug (fixed 2026-08-09) — buffer-clobber race
-Symptom: response consumed but `=== HTTP 000b ===`, one ACK with
-ack=0x10000001, "TCP FIN" + "!CONN". Root cause (found via objdump of the
-inlined tcp_recv in `loop`): the guest's `eth_recv_packet` (eth_http.ino:101)
-re-arms `DMARPDR=1` at the END of consume, BEFORE tcp_recv parses the frame
-(disasm: `bl 80008e0` -> r6=pl, then sp/dp/fl reads from `pkt`). With two
-queued frames, the queue-stop fired mid-processing and `processEth` injected
-the second frame into the SAME `rx_buf[0]`, so the guest parsed
-pl=54 (old len) with the response's fl byte (0x19) -> td=0, fl&1=1 ->
-ack=0x10000000+0+1, "TCP FIN", return 0. Fix: `rxInjectIdx` now rotates
-`(idx+1) % rxDescs` (site/emulator.js) so consecutive injections land in
-different RX descriptor slots. Verified: test_flow.mjs PASS (087b + body),
-and a CDP-driven headless-Chrome smoke test completes 2 rounds.
-
-### Interrupt delivery — opt-in per firmware (fixed 2026-08-09)
-Guest IRQs run **only when `enable_irqs: true`** (app.js enables it for
-`rx_interrupt_test` + `rx_crypto_test` + `comprehensive_test` +
-`eth_irq_test`). (Unicorn era this was a `processInterrupts` pump in
-site/emulator.js, ported from cli.mjs; since §21 the Rust core delivers
-exceptions inline and the pump is gone — the opt-in flag now toggles
-`deliver_irqs`, but the corruption rule below still applies.) OFF by
-default — the polling ETH firmware (eth_http) is
-corrupted by it: the driver signals TX/RX done by writing SRAM `irq_flag`
-+ model DMASR, and a guest `ETH_IRQHandler` run on top re-reads DMASR and
-re-scans `rx_desc`, stomping `rx_frame_idx/len` (observed: response body
-followed by raw RX-buffer/TX-packet garbage and a mojibake `=== HTTP «75b
-===`). In cli.mjs there is only ONE irq_flag writer (the ISR), so the pump
-there is safe; emulator.js must never combine both.
-**Interrupt-driven ETH firmware (`eth_irq_test/`, 2026-08-09)**: the proper
-way to run the pump + ETH together. The firmware enables NVIC ETH IRQ 61
-(ISER1 bit 29) + DMAIER (TSE|RSE|NIE); `ETH_IRQHandler` reads DMASR TS/RS,
-sets its own SRAM `eth_irq_flag`, scans/re-arms RX descriptors, and
-write-1-clears DMASR. The driver runs with `irq_eth: true` (emulator.js
-opt, app.js `IRQ_ETH_FIRMWARES`): processEth skips the SRAM
-irq_flag/rx_frame_idx/rx_frame_len writes — it only signals the model
-(eth_tx_done/eth_rx_done) and injects frames. Verified: TX PING -> ISR
-sets flag -> RX PONG -> echo -> "ETH IRQ Test: done" (Node test +
-headless-Chrome smoke). Also fixed the RX descriptor format: drivers used
-to write `(1<<28)|(1<<27)|(len<<16)` — the FS/LS marker bits at 28/27 fall
-inside the frame-length window [29:16], so a guest ISR reading
-`(rdes0>>16)&0x3FFF` saw `0x183C` instead of 60. Real F407 keeps FS/LS in
-the low status word; drivers now write `len<<16` (eth_http tolerates
-either). Firmware RX wait loops should re-arm `DMARPDR=1` periodically
-(every 0x3FF iters like eth_http) so the model's poll desc addr tracks
-DMARDLAR.
-While wiring the pump, fixed a latent `rx_crypto_test` firmware bug: it
-numbered USART1 as IRQ 38 (NVIC bit 6, vector slot 16+38) but the model
-(and the real F407) pends USART1 as IRQ 37 — the ISR never ran. Fixed
-startup.c (handler now in the IRQ 37 slot) + main.c (ISER1 bit 5). Also
-fixed its Makefile (`TOOLCHAIN ?=`, output names `rx_crypto_test.*` —
-previously built `comprehensive_test.*` and left the .bin stale). Rebuilt
-and re-ran `tools/make_firmware.mjs`. Tests: `node site/test_rx_interrupt.mjs`
-(PASS both RX firmware), `site/test_flow.mjs`, `site/test_blinky.mjs`.
-`rx_crypto_test/run.mjs` is a legacy standalone harness (HOOK_INTR-based),
-not the createEmulator path.
-
-### npm package (prepare-only, dry-run verified)- Root `package.json` (`stm32f4-emulator`), `index.mjs` (Node API:
-  `createSTM32F407({firmware})` + `decodeFirmware`/`createNetSim`/
-  `createEmulator` re-exports), `tools/make_firmware.mjs` (regenerates
-  `site/firmware.js` base64 blobs from `eth_*/eth_*.bin`; runs on `prepack`).
-- `npm pack --dry-run` verified: 16 files, 1.2 MB tarball (includes
-  site/vendor wasm + SVD). NOT published. Consumer test
-  (install tarball into /tmp/opencode/pkgtest, `consumer.mjs`) completes a
-  full HTTP round — exit 0. Exports map covers `.`, `./emulator`,
-  `./netsim`, `./firmwares`, `./vendor`, `./site`.
-- **Gotcha**: wasm-pack writes `site/vendor/.gitignore` containing `*` —
-  delete it after each rebuild or git/npm pack will silently drop all vendor
-  assets (tracked: ~4.8 MB). `*.tgz` is gitignored.
-
-### Gotchas
-- **Boot failures are now visible** (2026-08-11): app.js adds an
-  `unhandledrejection` listener (the page previously showed only a silent
-  "Uncaught (in promise)" + stuck `booting…` status), and emulator.js wraps
-  `uc.mem_map` with labeled errors incl. `uc.mem_regions()` on failure.
-  Intermittent `uc_mem_map failed with code 1` (ARG) on the 1.75GB periph
-  range was traced to **system memory pressure on this 16GB box (~1.2GB
-  free)** — it killed Chrome (renderer OOM) and corrupted long-lived
-  instances; a fresh headless-Chrome instance passes 60+ consecutive
-  ?fw= navigation boots and 8/8 same-page click-boots with the JS heap
-  bounded at 15-17MB. If boots start failing with mem_map errors, restart
-  Chrome (fresh `--user-data-dir`) — the page code is not at fault.
-  `performance.memory` only counts the JS heap, NOT the per-boot wasm heaps
-  (CPU + peripheral model) that actually accumulate.
-- Headless-chrome `--virtual-time-budget` + `--dump-dom` throttles rAF to a
-  few frames — it will NOT complete a run. Use the CDP driver
-  (script: /tmp/opencode/site_smoke.mjs) for browser verification.
-- The browser demo keeps 1 `emu.step()` per rAF; a step is up to 100k
-  instructions, so a full round completes in a few frames.
-- **`<input>.value` strips CR/LF (HTML spec)** — the UART RX input box cannot
-  send `\n`/`\r`, so newline-terminated RX firmware (rx_interrupt_test,
-  rx_crypto_test) can't be driven from the UI box. The CDP smoke
-  (`/tmp/opencode/rx_smoke.mjs`) sends control chars via `window.__emu
-  .sendUart([...])` — app.js exposes `window.__emu`/`window.__bindings`
-  debug handles for this (verified 2026-08-09: both RX firmwares reach
-  `CRC=EFE8B569` / `INT CRC matches polling` in the browser in ~0.4 s).
-- `rx_interrupt_test`'s interrupt pump also services the model's SysTick
-  pending (Arduino core configures it); each service runs the real
-  SysTick_Handler, which aborts on `pop {pc}` with the fake EXC_RETURN LR —
-  cheap, but the pump should never be enabled for ETH firmware (see the
-  interrupt-pump section).
-
----
-
-## 12. I2S audio + LTDC display + DMA depth (2026-08-10) — WAV DMA, scanout sink
-
-### I2S/SAI audio (WAV-backed, DMA-driven)
-- `audio_load_wav(wav_bytes)` (lib.rs export) parses RIFF/WAVE (fmt PCM16 +
-  data chunks) into a global sample source. I2S/SAI DR reads consume the
-  next sample (or `generate_i2s_audio()` when no WAV was loaded); DR writes
-  push into a capture FIFO drained via `audio_take_capture()`.
-- **SPI1/I2S1 share one silicon register block at 0x40013000**; the map
-  registers it as `Spi::new` (wins over `I2s::new`). The I2S routing lives
-  in `spi.rs`: when `i2scfgr & 1` (I2SMOD) is set, DR (0x0C) reads take the
-  audio path and writes push capture samples. Do NOT add a separate I2S
-  peripheral to the map for 0x40013000.
-- `audio_test/` firmware: I2S2? — no: SPI1/I2S1 block. I2SCFGR=1 (I2SMOD),
-  DMA1 Stream0 PERIPH->MEM from I2S1_DR (0x4001300C), 64 16-bit samples,
-  checksum 0x93C40 over samples `(i*300+7)&0xFFFF`; then TX writes 16 words
-  1000..1015 to DR. Marker "RX n=64 sum=93C40" (8-digit hex, NO `0x` prefix
-  in the marker — matches printf `%08X`) + "TX n=16 OK". Harness:
-  `node site/test_audio.mjs` loads a generated Buffer WAV via
-  `bindings.audio_load_wav` right after `createEmulator` returns (before
-  the run loop starts).
-- DMA details that made it work:
-  - **PINC + PSIZE**: `DmaTransfer` carries `pinc` (sidestream wander) and
-    `p_size` (peripheral width). `dma_periph_read(addr,size,pinc,psize)`
-    chunks at PSIZE and re-reads the SAME address when PINC=0 — a fixed
-    16-bit DR FIFO now yields a contiguous sample stream (previously
-    4-byte chunks with zero padding). JS call sites (emulator.js
-    processDma + pkg/cli.mjs): `dma_periph_read(peri_addr, size,
-    (pending[7]||0)===1, pending[8]||4)`; the transfer vector is now
-    9 elements [dir, stream, src, dst, size, peri_addr, peripheral,
-    pinc, p_size].
-  - **Completion latching**: TCIF(1<<4)/HTIF(1<<3) are NO LONGER set at
-    CR-EN write. The JS driver calls `dma_set_completed` when the transfer
-    finishes; the guest's LISR/HISR read latches them into stream status
-    via `dma_check_completion(i)` (atomically consumed, IFCR w1c clears).
-    Needed because firmware polls LISR then RE-READS it after masking.
-
-### LTDC scanout + browser sink
-- Model (`ltdc.rs`): when GCR (0x18) has LTEN (bit 0) + L1CR (0x84) has
-  LEN (bit 0), `scan_tick` advances a 2-px-per-call scanline driven by the
-  real geometry regs (SSCR 0x08, BPCR 0x0C, AWCR 0x10: line span =
-  hsw+1+hbp+W-1, frame = vsw+1+vbp+H-1 lines). At LIPCR (0x40) the
-  `ltdc_lif` flag (LIF bit 0) is set and IRQ 88 pends; at frame end the
-  F flag (bit 1) is set and `frame_count` increments. Exports:
-  `ltdc_get_scanline`, `ltdc_get_frame_count`. 1 tick = 1 inst, so a
-  64×32 frame costs ~82px×49 lines... scans at 2px/tick (41 ticks/line).
-- `ltdc_test/` firmware: framebuffer PINNED at 0x20002000 via macro (the
-  .fb linker section was unused — don't rely on it), 64×32 ARGB8888 with
-  pixel(x,y)=0xFF000000|x<<16|y<<8|(x+y); SSC R = 8-1, BPCR 9-1, AWCR
-  (H-1, W-1), LIPCR=48, IER=0xF; layer0: CR 0x84 (needs ctrl bit),
-  PFCR 0x94 = 0 (ARGB8888), **WHPCR 0x88 / WVPCR 0x8C = (w-1)|((h-1)<<16)
-  (must be set — JS dimensions come from them)**, CFBAR 0xAC,
-  CFBLR 0xB0 = pitch<<16|linebytes, CFBLNR 0xB4 = H. Waits on ISR (0x38)
-  bit 1 (F flag). Checksum 0xFC7F1F9E. Harness `site/test_ltdc.mjs`:
-  asserts markers, extra 300 steps after "pixels OK" so frames accumulate,
-  `ltdc_get_frame_count() >= 2`, per-pixel spot checks.
-- Browser: `site/index.html` LTDC panel (canvas 320×160 pixelated,
-  `#ltdcInfo`); `site/app.js` `renderLtdc()` runs in the rAF loop after
-  refreshStats — reads GCR/L1CR/PFCR/CFBAR/CFBLR/CFBLNR/WHPCR/WVPCR,
-  supports pf 0 (ARGB8888) + 2 (RGB565), reads rows from guest RAM with
-  pitch, cache key includes frame count (repaints only on new frames),
-  draws via an offscreen canvas + drawImage. Note: width falls back to
-  CFBLR line bytes if WHPCR is 0 (unconfigured layer).
-- Browser smoke: `/tmp/opencode/ltdc_smoke.mjs` (headless Chrome CDP via
-  global WebSocket, site served on 8123) asserts `#ltdcInfo` text
-  "layer0 64×32 ARGB8888 @ 0x20002000". `?fw=ltdc_test` in the console.
-
-### cargo test parallelization (fixes for process-global races)
-- The core problem: `ExtDevices` is `unsafe impl Send+Sync` and holds
-  Rc<RefCell> links; Rust 2024 runs lib tests in parallel THREADS, so
-  shared mutable state across tests raced (RefCell "already borrowed" @
-  spi.rs:80, CAN "TXOK0 after free round", SPI "jedec 0xFF", audio
-  "wav_parse/capture").
-- Fixes (all in the model crate):
-  - `test_dummy_system()` (system.rs): now builds `WasmSystem` directly
-    with an EMPTY ExtDevices (no `register_software_spis`) — it no longer
-    calls `WasmSystem::new()` (global read) → full isolation.
-  - `spi.rs::sys_with_flash` must NOT use test_dummy_system (unregistered
-    spis would crash); uses `WasmSystem::new()` directly.
-  - can.rs tests: `static CAN_TEST_LOCK: Mutex<()>` locked in all 4 tests
-    (global CAN_STAGED queue is shared).
-  - system.rs audio_tests: `static AUDIO_TEST_LOCK` locked in all 4 tests
-    (global AUDIO_SOURCE/AUDIO_CAPTURE).
-- Verified: `cargo test` 15/15 green across 8 consecutive runs
-  (previously flaky). NVIC gained a pub accessor `irq_pending(irq)`
-  (raw pending, regardless of ISER) used by the ltdc tests.
-
-### Regressions this session
-- cargo 15/15 · site tests: blinky, eth_irq, can, audio, ltdc, flow,
-  rx_interrupt (rx_crypto_test) all PASS · comprehensive_test via
-  pkg/cli.mjs: 42 PASS, "FAIL: 00000000" (0-count counter, not a
-  failure) · browser LTDC smoke PASS. `node site/test_audio.mjs` +
-  `node site/test_ltdc.mjs` + `node tools/make_firmware.mjs` (24
-  firmwares, includes audio_test + ltdc_test) + `?fw=audio_test` /
-  `?fw=ltdc_test` dropdown entries.
-
----
-
-## 13. Protocol taps (SPI/I2C) + DCMI frame feed (2026-08-11)
-
-Protocol-agnostic chip-side taps: the JS driver watches byte traffic on a
-peripheral and can answer it, without any device protocol knowledge in the
-Rust model. All register-before-`init()`.
-
-### Exports (both `pkg` Node build and `site/vendor` browser build)
-
-| Export | Purpose |
-|---|---|
-| `spi_tap(peripheral, cs?)` | Register a tap on an SPI peripheral (e.g. `'SPI1'`, `'PA4'`). While the CS pin is LOW (real GPIO ODR gating via `register_cs_callbacks` + `sel_state`), every byte the master writes to DR is queued as an event. |
-| `spi_push_miso(peripheral, bytes)` | Queue bytes the tapped device answers on master DR reads (0xFF when empty). |
-| `spi_take_events(peripheral)` | Drain the event queue (u32 per event). Byte events: `v & 0xFF`. CS events: bit31 set, bit30 = 1 HIGH / 0 LOW. Events are pushed per byte and per CS edge (edge-triggered, change-only). |
-| `i2c_register_slave(peripheral, address)` | Register a tap slave (e.g. `'I2C1'`, `0x3C`). Pushed into `ExtDevices.i2c_taps`, picked up by `find_i2c_devices` like an eeprom. |
-| `i2c_take_tx(peripheral)` | Drain all bytes the master wrote to the tapped slave since the last call. |
-| `i2c_push_rx(peripheral, bytes)` | Queue bytes answered on master reads (in order; 0xFF when empty). |
-| `dcmi_feed_frame(w, h, pixels)` | Feed a complete frame (YUV/RGB raw bytes) into the DCMI; `consumes_js_fed_frame_with_line_and_frame_flags` cargo test covers it. |
-
-### I2C bus semantics you MUST respect in a smoke/driver
-The model mirrors real F407 register semantics — a raw DR poke does NOT
-route bytes. Correct master flow (verified end-to-end):
-`CR1 START` (bit 8) → `DR = (addr<<1)|rw` → read SR1 (0x14, latches ADDR)
-→ read SR2 (0x18, AddrSent→Active) → DR data writes now route to the tap.
-The AddrSent→Active transition lives ONLY in the SR2 read path
-(i2c.rs:107-118); there is no DR-write arm for AddrSent. SR1 is 0x14,
-SR2 is 0x18 (not 0x08/0x0C — those are OAR1/OAR2).
-
-### SPI CS gating
-Bytes only route while CS is asserted (pin low). No CS pin (`cs` omitted)
-means always selected. CS edge events fire on ODR change only (the
-callback tracks `prev`), so the initial CS state does not spam the queue.
-
-### wasm-bindgen glue change (Node build) — gotcha
-The current wasm-bindgen emits a **synchronous** nodejs glue: `require()`
-instantiates the wasm immediately (reads `_bg.wasm` from `__dirname`,
-calls `__wbindgen_start()`); there is NO `default` export anymore (an
-`init()` exists but is not needed). `site/emulator.js` now guards with
-`typeof bindings.default === 'function'` and skips init when absent.
-The browser build (`site/vendor`) still exports `__wbg_init as default`
-(ESM). cli.mjs never called `default` so it is unaffected.
-
-### wasm-pack out-dir clean — gotcha
-`wasm-pack build --release --target web --out-dir ../site/vendor`
-DELETES the out-dir contents, including the manually-placed
-`stm32f407.svd` that `site/index.html`/`app.js` fetch at runtime, and writes
-a `.gitignore` containing `*` (which would silently untrack vendor assets).
-After any vendor rebuild: restore the SVD from `hardware/monox/stm32f407.svd`, then
-`rm site/vendor/.gitignore`. (Before §23 this also covered the vendored
-`unicorn_arm.js`/`unicorn_arm.cjs`, now deleted.)
-
-### Removed ext_devices
-`display.rs`, `lcd.rs`, `touchscreen.rs`, `usart_probe.rs` were deleted
-(unreferenced; superseded by the tap approach). `ext_devices/mod.rs` now
-carries `spi_taps`/`i2c_taps` vecs; `find_spi_devices`/`find_i2c_devices`
-append them to the device list so CS/addr routing is shared with the
-flash/eeprom devices.
-
-### Verification (2026-08-11)
-- `cargo test --release`: 16/16 (incl. `firmware_flow_via_gpio_cs`,
-  `consumes_js_fed_frame_with_line_and_frame_flags`).
-- Node smoke (pkg): SPI tap bytes `x12,x34` + CSL event + MISO readback
-  `0xAB`; I2C TX `0xde,0xad`, I2C RX `0xbe 0xef` in order; DCMI feed no
-  throw. Script pattern in `/tmp/opencode/tap_verify5.cjs`.
-- Site suite 16/16 exit 0 (current, §15): flow, blinky, audio, ltdc, can,
-  dma (comprehensive_test, `FAIL: 00000000` = known 0-count artifact),
-  eth_irq, exti, flash, rx_interrupt, spi_flash, oled, tft, buzzer,
-  audio_play, rtc. (At the time of §13 it was 11/11 — the four device
-  tests + rtc came later.)
-
----
-
-## 14. Peripheral devices: OLED / TFT / buzzer / speaker (2026-08-11)
-
-Four JS-visible "peripheral devices" driven through the existing protocol-tap
-machinery (§13) + model registers. All of them are **opt-in per firmware**
-via `ext_devices.{oled,tft,buzzer,speaker}` (browser: `DEVICE_FIRMWARES` in
-app.js; Node: the `ext_devices` arg of `createEmulator`).
-
-| Device | Transport | Parser location | Firmware | Node test |
-|---|---|---|---|---|
-| SSD1306 OLED 128×64 | I2C (I2C1 @ 0x3C) | `site/emulator.js` `processOled` | `oled_test/` | `site/test_oled.mjs` |
-| ILI9341 TFT 240×320 RGB565 | SPI (SPI2, CS PB12, DC PB11) | `site/emulator.js` `processTft` | `tft_test/` | `site/test_tft.mjs` |
-| Buzzer (TIM PWM) | none — reads TIM regs | `site/emulator.js` `processBuzzer` | `buzzer_test/` | `site/test_buzzer.mjs` |
-| Speaker (I2S capture) | none — drains model capture | `site/emulator.js` `processSpeaker` | `audio_play_test/` | `site/test_audio_play.mjs` |
-
-### I2C tap START/STOP boundaries (Rust, i2c.rs)
-`i2c_register_slave` already pushed per-byte events; this session added
-transaction boundaries so multi-byte command/data groups parse correctly:
-- **START** (CR1 bit 8 rising edge, i2c.rs:147): pushes `(1<<31)|(1<<30)`
-  and clears `active_device` (next DR write = address byte).
-- **STOP** (CR1 bit 9, i2c.rs:157): pushes `1<<31`; Active/AddrSent state
-  resets (real w1c-ish behavior preserved: the firmware's START→addr→SR1/SR2
-  latch flow in §13 is untouched).
-- JS consumers: `ev & 0x80000000` = edge event; `ev & 0x40000000` = START
-  (for I2C: begin a new group — the next byte is a control byte); plain STOP
-  ends the group. Same bit layout as the SPI CS events.
-
-### processOled (SSD1306, page-addressed framebuffer)
-- On START, the next byte is a **control byte**: 0x00 = command group,
-  0x40 = data group (`needControl` latch).
-- Command state machine: page 0xB0-0xB7, col low 0x00-0x0F, col high
-  0x10-0x1F, arg commands (0x20/0x21/0x22/0x81/0x8D/0xA8/0xD3/0xD5/0xD9/
-  0xDA/0xDB take 1 arg); single-byte commands (0xAE/0xAF/0x40/0xA4/0xA6)
-  ignored.
-- Data bytes: 8 vertical bits per column into `fb[(page*8 + bit)*128 + col]`
-  (column-major, row-major `fb[bit*128+col]` in the renderers/tests).
-- `frame` counts event batches. Exposed as `emu.oled = { fb, frame() }`.
-
-### processTft (ILI9341, RGB565)
-- CS asserted (edge) resets the transaction; `dc` bit = (ev>>29)&1.
-- Commands with args: 0x2A/0x2B (4), 0x36/0x3A/0x35/0x53 (1), 0xC0 (2),
-  0xC1 (1), 0xC5 (2), 0xC7 (1), 0xE0/0xE1 (15), 0xF6 (3). Only 0x2A/0x2B
-  args are interpreted (window); everything else is consumed.
-- 0x2C enters pixel-write mode: two bytes (big-endian RGB565) per pixel,
-  `fb[(y*240 + x)*2]` big-endian (renderTft decodes `(fb[p]<<8)|fb[p+1]`).
-  `frame` increments per row wrap; window wrap returns to (x0,y0).
-- Exposed as `emu.tft = { fb, w, h, frame() }`.
-
-### processBuzzer (TIM PWM probe)
-Reads TIM2 (default; TIM3/4/5 via `ext_devices.buzzer.tim`) CR1/CCER/PSC/ARR/
-CCR1 directly from the modeled registers: `freq = 84MHz/((psc+1)(arr+1))`,
-`duty = ccr/(arr+1)`, active when CR1 bit 0 (CEN) + CCER bit 0 (CC1E).
-`change` counts freq/duty transitions (note changes). Exposed as
-`emu.buzzer = { freq, duty, change }` (getters).
-
-### processSpeaker (I2S TX capture drain)
-`audio_take_capture()` (Rust, I2S1 DR writes, see §12) drained each
-`processDevices` pass into a Float32 ring (`emu.takeSpeakerSamples()`).
-Browser `renderSpeaker` (app.js:479) schedules chunks through WebAudio
-(BufferSource chain, `audioNextTime`). `audioCtx` is created lazily and
-closed/recreated per boot (autoplay policy: created on first samples).
-
-### Browser UI
-`site/index.html` aside panels: `#oledCanvas` (128×64, putImageData) +
-`#oledInfo`, `#tftCanvas` (240×320) + `#tftInfo`, `#buzzerInfo`,
-`#speakerInfo`. `renderDevices()` (app.js:506) runs in the rAF loop;
-renderers are frame-cache-keyed (no repaint when nothing changed).
-`?fw=oled_test|tft_test|buzzer_test|audio_play_test` in the console page.
-Also a fixed **Peripherals** panel (`#periph`, `refreshPeriph`) showing
-ETH DMASR/MACCR, USART1 SR/BRR, RCC AHB1ENR, GPIOA ODR, and a **Memory
-Watch** panel (`#watchList`): type any hex address (+ optional label),
-Add, and it shows a live 32-bit readout each rAF; a per-row poke input
-writes a hex value via `emu.write32`. `refreshWatch()` runs in the rAF loop
-next to `refreshPeriph`. Verified by headless-Chrome CDP smoke
-(`/tmp/opencode/watch_smoke.mjs`): boots `?fw=blinky`, adds a watch on
-GPIOA ODR (0x40020014), observes it toggle `0x20`↔`0x00` as PA5 blinks.
-
-### Firmwares (all bare-metal, same Makefile pattern as blinky/)
-- `oled_test/`: SSD1306 init sequence, text page ("F407 OLED"), empty rows,
-  solid bottom bar; prints "OLED init done" / "OLED draw done".
-- `tft_test/`: ILI9341 init, four color quadrants (R/G/B/W 0xF800/0x07E0/
-  0x001F/0xFFFF), "TFT init done" / "TFT draw done".
-- `buzzer_test/`: TIM2 CH1 PWM 294 Hz @ 50% duty, two note changes
-  (on→off→on), "BUZZER note A" / "BUZZER done".
-- `audio_play_test/`: I2S1 TX (SPI1 block 0x40013000, I2SMOD set) writes a
-  256-sample sine table repeatedly (continuous tone).
-
-### Tests
-- Node: `node site/test_oled.mjs` (textPixels > 30 on page 0, barPixels =
-  128*8 on page 7, empty pages 1/2/4/6), `site/test_tft.mjs` (quadrant
-  colors + done markers), `site/test_buzzer.mjs` (294 Hz / 50% / 2 changes),
-  `site/test_audio_play.mjs` (samples drain non-zero).
-- Browser smoke (`/tmp/opencode/devices_smoke.mjs`): boots all five
-  device presets via `?fw=` navigation on headless Chrome (port 9223, site
-  on 8123), asserting OLED lit=1452 + bar=1024, TFT quadrant pixels
-  `#f80000,#00fc00,#0000f8,#f8fcf8` (RGB565: red 0xF800 → #f80000, green
-  0x07E0 → #00fc00, blue 0x001F → #0000f8, white → #f8fcf8), buzzer
-  "294 Hz, duty 50%", speaker "playing", RTC `10:45:30 ... temp=27.50 C`.
-  NOTE: it restarts Chrome between every boot — the 1.75GB periph
-  `mem_map` fails with UC_ERR_NOMEM once wasm heaps accumulate (see §11).
-
-### Gotchas
-- **TFT framebuffer byte order**: `processTft` stores RGB565 **big-endian**
-  (`fb[off] = hi, fb[off+1] = lo` — bytes as transmitted), so `renderTft`
-  and `test_tft` must decode `(fb[p]<<8)|fb[p+1]`, NOT little-endian.
-- **I2C group boundaries**: without the START/STOP events, command args run
-  into data groups and the framebuffer shifts. The firmware MUST use
-  START/STOP per group (the Arduino-style SSD1306 drivers do).
-- **audio_play_test boot order**: `createEmulator` must be created before
-  the run loop; the capture FIFO only fills while the guest writes DR.
-- **Timing**: `buzzer_test` and the I2C/SPI parsers are step-count-driven —
-  the smoke boots each firmware and waits for the terminal marker before
-  reading device state (no fixed wall-clock sleeps).
-- **Reboots**: boot failures were silent before 2026-08-11 (see §11 Gotchas
-  — unhandledrejection + labeled mem_map). Device panel state resets per
-  boot via `oledCacheKey/tftCacheKey/buzzerCacheKey = ''` in `boot()`.
-
----
-
-## 15. DS3231 RTC device + I2C register-file taps (2026-08-11)
-
-A pointer-addressed register-file I2C device (DS3231 RTC semantics), the
-fifth virtual peripheral. Unlike the SSD1306/TFT (pure protocol taps
-parsed in JS), the RTC's read path pre-pushes bytes at address-match —
-racing a pure-JS parser — so it needed a **device-side tap in Rust**.
-
-### Rust (`i2c_regfile.rs`, ext_devices/)
-- `I2cRegFile`: register file with a 1-byte pointer. First write byte of
-  each transaction = register pointer (phase `Addr`), subsequent bytes land
-  at `ptr++`; reads return `regs[ptr++]`. The pointer **persists across
-  address matches** (real DS3231: reads continue from the last-accessed
-  register); `reset()` (i2c.rs calls it per address match) only re-arms the
-  pointer-byte phase for the NEXT write transaction. Out-of-range pointers
-  clamp `% size`; `get(offset)`/`set(offset,v)` for JS pokes.
-- Registered like the eeprom: `ExtDevices.i2c_regfiles` vec + entry in
-  `find_i2c_devices` (`i2c-regfile` device name) so the address ACK/routing
-  machinery is shared.
-- Exports: `i2c_register_regfile(peripheral, address, size, init)` (must be
-  called before init), `i2c_regfile_get(peripheral, offset) -> u8`,
-  `i2c_regfile_set(peripheral, offset, value)` (JS-side poke, e.g. ambient
-  temperature changes from outside the guest).
-- Unit tests (3, in-module): pointer-write-then-read starts at the pointer;
-  data writes auto-increment from the pointer (reads then continue after the
-  last written register); out-of-range pointer clamps.
-
-### Firmware `rtc_test/` (bare-metal, I2C1 master, same driver as oled_test)
-- Writes pointer 0x00 + 7 BCD bytes (sec 30/min 45/hr 10/dow 3/day 15/mon 7/
-  yr 26) in ONE transaction (auto-increment), then a pointer-only transaction
-  + streaming read of 7 bytes (pointer persistence), verifies all 7
-  ("RTC verify OK"), then reads the temp pair at 0x11/0x12 and prints
-  "RTC temp=27.50". Markers: `RTC set done` / `RTC read done` /
-  `RTC time=10:45:30 DOW=3 15/07/26` / `RTC test done`.
-- I2C read flow the model requires: START → `DR=(addr<<1)|1` → wait ADDR →
-  read SR1 (latch) → read SR2 (Active + RXNE armed, byte prefetched) →
-  per byte: wait SR1 bit 5 (RXNE), read DR (returns prefetched byte and
-  prefetches the next — the last read prefetches one harmless extra byte).
-
-### emulator.js / app.js / index.html
-- `ext_devices.regfile[]` is the generic list; `ext_devices.rtc` is shorthand
-  (regfile at 0x68) that ALSO enables `emu.rtc` = live BCD-decoded time
-  (`{sec,min,hour,dow,day,mon,year}`), `temp` (signed MSB + (LSB>>6)*0.25),
-  `change` counter. Seed via `init` (20-byte &[u8]: BCD time 0x00-0x06, temp
-  MSB/LSB 0x11/0x12; the guest overwrites time, temp stays read-only).
-- `site/index.html`: dropdown entry + `#rtcInfo` panel ("RTC DS3231 (I2C)");
-  app.js `DEVICE_FIRMWARES.rtc_test` with `RTC_INIT` seed, `renderRtc()`
-  (frame-cache-keyed, `rtcCacheKey` reset in boot()).
-
-### Tests
-- `cargo test --release`: 19/19. Site suite 16/16: flow, blinky, audio,
-  ltdc, can, dma, eth_irq, exti, flash, rx_interrupt, spi_flash, oled, tft,
-  buzzer, audio_play, **rtc**.
-- `node site/test_rtc.mjs`: asserts the 7 markers + `emu.rtc.time` BCD
-  decode (10:45:30 dow3 15/07/26) + `temp === 27.5` + `change === 1`.
-- Browser smoke (`/tmp/opencode/devices_smoke.mjs`, 5 devices): RTC panel
-  shows `time 10:45:30 DOW=3 15/07/26 temp=27.50 C` + `RTC verify OK` in the
-  UART. NOTE: the smoke now **restarts Chrome between every boot** — the
-  1.75GB periph `mem_map` fails with UC_ERR_NOMEM once wasm heaps accumulate
-  after ~4 boots on this memory-starved box (see §11).
-
-### Gotchas
-- Regfile test expectations: after a pointer+data write transaction, reads
-  continue from the register AFTER the last written one (pointer advanced),
-  NOT from the original pointer — the first test iteration got this wrong.
-- The `rtc` device config registers the regfile AND enables `emu.rtc`;
-  passing only `regfile` in a test yields `emu.rtc === null` (silently).
-- BCD: `bcd2n`/`bin2bcd` in JS/firmware; the DS3231 dow register is raw
-  (not BCD) — stored as 3 = 0x03, BCD decode yields 3 either way.
-
-### Web demo UX pass (2026-08-12)
-- **UART RX terminal input fixed**: the input box strips CR/LF (HTML spec),
-  so newline-terminated RX firmwares could not be driven from the UI. The
-  keydown handler now appends the terminator itself: Enter → sends the line
-  + `\r` (0x0D), Shift+Enter → `\n` (0x0A), empty Enter → bare `\r`.
-  Verified in-browser: rx_interrupt_test gets "Hello\r" and prints
-  `CRC=F1AFE56C`. Button renamed "Send RX" → "Send".
-- **Gateway status counters**: the status label is now refreshed on every
-  frame (`refreshGwLabel` in onTx/onmessage) — it previously only updated at
-  connect/disconnect, so a run showed "0 TX / 0 RX" forever despite traffic.
-  Counters reset per boot. **Gateway RX frames now appear in the packet
-  viewer** (`addFrame('rx', buf)` in onmessage — netsim replies already did).
-- **Save log button**: downloads `uart-<fw>.txt` (Blob of the terminal
-  buffer).
-- **can_test preset added** to the dropdown (firmware bundle is now 30
-  firmwares; `tools/make_firmware.mjs` gained the can_test entry).
-- Browser smoke for all of it: `/tmp/opencode/webux_smoke.mjs` (can_test
-  done-marker, rx_interrupt CRC via the UI input box, save button);
-  `/tmp/opencode/gw_web_smoke.mjs` (boots eth_http in the page with the real
-  gateway: assert TCP connected + HTTP body + !CONN + live TX/RX counts +
-  gateway RX frames in the viewer). Gateway smoke needs openhw-gw on 5070
-  (relaunch with `setsid nohup ./openhw-gw &` — `pkill -f openhw-gw`
-  self-matches the shell, use the full path pattern or kill by pid) and the
-  local HTTP server on 8092 (`node /tmp/opencode/http_server.js`).
-
----
-
-## 16. DOOM (doomgeneric F407 port) — 2026-08-13
-
-A full DOOM 1 shareware (doom1.wad) runs on the emulated STM32F407: boot →
-title/attract → menu → New Game → episode → skill → E1M1 gameplay with the
-320×200 CMAP256 framebuffer rendered through a guest-exported BGRA palette.
-Deterministic: `node site/test_doom.mjs` PASSes 3/3 with identical numbers.
-
-### The port (`doom/`)
-- doomgeneric (github.com/ozkl/doomgeneric) with a `f407` platform target:
-  `main_f407.c` = `doomgeneric_Tick()` + `DG_SleepMs(15)` busy-wait loop.
-- Memory (link.ld): flash 0x08000000, SRAM: stack at top + `.abi` NOLOAD
-  section pinned at 0x20002000; `.data`/`.bss` at 0xC0000000 (16MB EXTRAM);
-  `__heap_start` after bss. Runtime layout: ZONE = 0xC0100000 (6MB),
-  heap = 0xC0700000 (9MB). WAD image is loaded by the JS driver at
-  0xB8000000 (8MB) via `extra_mem` — the firmware never reads the WAD from
-  flash; it sees a "file" through `doom_wad_name`/`doom_file_exists` shims
-  in platform.c that redirect to 0xB8000000 (lumps are accessed via
-  `W_AddFile` → fread on the memory image).
-
-### Guest↔driver ABI (doom/f407/doomplatform.h) at 0x20002000
-- `+0x00` u32 keyWr (JS writes), `+0x04` u32 keyRd (guest writes),
-  `+0x08` 256-byte ring, **2 bytes per event** (keycode byte, `0x80|pressed`
-  byte), indices in bytes mod 256.
-- `+0x110` palette 1024 B, **BGRA** u8 per entry (guest writes at boot),
-  `+0x510` u32 DG_ScreenBuffer address (guest writes in DG_Init).
-- Driver: `sendKey(code, pressed)` writes the 2 bytes then `write32(keyWr)`.
-  Read-back path: `emu.read32` (`uc.mem_read`).
-- **Key consumption pacing (input model, rewritten 2026-08-13)**: `I_GetEvent`
-  (engine/i_input.c) breaks its drain loop on the FIRST key-UP, so the guest
-  consumes at most one (down, up) pair per drain (~1 per 2 frames — the 15 ms
-  `DG_SleepMs` = 60k nops ≈ 360k inst dominates). doom.js therefore gates the
-  keyUP on **guest consumption**: `sendKey` returns the ring byte position of
-  the DOWN; a `sentPos` Map (code->D position) + `upPending` Map remember
-  released keys; every rAF `flushUpPending()` writes the UP only when the
-  guest's ring cursor `keyRd` has advanced past that D (reads `KEYRD =
-  ABI+0x04`). Consequences: (1) each tap delivers exactly one (D,U) pair the
-  guest can drain atomically; (2) a held key's UP is deferred until the guest
-  consumed the D, so holds turn continuously; (3) NO per-rAF re-assert of held
-  keys — the old re-assert loop spammed ~7 downs per tap (menu cursor
-  jumped several items per tap, and a held Enter auto-started games). The
-  ring therefore always contains strictly ordered D...U pairs, and with
-  `keyRd` gating, an UP can never be written before its DOWN.
-- Keycodes are identity (`TranslateKey`); Enter=0x0D, Esc=0x1B,
-  arrows 0xAC/0xAE/0xAD/0xAF, strafe 0xA0/0xA1, use 0xA2, fire 0xA3.
-  **F-keys are `KEY_F1..F12 = 0x80+0x3B..0x80+0x46 = 0xBB..0xC6`** (engine
-  doomkeys.h; the old 0x80..0x8B mapping was wrong — browser F2/F3/F6/F9
-  did nothing). doom.js: F1=0xBB, F2=0xBC, F3=0xBD, F6=0xC0, F9=0xC3,
-  F10=0xC4, F11=0xC5, F12=0xC6. Menu keys: save=F2, quick-save=F6,
-  load=F3, quick-load=F9, confirm='y' (0x79), forward=Enter, activate=Esc.
-  doom.js keydown/keyup pass **raw ASCII `a`..`z`** (0x61..0x7A) through
-  when the key is not in DOM_TO_DOOM — required for the save-menu name
-  entry ('a' is strafe!) and the 'y' confirm prompts.
-
-### Save/load (2026-08-14) — EXTRAM staging + localStorage mirror
-- **Save area**: `DOOM_SAVE_ADDR 0xC0080000` (EXTRAM), 2 slots ×
-  `0x40000` (256 KB — matches vanilla `SAVEGAMESIZE` cap checked by
-  `ftell` in G_DoSaveGame; slot size == cap so a buffer-overrun save
-  can't overflow into the zone at 0xC0100000; the 0xC0080000→0xC0100000
-  gap is exactly 512 KB).
-- **Firmware shims** (doom/f407/platform.c): savegame files are
-  `*/.savegame/doomsavN.dsg` (N = slot digit) → `_open` routes fd 0x7f00
-  reads/writes to the EXTRAM area. Commit = newlib `rename` (disassembled
-  `_rename_r` @0x0801c330 = `_link_r` + `_unlink_r`) → `_link(old,new)`
-  when the OLD name parses as a savegame: sets `saveFlag=1`, `saveSlot`,
-  `saveSize`, and prints `SAVE ok slot=%d bytes=%d` (rename's return is
-  UNCHECKED by the engine — the flag IS the success signal). Load
-  (`_open` read path): returns -1 immediately if the driver's `saveMap`
-  bit for the slot is clear (M_ReadSaveStrings fopen()s ALL 6 slots at
-  boot-menu time — no saveMap → NULL → EMPTYSTRING), else sets
-  `saveFlag=2`+`saveSlot` and busy-waits on `saveReady`, then prints
-  `LOAD ok slot=%d bytes=%d`.
-- **ABI additions** (after clockMs @+0x518): saveFlag +0x51C (1=save
-  written, 2=load request), saveSize +0x520, saveReady +0x524
-  (driver→guest), saveSlot +0x528, saveMap +0x52C (bit N = slot N has a
-  save). `DOOM_SAVE_FD 0x7f00`; `is_savegame_name` (".dsg"),
-  `save_slot_of` (parses "doomsav"+digit; temp.dsg/recovery.dsg → slot 0).
-- **`_write` gotcha**: the save stream is written through the SAME
-  `_write`; the fd==DOOM_SAVE_FD branch must come FIRST — a missing
-  branch routes the 25 KB save archive to the UART (looks like raw
-  mobj/level data garbage on the terminal). `_read`/`_write`/`_lseek`/
-  `_close`/`_link`/`_unlink` all honor the fd branch.
-- **doom.js** `processSaves()` (runs every step + in the pump): flag=1 →
-  read EXTRAM blob, chunked `btoa` into `localStorage['doom-save-N']`,
-  OR `saveMap` bit, clear flag; flag=2 → `atob` → mem_write, set
-  saveSize or 0, `saveReady=1`. boot() restores saveMap from
-  localStorage. (Node harness has no processSaves — it asserts the ABI.)
-- **Node harness flow** (site/test_doom_wasm.mjs): F6 (0xC0) at i≥200 →
-  Enter when menuactive → 'a' (0x61) + Enter → asserts `SAVE ok slot=0`
-  in uart + flag=1; then F9 (0xC3) + 'y' (0x79) → asserts `LOAD ok slot=0`
-  + `loadDone` live flag. The harness mirrors doom-worker's processSaves/
-  completeLoad inline (SAVEMAP mirror, EXTRAM blob restore, SAVEREADY=1
-  between steps — the guest busy-waits, so the answer must land between
-  steps, never mid-step). Gotcha: the quick-load confirm prompt prints via
-  the menu drawer (framebuffer), NOT UART — gating 'y' on UART text waits
-  forever; the harness sends F9+'y' together once SAVEMAP bit 0 is set and
-  re-asserts 'y' every 10 iters until LOAD ok (menu tick drains ~1 pair per
-  frame). Pass condition: `SAVE ok slot=0` AND `LOAD ok slot=0` present.
-- **Key-ring overflow (harness bug)**: the guest consumes ~1 (D,U) pair
-  per game frame; spamming W(D) every 200k-inst iteration (plus arrow/
-  fire taps) wraps the 256-byte ring mod 256 and clobbers unconsumed
-  events — the F6 was consumed but the queued Enter/'a'/Enter were
-  overwritten (keyRd froze, menu=1 cm=SaveDef, sse=0, qss=-2 forever).
-  Fix: hold W = re-assert D every 25 iters, arrow+fire taps every 40.
-  Browser doom.js is unaffected (held keys = one D, U on release).
-- **Nightmare confirm**: the skill menu opens at item 2; two ArrowDowns
-  land on item 4 (NIGHTMARE) → the game pops a "ARE YOU SURE?" prompt
-  needing 'y' (0x79) — the save smoke handles it (waits for
-  messageToPrint @0xC001682C != 0 → taps 'y'). One ArrowDown = skill 3,
-  no prompt.
-- **Attract note (smoke2)**: demo1 playback runs with gamestate=0
-  (GS_LEVEL) and demoseq @0xC00143BC ≥ 1 — `gamestate==3` only appears
-  during the ~170s title pic, so smoke waits on `gs==3 || demoseq>=1`.
-- **Hidden-tab test is env-flaky** (~50%): a TCI wedge can strike
-  anywhere in the first seconds of E1M1 play (main thread blocks 10s+;
-  Runtime.evaluate never returns). Reproduced with the OLD firmware +
-  new doom.js and vice versa — NOT a code regression, it is the §7-class
-  Chrome-only TCI issue (batch/region sensitive; the firmware layout
-  shift from any rebuild moves the trigger). doom.js has a `lastPump`
-  guard so the rAF loop never steps back-to-back with the pump's burst
-  (gap-free melt-crossing is the documented wedge trigger). If a smoke
-  fails with `evaljs timeout`, kill all chrome (`pkill -9 chrome`) —
-  stale instances hold CDP 9334 and the smoke drives a wedged page.
-
-### Boot / menu flow (verified in this port)
-- UART markers: `Z_Init` → `W_Init` → `adding doom1.wad` →
-  `D_CheckNetGame` ("startskill 2" prints unconditionally, NOT in-game) →
-  `HU_Init`/`ST_Init` → `I_InitGraphics` (last boot print). Boot ≈ 7-10M
-  instructions.
-- Title: attract loop TITLEPIC (pagetic=TICRATE*170 → demo1 → CREDIT …).
-- **Menu navigation with doom1.wad = retail: New Game goes to an EPISODE
-  select first** (EpiDef), then the skill menu. The skill menu selects by
-  CURSOR, not number keys: Enter(menu) → Enter(New Game) → Enter(episode 1)
-  → Down (skill 3) → Enter(start). NOTE: the skill menu **opens at item 2**
-  (`NewDef.lastOn = hurtme`, m_menu.c:323) — ONE ArrowDown lands on skill 3;
-  a second Down lands on item 4 (NIGHTMARE), which pops the "ARE YOU
-  SURE?" confirm prompt needing 'y' (0x79). Full working sequence in
-  site/test_doom.mjs (change-gated on `menuactive` at 0xC00166F8).
-- In-game state: `gamestate` at 0xC00153AC == 0 (GS_LEVEL),
-  `menuactive` at 0xC00166F8 == 0. **In-game turning is verified by reading
-  `players[0].mo->angle`: mo = read32(0xC00153B4), angle = read32(mo+32) —
-  the Strife-fork mobj_t has extra `snext`/`sprev` fields so `angle` is at
-  offset 32, NOT 24** (p_mobj.h:201; thinker 12 + x,y,z 12 + snext 4 +
-  sprev 4). Dumping `mo` via a double-deref (`read32(read32(0xC00153B4))`)
-  lands on `thinkercap` (0xC0018488), a linked-list sentinel — always read
-  the mobj AT the players[0].mo value.
-  Debug symbols (nm): gamestate c00153ac,
-  menuactive c00166f8, pagetic c001439c, demosequence c00143bc,
-  advancedemo c0014390, currentMenu c0016820, itemOn c0016824, MainDef
-  c000bbd0, EpiDef c000bcbc, NewDef c000bca4, gameaction c001588c,
-  gametic c000f350.
-
-### Two firmware-side bugs fixed in this port (both REBUILD `make -C doom`)
-1. **Garbage "fresh" SRAM**: this Unicorn WASM build's `mem_write` copies
-   data through a stackAlloc buffer; a later `mem_map` can reuse those
-   stack-touched heap pages, so newly-mapped guest RAM was seeded with
-   firmware-transfer leftovers (doom.bin's 288 KB triggers it). **Fix in
-   site/emulator.js: zero SRAM right after the RAM mem_map** (applies to
-   every firmware, not just doom).
-2. **SHA-1 TCI wedge**: the engine's `W_Checksum` SHA-1 `Transform`
-   (engine/sha1.c) aborts the TCI interpreter (`tcg_qemu_tb_exec_arm`,
-   tci.c:1272). Patched `W_Checksum` (engine/w_checksum.c) to
-   `memset(digest, 0, …)` — only used for net-game connect, harmless.
-3. **_sbrk / zone overlap crash**: `_sbrk` used `__heap_start`
-   (0xC0100000) which equals DOOM_ZONE_ADDR — malloc'd framebuffer
-   overlapped the zone, corrupting Z_* headers and `lumphash` chains
-   (crash in `W_CheckNumForName` → strncasecmp). platform.c `_sbrk` now
-   starts at DOOM_HEAP_ADDR (0xC0700000).
-
-### Verification
-- `node site/test_doom.mjs` — boots, drives the full menu, holds W + turns,
-  asserts: boot markers, palette populated, fb at 0xC0700008, changes ≥ 20,
-  `menuActive === 0`, `phase === 'play'`, keyRd > 0. 80M-inst cap, 200k
-  batches, ~45 s wall, exit 0.
-- `site/doom.html` + `site/doom.js` — browser demo (serve site/, open
-  /doom.html): canvas backing store 320×200 = the native framebuffer
-  (BGRA→RGBA per frame; CSS scales it up, see the quarter-size bug below),
-  WASD +
-  arrows + Ctrl/Space/Shift + F-keys, **held keys are held (D once, U gated
-  on guest consumption — no re-assert spam)**, click = fire with pointer
-  lock. Links from index.html footer.
-- **Browser pacing (2026-08-13)**: 1 `emu.step()` per rAF was ~13 tics/s
-  (each game frame ≈ 450k inst: tick ≈90k + DG_SleepMs(15) ≈360k). doom.js
-  runs up to `STEP_BUDGET = 12` steps per rAF within `MS_BUDGET = 16` ms
-  wall, paced by the realtime lock (§ Realtime lock below — guest clock
-  derived from FRAMECOUNT, 60000-inst steps) → measured **~24 MIPS / ~24 FPS**
-  in headless Chrome (blockCounting mode, smoke run: 216M inst, 135.4° turn
-  in a 4s W+ArrowLeft hold).  `emu.step()` returns `{pc, stopped,
-  instCount}` where **instCount is CUMULATIVE session-wide** (module counter
-  in emulator.js HOOK_CODE) — assign `instTotal = res.instCount`, NEVER `+=`
-  (summing yields fake MIPS 33419/41568 readings).
-- **Melt-wipe stall fix (2026-08-13) — the smoke's "menu never opens / W key
-  did not move the player" root cause**: the level/title transitions run the
-  melt wipe, and its driver loop (d_main.c D_Display, ~line 318) is
-  `do { do { nowtime = I_GetTime(); tics = nowtime - wipestart; I_Sleep(1); }
-  while (tics <= 0); wipestart = nowtime; done = wipe_ScreenWipe(wipe_Melt,
-  ..., tics); } while (!done);` — it can advance only ONE melt iteration per
-  clock advance, and the melt needs ~40 iterations (~15 count-up + 25 scroll
-  dy=8 rows at height 200). The page wrote the wall clock to the ABI CLOCKMS
-  slot **once per rAF**, and headless Chrome rAF throttles to ~2 Hz, so each
-  transition froze the guest for **~20 s** (diag4 caught PC spinning in
-  `wipe_doMelt`'s inner column loop 0x0800373A-0x08003756 with FRAMECOUNT
-  frozen at 32 while CLOCKMS advanced). Worse, the old guest-side
-  `DG_SleepMs` did an **absolute** `g_abi.clockMs = s_msClock` write that
-  raced the page's absolute write — the clock flapped between tiny guest
-  values (5, 16, 47…) and page values (~3000+), so `tics` went negative and
-  the wait loop could spin past its budget. Fix, both sides:
-  1. **site/doom.js**: `emu.write32(CLOCKMS, performance.now())` now runs
-     before **every** `emu.step()` in the pacing loop (was: once per rAF).
-  2. **doom/f407/platform.c**: `DG_SleepMs` now advances the ABI clock
-     **relatively** (`g_abi.clockMs += ms`) instead of an absolute write —
-     monotonic, never flaps the driver's value, and still self-advances the
-     clock in the Node harness (which has no page writer). With both, the
-     wipe's wait loop resolves in one iteration and each melt runs `tics`
-     iterations per call — a transition melt completes in ~1-2 steps.
-  Verified: browser smoke PASS (W-move 442.8 units / turn 126.9° / audio
-  42525 samples / 24.0 MIPS / 27 FPS), `node site/test_doom.mjs` PASS (74
-  fb changes, audio peak 1). Diagnosis path: /tmp/opencode/doom_diag4.mjs
-  (PC probe via `e.uc.reg_read_i32(11)` — **ARM_REG_PC=11, NOT 15** (15 is
-  D1); reg_read_i32(15) silently returns 0).
-
-- **Fast path (2026-08-13)**: emulator.js gained `minimalPolls: true` +
-  `blockCounting: true` (createEmulator opts, doom.js + test_doom pass both).
-  `minimalPolls` skips the per-instruction tick_n/watchdog/flash/dma/eth wasm
-  calls entirely; `blockCounting` replaces HOOK_CODE with HOOK_BLOCK
-  (instCount += size/2 per block — exact for Thumb-2 2/4-byte widths, valid
-  ONLY with minimalPolls since it has no tick/poll logic). Measured on Node:
-  stock 7.6 MIPS → minimalPolls 8.6 → blockCounting 12.3 (+63%). The
-  instCount meter in block mode over-reports ~1.39× the emu_start budget
-  (the guest's straight-line 60k-nop delay loop is one giant TB that
-  overshoots the per-step count; the MIPS meter reads ~1.4× true). Do NOT
-  use the `blockCounting` flag for ETH/DMA firmware (that hook is
-  count-only — no rx-poll stop → recv-wait wedges, the §7 class of stall).
-- **Per-BLOCK hook is now the DEFAULT for all firmware (2026-08-14).**
-  The restriction above was a property of the count-only `blockHook`, not
-  of HOOK_BLOCK itself. `blockHookFull` does everything `codeHook` did —
-  rx-poll stop, `tick_n`, watchdog, flash erase, DMA/TX poll — just once
-  per basic block, scaled by `size/2`. Why it is safe: the tick/poll
-  thresholds are 5000/1000 instructions, so accumulating per ~10-instruction
-  block trips them within one block of where per-instruction counting would.
-  Escape hatch: `perInstHook: true` restores the old HOOK_CODE path.
-  * **Rationale, measured**: a hook whose body returns IMMEDIATELY is just
-    as slow as one doing the full accounting (15.09 vs 15.14 MIPS) — the
-    WASM→JS **crossing itself** is the cost, not the work, so the fix is to
-    cross less often. Removing the hook entirely gives 17.70, i.e. ~16% is
-    on the table and the per-block hook captures most of it.
-  * **The CPU hook, not the two-WASM-module boundary — but that depends on
-    the firmware, so measure before concluding.** (Unicorn-era framing; since
-    §23 the CPU lives in the SAME wasm module as the peripherals, so the
-    boundary is gone entirely — the traffic figures below now describe
-    in-module model calls.) The Unicorn↔Rust
-    peripheral path (`periph_read`/`periph_write`) fires ~42 times per 3M
-    instructions on blinky (0.001%) — but **2.25M times on an eth_http soak,
-    3.75% of instructions, ~642 per HTTP round**. So for compute-bound
-    firmware (doom, blinky) the second WASM module is nowhere near the hot
-    path, while for I/O-bound firmware it carries real traffic. An earlier
-    version of this note generalised the blinky figure and claimed the
-    boundary never matters; that was wrong.
-  * **`memReadHook` reuses scratch buffers** instead of allocating a
-    `Uint8Array` per MMIO read (safe: `uc.mem_write` copies synchronously).
-    Worth it on I/O firmware — eth_http avoids ~2.25M allocations per 60M
-    inst. NOTE: an earlier claim of "3-5% on blinky" for this change was
-    measurement noise and should not be repeated — blinky issues only 42
-    MMIO reads per 3M instructions, so it cannot have moved the needle
-    there. The change is sound but its magnitude is unquantified.
-  * **Gain, honestly**: +10% on blinky. On a 200M-inst eth_http netsim soak
-    the MIPS meter shows 11.30 → 17.03, but that is INFLATED by block
-    over-counting (~1.32× here). Measured by work actually completed it is
-    **869 → 999 HTTP rounds/sec, ≈ +15%**. Always compare block-mode
-    against per-inst mode by rounds/sec or wall time, never by the MIPS
-    readout.
-  * **Do NOT chase the last ~6% by removing the hook (measured trap).**
-    Hookless runs at 17.70 MIPS vs the per-block hook's 16.61, so it looks
-    like free headroom — but for IO firmware the hook's **rx-poll stop is
-    what lets the driver service RX promptly**. Without it, RX is only
-    serviced between `emu_start` batches and the guest burns its budget
-    spinning in recv-wait. Measured on the eth_http soak, by HTTP
-    rounds/sec (60M inst, equal length):
-    | mode | MIPS | rounds/sec |
-    |---|---|---|
-    | per-block (default) | 16.01 | **947** |
-    | per-inst (old) | 10.47 | 809 |
-    | hookless, batch 5000 | 16.54 | 476 |
-    | hookless, batch 20000 | **20.11** | **143** |
-    The hookless/batch-20000 config posts the HIGHEST MIPS and does **7x
-    less actual work**. This is the clearest example of why MIPS is the
-    wrong metric for this emulator — always measure rounds/sec or wall
-    time for a fixed workload.
-  * **Soak-validated** (the check the old warning demanded): 200M inst,
-    **11692 rounds, 0 `TCP fail`, 0 stalls**, plus npm test 7/7, all eight
-    peripheral tests, test_doom, and 5 deterministic test_flow runs.
-    Harness: `scratchpad/eth_soak.mjs` (`PER_INST=1` for the baseline) —
-    note `cli.mjs` installs its OWN HOOK_CODE and does not exercise
-    emulator.js, so it can neither validate nor benefit from this.
-- **Stats meter**: `#stats` line shows `MIPS: x.x · FPS: n · x.xM inst`,
-  updated every 500 ms. FPS counts **framebuffer changes/sec** (fnv1a of
-  the 64KB fb, change-gated re-render) — reads ~0 on static views (title,
-  menus, pushing into the spawn wall) by design, real numbers when the
-  view moves. Smoke asserts FPS ≥ 5 while holding W + ArrowLeft.
-- **Quarter-size render bug (fixed 2026-08-14) — the game drew into the
-  top-left quarter of the canvas.** `renderFb` blits with
-  `ctx.putImageData(img, 0, 0)`, which writes pixels **1:1 and ignores all
-  scaling** (CSS size and transforms alike). The canvas backing store was
-  640×400 while the DOOM framebuffer (and `img`) is 320×200, so three
-  quarters of the buffer stayed black and CSS then scaled that mostly-empty
-  buffer to fit — a 1280×860 window showed an ~422×264 game floating in an
-  844×528 element. **Fix**: canvas `width`/`height` attributes are now
-  320×200 (native), CSS does the upscale, `image-rendering: pixelated`
-  keeps it crisp — 4× the visible area, and a smaller buffer to boot.
-  Diagnosis note: `fitCanvas()` was NOT at fault (measured wrap 1280×528
-  and canvas CSS 844×528 — both correct); the giveaway was that the visible
-  game was exactly half the canvas in each dimension. If you ever change
-  `DOOMGENERIC_RESX/RESY`, the canvas attributes must follow.
-- **Canvas sizing via `fitCanvas()` (JS, contain-fit since 2026-08-13)**: the
-  canvas is sized to the **largest 16:10 box inside `#screenWrap`**
-  (`scale = min(wrap.w/640, wrap.h/400)` — 640/400 here is just the 16:10
-  ASPECT reference for the CSS box, independent of the 320×200 backing
-  store above; using 320/200 would give the identical result) and centered by
-  the wrap's flexbox — aspect is always exactly 1.6 (verified: 1467×917 at
-  1920×1080 and 884×553 at 1000×900, equal side gaps in both), with black
-  bars only where the window isn't 16:10. History: CSS-only sizing failed
-  twice (`width:min(100vw,calc(100vh*1.6))` resolved to ~931px in a 980px
-  viewport; `max-width/max-height:100%` + `width:auto` never grows past
-  intrinsic 640×400); the intermediate JS version stretched edge-to-edge
-  (distorted aspect + looked right-aligned against the black wrap). Called
-  at boot start, after `createEmulator`, and on window resize. Headless
-  quirk: dpr=1.25.
-- **Page layout (2026-08-13, game-first)**: doom.html is now a full-window
-  gaming layout: one compact `#topbar` (title + status + stats + held-keys +
-  buttons), `#screenWrap` with `flex:1` (the game fills ALL remaining
-  vertical space), an always-visible **`#guide`** controls strip below the
-  screen (Move W/S/A/D + arrows · Strafe Shift · Fire Ctrl · Use Space ·
-  Menu Enter/Esc · Save F2/F6 · Load F3/F9 · F1/F10/F11/F12), then a small
-  `#uart` terminal. The old tall header/help/button stack wasted ~half the
-  window. `<meta http-equiv="Cache-Control" content="no-cache…">` +
-  `?v=N` cache-bust on the script tags — a stale cached doom.html/doom.js
-  is a known cause of "wrong aspect / not covering / no guide" reports
-  after an update (hard-refresh Ctrl+Shift+R if the page looks old).
-- CDP smoke: `/tmp/opencode/doom_smoke2.mjs` — boots in headless Chrome
-  (fresh `--user-data-dir` per run; cache-bust via `?v=N` — the doom.js
-  module is cached), drives the menu with **REAL CDP `Input.dispatchKeyEvent`
-  keys** (synthetic `window.dispatchEvent` KeyboardEvents do NOT reach
-  doom.js listeners — the old smoke was a false positive), waiting on each
-  intermediate menu (`currentMenu` == EpiDef/NewDef pointers at 0xC0016820),
-  asserts the skill menu opens at item 2 (NewDef.lastOn=hurtme), in-game
-  (gamestate=0/menu closed), **player angle at mo+32 actually rotates
-  ≥ 10° during a 4s W+ArrowLeft hold (measured 110.7°)**, canvas fills the
-  viewport (w ≥ 600), stats `/MIPS: \d/` with FPS ≥ 5 during W+turn
-  (measured 24.4 MIPS / 16 FPS), and ≥5000 non-black canvas pixels
-  (measured 63719). Uses a python http.server on 8123.
-- `doom1.wad` (shareware, 4.2 MB) is copied into `site/` for the browser
-  page; the node harness reads `/tmp/opencode/wad/doom1.wad`.
-- `tools/make_firmware.mjs` has the `doom` entry; `site/firmware.js`
-  regenerated (31 firmwares, doom.bin 277 KB).
-
-### Speed + audio corrections (2026-08-14) — MEASURED, supersedes claims below
-
-Investigated a "speed issue and audio" report. Three things below this line
-turned out to be wrong; all numbers here are measured, not estimated
-(diagnostics drove boot→menu→E1M1 and sampled guest globals directly).
-
-- **The low-detail toggle was a NO-OP.** `site/doom.js` wrote the engine's
-  `detailLevel` global (0xC0016814) directly. `detailshift` — and the
-  `colfunc`/`spanfunc` pointers that actually make low detail cheaper — are
-  recomputed ONLY inside `R_ExecuteSetViewSize()`, which runs only when
-  `R_SetViewSize()` has set `setsizeneeded`. Measured: writing `detailLevel`
-  left inst/frame bit-identical (1145k both ways) with `detailshift` stuck
-  at 0, i.e. the page shipped a default-ON speed control that did nothing.
-  **Fix**: new ABI slot `DETAIL_ADDR` (+0x530); `apply_detail_request()` in
-  platform.c (called from `DG_DrawFrame`, a safe end-of-frame boundary) sets
-  `detailLevel` and calls `R_SetViewSize()` **and** `R_ExecuteSetViewSize()`.
-  Probed: `setsizeneeded` is never consumed by `D_Display` in this build
-  (stays 1 across frames while rendering continues, with `screenvisible=1`
-  and `nodrawers=0`), so the guest must execute it itself.
-  Result: 1145k → **918k inst/frame (-20%)**, 19.2 → **24.0 fps (+25%)**.
-- **"Any machine above ~3.5 MIPS holds exactly 35 fps" (old doom.js header)
-  was wrong by ~10x.** At ~918k inst/frame (low detail) 35 fps needs
-  **~32 MIPS**; high detail needs ~40 MIPS, and moving+turning peaks near
-  1.7M inst/frame (~60 MIPS). The core delivers **~20-23 MIPS**, so the page
-  runs ~22-24 fps. Verified NOT fixable by driver tuning: step size is flat
-  from 60k to 600k inst (16.6-17.0 MIPS), removing the per-block counting
-  hook buys only ~6% (`noCountHook` option added to emulator.js), and
-  rebuilding the firmware `-O2` instead of `-Os` changed inst/frame by <1%
-  (reverted; it only cost 28 KB). The ceiling is the Unicorn WASM core.
-  (Superseded — see §22: the Rust core delivers ~65 MIPS and holds 35/35.)
-- **The mixer clipped ~45% of all nonzero samples.** The scale constant has
-  been wrong in BOTH directions: the original 16129 was blamed for "weak and
-  muffled" audio, but the real cause was the per-frame `/ active` divisor
-  (8 live channels = exactly the "~12% of full scale" that was reported);
-  "fixing" it by swapping 16129 → 1905 (assuming vol maxed at 15) then
-  over-amplified by **8.47x**. `I_StartSound` receives the engine's INTERNAL
-  volume, "ranging from 0-127" (engine/s_sound.c:92) — NOT the 0..15 menu
-  setting — so the true per-channel max is 127*127 = 16129.
-  **Fix**: fixed scale `(32768<<8)/16129`, no `/active` divisor, sum+clamp
-  like a normal mixer. Measured over the same E1M1 run:
-
-  | | before | after |
-  |---|---|---|
-  | clipped samples | 1396 (**45% of nonzero**) | **0** |
-  | distinct 16-bit levels | 61 | **204** |
-  | crest factor | 3.39 (squashed) | **8.10** |
-  | peak | 1.0000 (pinned) | 0.508 |
-
-  `site/test_doom.mjs` printed `peak amplitude ${audioPeak.toFixed(0)}` on a
-  ±1.0 float — so full-scale clipping rendered as the reassuring "peak
-  amplitude 1" and near-silence would print "0". It now reports peak to 3dp
-  plus nonzero/clipped counts and **asserts `clipPct < 5`**; verified the
-  guard fails (24.6%) against the pre-fix firmware.
-- **THE audio bug (fixed 2026-08-14): the worklet's resample ratio was
-  INVERTED.** `site/audio-worklet.js` had `this.ratio = sampleRate / 11025`
-  (≈4.35 at 48 kHz) and advanced the 11025 Hz read cursor by that per OUTPUT
-  sample. The correct step is SRC/DST — `11025 / sampleRate` ≈ 0.23. The
-  inverted form consumed input **~19x too fast**, so every sound played far
-  above audible pitch and the queue starved instantly: the user-visible
-  symptom was "no correct sound, only crackling", and it had been that way
-  since the worklet landed. It survived because the tests only counted
-  samples the guest PRODUCED — nothing ever checked that playback consumed
-  them at the right rate, so a completely broken resampler passed.
-  Measured on the real page (8 s of gameplay): **starved output samples
-  364476 → 0**; cumulative starvation 91276 → ~3k (boot only).
-- **Rate control replaced silence+flush.** The old underrun path emitted
-  silence AND did `this.q = new Float32Array(0)`, discarding audio that had
-  already arrived — which is why the deficit became *pure* crackle rather
-  than occasional gaps. The worklet now runs a proportional controller on
-  buffer depth (TARGET_Q) that nudges playback rate to match production and
-  never flushes; starvation holds the last sample and decays it (soft fade,
-  no click). Gotchas learned tuning it:
-  * **RATIO_MIN must sit below the slowest rate the guest can force.**
-    Required rate == fps/35, so 24 fps needs 0.69 but a dip to 14 fps needs
-    0.40 — a 0.5 floor guaranteed dropouts on every dip. Floor is 0.28.
-  * **Drain audio on the 40 ms pump tick even while rAF is alive.** The rAF
-    loop drains once per frame with irregular cadence, so samples reached
-    the worklet in clumps and the buffer dipped empty between them
-    (7.5% → 5.5% starvation from this alone).
-  * **Bump the `?v=` on `addModule('audio-worklet.js?v=N')` on every edit** —
-    the module is cached hard and a stale worklet is indistinguishable from
-    an audio bug.
-  Consequence, by design: when the guest runs below 35 fps the stream plays
-  slow/pitched-down (rate ~0.72 at 25 fps) but CONTINUOUS — which matches
-  the visibly slow-motion game. The stats line now shows it (`audio 0.72x`).
-- **`noCountHook` adopted for doom (2026-08-14)**: no per-block JS callback
-  at all. Measured on the page: FPS 22 → **25/35**, audio production +16%
-  (rate 0.62 → 0.72). The MIPS readout *drops* (24.5 → 19.0) because block
-  counting over-reported ~1.39x; the new number is the honest one.
-- **Old note, kept because the framing is still right — the residual
-  slowness is the fps shortfall, not a separate audio bug.** `DOOM_SubmitAudio` emits one frame's worth
-  (11025/35 = 315 samples) per RENDERED frame. The driver derives the guest
-  clock FROM the frame counter (`clockMs = bootClock + frames*FRAME_MS`,
-  doom.js:186/499), so guest time advances exactly one frame-period per
-  frame and those 315 samples are **already exactly realtime in game
-  time**. The game just runs at ~63% of wall speed, so it produces ~63% of
-  the audio wall time consumes (measured: 27720 samples in 5 s of play at
-  ~22 fps), and `site/audio-worklet.js` converts each shortfall into an
-  audible gap — on underrun it emits silence AND flushes the queue
-  (`this.q = new Float32Array(0); this.pos = 0`).
-  **Correction to an earlier note in this file: "mix by elapsed guest time"
-  is NOT a fix** — guest time is frame-derived, so it yields the identical
-  315/frame. Mixing by WALL time is worse: it advances sfx sample positions
-  faster than the game logic, pitch-shifting/garbling the sounds. Real
-  options: (a) raise fps (the only true fix, blocked by the ~23 MIPS core
-  ceiling); (b) make the worklet stretch/resample on underrun instead of
-  inserting silence — continuous but slightly slowed audio, matching a game
-  in slow motion; (c) accept and document (current state).
-- Browser-verified on an isolated headless Chrome (own `--user-data-dir`
-  and a unique CDP port — **note: the default 9334 may already be held by a
-  real Chrome session on this machine; always pick a fresh port**):
-  `MIPS: 23.4 · FPS: 22`, detail toggle active, 64000 non-black pixels.
-
-### Audio (I2S mixer) + WASD (2026-08-13, doom.bin now ~284 KB)
-- **Sound path**: `doom/f407/i_sound_f407.c` (was fully stubbed) now has an
-  8-channel 8-bit→16-bit mixer. Sfx lumps are resolved lazily via the
-  canonical `I_GetSfxLumpNum` (`"ds"+name` → `W_GetNumForName`; the engine
-  calls it when `lumpnum < 0` — returning `sfx->lumpnum` as the stub did
-  leaves it -1 forever and `W_LumpLength(-1)` aborts). Samples cached in
-  `sfxinfo->driver_data` (points past the 8-byte header). Sound lump format
-  verified empirically from doom1.wad: `[u16 3][u16 11025][u16 length][u16 0]`
-  then `length` 8-bit unsigned samples (NO ascii name header).
-- **Mixer** (`DOOM_SubmitAudio()`, declared in doomplatform.h, called from
-  `DG_DrawFrame` — one 315-sample frame = 11025/35): sums `sample*vol` per
-  active channel and normalizes `* 32768 / (1905 * active)` so full scale
-  needs every ACTIVE channel at max vol — **1905 = 127×15 (max |sample-128|
-  × max engine vol 0..15); the old `16129 = 127×127` constant assumed vol
-  127 and left even an all-channels-maxed mix at ~12% of full scale
-  (permanently weak/muffled audio, user reported)**. Naive `sample*vol*2` +
-  ±30000 clamp hard-clipped every loud sample (earlier "crackling" report).
-  I2S1 init in `I_InitSound`: RCC_APB2ENR bit 12, CR1=0, I2SPR=(2)|(1<<8),
-  I2SCFGR=(1<<11)|(1<<10)|(1<<9)|(1<<0); per-sample `while(!(SR & TXE))` +
-  DR write (audio_play_test pattern).
-- **Playback (doom.js, AudioWorklet since 2026-08-13)**: `ext_devices:
-  { speaker: true }` (the emulator's speaker drain is opt-in,
-  `takeSpeakerSamples()` else returns empty); `AudioContext` created lazily
-  on first keydown (autoplay policy, async `initAudio` awaits
-  `addModule('audio-worklet.js?v=19')`). `drainAudio` posts each drain as a
-  **transferred Float32Array** to the worklet node (`port.postMessage(s,
-  [s.buffer])` — `takeSpeakerSamples` returns a fresh array, safe to
-  transfer). The worklet (`site/audio-worklet.js`, `DoomAudio`) resamples
-  11025 Hz → context rate (linear interp) on the audio thread — no
-  BufferSource scheduling jitter, no crackles; bounded queue MAX_QUEUE=4096
-  (~0.37 s) DROPS OLDEST samples when production runs ahead (the one-time
-  boot catch-up), so latency never exceeds ~0.4 s; underrun (slow machine)
-  emits silence and resets `pos=0` so the next samples play immediately.
-  Counter `window.__audioTotal` for smoke assertions. Historical (pre-
-  worklet): BufferSource per 1024 samples with `playbackRate` adaption +
-  `MAX_AHEAD` drop guard — replaced because chunk scheduling glitched at
-  high rates and adaptive rate desynced production.
-- **Realtime lock (2026-08-13)**: the guest clock is DERIVED FROM ITS OWN
-  FRAMECOUNT — `emu.write32(CLOCKMS, floor(bootClock + frames * FRAME_MS))`
-  before EVERY `emu.step()` (`bootClock` = wall time at boot, `FRAMECOUNT`
-  read each step). Guest time can never run ahead of the guest's own
-  execution, so the melt wipe (and every `I_GetTime`-based wait) resolves
-  in one step and audio production stays locked to wall 11025 samples/s.
-  Pacing: `paceFrames=0/paceWall=bootClock` anchored AT BOOT (was: anchored
-  at first rendered frame with `target=Infinity` — that let boot run ahead
-  and created a one-time catch-up burst); `target = paceFrames + floor(now
-  - paceWall)/FRAME_MS` per rAF; `STEP_INST` reduced 300000 → 60000
-  (~0.66 frames/step) so pacing overshoot ≤1 frame. DOOM needs only ~5
-  MIPS for 35 fps, so the smaller steps cost nothing measurable (smoke
-   measured 24.0 MIPS). The realtime lock + worklet combined make browser
-   audio play in lockstep with the game (rv32emu-demo parity).
-- **Background-tab audio pump (2026-08-13, the "running in background, sound
-  is broken" fix)**: rAF stops entirely in a hidden tab, so the realtime lock
-  starves production and the worklet queue underruns in ~0.37 s. doom.js adds
-  `pumpAudio()`: `setInterval(pumpAudio, 40)` + worklet hunger messages
-  (`postMessage('need')` when `q.length < MAX_QUEUE`, throttled 0.02 s)
-  drive 12-step bursts of `emu.step(20000)` while `performance.now() -
-  lastRAF > 200` (rAF alive = the loop drives; the pump never double-drives).
-  The clock write is **monotonic** (`clockMs = Math.max(clockMs, bootClock +
-  frames*FRAME_MS)`) — never write a lower value, or the melt wipe's
-  `while (tics<=0)` wait (and the engine's tic pacing) sees negative deltas
-  and spins: the melt's wait loop is a thin loop whose sustained spin is the
-  §7-class TCI wedge. **Chrome TCI wedge finding (headless Chrome only,
-  never Node 22.22): a melt-wipe crossing stepped GAP-FREE (back-to-back
-  `emu.step` calls, no rAF/interval gaps) wedges the Unicorn WASM instance
-  permanently; the SAME stepping at the rAF cadence (12-step bursts ~40 ms
-  apart) is clean over 200M+ inst. So the pump uses 20k-inst steps (the §7
-  safe budget) in 12-step bursts paced by a 40 ms interval — the rAF
-  cadence. Verified: hidden-tab test freezes rAF 4 s → audio keeps flowing
-  (+15750 samples ≈ 54 % of the visible rate) → rAF restored → full rate;
-  PASS. Debug handles: `window.__audioNode`, `window.__noDrain`,
-  `window.__noUart`, `window.__audioTotal`, `window.__doom`.
-  **2026-08-15: emulation moved into a Worker** (`site/doom-worker.js`);
-  `site/doom.js` is now only the UI shell, and the audio pump / rAF
-  double-driving described above is GONE — the worker steps on its own
-  timer, so `window.__pump` / `window.__audioPumpTimer` / `window.__emu`
-  no longer exist on that page (use `window.__doom`). See §17. ABI gotcha: FRAMECOUNT/CLOCKMS are at **0x20002514 /
-  0x20002518** (ABI base 0x20002000 + 0x514/0x518) — reading 0x20000514
-  returns a dead SRAM location (frames always 0 → clock pinned → guest
-  time-waits never resolve). Known limits: Chrome throttles hidden-tab
-  intervals to ~1 s for audible tabs, so fully-hidden production drops to
-  ~1 burst/s — partial background audio is browser-enforced.
-- **WASD works now**: the engine's default bindings (m_controls.c) are
-  arrow-only (key_up=0xAD, key_down=0xAF, key_left=0xAC, key_right=0xAE,
-  strafe 0xA0/0xA1, use 0xA2, fire 0xA3); `DOM_TO_DOOM` in doom.js maps
-  'w'/'s'/'a'/'d' → those arrow codes (menus get WASD navigation for free).
-  No firmware rebuild needed for this.
-- **extra_ram zeroing** (emulator.js): the §11/§16 "zero SRAM" fix only
-  covered 0x20000000 — DOOM's .data/.bss live in the 16MB extra_ram at
-  0xC0000000, which was seeded with firmware-transfer leftovers (browser
-  showed garbage `currentMenu`/`itemOn` — menu flow broke; Node harness
-  passed by luck of the leftover pattern). Each extra_ram region is now
-  zeroed right after mmap, same as SRAM.
-- **mobj x/y offsets**: mobj_t (Strife-fork) = thinker(12) + x,y,z (x@+12,
-  y@+16, z@+20) + snext/sprev (24/28) + angle@+32. Reading mo+4/mo+8 reads
-  the thinker's function pointer (0xC017xxxx — looks like a huge negative
-  fixed-point x).
-- **Smoke** (/tmp/opencode/doom_smoke2.mjs, v=16) now also asserts: index.html
-  header DOOM button + footer link, WASD forward motion ≥ 5 units, audio
-  samples played (fire with Ctrl first — menu blips alone are ~±150 at vol 64).
-  Measured run: 83.1 u forward, 93.2° turn, 45675 samples, 22.6 MIPS / 15 FPS.
-- `node site/test_doom.mjs` asserts audio: drains `takeSpeakerSamples()`
-  incrementally (the ring only keeps the last 64 chunks — a single end-of-run
-  drain misses the gunshots) and requires peak amplitude > 0.005. The Node
-  harness sends raw 0x77 for W (unbound in-engine) — only the browser
-  translates; the harness tests the engine path with arrow taps instead.
-
----
-
-## 17. DOOM Web Worker (2026-08-15)
-
-Emulation for `doom.html` runs in `site/doom-worker.js`; `site/doom.js` is
-the UI shell. The worker owns the emulator, the stepping loop, the guest ABI
-and the framebuffer→RGBA conversion. The page keeps only what a worker
-cannot touch — canvas, keyboard, `AudioContext`/worklet, `localStorage` —
-and does one `putImageData` per frame on a transferred buffer.
-
-**It buys responsiveness at no throughput cost** — but only because the
-burst cadence is driven by the PAGE's rAF: `doom.js` posts a `tick` every
-animation frame and the worker runs one burst per tick. Its rAF callback
-only posts a message, so the main thread stays free while the guest keeps
-the old build's 16ms-per-16.7ms duty.
-
-Interleaved A/B, 45s headless runs (machine had other load — the ratio is
-the result, not the absolute numbers):
-
-| build | guest inst | rAF-gap p95 |
+# What the STM32F4 emulator emulates
+
+This page lists what works on each STM32F4 chip in this emulator and what is
+not emulated (or not yet verified) yet. ✅ means proven end-to-end —
+verified in the OpenHW Studio simulation sweep and/or by an engine firmware
+cell, board-matrix entry, native pin or mock-consumer check (spec/cell/test
+cited per subsystem below); a red ✗ means the peripheral **is** in that
+chip's silicon but is not emulated (or has no passing end-to-end proof)
+yet; N/A means the peripheral is not present in that chip's silicon at
+all. ⚠️ means the peripheral **is** in that chip's silicon (SVD census)
+and claimed via the shared models, but has no passing end-to-end proof on
+that chip's map yet (or a documented partial gap — see notes below).
+
+Chips covered (44 board records, one column each): STM32F407VG (DISCO_F407VG, the primary test host), STM32F401CE
+(BLACKPILL_F401CE), STM32F411CE (BLACKPILL_F411CE), STM32F407VE
+(BLACK_F407VE), STM32F413ZH (Nucleo-144), STM32F405RG, STM32F405VG, STM32F415OG, STM32F412CE (BlackPill), STM32F417IG, STM32F446RE (Nucleo-64), STM32F429ZI (DISCO_F429ZI), STM32F469II (Discovery), STM32F746ZI (Nucleo-144,
+Cortex-M7), STM32F767ZI (Nucleo-144), STM32F756ZG (Nucleo-144), STM32F765II, STM32F769II (Discovery), STM32WB55RG (Cortex-M4F + Cortex-M0+ dual-core), STM32WB09KE (Nucleo-64 WB0), STM32WB05KZ, STM32G474RE
+(Nucleo-64), STM32G491RE (Nucleo-64), STM32G431KB (Nucleo-32), STM32F207VE, STM32L476RG (Nucleo-64) and STM32L432KC (Nucleo-32) and STM32F303RE
+(Nucleo-64) and STM32H743ZI (Nucleo-144) and STM32H742II and STM32H750VB and STM32F103CB (Blue Pill pilot) and STM32F042F6 (CANtact), STM32F072RB (Nucleo-64), STM32F030R8 (Nucleo-64), STM32G071RB (Nucleo-64) and STM32H745ZI (Nucleo-144, dual-core) and STM32U585AI (Cortex-M33) and STM32U575ZI (Nucleo-144), STM32H563ZI (Nucleo-144), STM32H573, STM32L552ZE (Nucleo-144), STM32L562 (all Cortex-M33) and STM32N657X0 (Nucleo-144, Cortex-M55). The newer columns carry the
+same ✅ bar as the F4 columns (firmware cell, matrix entry, native pin
+or mock check, cited in their sections below); red ✗ marks silicon that
+is present but whose seat/model is not yet correct (wrong-seat claims
+and missing models are itemised per chip below).
+
+## Support matrix
+
+<!-- chip-matrix:begin -->
+|  | F407VG | F401CE | F411CE | F407VE | F413ZH | F405RG | F405VG | F415OG | F412CE | F417IG | F446RE | F429ZI | F469II | F746ZI | F767ZI | F756ZG | F765II | F769II | WB55RG | WB09KE | WB05KZ | G474RE | G491RE | G431KB | F207VE | L476RG | L432KC | F303RE | H743ZI | H742II | H750VB | F103CB | F042F6 | F072RB | F030R8 | G071RB | H745ZI | U585AI | U575ZI | H563ZI | H573 | L552ZE | L562 | N657X0 |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| CPU | Cortex-M4 @168 MHz | Cortex-M4 @84 MHz | Cortex-M4 @100 MHz | Cortex-M4 @168 MHz | Cortex-M4F @100 MHz | Cortex-M4F @168 MHz | Cortex-M4F @168 MHz | Cortex-M4F @168 MHz | Cortex-M4F @100 MHz | Cortex-M4F @168 MHz | Cortex-M4F @180 MHz | Cortex-M4 @180 MHz | Cortex-M4F @180 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M4F @64 MHz + Cortex-M0+ @32 MHz | Cortex-M0+ @64 MHz | Cortex-M0+ @64 MHz | Cortex-M4F @170 MHz | Cortex-M4F @170 MHz | Cortex-M4F @170 MHz | Cortex-M3 @120 MHz | Cortex-M4F @80 MHz | Cortex-M4F @80 MHz | Cortex-M4F @72 MHz | Cortex-M7 @480 MHz | Cortex-M7 @480 MHz | Cortex-M7 @480 MHz | Cortex-M3 @72 MHz | Cortex-M0 @48 MHz | Cortex-M0 @48 MHz | Cortex-M0 @48 MHz | Cortex-M0+ @64 MHz | Cortex-M7 @480 MHz + Cortex-M4 @240 MHz | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | Cortex-M55 @800 MHz (ARMv8.1-M + Helium + TrustZone) |
+| **Buses and networking** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| GPIO · EXTI timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| I2C master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SWPMI (single-wire protocol master) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| USART/UART | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| CAN (bxCAN/FDCAN) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Ethernet MAC | ✅ | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ |
+| USB OTG FS (device) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| ✅ | ✅| N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| UCPD (USB-C PD controller) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| N/A | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| USB device, F1-style (CNTR/ISTR/PMA; WB55 + F103) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅ | ✅| ✅| ✅ | ✅ | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SDIO/SDMMC host | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅| N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DCMI camera interface | ✅ | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ |
+| FSMC/FMC bus + framebuffer tap | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LTDC display (silicon) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅|
+| LTDC touch (FT5336 over I2C, board-level) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| I2S/SAI audio | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅| ✅| ✅ | ✅ | ✅| ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Timing and analog** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| Timers / PWM (capture+compare) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ADC (12-bit, DMA) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DFSDM (sigma-delta ADC interface) | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
+| DAC | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A |
+| VREFBUF (voltage reference buffer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Compute, graphics and RTC** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| FPU (single-precision VFPv4-SP) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅| ✅| N/A | ✅ | ✅| ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DMA2D / Chrom-ART | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ |
+| JPEG codec | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ |
+| QUADSPI | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| RTC + backup domain (20× BKPR) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Security and integrity** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| CRYP (AES/DES/TDES; WB55 = AES only) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅| N/A | N/A | ✅| N/A | ✅| ✅|
+| HASH (MD5/SHA1 + HMAC) | ✅ | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| FIREWALL (partition/proxy) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| CRC | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| RNG | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| DMA (ADC/SPI/USART streams) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DMAMUX (DMA request multiplexer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅| ✅| ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
+| Internal FLASH (program/erase, RDP/OPT) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅| N/A |
+| CEC | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | ✅| ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| SPDIFRX | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ |
+| LPTIM (low-power timer) | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| COMP (analog comparator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | ✅| ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A |
+| OPAMP (operational amplifiers) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A |
+| IPCC (inter-processor comms, WB55 dual-core) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| HSEM (hardware semaphore, WB55 dual-core) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| PKA (public-key accelerator, WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅| ✅| N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| N/A | ✅| N/A | ✅| ✅|
+| CORDIC (trigonometric accelerator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| ✅| ✅| N/A | N/A | N/A |
+| FMAC (filter accelerator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| ✅| ✅| N/A | N/A | N/A |
+| HRTIM (high-resolution timer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| MDMA/BDMA (H7 DMA engines) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| LCD glass controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| TSC touch-sense controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅| N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A |
+| CRS clock-recovery (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A |
+<!-- chip-matrix:end -->
+
+- The F401/F411 have no CAN, no Ethernet MAC, no LTDC and no RNG in
+  silicon; cells that need them are N/A-BY-SILICON on those variants,
+  not failures.
+- The F407/F407VE have no LTDC in silicon (the F429 does); the FSMC
+  framebuffer tap used by display components in the simulator is a
+  simulator-side model and works regardless of host chip.
+- Red ✗ cells are per-chip gaps itemised in each chip's section below
+  (wrong-seat claims and unmodelled silicon). LTDC touch on F429ZI is
+  wired end-to-end (FT5336 component + runner regfile mirror, verified
+  by the FE spec on engine v102).
+  JPEG codec is modelled on H743ZI/H745ZI (baseline encode+decode, PIL
+  cross-validated) and N/A elsewhere
+  (N/A-by-silicon; verified against the F746 and WB55 SVDs — neither chip
+  has a JPEG codec).
+- New columns (F767ZI / F413ZH / F469II / WB09KE / U585AI): F767ZI ⚠️ cells
+  are SVD-census-present and claimed via the shared models (census pin
+  `f767_map_claims_flash_ltdc_dfsdm`) but its bare demos are honest
+  expectFails (F4-layout USART poll vs the new-layout ISR@0x1C — a faithful
+  hang); the Arduino NUCLEO_F767ZI build boots the full stack, hence the
+  USART ✅. F413ZH LPTIM is present-but-unclaimed (✗; ST SVD names it
+  without a digit). F469II LTDC touch is ⚠️ (no FT5336 proof on that
+  board; the F429ZI ✅ stands). WB09KE: FLASH_CTRL programming executes
+  (COMMAND macro engine + JS-confirm channel, guest proof
+  `site/test_wb0flash.mjs`; FLASH ✅), RCC ENR seats are
+  storage-only, and its ADC is
+  claimed on the F4 map while WB0 register semantics differ (ADC ✗). U585AI:
+  GTZC access enforcement is a documented store (attribution is SAU/IDAU
+  in the core; AGENTS §129), so its security rows are ⚠️; its QUADSPI cell
+  is the SVD's OCTOSPI block. Presence in all five new columns is judged
+  by SVD census (e.g. U585AI FDCAN1 and WB09KE COMP/AES blocks are present
+  per census even where board notes predate them).
+- Remaining 25 columns (F405RG/F405VG/F415OG/F412CE/F417IG/F446RE/F756ZG/
+  F765II/F769II/WB05KZ/G491RE/G431KB/L432KC/H742II/H750VB/F042F6/F072RB/
+  F030R8/G071RB/U575ZI/H563ZI/H573/L552ZE/L562/N657X0): the F4 six
+  (F405RG/F405VG/F415OG/F412CE/F417IG/F446RE) carry the full bare-family
+  board-matrix entries (`site/test_board_matrix.mjs` ALLN set: adc/pwm/
+  oled/tft/buzzer/audio/watchdog/tim_capture/spi_flash/flash/exti/
+  comprehensive/can/dac/fsmc/dcmi/qspi/gap10_*/rtc/fpu/mpu/freertos/
+  usb_cdc+hid+msc + eth trio where the MAC exists), hence their broad ✅ —
+  with the same honest expectFail exceptions as the twins (F446RE I2S/SAI
+  ⚠️: i2s_sai_test expectFail, no I2S3ext silicon; F412CE DFSDM ⚠️: claimed,
+  no chip preset; the F405-family QUADSPI ✅ rides the explicit 0xA0001000
+  fallback slot — the ST SVD omits the block — proven by qspi_test/
+  gap10_qspi on those maps; F417IG has no QUADSPI silicon, N/A). The other
+  19 follow the F767ZI/WB09KE/U585AI bar: USART ✅ from the chip's own
+  Arduino/blinky/browser Serial proof, plus only chip-specific e2e beyond
+  it (F042F6 CAN ✅ via the `site/test_m0_can.mjs` bxCAN loopback; F756ZG/
+  F769II Ethernet ✅ via their eth trios; F756ZG/F765II FLASH+LTDC ✅ via
+  census-pin ACR/SSCR readbacks `f756_map_claims_flash_ltdc_eth_qspi` /
+  `f765_map_claims_flash_ltdc_dbg_sdmmc`, the F767ZI precedent). Everything
+  else present-and-claimed is ⚠️ — including on the census-identical
+  siblings (H742II vs H743ZI, F756ZG vs F746ZI, the M33 quintet vs U585AI),
+  whose twin ✅s do not transfer without a chip-specific proof. ✗ cells in
+  this tranche: F446RE CEC/SPDIFRX (HDMI_CEC/SPDIF_RX/FMPI2C present but
+  unclaimed), F769II CEC/LPTIM (present but unmodeled; CAN3/I2C4/SAI2 are
+  sub-instance holes under their ⚠️ rows), G431KB CAN/CORDIC/FMAC/UCPD
+  (present but unmodeled per its board doc), WB05KZ ADC (F4-map claim, WB0
+  semantics differ — the WB09KE gap), N657X0 DMA/LPTIM/SPDIFRX/UCPD
+  (GPDMA/HPDMA/LPTIM1–3/SPDIFRX/UCPD unclaimed benign-0 per its census;
+  N657X0 has no internal FLASH block — N/A, the XSPI window is the app
+  image). Census corrections vs stale board-doc prose: U575ZI/H563ZI/
+  L552ZE have no AES/CRYP block in their ST SVDs (CRYP N/A; HASH present);
+  F756ZG's board-doc benign-0 list for CEC/SPDIFRX/LPTIM is superseded by
+  the F746-identical census (⚠️); G491RE's "FDCAN/DAC unclaimed" line
+  predates the G474 completion — its census pin asserts the FDCAN1 slot
+  (`g491_map_claims_reduced_set`), so CAN/DAC are ⚠️. MDF/ADF blocks (U5/H5/
+  N6) do not count as DFSDM silicon for the DFSDM row (N/A, mirroring
+  U585AI). Presence is judged by SVD census throughout; board docs that
+  target-agnostically template "Full" rows (e.g. G491RE SDIO) were not
+  trusted over the census.
+
+## Chips
+
+| Chip | CPU | Memory | Notes |
+|------|-----|--------|-------|
+| STM32F407VG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB + 64 KB SRAM | Ethernet MAC, CAN ×2, USB OTG FS+HS, SDIO, DAC, RNG, CRC. DISCO_F407VG board (primary sweep host): Serial = USART2 (PA2/PA3), I2C1 = PB6/PB7, SPI1 = PA5/PA6/PA7. |
+| STM32F401CE | Cortex-M4F @84 MHz | 512 KB flash, 96 KB SRAM | No CAN, no Ethernet, no DAC, no LTDC. BLACKPILL_F401CE. |
+| STM32F411CE | Cortex-M4F @100 MHz | 512 KB flash, 128 KB SRAM | No CAN, no Ethernet, no LTDC. BLACKPILL_F411CE. |
+| STM32F446RE | Cortex-M4F @180 MHz | 512 KB flash, 128 KB SRAM | CAN ×2, DAC, DCMI, FMC, QUADSPI, SAI ×2, USB OTG FS+HS; no Ethernet/LTDC/RNG/CRYP/HASH. FMPI2C/SPDIF_RX/HDMI_CEC present but unclaimed (benign-0). Nucleo-64 (PA5 LED, USART2 VCP). DEV_ID 0x423 assumed (RM0390). |
+| STM32F412CE | Cortex-M4F @100 MHz | 512 KB flash, 256 KB SRAM | CAN ×2, RNG, QUADSPI, DFSDM, SPI5, SDIO; no DAC/DCMI/Ethernet/LTDC/CRYP/HASH. I2C4 present but unclaimed (benign-0). BlackPill (PC13 LED, USART1). DEV_ID 0x422 assumed (RM0409). |
+| STM32F417IG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | F407 silicon + GPIOI/J/K: Ethernet MAC, CAN ×2, DAC, DCMI, CRYP/HASH/RNG; no LTDC/DMA2D/SAI/QUADSPI. Generic (USART1). DEV_ID 0x413 (shared with F405/F407). |
+| STM32F407VE | Cortex-M4F @168 MHz | 512 KB flash, 128 KB + 64 KB SRAM | Ethernet MAC, CAN ×2, USB OTG, SDIO — same peripheral set as F407VG at smaller flash/SRAM. BLACK_F407VE. |
+| STM32F429ZI | Cortex-M4F @180 MHz | 2 MB flash, 256 KB SRAM (192 KB main + 64 KB CCM) | Ethernet MAC, CAN ×2, USB OTG, SDIO, **LTDC** + Chrom-ART, RNG, CRC. DISCO_F429ZI. |
+| STM32F746ZI | Cortex-M7 @216 MHz | 1 MB flash, 320 KB SRAM | Ethernet MAC, CAN ×2, USB OTG FS+HS, SDMMC, QUADSPI, **LTDC** + DMA2D, CEC, SPDIFRX, LPTIM, RNG, CRC, CRYP, HASH. Nucleo-144 (PB0 LED). Runs on the shared M4F decoder (full ARMv7E-M subset the compiler emits; no cache maintenance modelled — see Cache section). |
+| STM32WB55RG | Cortex-M4F @64 MHz + Cortex-M0+ @32 MHz | 512 KB flash (CM4), 256 KB SRAM shared | Dual-core (CM0+ strict mode, second interpreter on shared memory). IPCC, HSEM, PKA, COMP, LPTIM ×2, LPUART1, QUADSPI, F1-style USB device, AES ×2 (no CAN/Ethernet/LTDC/DAC silicon). Nucleo-64 (PB5 LED). |
+| STM32G474RE | Cortex-M4F @170 MHz | 512 KB flash, 128 KB SRAM | HRTIM/CORDIC/FMAC/UCPD/OPAMP/VREFBUF/DMAMUX modeled (native pins); FDCAN + DAC1-4 ✅ per matrix. Nucleo-64 (PA5 LED, USART2 VCP). |
+| STM32F207VE | Cortex-M3 @120 MHz | 512 KB flash, 128 KB SRAM | ~95% F4 library carries over unchanged (71/71 SVD entries covered; no CRYP/HASH on F207). No FPU/MPU silicon (core slots inert). DEV_ID 0x411 datasheet-sourced. PD12 LED (F207-EVAL). |
+| STM32L476RG | Cortex-M4F @80 MHz | 1 MB flash, 128 KB SRAM | LPTIM×2, LCD/TSC/CRS/COMP carried over; SWPMI/OPAMP/DFSDM/VREFBUF/FIREWALL modeled (native pins); AES = CRYP ✅ per matrix. Nucleo-64 (PA5). |
+| STM32F303RE | Cortex-M4F @72 MHz | 512 KB flash, 64 KB + 16 KB CCM | Mixed-signal: COMP/OPAMP modeled (SYSCFG_COMP_OPAMP block); ADC/USB/FMC claimed per matrix. Nucleo-64 (PA5). |
+| STM32H743ZI | Cortex-M7 @480 MHz | 2 MB flash, 128 KB DTCM + 512 KB AXI SRAM | DP-FPU on (fp_dp), caches opt-in. JPEG/MDMA/BDMA/FDCAN/HRTIM modeled (see matrix). Nucleo-144 (PB0, USART3 VCP). |
+| STM32H745ZI | Cortex-M7 @480 MHz + Cortex-M4 @240 MHz | 2 MB flash, 128 KB DTCM + 256 KB SRAM1/2 + 512 KB AXI SRAM | Dual-core CM7+CM4 interpreter pair (`set_fp_dp2` gate for the CM4 core; console preset `h745_dual_test` — `h745_cm7` bank1 as CPU1 + `h745_cm4` bank2 as CPU2, marker `H745 HANDSHAKE OK`). |
+| STM32N657X0 | Cortex-M55 @800 MHz (ARMv8.1-M + Helium + TrustZone) | 2 MB XSPI window @0x70000000, 2 MB AXISRAM @0x34000000 | Nucleo-144 N657X0 record (`v8m`+`tz`): official ST SVD (Keil.STM32N6xx_DFP 1.2.2 — absent from the Arduino-core 2.12.0 SVD cache; no GenN6 FQBN there, bare proof only). Census pin `n657_map_claims_svd_seats` (28 claimed seats; GPDMA/HPDMA/LPTIM/RAMCFG/RISAF-class blocks benign-0). Synthetic `n657_blinky` boots on the real map (`site/test_n657_blinky.mjs`); DEV_ID 0x486 from the SVD's own DBGMCU_IDCODE enum. NOT the OpenMV AE3 chip — AE3 is Alif Ensemble (its MHU/UTIMER seats stay SVD-gated off this map; AE3 images fault into BusFault_Handler ≤500k inst here, stand-in remains the AE3 vehicle). |
+| STM32F103CB | Cortex-M3 @72 MHz | 128 KB flash, 20 KB SRAM | F1 pilot (phase 1): shared decoder + M3 strict profile (`strict_cm3`), F1 GPIO/RCC layout variants, BKP + F1 RTC counter + AFIO models with live TIM remapping (see F103 pilot section). Blue Pill (PC13 LED). |
+| STM32F469II | Cortex-M4F @180 MHz | 2 MB flash, 320 KB SRAM + 64 KB CCM | F429 silicon + QUADSPI + DSIHOST (SVD census: F429 + those two blocks, same bases). Ethernet, LTDC, DMA2D, CAN ×2, DAC, DCMI, CRYP/HASH/RNG. Discovery F469I (PG6 LED1). DEV_ID 0x434 (ST ll_system.h). No Arduino FQBN in core 2.12.0 (boards_entry.txt template only). |
+| STM32F769II | Cortex-M7 @216 MHz | 2 MB flash, 384 KB SRAM | F746-class M7 with LTDC + QUADSPI + JPEG + Ethernet; CAN3/I2C4/SAI2 present but unmodelled (benign-0). Discovery F769I (PJ13 LED1). DEV_ID 0x451 (ST ll_system.h). No Arduino FQBN in core 2.12.0. |
+| STM32H742II | Cortex-M7 @480 MHz | 2 MB flash, 128 KB DTCM + 512 KB AXI SRAM | SVD peripheral-identical to H743 (122 entries incl. JPEG — census pin); DP-FPU on (fp_dp). Generic (PB0 blinky convention). DEV_ID 0x450 (STM32H7_DEV_ID). Arduino GENERIC_H742IITX boots (UART4 Serial). |
+| STM32H750VB | Cortex-M7 @480 MHz | 128 KB flash, 128 KB DTCM + 512 KB AXI SRAM | Small internal flash (external QSPI is the app image on real boards; QUADSPI mmap window models it). SVD merges Ethernet into one ETH block (Mac + DMA fallback claimed — census pin); CRYP/HASH silicon H743 lacks. WeAct Mini (PB0 convention). DEV_ID 0x450. |
+| STM32G491RE | Cortex-M4F @170 MHz | 512 KB flash, 112 KB SRAM (usable) | G474-reduced die: no FMC/HRTIM/QUADSPI/I2C4/TIM5/ADC4-5/FDCAN2-3 silicon (66-entry SVD vs G474's 83). G4 seats by SVD content. Nucleo-64 G491RE (PA5 LED). DEV_ID 0x479 assumed (no local header pins it). |
+| STM32F042F6 | Cortex-M0 @48 MHz | 32 KB flash, 6 KB SRAM | CANtact: ARMv6-M strict (`strict_cm0` — BL + DSB/DMB/ISB NOP carve-outs, restricted MRS/MSR). F0x2 SVD: bxCAN (plain "CAN" claim), USB FS device, DAC/CEC/TSC/CRS. RCC takes the F3 seat flip, DMA1 the F1 channel flip, GPIO BRR modeled, HSI48RDY composes in CR2. Arduino GENERIC_F042F6PX + bare-metal `m0_can` bxCAN loopback PASS (`test_m0_can.mjs`). DEV_ID 0x448. No LED_BUILTIN in variant. |
+| STM32F072RB | Cortex-M0 @48 MHz | 128 KB flash, 16 KB SRAM | Nucleo-64 F072RB: same F0x2 map as F042 at Nucleo sizes. Arduino NUCLEO_F072RB boots full stack (test_arduino_boards). DEV_ID 0x448. |
+| STM32G071RB | Cortex-M0+ @64 MHz | 128 KB flash, 32 KB SRAM (Arduino cap; 36 KB silicon) | Nucleo-64 G071RB: G0 RCC flip (RCC_CRRCR), DMA1/2 F1-channel flip (DMA_CCR1 names), LPUART1 claimed (Nucleo Serial), GPIO @0x50000000 (no GPIOE), DMAMUX/UCPD1/VREFBUF/COMP claimed, DMA2 present. Arduino NUCLEO_G071RB boots full stack. DEV_ID 0x460 ASSUMPTION. |
+| STM32F030R8 | Cortex-M0 @48 MHz | 64 KB flash, 8 KB SRAM | Nucleo-64 F030R8: F0x0 map (no CAN/DAC/TIM2 silicon). Arduino NUCLEO_F030R8 boots full stack. DEV_ID 0x440. |
+| STM32WB09KE | Cortex-M0+ @64 MHz | 512 KB flash @0x10040000, 64 KB SRAM | Nucleo-64 WB09KE (BLE): ARMv6-M strict (`strict_cm0`). App flash at 0x10040000 with erased-read ROM window below (trim table); PWRC wb0 flip (SR2 SMPSRDY), RCC WB flip via RFSWHSECR + wb0 HSIPLL compose, FLASH_CTRL claimed (CONFIG stores), plain "USART" IRQ8, DMA F1-channel flip, TRNG claimed, SYSTEM_CTRL DIE_ID. Arduino NUCLEO_WB09KE + GENERIC_WB05KZVX boot full stack (`test_arduino_boards`); no bare-metal matrix family (F4-seat demos). DIE_ID 0x120 (SVD reset, all WB0 parts). |
+| STM32WB05KZ | Cortex-M0+ @64 MHz | 192 KB flash @0x10040000, 24 KB SRAM | Generic WB05 module: WB09 sibling (TIM2/16/17, SPI3, RNG spelling). Arduino GENERIC_WB05KZVX boots full stack (no LED_BUILTIN). DIE_ID 0x120 (SVD). |
+| STM32F767ZI | Cortex-M7 @216 MHz | 2 MB flash, 512 KB SRAM | Nucleo-144 F767ZI: F746-class M7 + Ethernet/LTDC/DMA2D/JPEG/QUADSPI. ST SVD spells LTDC "LTCD" + Flash "Flash" (both claimed); DFSDM vectors SVD-driven. DSI/MDIOS present but unclaimed (benign-0). Bare F4-layout demos hang on the new-layout USART (ISR@0x1C) — faithful; Arduino NUCLEO_F767ZI boots full stack. DEV_ID 0x451 (ST ll_system.h). |
+| STM32F765II | Cortex-M7 @216 MHz | 2 MB flash, 512 KB SRAM | Generic F765II (PX4 FMU-v5 target): F767 sibling minus JPEG/DSI silicon. ST SVD spells FLASH/LTDC/DBG/SPDIF_RX (all claimed, census pin `f765_map_claims_flash_ltdc_dbg_sdmmc`); RAM 512K flat silicon (DTCM+SRAM1+SRAM2; Arduino generic _estack caps at 384K, inside the record). Arduino GENERIC_F765IITX boots full stack (UART4 Serial, no LED_BUILTIN). PX4 FMU-v5 v1.18 boots on the F765 map with FRAM (SPI2/PF5) + SD peers to mkfs formatting, then HardFault panic-loops (§70 cadence family, all cadences tried) — nsh not reached, probe-only (no preset). DEV_ID 0x451 (ST ll_system.h F76x). |
+| STM32F413ZH | Cortex-M4F @100 MHz | 1.5 MB flash, 320 KB SRAM | Nucleo-144 F413ZH / SPIKE Prime: CAN ×2, DAC ×2, DFSDM1/2 (SVD-driven vectors), SAI, QUADSPI, FSMC, SDIO, SPI5, AES+RNG; no Ethernet/LTDC/DCMI/HASH. FMPI2C/LPTIM present but unclaimed (benign-0). PB0 LED, USART3 VCP. DEV_ID 0x463 (ST ll_system.h). |
+| STM32L432KC | Cortex-M4F @80 MHz | 256 KB flash, 64 KB SRAM | Nucleo-32 L432KC: L4 small die — MSI range in CR[7:4] + CSR MSISRANGE mirror, SDMMC + DFSDM claimed under generic SVD spellings, USB FS device, CAN1, DAC1, QUADSPI; no Ethernet/LTDC/DCMI/FSMC. PB3 LED, USART2 VCP. DEV_ID 0x435 assumed (RM0394, OpenOCD table). Arduino preset pins TB off (translated tick-poll hang in SystemClock_Config; interpreter proven). |
+| STM32G431KB | Cortex-M4F @170 MHz | 128 KB flash, 32 KB SRAM | Nucleo-32 G431KB: G4 small die — FDCAN/CORDIC/FMAC/UCPD1 present but unmodelled (benign-0, G474 precedent); DAC1, SAI, USB FS device, AES+RNG; no Ethernet/LTDC/DCMI/FSMC/QUADSPI/HRTIM. PB8 LED, USART1 VCP. DEV_ID 0x468 assumed (RM0440, OpenOCD + ST Community). |
+| STM32F405RG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | Generic F405RG (Betaflight ecosystem): F407 platform minus LTDC/SAI/UART7-8/UART9-10 — Ethernet, CAN ×2, DAC, DCMI, CRYP/HASH/RNG, QUADSPI. SPI4/5/6 silicon present but the ST SVD omits their entries (benign-0). UART4 Serial, no LED_BUILTIN in variant. DEV_ID 0x413 (shared with F405/F407, RM0090). |
+| STM32F405VG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | LQFP100 package sibling of F405RG (Betaflight SpeedyBee/Kakute class): same `stm32f405.svd` file and sizes — identical map (census pin `f405vg_shares_f405_map`). No `GENERIC_F405VGTX` FQBN in core 2.12.0 boards.txt (verified); Arduino proof runs the sibling RGTX bin. Full bare family matrix-verified (unbundled) + ETH trio bundled. DEV_ID 0x413 (shared, RM0090). |
+| STM32F415OG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | Generic F415OG: ST SVD census-identical to F405/F417 (76 peripherals, same bases; census pin `f415_map_claims_eth_flash_c_adc`) — Ethernet, CAN ×2, DAC, DCMI, CRYP/HASH/RNG; no LTDC/SAI. No `GENERIC_F415OGYX` FQBN in core 2.12.0 (verified); Arduino proof via sibling RGTX build. DEV_ID 0x413 (shared F405/F415/F407/F417, RM0090). |
+| STM32F756ZG | Cortex-M7 @216 MHz | 1 MB flash, 320 KB SRAM | Nucleo-144 F756ZG: SVD census-identical to F746 (88 peripherals, same names+bases — no JPEG/DSI silicon; census pin `f756_map_claims_flash_ltdc_eth_qspi`). Ethernet, LTDC, DMA2D, QUADSPI, CAN ×2. PB0 LED, USART3 VCP. Arduino NUCLEO_F756ZG boots full stack (`_estack` 0x20050000); ETH trio matrix-verified. DEV_ID 0x449 (shared with F746). |
+| STM32U575ZI | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | 2 MB flash, 768 KB SRAM | Nucleo board record (`v8m`+`tz` tiers S0–S4): NS `m33_blinky` boots (banner/tick/PA5 toggles, `site/test_m33.mjs`); GTZC/DCACHE blocks claim as storage (`gtzc.rs`, MPCBB GLOCK freeze modeled, watermark enforcement a documented store — attribution is SAU/IDAU in the core); hand-built S+NS SG-veneer fixture boots end-to-end (`site/test_m33_tz.mjs`: SAU config → BXNS entry → BLXNS/SG call → BXNS return). SEC_* SVD aliases unclaimed (benign-0). DEV_ID 0x483 assumed. |
+| STM32U585AI | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | 2 MB flash, 768 KB SRAM | U575 sibling sizes/map — NS `m33_blinky` boots (`site/test_m33.mjs`). DEV_ID 0x483 assumed. |
+| STM32H563ZI | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | 2 MB flash, 640 KB SRAM | Nucleo board record (`v8m`+`tz`): NS `m33_blinky` boots (`site/test_m33.mjs`); GTZC/ICACHE/DCACHE claim as storage. DEV_ID 0x485 assumed. |
+| STM32H573 | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | 2 MB flash, 640 KB SRAM | H563 sibling sizes/map — NS `m33_blinky` boots (`site/test_m33.mjs`). DEV_ID 0x485 assumed. |
+| STM32L552ZE | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | 512 KB flash, 192 KB SRAM | Nucleo board record (`v8m`+`tz`): NS `m33_blinky` boots (`site/test_m33.mjs`); single-GTZC spellings claim as storage. DEV_ID 0x4B2 assumed. |
+| STM32L562 | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | 512 KB flash, 192 KB SRAM | L552 sibling sizes/map — NS `m33_blinky` boots (`site/test_m33.mjs`). DEV_ID 0x4B2 assumed. |
+| STM32WB0x | Cortex-M0+ (not M33 — ARMv6-M) | varies (WB05–WB09) | **Not wired (documented blocker)**: the WB0 family is Cortex-M0+, not M33, so it belongs to the strict_cm0 lane, not S5a. Its ST 1.20.0 SVDs exist (28 peripherals; RNG/PKA sit at 0x48xxxxxx outside the modeled windows) but no board record/blinky proof was built in this slice. |
+
+Every chip boots firmware from its vector table like real silicon (VTOR,
+initial SP/PC from the image), runs the full instruction stream including
+single-precision FPU (see FPU below), and models the NVIC priorities and
+pendings the firmware programs.
+
+## CPU, NVIC, MPU and system
+
+One shared Cortex-M4F core (`stm32-periph-wasm/src/cpu/`) runs every
+chip: the full Thumb-2 instruction set including DSP/parallel forms
+and the bit-exact FPU (next section), with inline exception
+entry/return — exact stacking (incl. lazy FPU frames), priority-ordered
+preemption, tail-chaining, nested handlers, and the NVIC
+priority-group split (PRIGROUP preempt/subpriority, BASEPRI/
+FAULTMASK masking). The MPU is enforced (regions, AP/XN, subregions,
+background-map rules) with precise/deferred BusFault (BFAR/BFSR),
+MemManage and UsageFault routing to HardFault when escalated;
+unaligned *Device*-space access faults follow the MPU memory-type
+rule, and CCR.UNALIGN_TRP / DIV_0_TRP traps are opt-in model state.
+SysTick is a true VAL down-counter (CALIB reads 0 by design — no
+calibration data, so firmware correctly takes the LOAD path); the
+DWT counts CYCCNT (instruction clock), exception entries and folded
+IT slots exactly; STIR software-triggered interrupts work behind
+USERSETMPEND. Deliberate simplifications, all documented in
+AGENTS.md §21: exclusive monitors always succeed (single core — no
+observable difference), endianness is little-endian only (the F4 has
+no big-endian mode). An opt-in functional I/D cache model exists for the
+Cortex-M7 (F746) — see the Cache section; it is off by default and the
+byte-identical off-path is the shipped configuration. The same core also
+runs the WB55's Cortex-M0+: a strict mode (wide instructions and
+M4-only system registers fault to HardFault, fusions stand down; 7 native
+pins) plus a second interpreter instance sharing guest memory for the
+dual-core board, with per-core NVIC/SCB/SysTick and IPCC cross-core
+pinning. Evidence: 300+ native tests (`cpu/tests.rs`),
+`mpu_test` (exact MMFSR/MMFAR per probe), `fpu_irq_test`,
+`probe_freertos_wasm`.
+
+## FPU (single-precision)
+
+The F4-family chips are Cortex-M4F: the VFPv4-SP single-precision unit is fully
+implemented in the Rust core (`stm32-periph-wasm/src/cpu/`, decoder in
+`thumb.rs`, system side in `peripherals/fpu.rs`/`scb.rs`; AGENTS.md §25) —
+arithmetic with exact IEEE rounding modes, fused multiply-add with single
+rounding, conversions, lazy FPU stacking on exception entry, CPACR gating.
+Engine proof: `firmware/fpu_test` (`FPU all PASS`, board matrix ALL3) and
+`firmware/fpu_irq_test` (SysTick + FPU, S0–S3/FPSCR verified intact across
+18 IRQs; `site/test_fpu.mjs`/`site/test_fpu_irq.mjs`, native
+`fpu_irq_firmware` test), both in the board matrix and the browser suite.
+Matrix ✅ on the strength of those engine firmware cells.
+
+Double-precision (VFPv5-DP, sz=1 encodings, D0–D31) is implemented behind
+the `Cpu.fp_dp` flag — default **off**, so every DP encoding takes the loud
+fault path and the SP decoder above is bit-identical. When on, all DP ops
+(vadd/vsub/vmul/vdiv/vsqrt, unfused and fused MLA/FMA, int/fixed/f32↔f64
+converts, compares, mov-imm, D-list memory ops) run on exact u128 integer
+cores with single rounding in every RMode — no f64 shortcuts (6 native
+`fpdp_*` pins incl. the fused-vs-unfused money test; GAS probes in
+`docs/encodings/fpdp*.s`). No covered chip ships a DP FPU (F746/WB55 are
+SP-only silicon), so the flag is unwired by default and exists for
+ARMv7-M completeness.
+
+## Cache model (Cortex-M7, opt-in)
+
+The F746 (Cortex-M7) has real I/D caches; the emulator offers an opt-in
+functional model (`set_caches_enabled`, `?caches=1`): SCB cache-maintenance
+registers (ICIALLU/DCISW/DCCISW/IC/DC invalidate & clean windows, CSSELR
+selection) drive a line-granular backing store in `cpu/mem.rs`, DMA bypasses
+the caches and there is no snooping (silicon behaviour), and translated
+blocks decline while caches are on (they address memory directly). Off by
+default the fetch/data paths are byte-identical to the uncached engine
+(12 native pins; interpreter fast path measured at parity). Cache
+maintenance in real F7 firmware is SCB MMIO writes (no `mcr p15` anywhere
+in the census) — those stores land in the model and take effect.
+
+## STM32F746 (Cortex-M7)
+
+`site/vendor/stm32f746.svd` (ST v1.7, 88 peripherals; 82 claimed by models)
+drives the same shared core: the M4F decoder runs the compiler-emitted
+ARMv7E-M subset (DSP, VFP-SP, TBB/TBH, LDREX/STREX — a 7-ELF census incl.
+Arduino `NUCLEO_F746ZG` builds shows zero DP instructions and zero missing
+opcode classes; double-precision sketches run soft-float). New-layout
+USARTs (ISR/TDR/BRR) derive from USART6 and run through the `wb_layout`
+variant shared with the WB55; Ethernet runs the F4 MAC/DMA model (eth trio
+`_f746` matrix entries pass on netsim). CEC, SPDIFRX (full BMC decoder),
+LPTIM, QUADSPI-mmap and SDMMC1 aliasing are modelled with native pins;
+DEV_ID reads `0x449`. Proof: `firmware/blinky_f746` (PB0 toggles, banner),
+the four f746 board-matrix entries, `.pw-scratch/probe_f746.mjs`.
+
+## STM32WB55 (Cortex-M4F + Cortex-M0+ dual-core)
+
+The WB55RG map (`stm32wb55xx.svd`, 45 peripherals, DEV_ID `0x495`) runs two
+interpreter instances on shared guest memory: CPU1 (CM4F, full decoder) and
+CPU2 (CM0+ strict mode — wide instructions and M4-only system registers
+fault to HardFault, fusions stand down) with per-core NVIC/SCB/SysTick,
+per-core IPCC delivery (C1_RX 44 / C1_TX 45 / C2_RX 19) and HSEM hardware
+semaphores. WB layout variants cover USART (new layout), I2C
+(TIMINGR+ISR), RCC (APB1ENR1 discriminator), RNG (IPCC-presence signal)
+and EXTI. Unique silicon modelled: PKA (all 17 HAL opcodes on a hand-rolled
+bignum, 16 native pins incl. MODEXP/MONTGOMERY/inverse/ECC/ECDSA/RSA-CRT
+vectors and an openssl-checked AES seat), COMP (DAC-reference compare →
+EXTI20/21), LPTIM (preload/encoder complete), the F1-style USB device
+(CNTR/ISTR/EPR/PMA, CDC probe: enumeration/config/echo/stall), and the
+LCD glass controller / TSC touch-sense / CRS register models (13 native
+pins). Proof: `firmware/blinky_wb55` (PB5), `.pw-scratch/probe_wb55.mjs`,
+`probe_dual2.mjs` (both cores boot and interact), `probe_usb_wb.mjs`.
+
+## STM32F103 pilot (F1 migration, phase 1)
+
+The F1 family enters through the same core: an F103CB map (superset SVD
+from the F1 repo, `site/vendor/stm32f103cb.svd`) boots `blinky_f103`
+(M3 compiler output on the shared decoder under the M3 strict
+profile) with USART1 banner and PC13 toggling via the F1 GPIO
+seats. Two layout variants engage by SVD content: GPIO CRL/CRH nibble
+map (canonical MODER/OTYPER/PUPDR kept as internal truth, LCKR lock
+shared with the F4 arm) and RCC F1 seats (identical CR positions,
+CIR at F1 bit positions, ENR/RSTR bit translation). Two integration
+bugs the pilot surfaced are fixed in the model: the WB-USB slot now
+follows the SVD base (it collided with CAN2 on the F103 map), and an
+AFIO-named block repoints the SYSCFG window (it swallowed USART1).
+Proof: `firmware/blinky_f103`, `.pw-scratch/test_f103pilot.mjs` PASS,
+3 native pins. Landed since the pilot: TIM1 IRQ override on F1 maps (25, not the F4
+BRK seat), CAN2/MPU claim suppression on F1 maps, DMA1 + DMA2 channel
+variants inside `dma.rs` (ISR/IFCR groups, CCR translation, CIRC reload;
+derived-family slot sizing needed no floor code), the **BKP model**
+(DR1-42 + tamper + BDRST cross-reset), the **F1 RTC counter model**
+(CNT/PRL/ALR claimed only on CRL-shaped SVD blocks; pend IRQ 3 per
+silicon, not the F4 seat 41), **AFIO EVCR/MAPR** with live SWJ_CFG
+pin reservation, **FLASH 1 KB page-erase** seats, and RCC HSI = 8 MHz
+on F1 maps (22 further native pins; MMIO probe 8/8 incl. BDRST).
+Both pilot residuals are closed: AFIO `remap_status` is live —
+MAPR writes store the RM0008-masked fields (CAN_REMAP [14:13] per the
+F103 SVD, correcting the probe's bit22) and publish atomics the GPIO
+IDR resolver consumes, so TIM1–TIM4 OCx/OCxN pads follow the remap
+fields (SPI1/I2C1/USART1–3/CAN1 fields store + read back but move no
+pad — those models have no pin-level consumer); and Cortex-M3 strict
+mode (`strict_cm3`, mirroring `m0_strict`) is wired on the F103CB
+board/facade records: VFP space, TBB/TBH and DSP-extension multiplies
+fault as undefined through the UsageFault ladder, wide ARMv7-M stays
+legal. Pins: `afio_storage_and_swjc`, `f1_tim_remap_moves_oc_pad`,
+7× `m3_strict_*`; F103 pilot + strict probes PASS. CIRC
+auto-requeue landed in `dma.rs` (F1-layout CNDTR reload; BDMA has
+its own CIRC latch). The F1 repo freezes only at parity.
+
+## G474 / F207 / L476 / F303 / H743 (2026-12 bring-ups)
+
+Five maps landed this round, each from an ST 1.20.0 SVD with a bare-metal
+blinky boot proof plus a permanent board-matrix entry (and native census
+pins where seats moved):
+
+- **STM32G474RE** — 53/83 claimed at bring-up (wb_layout USART/RCC/I2C
+  flips fire correctly), since completed: FLASH/PWR/ADC reseats +
+  DMA2 channel flip landed, DAC1-4 claimed, USB_FS_device claimed,
+  and HRTIM (counter/compare/deadtime/fault datapath) + FDCAN
+  (message-RAM windows, arbitration, FD) + DMAMUX/CORDIC/FMAC/UCPD/
+  TAMP/OPAMP/VREFBUF models added — G474 is now fully claimed apart
+  from documented stores (HRTIM capture/chopper/burst-mode/ADC-trigger
+  routing remain read-back stores per the `hrtim.rs` header; the BDMA
+  block itself landed as its own H7 model, `bdma.rs`).
+- **STM32F207VE** — 71/71 covered, zero genuinely missing, **no layout
+  flips needed** (F4-identical seats; census pin proves no F1/WB flip
+  fires). F207 has no CRYP/HASH (F215/F217 do; they claim via SVD).
+  DEV_ID `0x411` is datasheet-sourced, REV_ID provisional.
+- **STM32L476RG** — 66/72 covered at bring-up, since completed:
+  FLASH page-erase seat + ADC new-family seat landed, AES claimed
+  (WB map verbatim, ECB vector pinned), SWPMI/OPAMP/DFSDM (sinc
+  decimator)/VREFBUF/FIREWALL modelled. STOP2 wake proven by firmware
+  (SBF readback is a known driver-sampling artifact). DMA CSELR
+  store + the L4 DMA1 F1-layout channel reseat landed (`dma.rs`
+  CSELR pins incl. the real L476 map flip + staging pin; CSELR is
+  store-only by design — request routing does not gate staging).
+- **STM32F303RE** — 53/56 claimed after fixes (F3 RCC reseat via the
+  CFGR3 discriminator; DMA2 channel flip; FLASH gated claim at its
+  F3 base; EXTI IMR2 group), since completed: dedicated COMP×7+OPAMP×4
+  model inside SYSCFG_COMP_OPAMP (DAC/pin compare datapath, EXTI
+  group IRQs 64/65/66), ADC4 IRQ seat, USB_FS claimed (74/75),
+  FMC register-base field, TIM8 SVD IRQ override (43 on F3/F4).
+- **STM32H743ZI** — 78/122 claimed after alias fixes (census pinned in
+  `h7_tests`), JPEG codec since modelled (79/122; baseline
+  encode+decode datapath, 14 pins incl. PIL/libjpeg cross-vectors both
+  directions). Boot + DP proof PASS through real compiled firmware
+  (`vadd.f64` faults loudly with DP off, exact bit patterns with
+  `set_fp_dp` on). USB-FS overlap panic on LTDC's seat fixed by the
+  range guard. Since landed: RCC/PWR/EXTI/FLASH/ADC reseats (H7 flips
+  + generalized TIM SVD IRQ overrides — TIM15 resolves 116 on H7 vs
+  24 on G4/F3 per-map), MDMA/BDMA/DMAMUX1/2 + SDMMC2 + OPAMP/VREFBUF
+  models, and the NVIC widening to 160 vectors (BDMA/DMAMUX2/COMP1
+  pends now land). Since landed: H745 dual-core (CM7+CM4 interpreter
+  pair, `set_fp_dp2` gate pinned in `cpu/tests.rs`, `h745_cm4`/
+  `h745_cm7` firmware; console preset `h745_dual_test` wired),
+  H7 COMP1's own model (`comp_h7.rs` — DAC/pin compares real), and
+  MDMA linked-list descriptors + HW-request mode (`mdma.rs`).
+  MDMA endian exchange (BEX/HEX/WEX) + SINCOS/DINCOS strides landed
+  live (AGENTS §225; bursts stay stored — bus grouping only, no
+  datapath effect);
+  HRTIM chopper/burst/ADC-trigger routing remain documented stores
+  (capture is live via `hrtim_inject_event` — §83).
+
+## Variants round-3: F469I / F769I / H742II / H750VB / G491RE (2026-12-14)
+
+Five maps from ST STM32_SVD 1.20.0 (same tool as round-2), each with a
+bare-metal blinky proof + census pins (`variants3_tests`):
+
+- **STM32F469II** — F429 census + QUADSPI + DSIHOST (86 entries, same
+  bases; QSPI claims from the SVD — pin). Full bare family
+  (`--fams=f469`) + Ethernet set proven in the board matrix.
+  DEV_ID 0x434 (ST ll_system.h). No Arduino FQBN exists in core
+  2.12.0 (boards_entry.txt template only).
+- **STM32F769II** — 94 entries; the ST SVD spells LTDC correctly
+  where the F767 SVD says LTCD (pin). M7 cache ops unmodelled.
+  Ethernet trio proven (build_family f769 + USART_NEW_LAYOUT).
+  DEV_ID 0x451 (ST ll_system.h). No Arduino FQBN (template only).
+- **STM32H742II** — SVD peripheral-identical to H743 (122 entries,
+  JPEG included — pin); II die = 2M flash. Arduino
+  GENERIC_H742IITX boots to `Arduino done`. DEV_ID 0x450.
+- **STM32H750VB** — 122 entries; the merged `ETH` block was a
+  benign-0 hole (no name matched) — now claimed as Mac with the
+  slot clamped to the MAC window + the DMA fallback at +0x1000
+  (pin, incl. MACCR RE|TE readback). CRYP/HASH silicon claimed.
+  128K internal flash: the Arduino sketch (27.5K text) fits and
+  boots to SystemInit but spins in `ExitRun0Mode` (WeAct clock
+  path waits an HSE-ready bit the H7 RCC model does not compose
+  on that path) — documented FAIL, blinky proof PASS.
+- **STM32G491RE** — 66 entries, G474-reduced (no FMC/HRTIM/
+  QUADSPI/I2C4/TIM5/ADC4-5/FDCAN2-3 — pin). Usable SRAM is 112K
+  per boards.txt + `_estack` 0x2001c000. Arduino generic build
+  never reaches Serial (same clock-wait class as the G431KB row)
+  — documented FAIL, blinky proof PASS. DEV_ID 0x479 assumed.
+
+## Timers and PWM
+
+Advanced/general-purpose/basic timers tick at the programmed rates with
+capture/compare, one-pulse, combined PWM and encoder modes modelled at
+register level; outputs are tapped so timer-driven waveforms (buzzers,
+servo pulses, PWM LED/motor drive) reach the connected components. Evidence:
+`stm32f4-components.spec.js` cells `gpio-out1`/`gpio-out2` (TIM3 1000 Hz
+buzzer tap, servo bitbang angle ≈90°), `motor-drivers` (5/5).
+
+BDTR is stored on TIM1/TIM8 and its MOE/AOE/BRK output gating is
+honoured; dead-time *insertion* is applied — DTG decoding narrows
+both complementary pulses (analytic PWM1/PWM2 law) in every tapped
+pulse/duty computation, and the OCx/OCxN pad levels observable in
+GPIO IDR carry the both-off dead-time gaps (limitation #11 below;
+native pins + guest `tim_deadtime_test`).
+
+Basic timers TIM6/TIM7 and watchdogs (IWDG/WWDG) are modelled; end-to-end
+counter-timing proofs are in the sweep's clock cells
+(`stm32f4-components.spec.js` logic/clock cells). The prescaler divides by
+PSC+1 (silicon law, engine `66c405f`) — no prescaler perf caveat remains.
+
+## GPIO, EXTI and pin-level observables
+
+GPIO banks A–K (F429) with MODER/OTYPER/OSPEEDR/PUPDR storage, LCKR
+pin-configuration lock sequence with per-pin config freeze (AGENTS.md
+§37), EXTI edge/level lines (wired to the NVIC; facade `onExtiEdge`
+probe), and host-driven input injection for interrupt sketches
+(`gpio_set_input`, the clickable input pins in the console). The
+Ethernet MII/RMII pin voltages are observable in the model: TX_EN,
+CRS_DV, RXD0/RXD1, COL (stretched across a collided TX) and MDIO/MDC
+idle levels follow the paced TX/RX windows (`eth_pins_test`,
+AGENTS.md §29 round 7). Evidence: `exti_test` matrix entries,
+`eth_pins_test` (f429), mock-consumer GPIO pins.
+
+## DMA
+
+Both DMA controllers (16 streams total across the family) model
+channel/stream request mapping, circular and double-buffer modes
+(CT tracking), FIFO thresholds with FEIF/TEIF error semantics, and
+the completion-latching contract firmware polls (TCIF/HTIF latched
+on guest LISR/HISR reads; AGENTS.md §§12/38). Sync mem-to-mem drains
+inline in the core; peripheral streams stage through the driver.
+Evidence: `comprehensive_test` DMA sections, `gap10_dma` firmware
+(matrix ALL3), `site/test_dma.mjs`, mock-consumer DMA pins.
+
+## ADC and DAC
+
+ADC1 only on F401/F411 (their single ADC), ADC1–3 on F407/F429 (12-bit,
+all channels on the package pins) convert the voltage the
+simulator applies to each pin; continuous/DMA conversions read back through
+the same path real firmware uses. Evidence: `analog1` (ldr, soil, NTC×2,
+slide-pot, joystick, photoresistor), `analog2` (incl. MQ2 gasLevel), solo
+`stm32f4-adc` — all PASS on DISCO_F407VG. Dual/interleaved ADC modes
+are modelled with the silicon dual-latch hold (CDR pair reads one
+latched conversion set; AGENTS.md §34) — engine-proven, sweep cell
+pending alongside the injected/watchdog note below.
+
+Engine-side depth beyond the sweep cells (matrix therefore stays ✅ for the
+regular/DMA path, with these sub-features sweep-pending): injected groups
+are modelled (`adc.rs`: JSQR sequence, JDR1–4 with JOFR offsets,
+JSTRT/JEOC clear discipline; native pins
+`injected_group_runs_jsqr_sequence`/`injected_flags_clear_on_jdr_drain`),
+and the analog watchdog is modelled with silicon gating — regular-group
+watch needs AWDEN (CR1 bit 23), injected-group watch needs JAWDEN
+(`adc.rs::awd_watches`; AWDEN-only runs demonstrably ignore injected
+results). Dedicated injected/watchdog sweep cells are still pending
+(engine-side pins are the current proof; the matrix ✅ covers the
+regular/DMA path).
+
+The DAC is present on F407/F429 silicon (absent on F401/F411) and is modelled
+(matrix ✅ also on F746ZI/G474RE/L476RG/F303RE/H743ZI/H745ZI/F207VE silicon)
+(`dac.rs`: TSEL trigger mux gated by TEN, SW trigger always fires, DMAEN
+underrun latches DMAUDR and holds DOR — native pins in `dac.rs`). Proof:
+engine firmware cells — `firmware/dac_demo` + `firmware/gap10_dac` in the
+board matrix (f429 + F407VG/F407VE board-matrix entries, all passing) plus the standalone A3 cell `site/test_dac_e2e.mjs`
+(wt-fix-a). Matrix ✅ on those cells.
+
+## I2C, SPI, USART
+
+- **I2C master** with hardware clock stretching on master-receive: the
+  peripheral defers RXNE until the host-side device model fills the byte,
+  exactly as silicon stretches SCL (engine `514b5f9`). Proof: BMP180 reads
+  its real ID `0x55` and UT `36760` after the fix (before: shifted
+  `0xFF`/`22015`). Evidence: `i2c1` (OLED + BMP180), `i2c2`
+  (LCD1602/DS1307/PCA9685), `i2c3` (INA219/PCA9685), `i2c4`
+  (MCP23017/PCF8574) in `stm32f4-components.spec.js`. Multi-device read
+  demux on a shared bus (ADXL345, MPU-6050 register reads) is implemented
+  at the tap layer and under re-verification — see Known limitations.
+  SMBus support includes General Call (ENGC), ALERT response address
+  (harness-armed) and ARP allocation answers at the model level with
+  no registered device needed, and the I2C slave role (OAR1/OAR2
+  own-address match, RXNE/TXE staging, STOP) is modelled (§38).
+- **SPI master and slave** with per-tap index demultiplexing: each registered device
+  tap carries an index in the tap event stream so simultaneous devices on
+  one bus each receive only their own bytes (see Build and mirror for
+  the current merged build). Evidence: `spi1` (Nokia 5110 framebuffer fill),
+  `spi3-readback` (SD raw commands, MCP3008 value present),
+  SD-over-SPI in `stm32f4-sd.spec.js`. Slave mode is NSS-gated with
+  DR-preload/MISO shifting (`spi_slave_clock`), the hardware CRC
+  engine (CRCPR/CRCERR, mock-pinned) is modelled, and the TI frame
+  format is register-stored with its FRE error flag (SS-pulse framing
+  itself is not simulated). Engine-side synchronous device models
+  (SD card, SPI NOR/QSPI flash, `SpiRegFile` for MFRC522/CC1101/NRF24)
+  answer in-transfer, so single-step register readbacks are exact at
+  any step cadence.
+- **USART/UART** feed the board Serial port and TX/RX taps at the
+  programmed baud divider; Serial output is the primary verdict channel
+  of every sweep cell. Instances per chip: USART1/2/6 on F401/F411,
+  USART1/2/3 + UART4/5 + USART6 on F407/F429 (SVD-verified). Beyond the
+  plain async path the model covers modem flow control (CTS gating),
+  LIN break detection, Smartcard T=0 NACK retry, IrDA pulse envelope,
+  single-break send (SBK), IDLE-line latch and parity/framing-error
+  injection (mock-consumer USART groups, AGENTS.md §§35–37).
+
+## CAN
+
+bxCAN loopback (internal loopback mode, no external transceiver needed)
+works on CAN-equipped silicon: `stm32f4-variant.spec.js` CAN cells PASS on
+F407VE and F429ZI. F401/F411 have no CAN in silicon (N/A-BY-SILICON).
+
+Classic CAN only: every F4 bxCAN is CAN 2.0B — **CAN FD is N/A-by-silicon
+on the whole F4 family** (there is no FDCAN hardware to emulate). The
+engine keeps FDCAN-style NBTP/DBTP timing registers as a model extension
+for frame-cost accounting (`can.rs::fd_frame_cost`, AGENTS.md §31); guest
+firmware on F4 silicon cannot program FD operation because the silicon
+does not exist.
+
+## Ethernet
+
+The Ethernet MAC + DMA descriptors are modelled and talk to the unified
+gateway. LwIP obtains a lease end-to-end on **all three MAC variants**
+(`=== DHCP SUCCESS ===`, `DHCP Offer: IP=192.168.004.003`):
+`stm32f4-eth-gateway.spec.js` (DISCO_F407VG),
+`stm32f4-eth-gateway-429.spec.js` (F429ZI) and
+`stm32f4-eth-gateway-ve.spec.js` (F407VE) — in-app DHCP SUCCESS verified on
+F407VG/F429ZI/F407VE after the frontend gateway default-port fix
+(`5099 → 5030`, frontend `9f250f81`; evidence chain recorded in
+`OPENHW-INTEGRATION-STATUS.md`). The earlier F429ZI/F407VE DHCP-Discover
+stall was that dead default port, not an engine variant defect — the
+identical RX path always worked on F407VG, and the engine-side proof
+(`firmware/eth_http`/`eth_dhcp`/`eth_test` over netsim and the real
+gateway, both maps) predates the fix. F401/F411 have no MAC
+(N/A-BY-SILICON).
+
+Beyond DHCP/TCP/HTTP the MAC model covers the full F4 Ethernet spec
+(engine `eth_feat_test` 9-phase suite + `eth_pins_test`, AGENTS.md
+§29): a DP83848-style PHY/MDIO peer (autonegotiation restart, forced
+modes, live link/MDIOBUSY semantics), TX checksum-offload insertion
+and RX checksum status in descriptors, accept filtering (perfect-match
+slots with byte masks, CRC32 hash, broadcast/multicast/promiscuous,
+VLAN tag gate with invert, IEEE-1588 PTP with addend drift correction,
+target-match IRQ and TX/RX timestamp snapshots, PPS counter + PB5 pin
+level), wake-on-LAN (magic packet and CRC wakeup-frame filters, PWRDWN
+receiver gating), TX/RX wire pacing, collision/deferral/carrier-loss
+reporting (EC/CC/DB/NC descriptor bits), SYSCFG MII/RMII media select,
+and MAC loopback. `firmware/lwip_demo` additionally proves a real
+LwIP (NO_SYS raw API + BSD-socket shim) DHCP/DNS/TCP-echo/
+TCP-server/UDP-echo stack end-to-end through netsim.
+
+## SD card
+
+- **SPI mode**: raw command/response (`SD_R0:1/R41:0/R17:0/TOK:FE`) and the
+  block-device path work (`spi3`, `stm32f4-sd.spec.js`). The Arduino
+  SD-FS path (`SD.begin` + file read, `hello sd world`) works after the
+  runner stopped attaching a phantom CS tap (`cs: null` for the
+  engine-side SD model): `stm32f4-sd-fs.spec.js` PASS. (Before that fix the
+  guest hung forever after `FS_READY` — reproduced at 60 s and 240 s
+  windows; it was a runner wiring bug, not a guest or silicon issue.)
+- **SDIO mode**: the host model is deep and guest-proven — width-scaled
+  data timing (`data_cost`: 4-bit beats 1-bit, DTIMER/overrun/CRC faults
+  latched at completion), ACMD sequencing, and a full CMD17/CMD18 read +
+  CMD24 write round-trip through a driver-bound card image (`sdio.rs`,
+  native pins; firmware `firmware/gap10_sdio`, `SDIO GAP10 OK` in the
+  board matrix ALL3, `site/test_sdio_guest_roundtrip.mjs`, AGENTS.md
+  §§35–38). Matrix ✅ on those engine cells. (The in-app sweep still
+  exercises SD cards over SPI mode; that is a coverage-route choice, not
+  an SDIO capability gap.) Slot-empty semantics match silicon (an
+  unbound card never completes commands); SDIO-FIFO DMA transfers are
+  deferred until the DPSM is armed (DTEN gate), and the DAT0 busy line
+  is mirrored on PC8 IDR (write window + settle, POWER-gated) — PX4's
+  mkfatfs runs multi-block writes through both paths (its completion
+  is step-cadence phase-locked by a guest dispatcher race — see
+  AGENTS.md §70; formatting itself progresses correctly).
+
+## USB
+
+USB OTG FS device mode is modelled and proven: reset/enumeration/EP0
+control transfers at register level; engine self-test
+`firmware/usb_cdc_test` enumerates and echoes cleanly (`site/test_usb.mjs`
+on F407, board-matrix usb entries on f401/f429, HS mock `t_usbhs`).
+The former in-app ENUMDNE stall is fixed engine+runner-side: the drain fix
+`707bdc8` (usbhost script drained per frame call) plus the frontend runner
+port; ENUMSPD handling is verified-correct. In-app sweep re-verification
+on the mirrored build PASSES (CDC enum + echo — limitation #1, RESOLVED).
+
+HID and MSC class branches are now covered engine-side:
+`firmware/usb_hid_test` (boot keyboard: report descriptor,
+SET/GET_PROTOCOL + SET/GET_IDLE, interrupt-IN reports, STALL round-trip)
+and `firmware/usb_msc_test` (BOT: INQUIRY / REQUEST SENSE / READ
+CAPACITY(10) / READ(10) with CSW tag+residue checks) both PASS their node
+probes (`.pw-scratch/probe_usb_hid.mjs`, `probe_usb_msc.mjs` — byte-exact
+descriptor and data checks), and the in-browser host script
+(`site/usbhost.js` kind branches) mirrors both sequences for the
+`usb_hid_test`/`usb_msc_test` console presets. The frontend runner ports
+apply the same phases and PASS in-app (`stm32f4-usb-hid.spec.js`,
+`stm32f4-usb-msc.spec.js` — limitation #1) after the engine guest
+firmwares' PKTSTS/BCNT decode defects were fixed and the runner's
+config-descriptor validation made kind-aware.
+
+The model also covers the OTG_HS instance in FS mode (IRQ 77, own
+window, HS ENUMSPD `00` — verified against RM0090 Rev 23, AGENTS.md
+§§31/52-round-2) and the H7 OTG2 core (@0x40080000, IRQ 101, FS
+personality — OpenMV4/CircuitPython enumeration runs on it), ULPI PHY rate reporting (480 Mb/s HS / 12 Mb/s FS
+in GUSBCFG + scope probes), SOF generation (1 kHz FS, 8×125 µs
+microframes + EOPF on HS), VBUS sensing (`usb_set_vbus`:
+BSVLD/SEDET/SUSPSTS), and internal-DMA byte accounting
+(`usb_dma_progress`). Silicon status-word sequencing is modelled:
+GHWCFG2 NUM_IN_EPS is served (dwc2 ISR endpoint-loop bound), SETUP
+queues PKTSTS=6 (data) then PKTSTS=4 (complete), a completing OUT
+queues PKTSTS=2 then PKTSTS=3 (complete); STUP and OUT XFRC are
+deferred to the GRXSTSP pop and FIFO-mode IN completion waits for
+XFRSIZ bytes (HAL/TinyUSB handler ordering — Betaflight, PYBV11,
+CircuitPython and OpenMV all enumerate + transfer cleanly).
+Bus reset preserves firmware-programmed core
+config (masks/FIFO sizes/EP MPSIZ); only CSRST full-wipes. **USB host
+mode (minimal slice)**: FHMOD exposes the host register window
+(HPRT0 port reset/enable/connect sequence, HAINT + per-channel
+HCCHAR/HCINT/HCTSIZ/HDMA for 12 channels) with harness-driven
+completions (`usb_host_attach`/`usb_host_in_data`/`usb_host_take_out`/
+`usb_host_stall`, whole-blob semantics mirroring device mode; 6
+native pins, device mode byte-identical when FHMOD=0). Still absent
+by design: HNP/SRP session negotiation, periodic/isochronous
+scheduling, split transfers, a guest-RAM DMA engine (HDMA register
+stores only), and HS-instance host mode (FS block only).
+
+## LTDC, DMA2D and F429 LCD
+
+The F429's LTDC + FMC display path drives the simulator's LCD component:
+`stm32f4-variant.spec.js` LTDC cells PASS on F429ZI (framebuffer 64×32,
+lit pixels 2047); the FSMC framebuffer tap likewise PASSes on
+F429/F407/F407VE in-app (simulator-side model, works on F407 silicon
+without an LTDC block). The F429-only DMA2D/Chrom-ART accelerator is
+proven engine-side (`dma2d.rs`: R2M/M2M/PFC/blend with pure
+`convert_px`/`blend_px`, 6 native tests; firmware `firmware/dma2d_test`,
+`=== DMA2D Test: done ===` board-matrix entry on f429,
+`site/test_dma2d.mjs`). Matrix ✅ on those cells.
+
+Touch verdict: **there is no touch block in LTDC silicon** — the LTDC
+peripheral has no touch controller. The DISCO_F429ZI panel's touch is an
+external FT5336 capacitive controller on I2C, so touch support is
+board-level frontend component work over the I2C taps (as with the other
+I2C devices), not an LTDC engine feature. It is wired end-to-end on
+F429ZI: the frontend FT5336 component image mirrors into the engine
+I2C regfile at 0x38 (runner tap-exclusion + drain mirror), verified by
+`stm32f4-ft5336.spec.js` (press/release decode X/Y on engine v102).
+
+JPEG: modelled on the H7 chips that have the silicon (H743ZI/H745ZI
+✅ in the matrix; `jpeg.rs` — baseline sequential DCT encode+decode,
+1–4 components, PIL/libjpeg cross-validated in both directions;
+progressive/lossless/arithmetic-coded streams are rejected through
+the error latch, never silently mis-decoded). N/A-by-silicon on the
+F4 family, F746 and WB55 (no JPEG block in those SVDs — verified).
+(The DCMI camera pipeline's JPEG word-packing is a data-format option for
+camera bytes, not a codec.)
+
+## DCMI camera interface and I2S/SAI audio
+
+**DCMI** (F407/F429 silicon; absent on F401/F411): the full camera
+pipeline is modelled — VSYNC/LINE/FRAME/ERR capture events, crop
+window, JPEG word-packing, FIFO with overrun semantics, IRQ 78
+(AGENTS.md §30). The host feeds complete frames via
+`dcmi_feed_frame`; proof: `firmware/dcmi_test` (board matrix f429)
+and `site/test_dcmi.mjs`.
+
+**I2S/SAI audio**: SPI1/2/3 in I2S mode on every chip plus the SAI1
+block on F407/F429. WAV-backed DMA audio in (checksum-exact),
+I2S TX capture out (speaker sink with a bounded FIFO; frame formats
+Philips/MSB/LSBJ, slot widths and MCK are register-stored — the audio
+datapath streams 16-bit samples, the format the proven firmware
+uses), and the SAI register path (`i2s_sai_test`, board matrix f429; F401/F411
+expect-fail — no SAI silicon there). Evidence: `site/test_audio.mjs`,
+`site/test_audio_play.mjs`, `audio_test`/`audio_play_test` matrix
+entries (AGENTS.md §12).
+
+**QUADSPI**: modelled at `0xA0001000` (indirect + AHB memory-mapped
+reads from a driver-registered flash image, AGENTS.md §38) — ✅ on
+the chips with QSPI silicon (F746ZI, WB55RG, G474RE, L476RG,
+H743ZI/H745ZI per the matrix; OpenMV4P boots its QSPI romfs through
+it, `site/test_openmv4p_repl.mjs`). N/A-by-silicon on F401/F411/
+F407/F429 (no QSPI block in those SVDs).
+
+## RTC and backup domain
+
+The on-chip RTC is modelled (`rtc.rs`: time/date, alarms, wakeup timer,
+timestamp capture, tamper with backup-register erase, smooth calibration)
+including the VBAT backup domain: all 20 backup registers BKPR0–19 store
+and read back (`rtc.rs` `bkp` array; tamper firing erases them like
+silicon). Engine proof: `firmware/rtc_test` (`RTC test done`, board matrix
+ALL3, `site/test_rtc.mjs`); alarms proven via the `deep_sleep_demo`/
+`standby_demo` low-power firmwares (RTC-alarm wake, matrix with
+`lowpower: true`); BKP storage + tamper-erase native pin `bkpr_storage_and_tamper_erase`
+in `rtc.rs` tests (cargo-verified). Matrix ✅ on those cells. This is
+distinct from the external DS3231-over-I2C device tap, which has its own
+sweep cells via the I2C component bridge.
+
+## RNG and CRC
+
+CRC exists in silicon on all five chips; RNG only on F407VG/F407VE/F429ZI
+(the F401/F411 Keil SVDs carry no RNG block — reads are benign-0 there,
+pinned as the absent-silicon signature by `test_crc_rng_e2e.mjs`).
+Both are proven engine-side (matrix ✅ on the cells above):
+
+- **RNG** (`rng.rs`, F407/F429 silicon): host-entropy pool
+  (`rng_seed_entropy` FIFO, one word per regeneration; SECS reports
+  LCG-fallback when the pool drains, AGENTS.md §31). Proof:
+  `comprehensive_test` RNG section (board matrix), native tests,
+  mock-consumer `t_rng`, and `site/test_crc_rng_e2e.mjs` (per-chip
+  seeded FIFO order + SECS transitions; F401/F411 assert absent).
+- **CRYP** (F407/F429 silicon): the AES/DES/TDES crypto processor is
+  register-modelled (key/IV/DIN/DOUT, ECB/CBC, 128/192/256-bit AES,
+  DES/3DES). Proof: `comprehensive_test` CRYP section with exact
+  ciphertext vectors (AES-128 ECB/CBC), `crypto_test`/`crypto_deep_test`
+  matrix entries, mock-consumer pins. Absent on F401/F411 (matrix
+  expect-fail entries encode exactly that).
+- **HASH** (F407/F429 silicon): MD5/SHA1 hardware hash with HMAC
+  (FIPS-198) support. Proof: `comprehensive_test` HASH section
+  (exact MD5 HR vectors), `crypto_test` matrix entries on
+  F407VG/F407VE/F429ZI, mock-consumer `t_hash` pins.
+- **CRC** (`crc.rs`): register-level CRC unit with the standard polynomial
+  data path. Proof: `comprehensive_test` CRC section with the exact
+  vector `0xA695C4AA` for `"1234"` (`firmware/comprehensive_test/main.c`),
+  mock-consumer CRC pins, and the native pin `crc32_word_reset_and_idr`
+  in `crc.rs` tests (cargo-verified).
+
+## Internal FLASH
+
+Program/erase with NOR 1→0 semantics while unlocked, sector protection
+(WRPERR/PGSERR/PGAERR), option-byte lock state machine (OPTLOCK),
+read-protection levels (RDP L0/L1/L2), and mass-erase busy windows
+(AGENTS.md §§35–36). Proof: `flash_test` (sector program/erase
+round-trip, native + node), mock-consumer FLASH pins.
+
+## Clocks and power
+
+HSE/HSI/PLL clock-tree programming is honoured by the timers/UART baud
+dividers, including RCC clock-failure injection (harness-forced HSI
+failure paths, AGENTS.md §34) and the PWR regulator-voltage scaling
+settle windows with the F429 overdrive/under-drive handshake
+(ODEN→ODRDY/ODSWRDY, §30). Per-chip DBGMCU IDCODEs are served from
+the SVD map (DEV_ID F407 0x413 / F401xB-C 0x423 / F411 0x431 /
+F429 0x419, F207 0x411, F303 0x446, H743/H745 0x450 pinned as exact
+silicon words in `Dbgmcu::set_idcode`; F746 0x449 / WB55 0x495 and
+every other `init_svd_chip` arm ride its generic low-12-bit fallback.
+G474 (0x466) / L476 (0x461) ride the same generic fallback
+(ASSUMPTION values) and F103 (0x410, sourced from
+`stm32f1xx_ll_system.h` medium-density) has its own arm; all
+three pinned in mock `t_dbgmcu_idcode`; see `init_svd_chip`,
+§38). Low-power modes **are modelled**: WFI/WFE sleep, STOP and STANDBY
+entry/wake (`pwr.rs` WUF/SBF semantics, RTC-alarm wake on IRQ 41;
+AGENTS.md §18), including the WOL-from-STOP path in the Ethernet feature
+firmware. Engine proof: `firmware/deep_sleep_demo` (`WOKE FROM STOP`) and
+`firmware/standby_demo` (`WOKE FROM STANDBY`) in the board matrix with
+`lowpower: true`, harnesses `site/test_lowpower.mjs`/`site/test_standby.mjs`.
+An OpenHW sweep cell for stop/standby wake is still pending.
+
+## Speed, pacing and performance
+
+**Pace control.** The console paces emulation against the wall clock with
+`?pace=N` (or the topbar Pace select: Max / 4x / 2x / 1x / 0.5x / 0.25x).
+The default is **1x realtime** (user choice, 2026-12-10; `site/app.js`).
+The multiplier keys off the board's silicon clock (`maxClockMHz` in
+`site/boards.js` — F401 84 MHz, F411 100 MHz, F407 168 MHz, F429 180 MHz),
+so 1x is true realtime on every variant; `?pace=max` (or `0`) opts back
+into unpaced as-fast-as-possible. The gate lives in the worker burst
+(`site/emu-worker.js`, legacy loop mirrored): virtual-instruction target =
+boot + wall × clock × pace, with backlog beyond ~2 frames of pace budget
+dropped (slow-motion under load, never a catch-up sprint). Measured on the
+page (F407, `arduino_disco_f407vg`, AGENTS.md §52 / HANDOVER §14):
+pace=1 → **0.98–0.99x** (within the 0.98–1.02x band), pace=2 → 1.74x cold /
+**1.94x warm**, unpaced ≈4x on delay-heavy sketches; `eth_http` at pace=1
+ran 117 rounds/s live in headless (built-in backlog-drop at ~28 fps rAF).
+**Per-variant pace verdicts (measured 2026-12-12, this host):** the
+pace gate itself is proven exact where the engine has headroom (F407
+above). For the blinky-class stack-counter shape the live loop is
+pace-invariant at the environment ceiling (~73 MIPS live; loop-stopped
+steady ~69–71 MIPS with sporadic governor-boosted runs to ~276 MIPS on
+this powersave-governor box): F401 (84M) therefore sustains ~0.87x of
+any pace setting live here, F411 (100M) ~0.72x, F429 (180M) ~0.40x —
+even boosted, the F429 2x target (360 MIPS) exceeds the observed
+engine ceiling for this shape (~276 MIPS). Delay/TB-leaf shapes are
+unaffected (F407 1.94x warm measured). Sustained 2x on F401/F411
+needs a performance-governor host; F429@2x is a raw-throughput gap
+(~20% past the best observed peak), not a coverage gap — TB share
+on this shape censuses at 99.79% (limitation #13, 2026-12-14).
+
+**Engine speed (page-side, the acceptance metric).** The shipped loop
+translated-block path with inline MMIO device service measures ~95 page
+MIPS on `eth_http` (AGENTS.md §46); the run-length gate reduction
+(5000 → 600) lifted the page probe to ~170–179 MIPS and live throughput to
+~87 MIPS / ~72 HTTP rounds/s (AGENTS.md §48), with further interpreter
+fusions for blinky-class delay loops (~287–301 page MIPS, §49) and
+Arduino delay paths (~12x, §51). Node numbers are diagnostic only and are
+not quoted here as results.
+
+**RAM.** Measured engine-side (sub-agent D audit, 2026-12-12): fresh
+process per firmware — idle Δ ≈ +38 MB over the Node/V8 baseline,
+running flat (+4–6 MB over 20M instructions; eth_http flat over 4
+rounds), JS heap ~8.5 MB, all tap queues drain to 0, no unbounded
+retention path found (audio FIFO cap + VecDeque tap queues `fad6581`,
+page speaker queue capped, UART append de-quadraticed to a rope).
+Engine-process totals ~100 MB sit far under the ≤512 MB engine-idle
+budget; the in-app ≤2 GB page budget and the 1024 MB per-cell
+renderer watchdog (baseline 1,050–1,160 MB renderer-only during
+compile, tree peaks measured 1.3–1.7 GB in the first resumed cells)
+remain frontend-lane verification — see
+`OPENHW-INTEGRATION-STATUS.md` Blockers.
+
+## Known limitations and remaining work
+
+1. **USB CDC enumeration in the browser runner — RESOLVED
+   (engine+runner, in-app verified).** Was: guest ENUMDNE stall
+   (`stm32f4-usb.spec.js`), pre-existing on the base tree; root cause
+   was the guest's ENUMDNE poll budget (~14M instructions) expiring
+   against the runner's burst framing delay. Fixes landed: engine
+   drain fix `707bdc8` + frontend runner port; ENUMSPD
+   verified-correct. In-app sweep re-run PASSES (CDC enum + echo), and
+   the HID/MSC host branches in the frontend `usbhost` runner pass
+   their in-app specs (`stm32f4-usb-hid.spec.js`,
+   `stm32f4-usb-msc.spec.js`) after the engine HID/MSC guest firmwares'
+   PKTSTS/BCNT decode defects were fixed (see USB section) and the
+   runner's config-descriptor validation made kind-aware.
+2. **Ethernet RX on F429ZI / F407VE — RESOLVED.** Was: TX and link-up
+   worked, DHCP Discover repeated, gateway replies never reached the guest
+   (`stm32f4-eth-gateway-429.spec.js`, `stm32f4-eth-gateway-ve.spec.js`).
+   Root cause was the frontend gateway dead default port (`5099 → 5030`,
+   `9f250f81`), not the engine: DHCP SUCCESS now verifies in-app on
+   F407VG/F429ZI/F407VE (chain10, `OPENHW-INTEGRATION-STATUS.md`). See the
+   Ethernet section.
+3. **DHT22 on F429ZI reads NaN — RESOLVED (frontend runner).** Was:
+   `DHT_T:nan` on F429ZI only (`timing-dht` in
+   `stm32f4-variant.spec.js`); F401/F411/F407VE read 24.00 °C / 50.01 %
+   correctly. Engine ruled out (TIM names/bases and CNT/SysTick
+   bit-identical on F407/F429 maps). Two runner defects fixed:
+   Arduino-variant clock map now uses real core clocks (F429ZI 72 MHz,
+   F411CE 96 MHz — not silicon maxima 180/100), and the DHT coarse
+   poll credits the cycle-domain clock (`instruction_count()` incl.
+   ART stalls) per chunk instead of instruction-only stamps. All four
+   boards now read 24.00 °C / 50.01 % ×3 (single-test invocations).
+4. **Multi-device I2C reads — RESOLVED (engine + frontend).**
+   Cross-device RX contamination (slave B receiving slave
+   A's chunk leftovers) is eliminated by per-address RX queues +
+   facade demux (`d0ac24a`); proof cell reproduces pre-fix and passes
+   post-fix at 20k and 100k cadences (20 runs each). In-app
+   re-verification PASSES on the mirrored build (FE re-verify sweep:
+   multi-I2C — OLED+LCD2004 shared bus, F429 I2C3-default seating);
+   MPU-6050 wake-gate fix `9627ea0` is integrated in
+   the emulator worktree.
+5. **F401/F411 combined bus sketch — PASS on F401+F429 (frontend
+   runner).** Was: sketch died before first serial output in
+   `stm32f4-variant.spec.js`; Wire-only and SPI-only stage sketches
+   passed (`stm32f4-bus-bisect.spec.js`). Engine side proven innocent
+   (combo cell: SPI flash + extra taps + I2C slave coexist,
+   JEDEC/program/erase intact). Frontend `PC6`→`PC_6` compile-fix
+   (`cf765de3`) verified; the DS1307 RTC reading `165` per field was
+   a runner tap-shadow (JS tap served 0xFF at 0x68 ahead of the
+   engine regfile — gate now excludes `onI2CWriteRegister` devices
+   and attaches the regfile sink): both boards now print
+   `RTC:12:34:56 D1/1/2024` … `VB_DONE`, cells PASS. The F429
+   residuals are closed too: the FE re-verify fixed the runner's
+   F429 seating (DISCO_F429ZI default SPI = SPI5 PF7-9, Wire = I2C3
+   PA8/PC9; `SD_R0:1`/RTC correct, `VB_DONE` — AGENTS.md §72).
+6. **SD-FS history**: fixed (see SD card). Both SPI-mode and SDIO SD
+   paths are guest-proven (see SD card); no SD item remains open.
+7. **RAM behaviour**: profiling complete (see Speed above) — tap
+   queues drain to 0, engine idle Δ ≈ +38 MB, no retention leak found
+   engine-side. In-app verification PASSES (FE re-verify §72: RAM
+   budgets — facade table = budgets, top-of-RAM probe, 120 s heap
+   session < 512 MB flat). Remaining: pace quiet-window cells
+   (limitation #13) — environment/duty, not retention.
+8. **NRF24 frontend adoption — DONE (engine+runner).** In-app spec
+   PASS (`stm32f4-nrf24.spec.js`): STATUS/CONFIG/RF_CH/TX_FULL register
+   surface verified node-side and in the browser. The in-app `FF` reads
+   were a runner pin-mirroring bug (NRF24 CSN net idling HIGH latched
+   model `input_state=1`, hiding the guest's CSN LOW from SPI CS
+   selection); runner now skips input mirroring for regfile CS pins
+   and guest-output pins. RX air/pair two-node behavior is now modeled
+   engine-side (Rust radio environment in `spi_regfile.rs`): two NRF24
+   regfiles on one system link at registration and exchange payloads
+   over the air on RF_CH + TX_ADDR/RX_ADDR_P0 (pipe 0) match at
+   W_TX_PAYLOAD commit, with EN_AA ACK semantics (TX_DS on
+   delivery/no-ACK transmission, MAX_RT with retained head when an
+   expected ACK never arrives), live TX_DS/MAX_RT W1C via STATUS, and
+   live FIFO_STATUS/STATUS reads. Proven by 5 native pins and guest
+   firmware `firmware/nrf_air_test` (`site/test_nrf24_air.mjs` PASS).
+   Residual: FE wiring (both peers in one engine instance, or a
+   JS-level cross-instance bus); CE timing, role/CRC/data-rate gating,
+   and pipes 1–5 addressing are documented simplifications.
+   `spi_regfile_air_flush`/`spi.nrfAirFlush` is the host CE-pulse hook.
+9. **Flash ART fetch stalls + oscillator tolerance — ART-lite
+   implemented.** The interpreter fetch path tracks 128-bit flash
+   lines (buffered/prefetched hits free; a miss charges the FLASH_ACR
+   LATENCY wait-states into the cycle clock — ICEN/DCEN/PRFTEN stored,
+   ACR mirror-published with no slot borrows on the fetch path), and
+   `set_clock_ppm` scales cycle publication (SysTick/timers/RTC/DWT
+   uniformly; instruction accounting and pace stay exact). Defaults
+   are bit-identical to before (LATENCY=0, ppm=0). The Cortex-M7 I/D
+   cache model now exists opt-in (see Cache section; off by default,
+   TB declines while on). TB-translated blocks charge the same stalls
+   (translator emits fetch checks at line crossings/branch entries,
+   driver ticks insts+stalls; pin `site/test_tb_fetch.mjs`), and fused
+   interpreter paths charge every fetch they execute internally
+   (multi-iteration fusions cycle-skip the fetch simulation exactly).
+   Flat (whole-program) modules charge identically (entry fetch per
+   block function + line crossings + terminator fetch; globals 23-26,
+   same seed/take contract; opt-in diagnostic, still off by default
+   for speed reasons, not accounting), and FLASH_ACR is refreshed
+   mid-run at the device-service boundary after any mirror-changing
+   write, so a guest ACR store inside a translated run applies to
+   the rest of that run exactly as the interpreter's per-fetch read
+   does (audit lane 2026-12-14: TB-off/flat/TB-on cycle deltas all
+   identical at LATENCY=5 in `site/test_tb_fetch.mjs`). No in-repo
+   firmware writes FLASH_ACR at all (flash_test only defines the
+   macro); Arduino-core SystemInit writes it once in straight-line
+   boot code before any translated loop, so no measured case ever
+   depended on the refresh — it closes the hole by construction.
+10. **RCC Clock Security System — RESOLVED.** HSE alive→dead failure
+    with HSEON+CSSON latches CIR.CSSF and pends the RCC interrupt
+    (IRQ5) when CSSIE is set (incl. enable-after-latch); CSSF is w1c
+    via CIR and survives HSE re-enable; no CSSF when CSSON/HSEON is
+    off; the HSI fallback behaviour is unchanged (4 CSS test functions in `rcc.rs` +
+    mock-consumer `t_rcc` extensions).
+11. **TIM dead-time insertion — RESOLVED.** DTG decoding (all RM0090
+    ranges) now narrows both complementary pulses by DT (clamped ≥ 0)
+    in every tapped pulse/duty computation, with MOE gating on the
+    probes (`tim_pwm_pulse_us`/`tim_pwm_pulse_us_n`, facade
+    `timPwmPulseUs`/`timPwmPulseUsN`); native pins cover the decode
+    table, both-pulse narrowing and DTG=0/CCxNE=0 invariance. Pin
+    level closed (2026-12-14): TIM1/TIM8 complementary (and general
+    TIM2/3/4/5) OCx/OCxN pad levels are published per tick/advance/
+    write into atomics and resolved in GPIO IDR when the pin is
+    AF-muxed to the channel (F4 AF1 TIM1/TIM2, AF2 TIM3/4/5, AF3
+    TIM8), with dead-time both-off gaps, MOE gating and OSSI/OSSR
+    idle levels, CCxP/CCxNP polarity — native pins + mock `t_tim_pins`
+    + guest `tim_deadtime_test` (DT GAP/MAIN/NGAP/N, DT0, MOE OFF,
+    IDLE HI). `components.js` Pwm.duty/dutyN now apply the same
+    DT/MOE/polarity/mode shaping. Residuals: none for dead-time
+    insertion itself — shaping is exact at counter-tick resolution in
+    every OC mode (PWM1/PWM2 analytic CNT-distance, incl. DT≥segment
+    swallow and saturated CCR=0/CCR>ARR (up) / CCR≥ARR (down) duties;
+    frozen/active/inactive/toggle/force via §81 edge stamps), native
+    pins `tim1_pwm_dt_saturated_duty_pin_levels` +
+    `tim1_toggle_force_dt_pin_levels`. IDR reads advance the timers
+    first, so guest-observed pad levels are counter-accurate at the
+    read point inside a step slice (host sampling between slices sees
+    the last step-end publish); F1 TIM1–TIM4 OCx/OCxN pads follow
+    AFIO MAPR remapping live (§84), while SPI1/I2C1/USART1–3/CAN1
+    remap fields are store+readback only (no pin-level consumer in
+    those models). Combined-channel OCREF combining remains unmodeled
+    (pre-existing, DT-independent).
+12. **MCO clock outputs — RESOLVED.** MCO1 (PA8) / MCO2 (PC9) pin
+    levels follow the RM0090 select/prescaler law from the shared
+    instruction clock, observable in GPIO IDR when the pin is AF0-muxed
+    (mux-gated mirrors; `mco_level(n)` scope probe). Nominal source
+    rates are approximations documented in code; USB host mode is
+    covered by the minimal slice in the USB section.
+13. **Pace@2x on F401/F411/F429 (blinky-class) — re-measured 2026-12-15:
+   still environment-bound, NOT TB-bound (census replicated to the digit).**
+   Node TB_DIAG census on current tree: 19,957,567/20,000,000 insts translated
+   = **99.79%** (1189 hits, 9 UART ticks both arms; identical translated count
+   on F401/F411/F407 maps) — the stack-counter loop is fully TB-covered and
+   the interpreter's fused path is comparably fast (page TB-off ceiling ≥
+   TB-on, same-window), so the gap is raw sustained live throughput, not
+   coverage. Page-side re-measure (loop-stopped best-of-5 + live pace windows,
+   interleaved rounds, flagged storm conditions — load 17–31, powersave
+   governor, no quiet window obtainable): best observed page ceilings reached
+   602 MIPS (F407 blinky) / 633 MIPS (F429 eth_http) in fast windows, above
+   the 360 MIPS F429@2x bar, but sustained storm windows collapse to ~20–35
+   MIPS ceilings with pace-invariant live crawl (F429 pace1 ≈0.08× of target),
+   so the Dec-12 ratios stand as environment readings, not gate verdicts; the
+   §52 pace=1 contract (0.98–1.0× on a quiet box) is neither confirmed nor
+   refuted by this run. Duty audit: unpaced bursts are BURST_STEPS-bound
+   (12.8M inst/burst, ~37 ms cycles ≈ wall budget) in fast windows and
+   wall-bound under storm — no burst underfill to tune (128→160 already swept
+   in §49; bigger batches proven harmful, §41). Sustained 2x on
+   F401/F411/F429 needs a quiet performance-governor host; F407 pace ratios
+   remain proven (Speed). Timers' prescaler carries no perf caveat (PSC+1,
+   `66c405f`).
+
+## Debug, loaders and host API
+
+**Debug (live fabric, host-facing DP).** A software debugger interface
+backs the facade's `debug` object (`site/stm32f4.js`, AGENTS.md §19;
+flat `swd*`/`jtag*` methods delegate to it). The SWD DP register file
+is a host-facing register set (`swd_dp_read`/`swd_dp_write` wasm
+exports — on silicon the DP has no memory address, so there is no
+MMIO window): DPIDR mirrors the per-chip DBGMCU IDCODE word pinned by
+`init_svd_chip` (the same source as `jtagIdcode`), CTRL/STAT
+CSYSPWRUPACK/CDBGPWRUPACK follow the REQ bits live, SELECT stores
+APSEL+bank, RDBUFF mirrors the last AP read. AP fabric is AP0-only
+(documented subset): CSW/TAR/DRW (32-bit, AddrInc-single
+post-increment, DRW through live guest memory) plus BASE/IDR
+constants; AP1+ reads 0 — there is no AP fabric beyond AP0. Halt/step
+act on the live core at instruction boundaries: `debug.halt()`
+freezes PC/regs readable (and drives the DBGMCU halt flag, so freeze
+bits engage), `debug.step()` executes exactly one instruction
+(interpreter fusions and translated blocks stand down while halted
+or armed), `debug.run()` resumes stepping over a breakpoint at the
+resume PC. Host breakpoints halt BEFORE the instruction at the
+address (PC reads the breakpoint address, resume steps over it);
+guest-programmed FPB comparators (0xE0002000 — FP_CTRL keyed enable,
+FP_COMPn storage, 6 slots, word-granular match) feed the same list
+and halt identically. Data watchpoints (address+length+read/write
+kind) halt after the accessing instruction; trips drain via
+`debug.takeTrip()` as `{code, kind, source, addr, pc}`. ETM/TPIU
+stay unmapped-benign (no trace fabric exists to program); ITM port-0
+stimulus to the UART console and the `faultInfo`/`takeFault` plus
+PC-trace surfaces are unchanged. Faults remain loud.
+
+**Firmware loading.** `.bin` (raw flash at 0x08000000), Intel `.hex`,
+`.elf` (PT_LOAD flash/RAM segments preloaded + symtab symbols) and
+`.map` (symbols only) via `site/loaders.js`; SP/PC always come from
+the image's own vector table on every chip.
+
+**Host facade.** `STM32F4.create({chip, firmware, spi, i2c, …})`
+(`site/stm32f4.js`, AGENTS.md §19) drives firmware like a real chip
+(GPIO/USART/SPI/I2C/DMA with onByte/onTransfer and per-device tap
+demux, CAN/TIM/DMA event polls, display scanout) — the same engine
+path the console and Node tests use.
+
+## Build and mirror
+
+- Engine source: this repository (`stm32-periph-wasm`, Rust → wasm32).
+  Iteration builds: `CARGO_PROFILE_RELEASE_LTO=off wasm-pack build
+  --target web` (fat-LTO linking OOMs small hosts). Full-fat builds are
+  memory-gated.
+- The browser build is mirrored byte-identically into the frontend at
+  `src/engines/stm32-emu/vendor/`,
+  `public/vendor/board-engines/stm32-emu/site/vendor/` and `public/wasm/`
+  (glue + wasm + `emulator.js` + `stm32f4.js` always as one matched set).
+- Current engine build (vendor v220, 2026-12-15 re-measure):
+  wasm sha256 (web target)
+  `e23693ad45c2973b18e1680b501bbefc729fde551d32e3b6473ca696c0820294`,
+  facade `site/stm32f4.js` sha256
+  `2aef6c80f7eb2aa23cf06fd897e12da75027dc7d4f9062e410da0b00ade0ccc1`
+  (carries the §53–§149 waves: real-firmware defect fixes, all-family
+  boards, M33/TrustZone port, Helium phases 1–3, debug fabric).
+  The frontend mirror is sha-verified against this build at each FE sync
+  (AGENTS.md §62/§73); re-measure these hashes after any vendor
+  rebuild before quoting them.
+- Engine self-tests: `cargo test` in `stm32-periph-wasm` (~999
+  `#[test]` attributes in-tree; single-threaded batteries AGENTS.md
+  §§65/120/128) plus the owner node tests (wire/regfile/spi_sd_arduino)
+  and the `npm test` chain.
+
+## 159. Silicon-completeness sweep: most ✗ cells closed (2026-12-14)
+
+Programmatic census (3,403 claimed slots across 41 SVDs vs SVD
+peripheral names): 1,054 unclaimed entries classified —
+mechanism-covered (SEC mirror, _S aliases, OTG sub-entries,
+HRTIM sub-blocks, SYSCFG window, FSMC span) vs 209 raw
+residuals. Verdicts: 11 of 15 ✗ cells were already-claimed
+(wrong symbol → ⚠️ with census pins); 4 name-arm gaps
+implemented (HDMI_CEC, digitless LPTIM, digitless UCPD +UCPD2
+for G071, CEC IRQ defaults); GPDMA/HPDMA/LPDMA new gpdma.rs
+register-store skeleton (transfers documented unexecuted);
+WB0 ADC proper wb0_layout (SVD resets + tick conversion +
+IRQ12); WB0 FLASH_CTRL SVD-seeded resets; WB0 RCC ENR/RSTR
+verbatim store. Hidden gaps under ⚠️/✅ also closed: SWPMI
+was unclaimed on H7 despite ✅ cells (name arm + IRQ115/76 —
+cells corrected ✅→⚠️ here), FMPI2C, UART9-12, SAI3/4, TIM18,
+ADC commons, OCTOSPI/DLYBsd claims, N657 _S-alias mirroring.
+FEATURES cell changes applied centrally: 17 cells ✗/✅→⚠️
+(verified: ADC row WB09KE/WB05KZ ⚠️ live; checker 50×44 0 bad).
+Genuinely blocked stands: GTZC access enforcement (§140),
+WB0 FLASH_CTRL programming execution (needs JS-confirm channel),
+CAN3 filter-bank partition law, FDCAN3 variant selection,
+RAMCFG/RISAF/RIFSC/IAC missing law. 13 new census pins
+(verified locally 14/14 with gpdma). Nothing committed (ban).
+
+## 160. AE3 REPL: enumeration byte-complete; first-eval kind=83 wall (2026-12-14)
+
+Alif mailbox USB enumeration PASS byte-exact (VID 37C5/PID 16E3,
+98B cfg, strings, SET_ADDRESS/CONFIG/LINE_CODING all complete;
+OSPI boot passes wait_sr → mkfs → USB init → REPL prompt path
+@~107M inst fault-free). REPL is plain MicroPython friendly
+(no COBS): submit echo works, first eval UsageFaults in
+compile_node — CFSR INVSTATE, bx r3 with r3=compile_function[83]
+(table has 60 entries; tab[83]=0x176 in the ELF itself), node
+kind should be 4 (PN_simple_stmt_2) but is 83; final reduction
+(state 83, NEWLINE terminator 0x1005) reduces generically
+instead of pushing state 4. Suspects discriminated next:
+LDRH.W post-index aliasing in scan loop @0x8012db04 + NEWLINE
+tok_kind byte. Static audit clean (TBH/BFI/BIC/LDRH classes).
+No model change this lane. Nothing committed (ban).
+
+## 161. v8m latch lifetime defect fixed; AE3 eval fault reclassified INVSTATE (2026-12-14)
+
+Two conflated defects separated by fault-time capture:
+- (A) REAL latch defect: CPU2 creation (cpu2_set_pc_sp →
+  Cpu::new) cleared CPU1's V8M/TZ/SECURE_ONLY globals — CPU1's
+  field stayed true (decoder correct) while all model paths
+  read global=false (v7 semantics). On AE3 the latch was false
+  for the entire boot (CCR bit0 NONBASETHRDENA RES1 absent
+  pre-fix, present post-fix). Fix: re-latch CPU1's triple from
+  its fields after CPU2 construction (order-independent, no JS
+  change). Pins cpu2_creation_preserves_cpu1_v8m_latch +
+  v8m_unaligned_in_pmsav8_region_no_fault_after_cpu2_creation
+  (verified locally 2/2). The §157 fullReset re-apply was a
+  no-op for the real path (init_svd_chip doesn't clear latches).
+- (B) AE3 eval fault is NOT the latch: CFSR 0x20000 = bit17
+  INVSTATE (tree law: UNALIGNED=bit24 cannot produce it) —
+  the §160 kind=83 wall (bx to even tab[83]), discrimination
+  already spawned. Mpu::is_device already returns false under
+  v8m; rsemu check_alignment has no Device arm (verified).
+Full suite 1017/1 (stir nvic-lane red, pre-existing).
+Nothing committed (ban).
+
+## 162. AE3 kind=83 root-caused: missing ARMv8.1-M CSEL decode; eval prints 42 (2026-12-15)
+
+Discrimination (.pw-scratch/ae3kind83/REPORT.md): all §160 suspects
+innocent — db04 LDRH.W post-index traced correct (0xf90→0xf92→0xf94),
+NEWLINE tok=5 matched, STRD packing verbatim. Real defect: the
+ARMv8.1-M conditional-select family (CSEL/CSINC/CSINV/CSNEG) had no
+decoder arm; `cinc r11,r11,ne` (EA5B 9B0B) in mp_parse's AND finisher
+(num_not_nil++) decoded as ORR.W r11,r11,r11,lsl#4 = 0, so
+simple_stmt (and_ident) emitted node kind 83 instead of unwrapping
+to PN_simple_stmt_2=4. Fix: v8m-gated CSEL arm ahead of EA/EB in
+thumb.rs exec32 (reg15=zero, flags untouched, Rd=13/15/Rn=13/
+fcond≥14 fault, Rm=13 left to legacy arm; TB already declines the
+shape). Pin v8m_csel_family_and_ae3_cinc_shape (fail-pre r11=0 →
+pass). Full suite 1018/2 (stir + fpu_rejects pre-existing reds).
+AE3 probe post-fix: dcac r11 0→1, ALLOW_IDENT unwrap taken, EP2
+ends `42\r\n` — first eval complete. Vendor v229. Nothing committed (ban).
+
+## 162. FE mirror refreshed to vendor v229 (45/45 parity) (2026-12-15)
+
+FEMIRROR lane: 31/45 FE copies matched → **45/45 after** (14 files
+changed: wasm+glue+d.ts ×3 copies, emulator.js/stm32f4.js ×2).
+FE layout note: actual dirs are `stm32f4-emu` (FEATURES prose says
+stm32-emu — follow-up). `npm run check:engine-bytes`: stm32f4-emu
+all 5 rows SAME (overall exit 1 from pre-existing pico-emu drift,
+unrelated). FE-bytes smoke PASS (FE-mirrored glue+wasm boots
+usb_cdc_test to "USB init done"). No ?v= literals exist in FE.
+28 engine SVDs not yet mirrored (FE carries 13/41) — expansion
+agent spawned. FE README md5 provenance tables stale (new md5s in
+report). Full record .pw-scratch/femirror/REPORT.md. Nothing
+committed (ban; neither tree).
+
+## 163. Test wiring completed (90-token chain); 2 test-expectation bugs fixed (2026-12-15)
+
+Wiring lane: test_nrf24_air + test_n657_blinky were already wired
+(uncommitted prior-lane work) — verified, not duplicated. Nine
+more wired after md5-verified reads: oled/tft/ltdc (JS framebuffer
+parsing), can (raw arbitration complement), rtc (host decode),
+buzzer/audio/audio_play (JS-observed semantics), reset_led_pcap.
+Unwired inventory (105 test files): 6 EXCLUDED with reasons
+(duplicates/matrix-covered/documented-standalone), 2 EXCLUDED-
+FAILING test-side bugs — both fixed by parent: test_crc_rng_e2e
+expected SECS at bit5 (RM0090: bit2; engine+pins use 1<<2) and
+test_sdio_cmd25 expected R1 0x1D00000 (engine+native pins: 0x900
+Tran|ready for CMD25/CMD12 alike). Both PASS locally now, wired
+into the chain (90 tokens). FE mirror SVDs expanded 13→41/set
+(sha parity, bonus f446 boot smoke PASS; FE runner board opt-in
++ md5 provenance remain FE-lane follow-ups). Nothing committed (ban).
+
+## 164. Helium phase 3 record restored (was §144, lost in the AGENTS restructure) (2026-12-15)
+
+Resume-check re-verified on the current tree (flocked):
+`mve_phase3_*` 10/10 + full `mve_` family 30/30 PASS; no
+half-applied edits in the thumb.rs MVE section (22 phase-3
+markers intact; a transient lib.rs compile error during the
+check was a concurrent FDCAN lane mid-edit, cleared on retry).
+test_versions PASS (vendor v231 at check time — later lanes'
+rebuilds supersede the phase-3 v213 bump; their wasm includes
+this code).
+
+Phase 3 (landed pre-restructure, §127/§136 deferred surface):
+reductions (VADDVA/VADDV/VMLAVA/VMLAV/VMAXV/VMINV), deinterleave
+(VLD2/VST2/VLD4/VST4 beat slices), indexed gather/scatter
+(VLDRB/H/W.U, VLDRD.U64, VSTRB/H/W/D), complex FP
+(VCADD/VCMUL/VCMLA, unfused rounding), FP vector arith
+(VADD/VSUB/VMUL/VFMS.F32), narrowing moves (VMOVNB/T.I16/I32,
+VQMOVNB/T/U saturating), VIDUP, VSHLC, plus ext tranche
+(immediate shifts VSHLI/VSHRI/VRSHRI, VMAXNM/VMINNM.F32,
+VNEG.F32). 10 pins `mve_phase3_*` (clang grids p1-p6 in
+`.pw-scratch/helium3/`, AE3-verbatim encodings, fail-pre
+verified 9/9 by decode-arm neutralization). Collisions caught:
+phase-2 VcvtVec opc=7 gate stole VNEG.F32 (exact-shape arm
+moved ahead of VfmaVec); Misc1 sz1==3 hard-None required the
+imm-shift arm ahead of it.
+
+Remaining AE3 loud surface: VIWDUP.U8/U16 (6 sites),
+VRINT* vector forms (tiny), ED-space VLDRB/H .s32/.u32 single
+loads (~15 sites). True vgather/vscatter + saturating imm
+shifts: 0 AE3 sites. AE3 marker at landing: HP friendly REPL
+by ~100M inst, HE frozen imports to 200M, zero faults; camera
+path needs a REPL-driving harness, not more MVE. Nothing
+committed (ban).
+
+## 165. bxCAN CAN3 claim + CAN2SB shared filter-bank partition (2026-12-15)
+
+Law (RM0430 §32.9.4/32.9.5 + Table 219, RM0090 §32.9.4, ST HAL
+HAL_CAN_ConfigFilter, SVD census f407/f413/f746/f765/f767/f769):
+CAN1+CAN2 share ONE 28-bank pool programmed only via the CAN1
+(master) aperture (CAN2 slave has no registers at +0x200..0x31C);
+CAN1 FMR CAN2SB[13:8] (reset 14, FMR reset 0x2A1C0E01) splits
+ownership live at RX: CAN1 banks [0,CANSB), CAN2 [CANSB,28);
+CANSB=28 -> all CAN1. There is NO CAN3SB field in any SVD/RM:
+in triple-bxCAN config CAN3 is an independent master with its
+own 14 dedicated banks (F413 @0x40006C00 IRQ 74-77; F765/F767/
+F769 @0x40003400 IRQ 104-107; HAL IS_CAN_FILTER_BANK_SINGLE).
+Pre-fix model: private per-node pools + fixed 14/14 (filter_off),
+FMR write dropped CANSB (`value & 0x3F`), CAN3 unclaimed.
+
+Implemented (can.rs, pool lives on the CAN1 master's fields;
+CAN2 compat-window alias at current CANSB via try_borrow master
+scan — silicon CAN2 aperture does not exist, documented compat
+for in-tree bare-metal guests; CANSB=0-write keeps previous
+split, documented compat for FMR=1/0 full-write guests, so
+deliberate CANSB=0 (all-to-CAN2) is the one unrepresentable
+split). FINIT entry no longer clears filter registers (silicon;
+the pre-fix clear-all wiped banks on re-init and failed the
+split pin). CAN3 claimed by SVD name arm (f413/f765/f767/f769
+maps) with own 14-bank window; mod.rs seat map includes CAN3.
+Pins (fail-pre verified): fmr_cansb_field_stored_and_reset_is_14,
+cansb_split_boundary_gates_acceptance_per_owner (live repartition
+at sb=20), can2_window_aperture_shares_pool_at_cansb,
+can3_claimed_on_f413_with_own_14_banks (seats 74-77, bank14
+nonexistent), can3_claimed_f767_tx_and_cansb28_all_to_can1
+(seats 104-107, TX completes, sb=28 extreme). CAN-area cargo
+20/20; full suite 1035 pass / 22 fail all in other lanes' files
+(cpu-mem cache, gtzc, siliconloop FDCAN/RAMCFG, wb0-flash,
+octospi, rcc-wb — none in can.rs). Node: m0_can PASS; board
+matrix can_demo/can_test/can_host_rx 27/27 on the v232 build
+(no guest firmware change needed). Both wasm targets rebuilt
+(LTO=off, wasm-opt -O4), vendor v231->v232, 41 SVDs byte-identical
+before/after. Residuals: FINIT reception gate not implemented
+(pre-existing leniency); filter priority/FMI pre-existing;
+JS facade onCanRx tap for node 3 needs per-chip CAN3 base
+(F413 0x40006C00 vs F7 0x40003400) — follow-up; DBGMCU CAN3
+freeze bit differs F4 (APB1FZ2.27) vs F7 (APB1_FZ.13), unwired.
+Nothing committed (ban).
+
+## 166. stir_pends_and_gates fixed: per-map NVIC implemented-IRQ count (2026-12-15)
+
+Root cause (widening side-effect, not gate semantics — the
+USERSETMPEND asserts all passed): the §147 widening to 512 lines
+(`IRQ_COUNT` capacity in nvic.rs) was global for every map, so
+STIR's range check `irq >= NVIC_IRQ_COUNT` let STIR 500 pend on
+F407 maps (pin: pending_words [131072,0,0,0,16] vs expected
+unchanged). Same class in the register arms: ISER/ISPR/ICPR/
+IABR/ITNS words up to 16 and IPR bytes to IRQ511 stored/read back
+on 90-line silicon.
+
+Fix: `Nvic::irq_count` per instance (default 512 capacity =
+minimal/dummy + AE3 maps). `from_svd` derives it from the SVD
+interrupt census max+1, resolved through derivedFrom parents
+(F407 90, H7 150, N657 195); MHU-carrying stand-in SVDs keep 512
+(AE3 UTIMER 467/469/472 appear in no SVD list — the widening's
+original purpose). Gates: STIR pends iff `irq_implemented`;
+ISER/ICER/ISPR/ICPR/IABR/ITNS mask by `word_mask` (RAZ/WI beyond,
+partial word keeps implemented bits); IPR/ext_priority/
+is_enabled/targets_ns bounded by the count; set_intr_pending/
+pend_inst/clear_pending drop external pends at/above it.
+Pins: existing stir_pends_and_gates (F407 boot, STIR500) +
+new per_map_irq_count_gates_registers_and_stir (ISER2 partial
+0x03FFFFFF, ISER14/IPR500 RAZ, STIR89-ok/90/500-denied at 90,
+STIR467-ok at capacity) + nvic_irq_count_from_svd_census_and_
+mhu_exception (90/195/150/MHU-512). Gates: stir+wide467+tz_
+38/38 green simultaneously; full release suite single-threaded
+first clean-tree run 1021 pass / 1 fail (otp_window mem churn,
+passes standalone) / 1 ignored; later runs under concurrent
+lane churn 1057 pass / 17 fail, all in other lanes' files
+(cpu partial-bind, gtzc, octospi, ramcfg/rif, siliconloop) —
+zero in nvic/stir. Both wasm targets built (LTO=off); 41 SVDs
+byte-identical (aggregate sha 355e0f13…); vendor bumped
+230->231 by this lane (CAN lane §165 then built v232 over the
+same tree — FE mirror re-sync to v232 is the mirror lane's).
+Node smokes: VERSIONS PASS (v232), test_m33_tz PASS, blinky
+F407G PASS. Nothing committed (ban).
+
+## 165. bxCAN CAN3 claim + CAN2SB shared filter-bank partition (2026-12-15)
+
+Law (RM0430 §32.9.4/§32.9.5 + Table 219, RM0090 §32.9.4, ST HAL
+HAL_CAN_ConfigFilter, SVD census f407/f413/f746/f765/f767/f769):
+CAN1+CAN2 share ONE 28-bank pool programmed only via the CAN1
+(master) aperture (CAN2 slave has no registers at +0x200..0x31C);
+CAN1 FMR CAN2SB[13:8] (reset 14, FMR reset 0x2A1C0E01) splits
+ownership live at RX: CAN1 banks [0,CAN2SB), CAN2 [CAN2SB,28);
+CAN2SB=28 -> all CAN1. There is NO CAN3SB field in any SVD/RM:
+in triple-bxCAN config CAN3 is an independent master with its
+own 14 dedicated banks (F413 @0x40006C00 IRQ 74-77; F765/F767/
+F769 @0x40003400 IRQ 104-107; HAL IS_CAN_FILTER_BANK_SINGLE).
+Pre-fix model: private per-node pools + fixed 14/14 (filter_off),
+FMR write dropped CAN2SB (`value & 0x3F`), CAN3 unclaimed.
+
+Implemented (can.rs, pool lives on the CAN1 master's fields;
+CAN2 compat-window alias at current CAN2SB via try_borrow master
+scan — silicon CAN2 aperture does not exist, documented compat
+for in-tree bare-metal guests; CAN2SB=0-write keeps previous
+split, documented compat for FMR=1/0 full-write guests, so
+deliberate CAN2SB=0 (all-to-CAN2) is the one unrepresentable
+split). FINIT entry no longer clears filter registers (silicon;
+the pre-fix clear-all wiped banks on re-init and failed the
+split pin). CAN3 claimed by SVD name arm (f413/f765/f767/f769
+maps) with own 14-bank window; mod.rs seat map includes CAN3.
+Pins (fail-pre verified): fmr_cansb_field_stored_and_reset_is_14,
+cansb_split_boundary_gates_acceptance_per_owner (live repartition
+at sb=20), can2_window_aperture_shares_pool_at_cansb,
+can3_claimed_on_f413_with_own_14_banks (seats 74-77, bank14
+nonexistent), can3_claimed_f767_tx_and_cansb28_all_to_can1
+(seats 104-107, TX completes, sb=28 extreme). CAN-area cargo
+20/20; full suite 1035 pass / 22 fail all in other lanes' files
+(cpu-mem cache, gtzc, siliconloop FDCAN/RAMCFG, wb0-flash,
+octospi, rcc-wb — none in can.rs). Node: m0_can PASS; board
+matrix can_demo/can_test/can_host_rx 27/27 on the v232 build
+(no guest firmware change needed). Both wasm targets rebuilt
+(LTO=off, wasm-opt -O4), vendor v231->v232, 41 SVDs byte-identical
+before/after. Residuals: FINIT reception gate not implemented
+(pre-existing leniency); filter priority/FMI pre-existing;
+JS facade onCanRx tap for node 3 needs per-chip CAN3 base
+(F413 0x40006C00 vs F7 0x40003400) — follow-up; DBGMCU CAN3
+freeze bit differs F4 (APB1FZ2.27) vs F7 (APB1_FZ.13), unwired.
+Nothing committed (ban).
+
+## 165b. CAN3 verification note (duplicate section number, append-order artifact)
+
+The CAN3 lane's §165 record above and the stir lane's §166 share
+the 165 slot by completion order (both appended as ## 165-class
+records in sequence; numbering collision is clerical only).
+CAN3 pins re-verified by parent post-quota:
+cansb/can3_claimed/fmr_cansb + siliconloop fdcan claims 6/6 PASS
+(the duplicate-lane snapshot reds were transient mid-edit
+states). stir_pends_and_gates + wide-467 + tz_ 38/38 green at
+lane close (§166). Nothing committed (ban).
+
+## 167. WB0 FLASH_CTRL programming execution: COMMAND macro engine (model B) (2026-12-15)
+
+Determined model B (not F4 CR/KEYR): SVD COMMAND enum + HAL
+stm32wb0x_hal_flash{,_ex}.c — ADDRESS=((addr-NVM_BASE)>>2),
+DATA0..3, COMMAND opcode (ERASE 0x11/MASSERASE 0x22/WRITE 0x33/
+MASSREAD 0x55/SLEEP 0xAA/WAKEUP 0xBB/BURSTWRITE 0xCC/OTPWRITE
+0xEE/KEYWRITE 0xFF), poll IRQRAW CMDDONE. Implemented in
+flash_ctrl.rs: erase queue (2K page at ADDRESS<<2 page-aligned,
+mass = family window, JS-clamped), program queue
+queue_flash_program(addr,[u32;4],n:u8) -> flash_take_program ->
+cpu.flash_program_word (NOR, mem.rs) -> flash_program_applied
+(Peripherals dispatch; FlashCtrl completes on either confirm);
+tick busy windows (W16/B32/OTP16/E128/M640/quick4) complete
+in-model absent JS confirm (flash.rs MER contract); CMDSTART
+at issue/clears at completion; busy-issued COMMAND -> CMDERR
+dropped; idle-illegal/forbidden-burst (CONFIG DIS_GROUP_WRITE)
+-> error|CMDDONE; SLEEP gates all but WAKEUP (bit5); IRQSTAT =
+masked IRQRAW view, both w1c; unmasked flags pend FLASH_IRQn 0;
+PAGEPROT segments (RM0505 SIZE/OFFSET) block WRITE/BURST/ERASE
+(complete, queue nothing; MASSERASE not gated). Pins:
+wb0_write_word/burst_write(+dis_group)/page_erase/mass_erase/
+illegal_command/command_while_busy/busy_window_ticks/sleep_gates/
+irqstat_masked_w1c/keywrite_massread/burst_erase_alignment/
+pageprot_blocks + mem wb0_flash_program_word_is_nor_and_clamped
+(wb0/flash_ctrl filter 21/21 PASS post-merge; two WB0-FLASH lanes
+ran concurrently and merged — queue/mem/JS pieces deduplicated
+to one set). Guest proof: firmware/wb0_flash_test (cortex-m0plus
+bare metal, HAL-shaped sequence, marker WB0 FLASH PASS) via
+site/test_wb0flash.mjs PASS on vendor v233 build (both wasm
+targets rebuilt LTO=off + wasm-opt -O4, 41 SVDs byte-identical,
+emulator v63). Matrix: WB09KE Internal FLASH ⚠️->✅ (own-map
+guest proof); WB05KZ stays ⚠️ (shared model, no chip-specific
+proof). Residuals: OTPWRITE queues at OTP base but the apply
+drops (ROM window has no backing store — documented in code);
+MASSREAD LFSRVAL value is a store (READOK+CMDDONE modeled);
+KEYWRITE keys are the DATA0..3 stores HAL reads back.
+Nothing committed (ban).
+
+## 168. WB0 FLASH_CTRL execution: COMMAND macro engine (model B) (2026-12-15)
+
+Determined Model B (not F4 CR/KEYR): SVD COMMAND enum +
+HAL stm32wb0x_hal_flash{,_ex}.c — ADDRESS=((addr-NVM_BASE)>>2),
+DATA0..3, COMMAND opcode (ERASE 0x11/MASSERASE 0x22/WRITE 0x33/
+MASSREAD 0x55/SLEEP 0xAA/WAKEUP 0xBB/BURSTWRITE 0xCC/OTPWRITE
+0xEE/KEYWRITE 0xFF), poll IRQRAW CMDDONE. Implemented in
+flash_ctrl.rs: erase queue (2K page at ADDRESS<<2 page-aligned,
+mass = family window, JS-clamped), program queue
+queue_flash_program(addr,[u32;4],n:u8) -> flash_take_program ->
+cpu.flash_program_word (NOR, mem.rs) -> flash_program_applied
+(Peripherals dispatch; FlashCtrl completes on either confirm);
+tick busy windows (W16/B32/OTP16/E128/M640/quick4) complete
+in-model absent JS confirm (flash.rs MER contract); CMDSTART
+at issue/clears at completion; busy-issued COMMAND -> CMDERR
+dropped; idle-illegal/forbidden-burst (CONFIG DIS_GROUP_WRITE)
+-> error|CMDDONE; SLEEP gates all but WAKEUP (bit 5); IRQSTAT =
+masked IRQRAW view, both w1c; unmasked flags pend FLASH_IRQn 0;
+PAGEPROT segments (RM0505 SIZE/OFFSET) block WRITE/BURST/ERASE
+COMPLETE, queue nothing). Pins:
+wb0_write_word/burst_write(+dis_group)/page_erase/mass_erase/
+illegal_command/command_while_busy/busy_window_ticks/sleep_gates/
+irqstat_masked_w1c/keywrite_massread/burst_erase_alignment/
+pageprot_blocks + mem wb0_flash_program_word_is_nor_and_clamped
+(wb0/flash_ctrl filter 21/21 PASS post-merge; two WB0-FLASH lanes
+ran concurrently and merged — queue/mem/JS pieces deduplicated
+to one set). Guest proof: firmware/wb0_flash_test (cortex-m0plus
+bare metal, HAL-shaped sequence, marker WB0 FLASH PASS) via
+site/test_wb0flash.mjs PASS on vendor v233 build (both wasm
+targets rebuilt LTO=off + wasm-opt -O4, 41 SVDs byte-identical,
+emulator v63). Matrix: WB09KE Internal FLASH ⚠️->✅ (own-map
+guest proof); WB05KZ stays ⚠️ (shared model, no chip-specific
+proof). Residuals: OTPWRITE queues correctly but the apply
+drops (WB0 ROM window has no backing store — documented);
+MASSREAD READOK latches unconditional; LFSRVAL store. Completion
+timing modeled. Nothing committed (ban).
+
+## 169. Multi-load partial-bind abort + class-2 residue classified (2026-12-15)
+
+Follow-up to §148 (snapshot-restore). The deferred channels complete a
+faulting multi-access instruction with dummy data past the faulting
+element; rsemu binds per element (DDI 0403E.b B1.5.10: loaded-before
+stays bound, faulting/later registers unchanged, base restored).
+Now exact in the decoder: `system::FAULT_SEQ` bumps on every successful
+pend_* latch; thumb.rs multi-access arms (PUSH16/POP16/STMIA16/
+LDMIA16, wide LDM/STM incl. POP.W/PUSH.W, LDRD/STRD, VLDM/VSTM/VPUSH/
+VPOP both forms) snapshot it and abort at the first element that
+changes it — faulting destination unwritten, no writeback, SP/base
+restored (unless Rn itself already loaded), r15 left at the insn for
+the loop-top precise raise. Fused paths unchanged (documented
+residual). Pins (fail-pre verified: faulting Rd was 0 in all):
+`ldmia_partial_bind_on_busfault`, `pop16_partial_bind_on_busfault`,
+`ldrd_second_word_fault_binds_first_only`,
+`pushw_partial_store_aborts_and_restores_sp` (MPU subregion-isolated
+deny on exactly the deepest store word), `vldmia_partial_bind_on_busfault`.
+
+S6 recount on this tree (200/800 random + curated): 205/240 PASS,
+891/1040 PASS. Class-2 sub-shapes: stacked-PC diffs remain 0;
+reg-zeroed lines 26 → 19 vectors, ALL classified non-multi-load
+(corpus generates no LDM/POP/LDRD insns): rand016 = class-10
+FSMC-window benign-0 (documented policy, untouched); rand137 =
+MRS-sysm decode split; rand451/rand489/rand588 = branch-even/
+INVSTATE routing (class 12); rand324/rand730 = fetch-attribution
+BX-to-0 family; rand381/rand599/rand981 = addr-0 alias (class 6);
+remainder = USG-vs-BF handler-routing splits downstream of
+alignment/bus precedence. Ram-only residue (4) = return/fetch frame
+words (class 9/11 residue). UNALIGNED CFSR-only (22): reclassified
+with code evidence — rsemu banks MMFSR/UFSR by target state
+(`set_cfsr_of`, swap_masked 0xFFFF00FF, BFSR shared) while ours is
+one shared Scb.cfsr word, so the sticky is cross-state visible;
+harness reads differ by bank. Identified-ours, scoped out of this
+lane (SCB banking surgery, class-9 follow-up).
+
+Gates: cargo 1076/1076 single-threaded (first fully-green run in
+several lanes); precise_* + partial pins green; test_mpu PASS,
+test_fpu_irq PASS, probe_freertos PASS. Both wasm targets rebuilt
+(flock, LTO=off, wasm-opt -O4 via build:wasm), 41 SVDs restored
+cmp-clean; vendor v234/__doomVer 242, app 156, emu-worker 92,
+doom 168/worker 185. Nothing committed (ban).
+
+## 170. FDCAN3/RAMCFG/RISAF law hunt: all three closed (2026-12-15)
+
+Full record `.pw-scratch/lawloop/LAW.md`. (1) FDCAN3 variant:
+G474 FDCAN3 is REAL (DS12229 + RM0440 §44 + SVD @0x40006C00 —
+the §159 "superset artifact" note was wrong); N6 three modules
++ shared 2560-word RAM (Zephyr dtsi offsets); H7/U5/H5 SRAMCAN
+strides from SVD/CMSIS. Name-claim follows SVD presence,
+variant by FDCAN_SIDFC, IRQs+RAM geometry from census facts.
+(2) RAMCFG implemented (ramcfg.rs): ECCE/SRAMER gates, SRAMBUSY
+self-clear window, WPR/ECCNMI sticky; RM0486 resets override
+all-zero SVD resetValues (conflict documented). (3) RISAF/RIFSC/IAC
+implemented storage+locks (rif.rs) per RM0486 §6.4/§8.6;
+enforcement predicates pinned but denied-outcome is the §140
+GTZC-class blocker (needs mem hooks over 192 RISUP indexes +
+DMA CID attribution) — documented store. The 4 red lawloop pins
+were model defects (register-name exactness + 0x400 slot cap
+cutting PPSR@0xFB0/RAMCFG@0x480+), fixed model-side, pins
+untouched. Verified locally 19/19 (lawloop+ramcfg+rif filtered);
+full suite 1076/0 at lane close. Versions v235. Adjacent finding:
+G491 FDCAN2 SVD omission (LAW.md). Nothing committed (ban).
+
+## 171. MPCBB/TZIC access enforcement implemented (RM0456 §5.4.2, rsemu-transcribed) (2026-12-15)
+
+Closes §140 blockers (i)(ii)(iv) (+(v)): gtzc_judge in
+Peripherals consulted in mem.rs after SAU+MPU, loop-top fetch
+gate in cpu/mod.rs, fast_plain stands down under enforcement.
+Outcome table per RM0456: NS data→Secure RAZ/WI+flag; NS
+fetch→Secure bus error+flag; S data→NS block RAZ/WI+flag
+unless SRWILADIS; S fetch→NS bus error+flag; S data→NS
+peripheral passes; S fetch→peripheral bus error; unpriv data→
+priv silent RAZ/WI (no flag/error); unpriv fetch→priv bus
+error no flag; NS SECCFGR/PRIVCFGR reads authorized; NS→TZIC
+RAZ/WI+flag (Secure-only §5.5); fetch from GTZC regs bus error.
+TZIC functional: SR latch, FCR W1C, IER mask, level IRQ8 =
+OR(SR&IER) re-evaluated on set/write/clear (discriminator
+pinned). Storage gates completed (TZSC per-bit §5.6.2/5.6.5,
+SP gates, L5 no-PRIV judge). 18 gtzc pins green (verified
+locally); TF-M compat: NS entered @1,620,000 identical to
+§137 baseline with enforcement live. Remaining stores:
+MPCWM watermark gating (rsemu parity), non-TZSC TZIC sources,
+DMA master attrs, INVSECSTATE RCC consumer, deep-offset judge
+coverage. Versions v236. Nothing committed (ban).
+
+## 172. Boot2 HCI deafness RESOLVED (works now); pbdrv drain residual remains (2026-12-15)
+
+Two-boot probe (genuine IWDG expiry via RLR=0): boot2 HCI
+transport works end-to-end — Reset CC accepted @750 steps,
+epoch-2 ops byte-identical to healthy boot1 (0xc03, 0x1001,
+patch×26 … 0x2017×2), deaf=false. Mechanism code-verified:
+watchdogReboot→fullReset→reinitModel installs fresh Usart
+(empty rx_buf by construction) + reset_runtime_state clears
+DMA mirrors/queues; UART_OUTPUT preservation is TX-only,
+irrelevant to RX. No BKPR involvement (driver sources clean,
+BKPR0-3 zero both sides). §102 loose end CLOSED.
+Residual (spawned): boot2 REPL still doesn't drain — USB
+re-enumerates, HCI init completes, identical poke fires, guest
+stays in pbdrv_init (SS 2/48, no adv-enable cmds, no
+START_REPL) — pbdrv busy-drain class, not reset residue.
+Nothing committed (ban).
+
+## 173. INVSECSTATE RCC consumer: documented-store close (census verdict) (2026-12-15)
+
+Full record .pw-scratch/invsec/REPORT.md. Demand census (~/fwzeph):
+INVSECSTATE=1 setters ZERO (all 89 InvertSecureState hits are HAL
+defs; TF-M target_cfg round-trips reset 0 via Get/ConfigMem,
+mutating only Sec/Priv arrays); Zephyr boards/soc/drivers ZERO;
+SRAMxEN writers ZERO (Zephyr clock drivers, TF-M Src, HAL RCC Src,
+emulator firmware/); TF-M RCC_SECCFGR writes also ZERO. Law sharpened:
+selection predicate verbatim (RM0456 §5.8.1/§5.11.1 + H563 SVD enums:
+clock-secure = any-secure-in-MPCBB XOR INVSECSTATE, per-instance);
+RM0456 Ch.11 fetched — §11.5.1 pins the SECCFGR-class observable (NS
+read 0 / write ignored / no event) but Table 117 has no SRAM row and
+Ch.11 never mentions INVSECSTATE/MPCBB (0 hits): MPCBB-clock
+observable + scope (ENR vs SMEN — L5 has SMEN-only bits — vs H5 LPEN)
+unpinned. rsemu-dev-stm32 explicitly storage-only ("RCC and the ports
+do not listen") — §171 judge parity. Reset SRAMxEN=1 makes the gate
+unobservable for compliant guests. Verdict per task rule (zero demand
+AND rsemu store): documented-store close; gtzc.rs header already
+states it; CR bit30 store pin stands (gtzc 18/18 single-threaded
+under flock). Unblock: RM text naming the MPCBB-clock observable/
+scope, or a silicon-proven INVSECSTATE=1 guest. No Rust touched,
+versions v236 unchanged. Nothing committed (ban).
+
+## 174. SCB CFSR banking: MMFSR/UFSR per-state, BFSR shared (2026-12-15)
+
+Banked law verified in rsemu (set_cfsr_of pre-escalation target,
+swap_masked 0xFFFF00FF, BFSR shared). Implemented: cfsr_ns/mmfar_ns
+banks in Scb, tz_swap_cfsr in tz_swap_banks, latch_cfsr_of helper;
+pend_stkof converted from post-switch live-RMW to explicit
+target-bank latch. Pins tz_cfsr_mmfsr_ufsr_banked_per_state +
+tz_cfsr_bfsr_bfar_shared_both_states (fail-pre: Secure 0x82
+leaked into NS). S6 recount: 891→973 PASS (diffs 149→67), all
+83 baseline CFSR-only diffs closed except rand168 (BFARVALID
+over-latch, separate). Deliberate divergence kept: rsemu's
+BFHFNMINS-hidden BFSR/HFSR/BFAR NS masking NOT implemented
+(pin spec requires BFSR visible both states — documented).
+Guest CFSR write stays store-semantics (pre-existing).
+Full suite 1080/0 at lane close. Nothing committed (ban).
+
+## 175. Boot2 pbdrv drain: CPACR poke must re-apply after watchdog reboot (2026-12-15)
+
+Two-boot discrimination complete: boot1-vs-boot2 snapshots
+identical at poke (busy, processes, BKPR, OTG regs). Root cause
+is harness artifact: create-time CPACR poke stands in for the
+bootloader's FPU enable; watchdogReboot→fullReset clears CPACR
+(silicon-faithful), boot2's first VFP compute then NOCPs into
+the fault handler (SS frozen 2/48). Guest never enables FPU
+itself (no CPACR literal in binary). Re-applying the poke at
+boot2 reset-send → boot2 REPL PASS (print(40+2)=3 over the
+full two-boot cycle). On silicon the bootloader re-enables FPU
+on every reset including IWDG — harness must re-apply, same
+class as GPIO/RTC carve-outs. No model defect. Nothing
+committed (ban).
+
+## 176. Firmware hunt loop: F722 CLI PASS (6 defects), L496 shell PASS, FMUv2 §70, H743 guest wall (2026-12-15)
+
+Queue exhausted 4/4. (1) PX4 FMUv2: banner + Pixhack-detect then
+loud halt @8.8M (BFAR heap_end → poisoned stack → 0xf0f0f0f0);
+bit-identical F407 map, cadence-sensitive = §70 family; Fault
+Log Armed not reached (fault precedes peer attach). (2) Betaflight
+F722 unified 2026.12.2: CLI banner PASS after 6 defects fixed+
+pinned (scalar VMAXNM/VMINNM + VSEL + VRINTA/N/P/M/R/Z/X arms,
+small-F7 OTP window 0x1FF07800, ITCM fetch prefers mapped RAM
+when alias_data_low=false, UART7/8 guarded slots on F405/F415
+seats 82/83). (3) Betaflight H743 unified: no banner in 1B inst
+fault-free watch (USB never enables, micros/delay loops) —
+faithful-guest/harness wall, needs preset/IMU-peer lane.
+(4) Zephyr nucleo_l496zg shell PASS (uart:~$ + help + version;
+harness map fixes only). Full record .pw-scratch/fwhunt3/REPORT.md.
+Nothing committed (ban).
+
+## 177. WB0 FLASH residuals closed: CMDSTART stay, DIS_GROUP single-write, OTP store (2026-12-15)
+
+(1) CMDSTART: already silicon-correct in tree (complete() never
+clears it; only w1c does — pins cover JS-confirm + tick paths).
+(2) DIS_GROUP_WRITE=1: already fixed in tree (BURSTWRITE queues
+DATA0 as single word per RM0505 §9.3.2, PAGEPROT first; pin
+wb0_dis_group_write_burst_lands_single_word). (3) OTPWRITE apply
+drop FIXED: FlatMemory gains wb0_otp backing store (1KB @
+0x10001800); flash_program_word NOR-applies into it (whole-word
+drops at straddle/past-end mirroring flash arm); reads consult
+it under the WB0 flash-base gate (read8/read_range overlay);
+guest stores still drop (macro-only programming); clone_memory
+copies it. Pins wb0_otp_program_applies_nor_and_reads_back +
+wb0_otpwrite_queues_at_otp_base (verified locally in filter).
+E2E probe PASS (0x0BADF00D readback @0x10001810). Residuals
+documented: past-store OTP offsets drop; DMA read_ram_byte
+doesn't consult OTP store (pre-existing ROM-window class).
+Full suite 1095/0 at lane close. Nothing committed (ban).
+
+## 178. TZIC aware sources + deep-offset judge coverage landed (2026-12-15)
+
+Closes the §171 residuals "non-TZSC TZIC sources" and "deep-offset
+judge coverage"; DMA master attrs verdict = documented store.
+Record .pw-scratch/tzicsrc/REPORT.md (source map with per-bit SVD
+citations for U5/H5/L5; RM0456 ch.3/5/7/10/11/15/17/18/23/52/63/64
+fetched to the scratch).
+
+Deep offset: gtzc_judge_port windows follow claimed slot spans
+(slot-exact containment first: PKA +0x2000, OTG_FS +0x5000), fallback
+= nearest preceding port with window max(0x400, slot span, silicon
+override: DMA2D 0xC00 CLUTs, H5 ETH 0x1170). Pins
+gtzc_enf_deep_offset_port_windows (PKA+0x800 mem-level, OTG+0x900,
+DMA2D+0x800, TIM2/TIM4 non-swallow).
+
+Aware sources (gtzc_judge_aware + gpdma.rs internal gates): FLASH_REG
+(all geoms, §7.5.1 offset sets) and FLASH pages (geom1 only —
+SECWM/SECBB predicate from the u5_store; H5/L5 Flash models carry no
+SECWM seats = store); GPDMA1/2+LPDMA1 channels (§17.4.14/§18.4.14,
+judge raises GPDMA1F/GPDMA2F/LPDMA1F + gpdma.rs may_touch/SECCFGR
+write gates rsemu-faithful); SECCFGR-write-only event class for
+RCC (§11.5.1 — secured bits explicitly NO event, Table 117 masking
+is a model-internal store), PWR (§10.8.1), EXTI (§23.6.6), SYSCFG
+geom1 (§15.2.2 + CSLCKR any-access). Stores with reasons pinned in
+REPORT: RTC/TAMP (no faithful SECCFGR seats in-model), OTFDEC
+(event law unpinned in ch.52), H5 SBS (RM0481 unfetched), L5
+SYSCFG/DMA1/DMA2/DMAMUX1 (RM0351 unfetched / no seats), FLASH INV
++ HDP, per-bit secured-function masking in RCC/PWR/EXTI/SYSCFG.
+DMA attrs: GPDMA/LPDMA execute no transfers here, L5 DMA has no
+SEC/PRIV seats, DMA2D runs in JS — missing pieces itemised
+(DmaTransfer fields + service_sync_dma/JS-drain judge calls).
+
+Pins (fail-pre 6/6 verified): gtzc_enf_deep_offset_port_windows,
+gtzc_enf_flash_reg_and_memory, gtzc_enf_gpdma_channel_and_deep,
+gtzc_enf_aware_config_write_flags, gtzc_enf_h5_l5_aware_spots,
+gpdma_seccfgr_gates_and_channel_may_touch. Gates: gtzc+gpdma+flash
+77/77 PASS single-threaded under flock; dma/mpu/tz_/rcc filter
+145 pass / 1 fail (rcc wb_layout shift-overflow = concurrent
+lane's rcc.rs WIP, untouched here). Both wasm targets rebuilt
+(flock, LTO=off, wasm-opt -O4), 41 SVDs cmp-identical after
+restore, vendor v239->v240, test_versions PASS. Node: test_m33,
+test_m33_tz, test_dma2d, test_dma, test_flash all PASS.
+Nothing committed (ban).
+
+## 179. §165 CAN3 residuals closed: facade node-3 poll + DBGMCU freeze (2026-12-15)
+
+(1) JS facade onCanRx/onCanTx for node 3: stm32f4.js CHIPS gain
+CAN3 for the four SVD-CAN3 maps (f413zh/f765ii/f767zi/f769i — census
+of all 41 SVDs; F746/F756 have NO CAN3 seat) with per-chip
+`can3Base` (F413 0x40006C00, F7 trio 0x40003400 — the seat differs,
+CAN_BASE global {1,2} can't carry it). _pollEvents resolves base
+per node (undefined seat = skip), _evLast seeds node 3. Proof:
+test_stm32f4_api Test 6b (fail-pre: can list + no fire; post:
+onCanRx(3,0x123,3,[AA BB CC])) ALL PASS.
+(2) DBGMCU CAN3 freeze: law corrected vs §165 shorthand — ST CMSIS
+headers (Arduino 2.12.0 cache) show a SINGLE APB1FZ @0x08 on F413
+with DBG_CAN3_STOP at bit27 (no separate APB1FZ2 register in the
+struct); F765/F767/F769 bit13 (f769 SVD DBG_CAN3_STOP@13 concurs).
+Wired: dbgmcu_frozen_can3(sys, base) + Can.mmio base set by mod.rs
+at construction (seat-presence detection is ambiguous — F7 CEC
+squats 0x40006C00, F413 I2S2ext squats 0x40003400). Consumer (CAN
+has no TIM-style counter tick; staging/reception are synchronous):
+receive_frame gated while frozen; stage_mailbox latches TXRQ +
+holds (tx_held), tick() re-stages on resume. CAN1/CAN2 freeze bits
+(25/26, previously stored-only) gain the same consumer. Pins
+fail-pre verified: can3_freeze_bit_position_is_family_law (dbgmcu),
+can3_freeze_gates_rx_and_holds_tx_until_resume (can). Gates:
+can::tests 12/12 + dbgmcu 3/3 single-threaded under flock; full
+suite 1094/1 (rcc wb_layout = concurrent lane WIP, untouched).
+Both wasm targets rebuilt (flock, LTO=off), 41 SVDs byte-identical
+(aggregate sha 355e0f13…), vendor ->v242 (re-checked at bump;
+concurrent lanes had moved it 237->241 during this lane).
+Node: can/can_inject/candemo/m0_can + api ALL PASS.
+Nothing committed (ban).
+
+## 180. MPCWM watermark gating implemented (closes the §171 residual) (2026-12-15)
+
+Law (record .pw-scratch/mpcwm/LAW.md): RM0456 §5.4.2/§5.4.3/§5.6.8-10
++ HAL MPCWM switch + CMSIS bases; RM0438 §5.3.2/§5.5.6-7 for L5.
+Grant: SREN && LENGTH!=0 subregions, START/LENGTH x granularity
+(128K external, 32B BKPSRAM), saturation clamp at window size,
+A∩B overlap = SEC/PRIV AND (Tables 36/37), default SEC+PRIV at
+TZEN=1 (NS+NPRIV pass at TZEN=0). Denied outcomes = the §171 MPCBB
+table minus SRWILADIS (MPCBB-only per §5.4.2): NS->SEC data
+RAZ/WI+flag, fetch bus error+flag; S->NS watermark RAZ/WI+flag
+(data) / bus error+flag (fetch); unpriv->PRIV silent data RAZ/WI,
+fetch bus error no flag. rsemu-dev-stm32 itself is storage-only
+for MPCWM (no outcome to transcribe there). Windows: U5 MPCWM1
+OCTOSPI1 0x90000000, 2 FMC_BANK1 0x60000000, 3 FMC_BANK3 0x80000000,
+4 BKPSRAM 0x40036400/0x50036400 2K (NOT 0x38800000 — that is H7),
+5 OCTOSPI2 0x70000000 (all 256MB, flags SR4.16/17/17/18/19); H5
+same + MPCWM3B->FMC_SDRAM_BANK_1 0xC0000000, MPCWM4B->
+FMC_SDRAM_BANK_2 0xD0000000, BKPSRAM 4K (flags 18/19/19/19/20/19);
+L5 NSWMR scheme (NS areas, flags SR3.2/3/3). TF-M never programs
+MPCWM (platform grep + tfm_s.elf literal scan) — defaults stand.
+
+Implemented: `gtzc_judge_mpcwm` (+L5 NSWMR arm) behind the
+existing gtzc_judge hook (mem.rs data + loop-top fetch);
+write_tzsc SRLOCK arm gated off for geom3 (L5 0x40 = MPCWM3
+ANSR, no CFGR/SRLOCK). Pins fail-pre 5/5 -> pass:
+gtzc_enf_mpcwm_octospi1_default_and_subregion (default SEC,
+subregion open, S->NS no-escape, straddle, fetch rows, PRIV
+silent/fetch), _bkpsram_32b_subregion, _overlap_and_saturation,
+_h5_sdrambank_and_bkpsram_judge, _l5_nswmr_judge. Gates
+(single-threaded, flock): gtzc 28/28, tz_ 36/36, mpu 13/13,
+mem 41/41, full suite 1095/0 at lane build; gtzc filter
+re-verified 28/28 on the merged tree after the §178/§179 lanes.
+Builds: both targets (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical after restore (aggregate 355e0f13...); this lane
+bumped vendor v239->v241, the §179 lane then rebuilt the merged
+tree ->v242 (shipped bytes include MPCWM; test_versions PASS
+@v242). TF-M compat on the v242 bytes: probe_ns2 30M, NS ENTERED
+@1,620,000 (= §137/§171 baseline), faulted=false, TF-M/Zephyr
+markers present; test_m33 + test_m33_tz PASS.
+Residuals: L5 MPCWM3 flag = shared MPCWM2F bit3 inference (no
+MPCWM3F in L552 SVD/CMSIS); L5 NSWMR saturation-on-write
+readback truncation not stored (judge clamps; HAL writes
+in-bounds); CFGR/R reserved-bit masking not stored (verbatim
+storage, judge extracts defined bits; rsemu masks); DMA-master
+MPCWM attribution (DMA unjudged, §171 store stands); FEATURES/
+docs GTZC-row sync left to parent. Nothing committed (ban).
+
+## 181. INVSECSTATE RCC-clock consumer implemented (geom1+3; geom2 pinned) (2026-12-15)
+
+Revisit of the §173 documented-store close with fetched-current RM
+text (full record .pw-scratch/invsec2/REPORT.md). Law now pinnable:
+predicate RM0456 §5.8.1/§5.11.1 + RM0481 §5.8.1 (clock_is_secure =
+any-secure-in-MPCBBz XOR INVSECSTATEz, per instance); observable =
+RM0456/RM0481 §11.5.1 secured-bits class ("Nonsecure read returns 0
+and write accesses are ignored. No illegal access event is
+generated" + "clock enable during low-power modes control bits...
+are also secure in RCC_AHBxENR...RCC_AHBxSMEN..."); scope per Ch.11
+tables/SVD census (U5 SRAM1-4 EN+SMEN, H5 EN+LPEN, L5 SMEN only;
+AN5371 Table 39 corroborates L5 SMEN). Implemented:
+gtzc_rcc_sram_clock_mask in gtzc.rs (0 when enforcement off/TZEN=0),
+applied in rcc.rs u5 default arms (U5) + wb AHBxSMENR arms (L5);
+NS read0/write-preserve per bit, no TZIC event, Secure unaffected,
+reset defaults unchanged. H5 (geom2) table+predicate pinned in
+gtzc.rs but unapplied: H5 RCC takes no u5/wb flip (APB1ENR1+ICSCR1
+discriminator absent on stm32h563 SVD) — waits for H5 RCC reseat.
+SRAM4AMEN/SRAM5-6/BKPSRAMEN excluded (documented). Demand census
+unchanged (HAL plain macros, TF-M zero setters — law-only landing,
+§173's unblock condition met by RM text, not by a guest). Pin
+gtzc_enf_rcc_sram_clock_bits_follow_mpcbb_invsecstate (fail-pre
+mask-neutralization verified). Gates single-threaded under flock:
+gtzc 30/30, rcc 19/19, tz_ 36/36; both wasm targets rebuilt
+(LTO=off, wasm-opt -O4), 41 SVDs byte-identical (355e0f13…),
+vendor v242->v243, test_versions + test_m33 + test_m33_tz PASS.
+Nothing committed (ban).
+
+## 182. GTZC-class residuals: L5 MPCWM flags corrected + DMA-master attribution (2026-12-15)
+
+L5 (RM0438 §5.3.3/§5.7.6 + CMSIS, full record .pw-scratch/l5flag/LAW.md):
+MPCWM3 is real (FMC_NAND), sharing FMC_MEMF bit2 with MPCWM2 (NOR);
+OCTOSPI1_MEMF is bit3 — §180 had the bits swapped (L552 SVD names
+MPCWM1F@2/MPCWM2F@3 misled; RM/CMSIS win). Fixed in gtzc.rs L5_MPCWM
+((1,2,3) OCTOSPI, (1,2,2) FMC both), pin updated fail-pre + BKPSRAM row
+(no L5 MPCWM BKPSRAM window exists — TZSC port, not watermark).
+DMA attribution (.pw-scratch/dmaattr/): L5 classic DMA1/2 CCR
+SECM/SSEC/DSEC/PRIV snapshot at stage (F1 mask widened geom3);
+DMA2D TZSC bits → job words 14/15, JS judge per line (geom1);
+F4/MDMA/BDMA inherit-snapshot (judge inert, no SEC seats);
+GPDMA/LPDMA channel_master_attrs ready (skeleton, no transfers).
+DmaTransfer{src_secure,dst_secure,privileged} + gtzc_judge_ctx +
+gtzc_judge_dma_side; all gated on gtzc_enforcement(). Pins
+dmaattr_l5_snapshot_judge/gtzc_enf_dma2d_job_attrs fail-pre→pass;
+TF-M probe nsAt=1620000 identical baseline. Nothing committed (ban).
+
+## 183. Yellow-proof wave 1: H7/F7/G4/F0 columns (2026-12-15)
+
+Honest-bar proof upgrades (chip-specific e2e/pin only; checker 50x44 0 bad):
+H742II 1->9 OK, H750VB 1->11 OK (eth trios h742/h750 + fpdp twins +
+blinky + functional-readback pin: GPIO/EXTI/WWDG, FLASH ACR, LTDC SSCR,
+CRC vector, RNG drain, OTG2 seat; H750-only CRYP AES + HASH SHA256
+vectors). F767ZI CAN ->OK (can3 pin on own map + freeze bit13).
+G431KB UCPD ->OK (CFG1 write/readback on own map).
+F042F6/F072RB/F030R8 DMA ->OK (per-map MEM2MEM behavioral pins);
+F072RB USB ->OK (Zephyr cdc_acm enumeration+echo at F072 sizes).
+Everything else deliberately held: slot/census-only evidence does not
+upgrade datapath rows (boot proves only RCC/FLASH/GPIO/SysTick/USART).
+M33 quintet + N657X0 lane still running at record time.
+Nothing committed (ban).
+
+## 184. Yellow-proof wave 1 (cont.): M33 quintet + N657X0 (2026-12-15)
+
+3 upgrades (checker 50x44 0 bad; .pw-scratch/m33prove/REPORT.md):
+U585AI QUADSPI ->OK (TF-M e2e Arm A BL2 OCTOSPI2 indirect path on
+stm32u585.svd + octospi datapath pins); U585AI Internal FLASH ->OK
+(guest OPTR/BOOTADD0/SECWM reads through U5 seats — flagged: program
+apply not guest-proven on-map); L552ZE DMA ->OK (dmaattr L5 snapshot
+pin on stm32l552.svd — flagged: mem2mem only, DMAMUX unexercised).
+Held: GPIO/EXTI/watchdog composite (blinky = PA5 toggle only),
+CRYP/HASH/RNG/PKA (TF-M attribution unprovable), U585/H563 DMA
+(GPDMA skeleton), H573/L562/N657 (blinky/census tier only).
+Wave-2 M33/N657 functional-pin lane spawned. Nothing committed (ban).
+
+## 185. AE3 imlib: sensor detected, kernels end-to-end (2026-12-15)
+
+Furthest marker: REPL 42 -> image.Image/get_pixel -> get_statistics()
+-> median(3) returns {64x48 rgb565} -> debayer to_grayscale completes
+(vdebayer_load_rows_inner); PAG7936 sensor detected (Chip ID 0x7936,
+@0x40) + csi.CSI()/reset()/pixformat() pass. 5 defects fixed+pinned:
+VCVTR EE-space arm (fpu_vcvtr_ties_away); MLAVA misclaim gate
+(bits11:9=111 — vmov.f32 s15 decoded as VMLAVA, corrupted pointers);
+VIWDUP/VDWDUP wrap semantics (QEMU oracle, VDDUP bit12 split);
+VMOV lane<->GP unified decode; AlifI2c NACK law (TX_ABRT latch, no
+phantom RX queue). Snapshot walls: framesize(QQVGA) register prog vs
+zero regfile; no Alif CSI/DCMIPP capture model (no frame source).
+Verified locally: mve_+vcvtr+viwdup 33/33, versions v244 PASS.
+Full record .pw-scratch/ae3imlib/REPORT.md. Nothing committed (ban).
+
+## 186. FE NRF24 dual-peer wiring landed (FEATURES #8 residual closed) (2026-12-15)
+
+FE tree (wt-stm32f4) only; engine untouched, nothing committed either tree.
+Census: runner buildBusSpecs already registered one spiRegfiles entry
+per NRF24 module and add_spi_regfile links pairs at registration — the
+one gap was the CE-flush hook never being called (MAX_RT retained head
+could never retry). Fix: runner records per-peer {peri,cs,cePin},
+nrfCePoll samples CE from GPIO ODR and calls spi.nrfAirFlush on rising
+edges (feature-detected, deduped). FE vendored bytes lag engine by hash
+but already carry the full air API (proven by execution, not a blocker).
+Proof: nrf_air_test guest all 19 markers PASS on FE bytes; runner-shape
+probe phases 1-3 PASS, phase-4 retained head delivered ONLY after host
+flush (NOFLUSH=1 control fails phase 4); unit test 2/2 PASS. Residuals:
+JS RadioEnvironment is telemetry shadow (engine regfile is wire truth);
+CE sampled per slice; both radios share default bus. Full record
+.pw-scratch/fe_nrf24/REPORT.md. Nothing committed (ban).
+
+## 187. Smallprove: last single-digit ⚠️ columns closed (2026-12-15)
+
+All 8 remaining ⚠️ cells on F413ZH/F412CE/F446RE/F469II/H743ZI/H745ZI
+upgraded to ✅ (checker 50×44 0 bad; all six columns 0 ⚠️) via
+test-only native pins through each chip's own SVD map
+(`smallprove_tests` in peripherals/mod.rs, 7 pins PASS): F413ZH LPTIM
+`f413_lptim_counter_through_map` (ARR/CMP counter, CMPM/ARRM, IRQ97);
+F412CE DFSDM `f412_dfsdm_injected_settle_through_map` (injected sinc3
+ones settle +FS in JDATAR, JEOCIE IRQ61); F446RE CEC
+`f446_cec_tx_rx_through_map` (TXEND exact-tick, RX 0xAB/0xCD, IRQ93),
+SPDIFRX `f446_spdifrx_bmc_decode_through_map` (BMC X-subframe decode
+to DR audio/V/C/PT), I2S/SAI
+`f446_i2s_sai_audio_capture_through_map` (I2S2ext IRQ36 + SAI1 IRQ87 +
+SAI2 IRQ91 DR writes reach host audio capture — conjunction covered;
+i2s_sai_test expectFail on F446 is the firmware's I2S3ext-seat
+assumption, SPDIF_RX owns that seat in silicon); F469II LTDC touch
+`f469_ft5336_touch_image_through_map` (FT5336 regfile image @0x38 read
+over I2C3 on the F469 map, TD_STAT/X/Y decode + LTDC SSCR; the
+frontend touch component itself is chip-independent, F429ZI ✅
+stands); H743ZI/H745ZI SWPMI
+`h743_h745_swpmi_loopback_through_maps` (LPBK echo, peer inject,
+IRQ115, wire-log TX). Residuals: SPDIFRX interrupt seat — model pends
+hardcoded 97 vs F446 SVD SPDIF_Rx=94 (no per-map hook; polled decode
+proven, interrupt path not — runtime follow-up, out of this lane's
+no-runtime-change scope); F469 touch pin simulates the FT5336 image
+in the engine regfile (the documented mirror surface), it does not
+re-prove the frontend component. FEATURES matrix + prose updated for
+these six columns only; AGENTS matrix block re-synced.
+Record .pw-scratch/smallprove/REPORT.md. Nothing committed (ban).
+
+## 188. Yellow-proof wave 2: F0/WB0 columns (+46 cells) (2026-12-15)
+
+F042F6 3->11, F072RB 3->11, F030R8 2->10, G071RB 1->8, WB09KE 2->9,
+WB05KZ 1->9 OK (checker 50x44 0 bad; test-only f0prove2_tests 12 pins:
+CRC vector through map, TIM PSC/CNT advance, I2C/SPI CR readbacks,
+ADC EOC+DR (WB0 CTRL->EOC both maps), FLASH ACR F0/G071 + WB05-map
+FLASH_CTRL WRITE queue/CMDSTART/CMDDONE, RTC BKP storage, WB0 RNG
+drain, G071 DMA MEM2MEM->IRQ9, GPIO/EXTI/WWDG-IWDG on F042/F072/F030).
+Load-bearing findings (fix lanes spawned): (1) WB09/WB05 DMA EN
+PANICS — single "DMA" IRQ17 not parsed into channel seats
+(dma.rs stream_irq) — runtime defect; (2) G071 EXTI IMR1@0x80 reads 0
+and G071 RTC seats differ (CR@0x18, no BKP in SVD) vs canonical model;
+(3) WB0 SVDs have no EXTI block (GPIO row held, correct).
+Full record .pw-scratch/f0prove2/REPORT.md. Nothing committed (ban).
+
+## 190. Yellow-proof wave 2: F7 columns (+45 cells) (2026-12-15)
+
+F767ZI 5->15, F756ZG 4->15, F765II 3->14, F769II 2->15 OK (checker
+50x44 0 bad; f7prove2_tests 9 pins verified locally 9/9 on merged
+tree: FLASH ACR+KEYR, LTDC SSCR, GPIO/EXTI/WWDG readbacks, CRC
+vector, RNG drain, CRYP AES-128 + HASH SHA256 vectors, USB OTG FS
+enumeration/EP1 roundtrip, DAC SWTRIG, TIM prescaled compare, ADC
+EOC+DR, RTC calendar advance, bxCAN1 RX/TX + CAN3 own-bank).
+F767 Ethernet ->OK (f767 fam joins USART_NEW_LAYOUT; eth trio pass;
+bare demos stay honest expectFails). Held: I2C/SPI (storage-tier
+pin), SD/SDIO/DCMI/QSPI/DMA2D/JPEG/DFSDM (need guest-memory/host
+services), FPU/FSMC/I2S/CEC/SPDIFRX/LPTIM (no chip-specific e2e),
+F765 Ethernet (no fam built), F769 LTDC touch. GPIO-row caveat:
+readback-tier evidence (H7 precedent), edge/expiry not guest-proven.
+Full record .pw-scratch/f7prove2/REPORT.md. Nothing committed (ban).
+
+## 191. WB0 DMA EN panic fixed: single-vector seats + unseated degrade (2026-12-15)
+
+Closes the §188 load-bearing finding (1). Census: stm32wb09.svd +
+stm32wb05.svd DMA @0x48700000 carry ONE interrupt (DMA=17) for 8
+F1 channels (DMA_CCR1..8) — the only exact-name DMA vector in the
+41-SVD census. Fixes: (1) mod.rs dma_f1_seats seats EVERY channel
+from an exact-name controller vector ([17;8] on both WB0 maps;
+inert on DMA1/DMA2 maps, which use channel-token names); (2)
+dma.rs stream_irq no longer panics on unknown/unseated controllers
+— returns -1 (the DMA_STREAM_IRQ none-sentinel mark_dma_completed
+guards), so EN on any map degrades fault-free (transfer stages,
+ISR flags latch, only the pend is absent); the two direct pend
+sites (FIFO-error, DBM-direct error) gained irq>=0 guards so -1
+can never reach set_intr_pending; (3) flip_stream_target accepts
+"DMA" as the slot-0 owner (dma_global_slot already bases it at 0)
+— WB0 now settles EN/CNDTR at TC and CIRC-requeues like DMA1.
+Panic audit: stream_irq:112 was the only runtime panic!/unwrap on
+a seat lookup in dma.rs (all other unwraps are test-only; stream/
+channel index sites are bounds-guarded). Pins (fail-pre verified:
+panic at EN / CNDTR stuck 16 / seats None): wb0_dma_seated_irq17_
+tc_settle_and_circ + wb0_dma_unseated_en_degrades_without_panic
+(dma.rs) and wb0_dma_mem2mem_through_maps (WB09+WB05: seats [17;8],
+CH1 MEM2MEM descriptor staged, TC->IRQ17, ISR GIF|TCIF|HTIF).
+Gates (flock, single-threaded): dma filter 91 pass (3 gpdma reds =
+concurrent GPDMA-exec lane WIP in gpdma.rs:712/:949, untouched);
+f0prove2 13/13, wb0 33/33; full lib 1166 pass / 15 fail, all 15 in
+other lanes' subjects (gpdma x3, g071seats EXTI/RTC, g4l4 wave2,
+m33prove2, rcc h5/wb, gtzc h5, smallprove spdifrx94, mve_misc1) —
+zero in dma.rs. Both wasm targets rebuilt (flock, LTO=off,
+wasm-opt -O4), 41 SVDs byte-identical after restore (aggregate
+355e0f13...), vendor v244->v245, test_versions PASS; node
+test_dma + test_wb0flash + test_blinky_f407g PASS. Matrix:
+WB09KE/WB05KZ DMA ⚠️->✅ (checker 50x44 0 bad; WB09 9->10,
+WB05 9->10 OK). Record .pw-scratch/wb0dma/. Nothing committed (ban).
+
+## 192. Helium tail: VRINT vector + imm-shift/VCMP/VMINNM gates (§164 loud surface) (2026-12-15)
+
+AE3 census by execution ground truth (llvm-objdump HP+HE, 2410 unique
+q-vector encodings / 7629 sites through real mve_decode): 96 loud
+unique pre-fix. Landed (pins fail-pre `mve_tail_*` cpu/tests.rs):
+(1) VRINTA/N/P/M/Z/X.F32 vector (FFBA space, GAS vr.s; AE3 vrintm
+FFBA26C6) — new VrintVec kind before VNEG/Misc1, bits19:17=101
+template gate (without it VMVN-reg FFB0 05C4 misdecodes as VRINTZ —
+caught by Misc1 pin, fixed); lane law mirrors scalar: A/N/P/M/Z no
+IXC, X FPSCR-mode+IXC, SNaN quiets+IOC. (2) Imm-shift even imm6:
+phase-3-ext gate required b16=1 (amount parity) so every even-amount
+VSHRI/VSHLI/VRSHRI was loud (FF9E0050 et al., 35 unique) — dropped.
+(3) VMINNM vector: FpMaxNm b21==0 gate contradicted sz=2 (b21 is
+sz[1]) — dropped. (4) VCMP cond bit7: decode folded cond[1] into Qn
+and rejected Qn>=8; bit7 is cond in both forms, Qn=bits19:17 only
+(AE3 FE23 0FC3 ne / FE17 1F80 lt / FE2D 0F8B hi). Verified
+already-implemented: ED widening VLDRB/H .s32/.u32 (§164 ~15 sites
+were mnemonic-census false positives — phase-1 widening arm claims
+ED95/FD99/ECB9 correctly; new verification pin
+mve_tail_ed_widening_loads_verify passes pre-change) and VIWDUP
+(§185 stands, zero loud viwdup/vidup in census). Post-fix census
+36 loud unique: FD vector-base gather 20 (vldrw.u32/vstrw.32 [qN,imm],
+arm_cfft), EE3x scalar-by-GP FP 15 (vmul.f32/vfma.f32/vshl.s32-gp/
+vcmp.f32-zr, py_ml_*), signed gather EC90 1 — next-lane surface.
+Gates (flock): mve_ 37/37; full lib 1179/7/1 (7 = concurrent
+peripheral lanes, zero cpu/); both wasm targets rebuilt (LTO=off,
+wasm-opt -O4), 41 SVDs restored, vendor v245->v246 test_versions
+PASS. AE3 re-probe unchanged: median completes {64x48 rgb565}
+identical batches/samples to §185 (framesize/CSI walls untouched).
+Full record .pw-scratch/mvetail/REPORT.md. Nothing committed (ban).
+
+## 193. Yellow-proof wave 2: G4/L4 columns (+66 cells) (2026-12-15)
+
+G491RE 1->22, G431KB 2->23, L432KC 1->25 OK (checker 50x44 0 bad;
+g4l4_wave2_prove_tests 15 pins lane-verified 15/15: CRC/RNG/FLASH
+ACR+KEYR/GPIO+EXTI/WWDG/TIM3 IRQ29/ADC EOC+DR/DAC/I2C flow/SPI
+transfer/RTC via TAMP (G4) + BKP (L432 at silicon seats)/FDCAN
+loopback/bxCAN delivery/USB_WB SETUP pma_off=0x400/AES vector/
+CORDIC sin/FMAC FIR/LPTIM/DMA+DMAMUX/COMP (L432)/SWPMI/LCD/TSC/
+DFSDM/QUADSPI/FIREWALL functional through own maps). Held 13 cells:
+FPU/SD-over-SPI/SDIO/I2S-SAI peer proofs. Seat defects found (fix
+lane spawned): COMP g4_layout detector keys COMP_C7CSR so 4-comp
+G491/G431 SVDs mis-seat INPSEL; L432 USB PMA +0x100 vs silicon
+USB_SRAM +0x400; OPAMP TCMR-name detector miss; CRS IRQ WB-seat 42
+vs silicon 75/82; bxCAN BTR mask drops LBKM; L432 BKPR20-31 beyond
+model's 20. Parent pin re-verify hit concurrent-lane compile churn
+(E0433 mid-edit snapshot); lane's own 15/15 stands at its close.
+Full record .pw-scratch/g4prove2/REPORT.md. Nothing committed (ban).
+
+## 194. Yellow-proof wave 2: M33/N657 columns (+127 cells) (2026-12-15)
+
+U585AI 3->21, U575ZI 1->20, H563ZI 1->18, H573 1->20, L552ZE 2->19,
+L562 1->21, N657X0 1->18 OK (checker 50x44 0 bad; test-only
+m33prove2_tests 8 pins in peripherals/mod.rs + m33_l562_dma_mem2mem_
+judged in cpu/tests.rs, m33 filter 10/10: CRC vector, TIM prescaled
+count, RTC SSR/TR tick (g0-seat aware), ADC EOC+DR, DAC DOR, RNG
+drain, LPTIM CMPM, HASH SHA-256 + AES ECB (WB seats U585/H573/L562,
+canonical N657 CRYP) + PKA MODEXP 5^117 mod 23 + CORDIC sin + FMAC
+FIR, OCTOSPI/XSPI indirect read, USB FS smokes (DWC2 SETUP/EP1
+U5/N6, F1-style EP0 SETUP H5/L5), COMP DAC-vs-pin, DFSDM settle,
+SPDIFRX BMC decode, FLASH ACR/KEYR seats, judged L562 DMA mem2mem,
+I2C/SPI CR1 + UCPD CFG1 readbacks). Disclosed gaps: EXTI IMR at
+model-canonical seat (SVD IMR1@0x80 misses every flip on v8m maps);
+H5/L5 FLASH lock readbacks at model CR seats; I2C/SPI at CR1-store
+tier (F0-lane precedent vs F7-lane hold — parent call). Held: CAN/
+ETH/SD/SDIO/DCMI/FMC/I2S/VREFBUF/FPU/DMA2D/JPEG/DMAMUX/OPAMP/TSC/CRS
++ GPDMA-skeleton DMA (U5/H5/N6). Incidental: 1-token size-arg fix in
+g4l4 lane's RTC pin (blocked shared build). Full record
+.pw-scratch/m33prove2/REPORT.md. Nothing committed (ban).
+
+## 195. Parent bar corrections to wave-2 F0/M33 cells (2026-12-15)
+
+Consistency with the F7/H7 bar (storage-only evidence does not prove
+datapath rows; wrong-seat asserts do not count — G071 precedent §188):
+downgraded 33 cells FEATURES->AGENTS synced, checker 0 bad.
+(1) I2C master + SPI master ->WARN on the 13 chips whose only proof
+was CR1-store tier (F042/F072/F030/G071/WB09/WB05 + U585/U575/H563/
+H573/L552/L562/N657); G4/L4 keep theirs (flow/transfer pins).
+(2) GPIO.EXTI.watchdogs ->WARN on the 7 v8m chips: lane asserted EXTI
+IMR at model-canonical 0x00; SVD census (parent-verified) puts IMR1
+@0x80 on every v8m SVD — reseat lane spawned, restore on fix.
+Footnote bullets for f0prove2/m33prove2 predate this correction.
+Nothing committed (ban).
+
+## 196. SPDIFRX per-map IRQ seat (closes the §187 residual) (2026-12-15)
+
+Census (all vendor SVDs claiming SPDIFRX, interrupt entries):
+F446 SPDIF_Rx=94; F746/F756/F765/F767/F769 SPDIFRX=97; H742/H743/
+H745/H750 SPDIF=97 (peripheral SPDIFRX); N657 SPDIFRX=152
+(SPDIFRX_S secure alias derivedFrom, no entry/slot). U5/H5/L5 have
+no SPDIFRX block (SAI SPDIF protocol mode only). All @0x40004000.
+Pre-fix the model pended hardcoded 97 everywhere (spdifrx.rs fire),
+so F446 guests got a spurious IRQ97 entry / missed their IRQ94
+handler, and N657 likewise (152).
+Fix (CEC/LPTIM pattern): SpdifRx gains `irq_num` (default
+SPDIFRX_IRQ=97 in new()), `set_irq`/`irq_num` pub(crate), fire()
+pends the instance seat; mod.rs from_svd gains a SPDIFRX override
+block after CEC — exact-name SPDIF_RX/SPDIFRX, first SVD interrupt
+value by base. No-SVD/minimal maps keep 97.
+Pins (fail-pre verified: F446 seat pin FAILED pre-fix pending 97,
+F746 pin passed): f446_spdifrx_irq_seat94_through_map (decoded
+frame + RXNEIE pends 94, not 97), f746_spdifrx_irq_seat97_
+through_map (97, not 94) in smallprove_tests; unit
+irq_seat_override_pends_map_line_not_default +
+irq_seats_from_svd_maps (F446 94 / F746 97 / H743 97 / N657 152)
+in spdifrx.rs. Gates (flock, single-threaded): spdifrx filter
+11/11 (incl. m33_spdifrx_through_map + the §187 polled pin
+f446_spdifrx_bmc_decode_through_map), smallprove 9/9. Both wasm
+targets rebuilt (flock, LTO=off, wasm-opt -O4; second build from
+the merged tree after the §191 lane landed mid-lane), 41 SVDs
+byte-identical after restore, vendor v248->v249 (re-checked at
+bump — concurrent lanes moved 244->248 during this lane),
+test_versions PASS, node test_blinky_f407g PASS on built bytes
+(wasm sha256 8b29324d...). Record .pw-scratch/spdifseat/REPORT.md.
+Nothing committed (ban).
+
+## 197. G071 EXTI/RTC G0 seat flips (closes §188 defects 2+3) (2026-12-15)
+
+Census law (stm32g071.svd): EXTI @0x40021800 — RTSR1/FTSR1/SWIER1
+@0x00-0x08, split RPR1/FPR1@0x0C/0x10, EXTICR1-4@0x60-0x6C IN-BLOCK
+(3-bit port fields, 4 lines/reg, CMSIS EXTI_EXTICR1_*_Msk 0x7<<8*i —
+SYSCFG has no EXTICR on G071), IMR1/EMR1@0x80/0x84, IMR2/EMR2
+@0x90/0x94; grouped IRQs EXTI0_1=5/EXTI2_3=6/EXTI4_15=7. RTC
+@0x40002800 — TR/DR@0x00/0x04, SSR@0x08, ICSR@0x0C (INIT/INITF/RSF
+bits identical to canonical ISR), PRER/WUTR@0x10/0x14, CR@0x18,
+WPR@0x24, CALR@0x28, SHIFTR@0x2C, TS*@0x30-0x38, ALRMAR/ASSR/BR/BSSR
+@0x40-0x4C, SR@0x50 flags at NEW bits 0-5, MISR@0x54, SCR@0x5C
+w1c-clear; NO BKP/CALIBR/TAFCR registers; sole IRQ RTC_STAMP=2.
+Implemented: Exti::set_g0_layout (SVD key: bare RPR1+IMR1 AND
+EXTI0_1 interrupt — L552/L562 share bare seats but per-line IRQs,
+U5/H5/N6 EXTI_-prefixed; all excluded) with rpr1/fpr1 split
+pendings (scan_lines/fire_line dual-latch, SWIER1 sets both,
+w1c per-field + combined pr), in-block EXTICR storage consulted
+by line_level, grouped-IRQ fire arm (5/6/7, lines>=16 wakeup-only).
+Rtc::set_g0_layout (SVD key: bare ICSR+CR — also reseats
+G431/G474/G491/L552/L562/U575/U585 sharing the seat law; alarm/
+wakeup IRQs from the SVD census: ALARM/WKUP-named else
+RTC_STAMP/RTC shared vector else 41/2) with SSR@0x08/CR@0x18/
+CALR@0x28/ALRM*@0x40 seats, SR<->ISR flag translation (new bits
+0-5), MISR masked by CR IEs, SCR clears; canonical ISR/PRER/SSR/
+WUTR arms factored to shared helpers (byte-identical behavior).
+Pins (fail-pre verified: IMR1@0x80 read 0, SR@0x50 served BKP
+0xDEADBEEF): g071_exti_g0_seats_through_map +
+g071_rtc_g0_seats_through_map + g071_g0_flips_engage_and_f407_
+stays_canonical (flip OFF on F407 map) in g071seats_tests;
+unit g0_seats_are_reseated in exti.rs (SWIER->RPR/FPR, w1c split,
+EXTICR2 PB5 rising->RPR1-only + IRQ7-not-23, falling->FPR1) and
+rtc.rs (ICSR INITF, SR/MISR/SCR translation, alarm tick->IRQ2
+not 41). m33prove2 RTC pin reseated to G0 seats on U5/L5 maps
+(it asserted canonical SSR@0x28/BKP@0x50 — wrong-seat asserts
+per §195 bar). Gates (flock, single-threaded): exti 12/12,
+rtc 20/20, m33prove2 8/8; full lib 1184 pass / 3 fail / 1 ign
+(gtzc-h5, rcc-h5, ae3-claims — concurrent lanes, zero in
+exti/rtc). Both wasm targets rebuilt (flock, LTO=off, wasm-opt
+-O4; rebuilt from merged tree after the v249 concurrent bump),
+41 SVDs byte-identical after restore, vendor ->v250,
+test_versions PASS; node test_m33 + test_m33_tz +
+test_arduino_boards (nucleo_g071rb ok) PASS. Matrix: G071RB
+GPIO·EXTI·watchdogs + RTC ⚠️->✅ (wave-2 pin already proved
+G071 GPIO/IWDG/WWDG — the §188 composite lacked only EXTI;
+checker matrices FEATURES==AGENTS after flip). Residuals:
+L5/U5/H5/N6 EXTI seats still canonical-served (prefixed names /
+per-line IRQ routing needs its own flip; §195 downgrade stands
+there); COMP EXTI lines on G071 are 17/18 (CMSIS ADC1_COMP=12
+combined note) while comp.rs fires 20/21 — COMP row stays ⚠️,
+pre-existing; PRIVCR/SECCFGR/SMCR/SMISR seats on U5/L5 RTC read
+0 (documented stores). Record .pw-scratch/g071seats/REPORT.md.
+Nothing committed (ban).
+
+## 198. H5 RCC reseat + INVSECSTATE geom2 application (2026-12-15)
+
+Closes the §181 deferral. Census (stm32h563.svd @0x44020C00; H573
+identical): H5 seats coincide with U5 offsets (CFGR1@0x1C, ENRs@0x88,
+LPENRs@0xB0, BDCR@0xF0, RSR@0xF4) but CR/CFGR1 bits are H5-own
+(HSIRDY@1, CSION@8, PLL2ON@26; SW[2:0]/SWS[5:3], RTCPRE[13:8]).
+m33_blinky passed pre-reseat because it never touches RCC (zero RCC
+accesses in main/startup.c) — the H5 RCC had in fact taken the G0
+flip (RCC_CRRCR + no RCC_APB1ENR1): verbatim g0_store made plain
+store/readback work while every H5 bit semantic was wrong.
+Landed: h5_layout in rcc.rs (CR/CFGR1 H5 compose, CFGR2 canonical
+mirrors, BDCR live LSERDY/LSIRDY, RSR flags, reset-seeded verbatim
+store; h5 dispatch ahead of g0) keyed on RCC_CSICFGR in mod.rs
+(H5-unique across the 41-SVD census — only h563/h573; H7/N657
+excluded) + RCC_CSICFGR exclusion added to the G0 discriminator
+(the g0 mis-seat above; G071 unaffected). Geom2 mask applied in the
+h5 ENR/LPENR arms; gtzc table refactored to explicit (offset, MPCBB,
+bit) triples and the §181 LPENR pair corrected: ENR @0x8C swaps
+(SRAM2@31/SRAM3@30), LPENR @0xB4 does not (SRAM2@30/SRAM3@31 per
+H563 SVD fields). Pins: h5_layout_cr_cfgr_bdcr_seats (fail-pre:
+no-flip red, then g0-conflict red CR=3) +
+gtzc_enf_rcc_sram_clock_h5_geom2 (fail-pre by mask neutralization:
+left=1<<31 stored visible vs RAZ 0; reset seeds, per-instance
+MPCBB2 free, INVSECSTATE inversion, no-RCCF). Gates (flock,
+single-threaded): rcc 19 pass / 1 pre-existing wb_layout
+shift-overflow red (baseline-identical, untouched); gtzc 31/31;
+tz_ 36/36. Both wasm targets rebuilt (LTO=off, wasm-opt -O4),
+41 SVDs backup/restore byte-identical, vendor v250->v251,
+test_versions PASS; node test_m33 (h563/h573 PASS, baseline on
+v250 bytes identical) + test_m33_tz PASS on v251. No H5 TF-M probe
+exists; U5 geom1 outcomes unchanged. Record .pw-scratch/h5rcc/.
+Nothing committed (ban).
+
+## 199. GPDMA/LPDMA/HPDMA transfer execution landed (closes §159 skeleton) (2026-12-15)
+
+RM0456 ch.17 + SVD census (U575 GPDMA1 16ch IRQ29-36/80-87, LPDMA1
+4ch 114-117; H563 GPDMA1 8ch 27-34/GPDMA2 90-97; N657 GPDMA 84-99,
+HPDMA 68-83). CR EN 0->1 edge validates (§17.4.16 USEF subset:
+SDW/DDW=3, BNDT=0 without UB1, BNDT/SAR/DAR alignment, packing
+multiple-of-DDW) and stages one DmaTransfer (BDMA/MDMA contract):
+SWREQ=1 contiguous mem2mem -> MemCopy (core service_sync_dma);
+SWREQ=0 -> peripheral Read/Write via JS wProcessDma (DREQ picks
+side; stages at EN like BDMA — census: no request routing reaches
+GPDMA channels, REQSEL is internal-only). PAM packing maps to MDMA
+pack modes (Table 141). SR-read latch: TCF|HTF, BNDT=0, SAR/DAR
+advance by staged/packed bytes, EN clears; FCR w1c; MISR/SMISR live
+compose. Config regs read-only while EN=1; RESET aborts.
+Linked-list (LLR!=0) via MDMA-pattern fetch queue
+(queue_gpdma_link_fetch, drained in service_sync_dma read_range
+view): dynamic UT1..ULL word order, BNDT restore when UB1=0,
+LSM=1 parks loaded LLI until re-enable, null-LLI0 skips to fetch,
+fetch failure latches ULEF. Slots 40..104 (DMA_SLOTS 40->104;
+instance bases GPDMA1/GPDMA 40, GPDMA2 56, LPDMA1 72, HPDMA 88);
+mod.rs configure() parses SVD IRQ seats + channel census.
+Snapshot = §182 plan law (chan_sec&&SSEC/DSEC, PRIVCFGR) judged by
+both drains; may_touch gates EN staging on secure channels
+(NS write ignored, pinned). Parked+documented: fixed-side mem2mem,
+SBX/DBX/DHX/DWX exchange, 2D/BRC ch12-15, trigger-conditioned
+(TRIGPOL active) — EN stays, nothing stages. TCEM granularity
+simplified (TCF|HTF per block). Fetch read declines under
+MPU-on/UNALIGN_TRP guests (read_range/fast_plain, MDMA-identical)
+-> ULEF; lands proof at core level with MPU off.
+Pins (7 new, fail-pre verified): mem2mem stages+completion latch,
+USEF rejects, peripheral R/W stage, config-readonly-while-EN,
+GTZC secure snapshot + NS stage gate, linked chain, link-step
+park + cpu gpdma_linked_list_core_drain (LLI0+LLI1 bytes land
+through FlatMemory). Gates (flock, single-threaded): gpdma 15/15,
+dma 95/95, mdma 18/18, bdma 7/7; full lib 1207 pass / 1 fail
+(cpu census_tmp scratch-file test, other lane) / 1 ign. Node
+probe .pw-scratch/gpdmaexec/probe.mjs PASS on U575 (direct mem2mem
+lands+TCF/EN/BNDT/SAR; linked LLI0 lands, fetch ULEF under MPU-on
+guest as documented; TZEN=1 NS->secure-SRAM denial also observed
+by-law during bring-up). Both wasm targets rebuilt (LTO=off,
+wasm-opt -O4), 41 SVDs cmp-identical after restore, vendor
+v253->v254 (re-checked at bump; concurrent lanes 251->253 during
+this lane), test_versions PASS. Node test_m33_tz + test_m33 +
+test_dma PASS (dmaattr 2 pre-existing comprehensive FAILs
+unchanged; TF-M stages no GPDMA transfers per §184 so the judge
+never engages on its boot path). Matrix DMA cells for U5/H5/N6
+left to the matrix lane (U575 probe is chip-specific e2e
+candidate). Full record .pw-scratch/gpdmaexec/REPORT.md.
+Nothing committed (ban).
+
+## 200. U585AI DMA cell restored on GPDMA execution proof (2026-12-15)
+
+Parent cell flip after §199: U585AI DMA WARN->OK (full-system linked-
+list pin gpdma_linked_list_chain_stages_next_block instantiates
+stm32u585.svd Peripherals; parent re-verified gpdma filter 15/15).
+U575ZI/H563ZI/H573/N657X0 DMA stay WARN (probe scratch-only /
+census-tier) — durable-probe + own-map pin lane spawned. Checker
+50x44 0 bad. Nothing committed (ban).
+
+## 201. BF H743 unified wall closed: ADC ADCAL auto-clear (CLI banner) (2026-12-15)
+
+Discrimination (spin-site census + disassembly + live descriptor):
+post-enumeration guest spins in a two-site poll (0x080bf460 counter
+vs limit 633,600,000; 0x080bef9c polls `[r3+8]` bit31, timeout ->
+hang 0x80bf236). Entry writes CR=(CR&0x3ffeffc0)|0x80000000 and the
+descriptor base is 0x58026000 = ADC3 — Betaflight adcInit waiting
+for ADC calibration (CR bit31 = ADCAL). Model defect: new-layout
+CR stored ADCAL verbatim in new_cr_extra and tick() never cleared
+it; silicon auto-clears after ~82 ADC cycles (RM0435). Fix in
+adc.rs: adcal_deadline armed at now+82*clk_div on first bit31
+observation (tick after clk_div refresh + CR-read compose), bit
+cleared when due; pin h7_adc3_adcal_auto_clears_after_calibration
+through the H743 map (fail-pre verified; adc filter 28/28 PASS).
+Rebuilt both targets (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical after restore, ?v=251->v252 (concurrent lanes later
+rebuilt v254/v255 from the merged tree), test_versions PASS.
+Guest now enumerates and enters CLI; single-packet `version\r\n`
+(probe_cli3) returns the full banner "# Betaflight / STM32H743
+(H743) 2026.12.2 ... MSP API: 1.49 / config reset: EMPTY" —
+closes the §176 H743 faithful-guest-wall item (no IMU peer needed;
+byte-by-byte cli2 pacing was probe-side). Breakpoint at devfn entry
+perturbs this guest (observer race) — census used sampling +
+disassembly. Full record .pw-scratch/bfh743/REPORT.md.
+Nothing committed (ban).
+
+## 202. DMA cells earned: U575ZI/H563ZI/H573/N657X0 WARN->OK (2026-12-15)
+
+Closes the §200 residual (durable-probe + own-map pin lane). Test-only —
+no model change (§199's GPDMA execution already landed; pins pass
+against it unchanged, seat-exact with neighbour-negative asserts).
+Pins (gpdma.rs tests, 4 new; gpdma filter 19/19 PASS single-threaded
+under flock): `u575_gpdma1_mem2mem_through_own_map` (stm32u575.svd,
+GPDMA1 @0x40020000 CH0 seat 29), `h563_gpdma12_mem2mem_through_own_map`
+(stm32h563.svd, GPDMA1 seat 27 + GPDMA2 @0x40021000 seat 90),
+`h573_gpdma12_mem2mem_through_own_map` (stm32h573.svd itself — sibling
+pins do not transfer), `n657_gpdma_hpdma_mem2mem_through_own_map`
+(stm32n657.svd, GPDMA @0x40021000 seat 84 + HPDMA @0x48020000 seat 68).
+Shape per pin: full Peripherals::from_svd system, direct mem2mem
+EN|TCIE,SWREQ -> stage asserts (MemCopy, dma_name, slot, src/dst/size)
+-> mark_dma_completed -> TC pend at the SVD seat only -> SR-read latch
+(TCF|HTF, IDLEF, EN clear, BNDT=0, SAR/DAR advanced).
+Durable U575 e2e: .pw-scratch/gpdmaexec/probe.mjs converted to
+site/test_gpdma.mjs (bytes-land mem2mem + linked-list ULEF-under-MPU-on
+phases, 12 markers) and wired append-only into the package.json `test`
+chain after test_mdma_pack.mjs (test_dma.mjs sits in no chain — verified;
+the main chain is the pattern). `node site/test_gpdma.mjs` PASS on
+current vendor bytes (GPDMAEXEC TEST PASS).
+Matrix: DMA row U575ZI/H563ZI/H573/N657X0 ⚠️->✅ (own-map proof each;
+checker 50x44 0 bad; AGENTS chip-matrix block re-synced from FEATURES —
+only the DMA row differed). L552ZE/L562 DMA stay as-is (already ✅ via
+§184 judge pin). Scratch .pw-scratch/gpdmacells/. Nothing committed (ban).
+
+## 203. Helium remainder: FD sg_imm + EE FP-scalar/cmp/shift + signed gather (§192 surface closed) (2026-12-15)
+
+AE3 census recount (2410 unique q encodings through real mve_decode,
+temporary harness removed after): **36 loud → 0 loud**. QEMU
+mve.decode/translate-mve.c/mve_helper.c + GAS grids
+(.pw-scratch/mvetail2/gas/grid.s) as encoding/semantics truth.
+Landed (pins fail-pre `mve_tail2_*` cpu/tests.rs, 6/6): (1)
+`SgImm` vector-base immediate scatter/gather (FD90 5E04-class,
+20 unique): addr[e]=Qm[e]±imm7<<log2(esize), per-lane WB into Qm,
+.64 pairs on even .32 words; placed before the widening gate whose
+size==0 arm hard-None'd it. (2) `FpScalar` .F32 scalar-by-GP
+(VMUL/VFMA/VFMAS/VADD/VSUB; GAS b16 law — b16=1/F is VCMPGE, first
+cut collided, pin caught). (3) `FpCmpScalar` (EE3B 1FCF lt vs zr;
+exact dp compare, unordered⇒NE only, mask field applied).
+(4) `ShlScalar` in-place shift-by-GP (VSHL/VRSHL/VQSHL/VQRSHL
+scalar, sign-extended amount). (5) Signed gather EC90 6F02 +
+Gather msize semantics (transfers msize bytes, extend to esize,
+os scales by msize — the old arm transferred/scaled esize bytes,
+wrong for AE3 widening gathers it already claimed; phase-3
+VSTRB.32 pin expectations corrected 4B→1B/lane). TB declines
+coprocessor space by construction (>=0xE800), interpreter-only.
+Gates (flock, single-threaded): mve_ 43/43; full lib 1206 pass /
+1 fail (rcc wb_layout = §198 concurrent-lane baseline) / 1 ign —
+zero cpu/ reds. Both wasm targets rebuilt (LTO=off, wasm-opt -O4),
+41 SVDs byte-identical (355e0f13…), vendor bumped v252->v253 at
+build with concurrent lanes (§199/§201) landing the merged tree at
+v255 — test_versions PASS at v255. AE3 re-probe unchanged: median
+completes {64x48 rgb565}, 583 batches / 359 samples byte-identical
+to §185/§192. Deliberate remainders (no AE3 sites): FE vector-FP
+compare, FP16 scalar forms, VBRSR scalar. Full record
+.pw-scratch/mvetail2/REPORT.md. Nothing committed (ban).
+
+## 204. v8m split-register EXTI seat flip (closes §195 GPIO downgrade) (2026-12-15)
+
+Census (all 7 v8m SVDs, .pw-scratch/v8mexti/census.txt): shared
+split IP — RTSR1/FTSR1/SWIER1@0x00-0x08, split RPR1/FPR1@0x0C/0x10,
+SECCFGR1/PRIVCFGR1@0x14/0x18, EXTICR1-4@0x60 in-block, IMR1/EMR1
+@0x80/0x84; bank2 (lines 32-57, group@0x20-0x30 + IMR2@0x90) on
+H5/L5/N6 only (absent U5), bank3 (lines 64-77, @0x40-0x58 +
+IMR3@0xA0) N6 only. Bank1 = lines 0-31 (field-name law IM32@0/
+IM64@0 in IMR2/IMR3 — not 0-15/16-31). L5 swaps SEC/PRIVCFGR2
+(PRIV@0x34/SEC@0x38 vs H5/N6 @0x34/0x38). Per-line IRQs EXTI0=11
+(U5/H5/L5) / 20 (N6); lines >=16 wakeup-only. EXTICR port codes
+are full bytes (N6 PN=8..PQ=11 — G0's 3-bit mask would misroute).
+SEC_EXTI/EXTI_S derived aliases claim no slot; sec_window mirror
+serves them from the NS instance (pinned).
+Flip (exti.rs v8m_layout + mod.rs SVD-content block): IMR1-like
+AT OFFSET 0x80 (bare L5, EXTI_-prefixed U5/H5/N6) + RPR1-like +
+SECCFGR1-like — the offset check excludes canonical IMR1@0x00
+maps (name alone would mis-seat G4/F3/L4), SECCFGR1 excludes
+G071 (G0 grouped flip, §197), WB C1IMR1, H7 CPUIMR1. EXTI0
+vector + bank2/3 presence from the SVD census. SWIERn gated on
+IMRn sets both split pendings; RPRn/FPRn w1c independent; bank2/
+3 fire_line routes; SECCFGR/PRIVCFGR/LOCKR verbatim offset-keyed
+store (gtzc judge untouched). Canonical byte-identical off.
+Pins (fail-pre by flip neutralization: IMR1@0x80 left=0):
+v8m_exti_split_seats_through_maps (all 7 maps: seats, SWIER->
+RPR/FPR + per-line IRQ not 23/7, w1c splits, SECCFGR1 storage,
+EXTICR, banks, SEC mirror), v8m_exti_flip_engages_... (on x7,
+off F407/G071/G474), unit v8m_seats_are_reseated + absent-banks
++ PB5 EXTICR edge; m33prove2 EXTI asserts reseated to 0x80/0x00.
+Gates (flock single-threaded): exti 16/16, m33prove2 8/8,
+g071seats 5/5, full lib 1207/0/1. Both wasm targets rebuilt
+(LTO=off, wasm-opt -O4), 41 SVDs byte-identical (3fb821b2…),
+vendor v254->v255 + __doomVer 251->252 (re-checked at bump;
+concurrent lanes §198-§203 landed the merged tree at v255),
+test_versions PASS; node test_m33 + test_m33_tz PASS.
+Matrix: GPIO·EXTI·watchdogs ⚠️->✅ U585AI/U575ZI/H563ZI/H573/
+L552ZE/L562/N657X0 (FEATURES+AGENTS synced, checker 50x44 0 bad;
++1 OK each). I2C/SPI ⚠️ stand (different tier). Record
+.pw-scratch/v8mexti/REPORT.md. Nothing committed (ban).
+
+## 205. Six G4/L4 seat defects fixed (§193 residuals) (2026-12-15)
+
+Census: .pw-scratch/g4seats/CENSUS.md (SVD-parsed). (1) COMP: G491/G431
+SVDs carry COMP_C1..C4CSR only — detector keyed on COMP_C7CSR never
+flipped them (WB INPSEL[8:7]/PWRMODE/INMESEL seated on G4 fields).
+Now keyed on COMP_C1CSR + CSR census (G474=7, G491/G431=4); Comp
+clamps seats/evaluate to the census. (2) L432 USB: USB_FS @0x40006800
+derivedFrom USB_SRAM @0x40006C00 — PMA flip keyed on that derivedFrom
+(WB55 shares the base, no USB_SRAM parent, stays +0x100): pma_off
+0x400 + slot span 0x600. Residual: single IRQ67 unseated (HP/LP
+defaults) — disclosed, out of scope. (3) OPAMP: no SVD names a
+register "TCMR1" (G4 = OPAMPn_TCMR) — detector now any *_TCMR; G4
+mode becomes the silicon 12-word store (6 CSR + 6 TCMR @0x00..0x2C).
+(4) CRS: per-instance irq + CEC-pattern SVD injection (G4=75, L4=82,
+WB=42, H5=75, H7=144, U5/L5=74; F0 lists none, default kept).
+(5) bxCAN BTR mask 0x3FFF_FFFF dropped LBKM[30]/SILM[31] — now
+0xC3FF_FFFF (SVD field law). (6) RTC BKPR: [u32;32] + per-instance
+count from the RTC SVD census at claim (32: L432/L476/F303/F7×5;
+20: F4/WB incl. F407 dim-20 array; 5: F0).
+Pins (fail-pre 5/5 runtime reds: flip assert, pma 256≠1024, OPAMP
+mask, CRS 42≠75, BKPR31=0): g4seats_tests 5 pins (comp fields/count
+per map, L432 USB SETUP smoke mirroring the G4 pin, OPAMP CSR/TCMR
+seats ×3 maps, CRS pend vectors ×6 maps, BKPR census L432/L476/
+F746/F407/F0x2) + can btr_lbkm_silm_and_timing_bits_persist (fail-pre
+run blocked by a concurrent MVE lane's thumb.rs mid-edit break;
+asserts the exact mask the old store provably dropped).
+Gates (flock, single-threaded): g4seats 5/5, can 22/22, comp 9/9,
+crs/opamp/rtc/usb_wb/tamp/exti clean, g4l4_wave2 15/15; full lib
+1212 pass / 0 fail / 1 ign. Both wasm targets rebuilt (LTO=off,
+wasm-opt -O4), 41 SVDs backup/restore byte-identical (aggregate
+4773ed74…), vendor v255->v256 (re-checked at bump), test_versions
+PASS; node test_m0_can + test_blinky_f407g PASS on v256 bytes.
+Matrix: COMP G491RE/G431KB + USB OTG FS L432KC ⚠️->✅ (checker
+50x44 0 bad; FEATURES/AGENTS blocks synced). Record
+.pw-scratch/g4seats/REPORT.md. Nothing committed (ban).
+
+## 206. AE3 camera walls: framesize census + Alif CSI model (2026-12-15)
+
+Full record .pw-scratch/ae3cam/REPORT.md (probe1-20 logs, ELF disasm).
+(1) framesize(QQVGA) wall RECLASSIFIED: PAGFS trace idx=10, zero I2C
+traffic — the PAG7936 driver gate (0x8003b9dc) accepts only idx
+{11,12,34}, returns -1 before any bus activity (identical on
+silicon; §185's zero-regfile guess was never traced). framesize
+(QVGA) completes on the existing zero regfile peer: 28 tbl_b writes
++ 0x4e/0x4d/0x4c + exposure reads + ae_apply writes, all ACK,
+`fs-ok 320 200`. No peer change needed.
+(2) Alif CSI model landed (peripherals/alif_csi.rs, MHU-gated claim
+0x49030000+0x1000): census law from HP ELF — CR start bit0
+(0x1011 sequences), W1C status bit0 frame-done, EN 0x110071 gating
+the IRQ345 pend, +0x28 bytes/line|lines-1, +0x30 guest dest
+encoding (0x508xxxxx/0x5xxxxxxx reverse map), host-fed frame via
+new csi_feed_frame export (dcmi pattern, gradient default),
+completion paced 10 peripheral ticks (instant completion mutated
+guest queues via the handler's re-arm — probe9/10), abort cancel.
+Pins: claim fail-pre red -> green, csi_guest_addr, start/stage/pend
++ W1C, EN-gate + abort-cancel (3/3).
+(3) snapshot() completes end-to-end (`snap-ok 320 200`,
+CAM_IRQHandler runs, preview free-run rotates fills; pattern
+0x07e0f800 verified in guest RAM at both DMA dests) BUT returned
+image wraps never-filled slot A -> get_pixel (0,0,0): handler
+releases free-head A (queue dump: free=[A,E,F], cold-filled B in
+neither queue), framebuffer_to_image peeks ready head A, then
+imlib_debayer_image_awb (gains 1,1,1) zeroes B in place. Precise
+missing law: status bits 4-6 line interrupts during fill (handler
+ca68 path marks the filling buffer [fb+4]|=8 on silicon; model
+never sets them) — next-lane experiment: tick-paced line IRQs,
+plus second-snapshot-after-preview check. Gates (flock, LTO=off):
+both wasm targets + wasm-opt, 41 SVDs byte-identical (3fb821b2…),
+vendor v256->v257 + __doomVer 252->253 + emulator.js v64->v65,
+test_versions PASS, test_blinky_f407g PASS. Crash-resume verified
+(diff intact, SVD sha matched backup pre-build). Nothing committed (ban).
+
+## 207. Yellow-proof wave 3: H742II/H750VB columns closed (2026-12-15)
+
+All 29 remaining WARN cells per chip earned (58 flips, FEATURES
+assert-guarded, AGENTS block re-synced identical; checker 50x44
+0 bad): H742II OK 9->38 WARN 0, H750VB OK 11->40 WARN 0. Test-only
+module h7prove3_tests (25 pins, peripherals/mod.rs append) drives
+each datapath through the chip's OWN SVD map: I2C1 EEPROM
+write/read round-trip (wb layout), SPI3 JEDEC flash read (H7
+CFGR seats, CS via GPIOB BSRR), SD-over-SPI init+CMD17 512B exact,
+SDMMC1 CMD24->CMD17 round-trip, FDCAN1 loopback (unprogrammed
+fixed layout, TXBAR@0xD0/RXF0S@0xA4 H7 seats), DCMI fed-frame
+capture (FRAME/LINE/FIFO tail), FMC BCR1/BTR1 + bank0 tap events,
+SAI1/2/3 audio capture (IRQs 87/91/114), TIM3 prescaled compare,
+ADC1 new-layout EOC/DR, DFSDM sinc3 settle (IRQ110), DAC
+TEN/SWTRIG, VREFBUF CSR/CCR stores, DMA2D R2M job staging, JPEG
+PIL-vector decode (EOCF/HPDF, 768B drain), QUADSPI indirect read
+(OpenMV CCR at SVD slot 0x52005000), RTC calendar + BKP0/BKP31,
+DMA1 stream0 MEM2MEM stage->TC IRQ11, DMAMUX1 C1CR masks, CEC
+TXEND/RX @94, SPDIFRX BMC decode @97, LPTIM1 counter @93,
+COMP1 DAC-vs-pin + EXTI20/IRQ137, OPAMP1/2 CSR/OTR masks, HSEM
+lock/key/core flow, HRTIM master counter, MDMA ch0 SWRQ + BDMA
+ch0 MEM2MEM staging/completion, CRS sync/FECAP @144, SWPMI LPBK
+echo @115. Guest route (a) investigated: no h743 bare-demo matrix
+entries exist to mirror beyond blinky/fpdp (already OK rows);
+bare demos are F4-seat hardcoded (f767 precedent) — existing
+h742/h750 entries re-run PASS (MATRIX pass=5 fail=0 each on
+v258). MODEL DEFECT FIXED (one-line census, fail-pre pin
+BKP31R=0): RTC BKPR census stripped only bare "BKP" prefix, so
+H7 SVD names RTC_BKP0R..31R counted 0 -> default 20; now also
+strips "RTC_BKP" (mod.rs from_svd census). Shipped via the §206
+lane's merged-tree v257 rebuild (my fix predates it); verified in
+shipped bytes by node probe (BKP0R/BKP31R storage on both chips,
+v257 and v258) — no rebuild by this lane. DISCLOSED GAP (not
+fixed, out of one-line scope): FDCAN programmed-layout decode
+(addr2word/field shifts vs silicon word addresses) — pin uses
+the documented unprogrammed fixed-layout fallback; HAL-programmed
+H7 FDCAN guests need a dedicated decode lane. Gates (flock,
+single-threaded): h7prove3 25/25; regression filters (g4seats/
+rtc_bkp/variants3/h7_tests/fdcan) clean except concurrent
+m33prove3 n657_fdcan pin; full lib 1275 pass / 9 fail all in
+sibling wave-3 lanes' modules (f0prove3 x2, m33prove3 x7), zero
+in h7prove3/RTC. Node: test_board_matrix h742+h750 pass=5+5,
+test_blinky_f407g PASS, test_versions PASS (v258). Record
+.pw-scratch/h7prove3/REPORT.md. Nothing committed (ban).
+
+## 208. Yellow-proof wave 3: F767ZI/F756ZG/F765II/F769II columns (2026-12-15)
+
+59 cells flipped (assert-guarded ⚠️->✅, FEATURES+AGENTS blocks
+identical, checker 50x44 0 bad): F767ZI 15->30 OK (1 WARN left),
+F756ZG 15->28, F765II 14->29, F769II 15->31. Test-only module
+f7prove3_tests (15 pins, mod.rs EOF append) drives each datapath
+through the chip's OWN SVD map: I2C1 wb-layout eeprom round-trip,
+SPI1 MFRC regfile transfer, SD-over-SPI CMD17 512B exact, SDMMC1
+CMD24->CMD17 round-trip, DCMI DMA-path 32px drain + FRAME/IRQ78,
+QUADSPI indirect read (TC-before-drain, exact word), DMA1 S0
+mem2mem stage->TCIF/IRQ11, DMA2D M2M+PFC job words + RGB565->
+ARGB8888 convert + TCIF, JPEG 4:4:4 encode (EOCF/SOI/EOI,
+F767/F769), DFSDM sinc settle + FLT0/99 (F767/F765/F769), CEC
+TXEND-exact/RX @94, SPDIFRX BMC @97 (not 94), LPTIM1 CMPM/ARRM
+@93, SAI1(+SAI2 where claimed) DR->capture @87/91, F769 FT5336
+touch image over I2C3 wb seats. Guest route: new hand-copy
+firmware/fpu_f7 (exact-bit VFP add/sub/mul/div/sqrt/FMA/cvt)
+PASS x4 maps (board-matrix fpu_f7test); F765 Ethernet earned via
+new f765 fam (mirrors f767: 2M/512K/SP 0x20080000, USART_NEW_
+LAYOUT) + eth trio entries, PASS on v258 bytes. MODEL DEFECT
+FIXED (flagged, fail-pre pin): DMA2D IRQ hardcoded 56 (F429
+CMSIS) pended on F7 maps whose SVD seat is 90 — Dma2d gains
+irq_num (default 56) + from_svd override gated on SDMMC1-claiming
+maps (F7/H7=90, N6=60, U5=118 SVD-true; F429/F469 keep CMSIS 56
+despite SVD listing 90, pinned both ways). Gates (flock,
+single-threaded): f7prove3 15/15; dma2d 10/10, f7prove2+spdifrx+
+smallprove 28/28; f7prove+dma filter 130 pass / 1 fail
+(f0prove3 sibling-lane pin, untouched). Both wasm targets rebuilt
+here = web (flock, LTO=off, wasm-opt -O4), 41 SVDs byte-identical
+after restore (355e0f13...), vendor v257->v258 (+emulator v66,
+__doomVer 254; re-checked at bump vs the concurrent §206/§207
+bumps), test_versions PASS; node board-matrix dma2d_test/f429 +
+fpu_f7test x4 + eth_http_f765 PASS (6/6) on v258 bytes. Held:
+FSMC/FMC x4 (JS tap path, no engine proof on these maps). Record
+.pw-scratch/f7prove3/REPORT.md. Nothing committed (ban).
+
+## 209. Yellow-proof wave 3: M33/N657 columns closed (except FMC) (2026-12-15)
+
+All wave-2 held ⚠️ rows for U585AI/U575ZI/H563ZI/H573/L552ZE/L562/
+N657X0 earned or census-corrected (87 cells: 84 ⚠️->✅ + 3 ⚠️->N/A;
+checker 50x44 0 bad; FEATURES+AGENTS synced): CAN/FDCAN, Ethernet
+(H5/N6), SD-over-SPI, SDIO/SDMMC, DCMI, I2S/SAI, VREFBUF, FPU,
+DMA2D (U5/N6), JPEG (N657), DMAMUX (L5), OPAMP, TSC, CRS, plus
+I2C/SPI re-earned at transfer tier (the §195 CR-tier downgrades).
+Proofs: test-only m33prove3_tests (17 pins, peripherals/mod.rs
+append) — compact FDCAN loopback x6 + N657 programmable-fallback
+loopback (H7 seats TXBAR@0xD0/RXF0S@0xA4; SIDFC store asserted
+after; §207 fallback disclosure stands), I2C wb regfile write/read
+round-trip, SPI regfile transfer both layouts, SD-over-SPI
+CMD0/8/55/41/58 + CMD24->CMD17 512B exact, SDMMC CMD24->17 FIFO
+round-trip, DCMI fed-frame DMA drain, SAI1/2 capture at SVD seats,
+VREFBUF/OPAMP store masks, TSC injected-count acquisition, CRS
+SWSYNC/FECAP at SVD seats (74/75), DMA2D R2M staging+TCIF at SVD
+seats (118/60, §208 irq_num), JPEG PIL decode EOCF/HPDF 768B,
+ETH MACCR + MDIO PHY write/read round-trip, DMAMUX C1CR masks,
+census-absence asserts. FPU: guest firmware/m33_fpu_probe +
+site/test_m33fpu.mjs (exact bits 40800000/40700000/40800000/
+40600000, PASS x7 on shipped bytes; wired in test chain).
+TWO flagged one-line seat fixes (fail-pre pins in run logs):
+(1) SPI h7-layout detector suffix-matches SPI_CFG1/SPI_TXDR —
+U5/H5/N6 SVDs prefix register names, exact-name seating ran the
+F4 layout on those blocks (census: only H7/H5/U5/N6 define them);
+(2) FMC reg_off census accepts the N657 `FMC1` spelling (regs_at_zero
+was off, register window decoded as bank-0 data). Both fixes are
+in the shipped v259 bytes (node probe: U585 SPI1 SR TXP=1; no
+rebuild by this lane, §207 precedent). Census corrections
+⚠️->N/A: U585AI JPEG (no JPEG block in 202-entry SVD; RCC JPEGRST
+bit is template residue — F756 precedent), N657X0 DMAMUX (GPDMA-
+internal routing), N657X0 MDMA/BDMA (no such blocks). HELD: FMC
+x7 stays ⚠️ — from_svd FMC slots span only the register window
+(mod.rs full-span law keys on SVD base >= 0x60000000), so guest
+data-window accesses do not bus-route on H7/v8m maps (F7 §208
+precedent); register window + NAND/ECC slot datapaths pinned
+(m33_fmc_nand_ecc_through_maps), span fix needs its own lane.
+Reported defects (not fixed): TSC IRQ model seat 39 vs SVD 92
+(U5/L5; pin asserts EOAF/counters, L432 precedent); SYSCFG bus
+window shadows VREFBUF@0x40010030 on L5/G4 maps (pin reads slot-
+direct, G4 precedent); dma2d_job_done() host fn hardcodes slot
+base 0x4002B000 (N6 miss). Gates (flock, single-threaded):
+m33prove3 17/17; related filters 200/200; full lib 1286 pass /
+2 fail (rcc wb_layout = documented baseline; fdcan exploratory
+solo-green = full-suite order flake) / 1 ign. Node: test_m33 +
+test_m33fpu + test_versions PASS on v259 bytes. Record
+.pw-scratch/m33prove3/REPORT.md. Nothing committed (ban).
+
+## 210. Yellow-proof wave 3: small columns (F0/G0/WB0/G4/L4) (2026-12-15)
+
+52 cells earned (assert-guarded ⚠️->✅, FEATURES+AGENTS blocks
+identical, checker 50x44 0 bad): F042F6/F072RB/F030R8/G071RB/
+WB09KE/WB05KZ I2C+SPI (regfile-peer transfers, §195 CR-tier
+upgraded honestly), SD-over-SPI x9 (CMD0/55/41/17 byte-exact vs
+engine SdCard), F072 CAN (guest at 128K/16K, test_f072_can),
+F042/F030 USB (UsbWb SETUP+IN at +0x400 PMA), DAC/CEC/TSC/CRS
+(F0x2), G071 UCPD/VREFBUF/DMAMUX/LPTIM/COMP, WB09/WB05 DMAMUX+PKA
+(MODEXP 5^117 mod 23), G491/G431/L432 SAI capture + FPU (portable
+hard-float guest firmware/fpu_g4, PASS x3 maps), L432 SDMMC
+CMD24->17 round-trip. Test-only module f0prove3_tests (14 pins).
+MODEL DEFECTS FIXED (fail-pre pins): (1) thumb.rs plain-VRINT arm
+gate lacked the bit23=1 term — VSUB forms with Vn=7 (EE77) executed
+as VRINTX (Vm copy; fpu_g4 guest found it: 2.25-1.5 -> 2.0);
+pin fpu_vsub_vn7_not_vrintx. (2) SYSCFG dispatch window never
+enabled for SYSCFG_COMP (F0) / SYSCFG_COMP_OPAMP (F3/H7) names —
+EXTICR+COMP read 0 over the bus on F0x2 (probe-verified);
+window now keyed on those names too. (3) F0 packed COMP_CSR
+decode landed (syscfg.rs f0_layout: halves @0x1C, DAC-vs-pin
+compares; EXTI delivery documented store — line mapping not in
+cited headers). (4) G0 COMP layout (comp.rs g0_layout: INPSEL@8,
+4-bit INMSEL DAC@4/5, EXTI17/18 per CMSIS ITLINE12). (5) IRQ seat
+overrides from SVD census: SAI (76/74), TSC (8/77; also fixes the
+§209-reported U5/L5 39-vs-92 seat), PKA (13 WB0); G071 LPTIM1/2
+CMSIS fallback 17/18 (SVD declares none). Gates (flock,
+single-threaded): f0prove3 14/14; comp/syscfg/sai/tsc/pka/lptim/
+cec/crs/dac + f0prove2/g4l4/g4seats/smallprove/g071seats +
+map_claims/variants3 clean; full lib 1288 pass / 0 fail / 1 ign.
+Both wasm targets rebuilt (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical after restore (355e0f13...), vendor v258->v259,
+test_versions PASS. Node: test_fpu_g4l4 (x3) + test_f072_can +
+test_m0_can PASS on v259 bytes (both new tests wired in the
+package.json test chain). Held (census absence, stay ⚠️): WB09/
+WB05 GPIO row (WB0 SVDs carry no EXTI block — bundled row cannot
+conjunctively prove), WB09/WB05 DFSDM, WB09 CRYP (AES only in
+TRNG post-processing/radio, no CPU slot), WB09 COMP (no COMP
+block in the WB09 SVD). Record .pw-scratch/f0prove3/REPORT.md.
+Nothing committed (ban).
+
+## 211. FDCAN programmed-layout decode fixed (closes §207 gap) (2026-12-15)
+
+Census (SVD fields + HAL FDCAN_CalcultateRamBlockAddresses + Zephyr
+can_mcan_configure_mram): area starts FLSSA/FLESA/F0SA/F1SA/RBSA/
+EFSA/TBSA are absolute SRAMCAN word offsets at [15:2]; counts LSS/
+LSE/F0S[23:16], F1S[23:16]7b, NDTB/EFS[21:16], TFQS[29:24]; sizes
+RXESC F0DS[2:0]/F1DS[6:4], TXESC TBDS[2:0] (0=8B..7=64B, elem =
+2+bytes/4 words). Old addr2word/count extraction was already
+silicon-correct (node1-offset0 + node2-equal-split configs passed
+pre-fix). Two real defects reproduced: (1) per-node RAM arrays +
+partition subtraction only worked for the exact static partition —
+Zephyr fdcan2 @SRAMCAN+0x350B (word 0xD4) stored RX elements in the
+wrong window (fail-pre pin read ID 0 at programmed word); fix: one
+shared absolute-indexed SRAMCAN array per system, FdcanRam slots
+translate window->absolute, compact/unprogrammed fallback keeps
+partition+fixed-rel indexing byte-identical. (2)
+fdcan::arbitrate_bus was never called from WasmSystem::tick (only
+native tests arbitrated by hand) — no FDCAN guest could complete TX
+in wasm (fail-pre guest tc=0); wired beside bxCAN arbitrate.
+Pins: h7_programmed_layout_node1_hal_partition /
+_node2_hal_equal_split / _node2_zephyr_partition (fail-pre
+verified); fdcan filter 12/12, lawloop 7/7. Guest proof
+firmware/fdcan_h7_test + site/test_fdcan_h7.mjs (chain-wired):
+FDCAN2 Zephyr partition loopback prints tc=1 fl=1 id=0x321
+dlc=4 data=PING tev=0x321, FDCAN PROG PASS on v261 bytes. Full lib
+1290/3/1 — all 3 fails concurrent FMC-span lane, zero fdcan.
+Both wasm targets rebuilt (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical (355e0f13...), vendor v259->v261 (re-checked at
+bumps), test_versions PASS; node test_fdcan_h7/blinky_f407g/
+m0_can PASS. Residuals: dedicated RxBuffer datapath (SFEC=7)
+still unmodelled; MRAM overflow reads 0/drops. Record
+.pw-scratch/fdcanlayout/REPORT.md. Nothing committed (ban).
+
+## 212. §209 seat defects (2)+(3) closed: DMA2D host-fn base + SYSCFG/VREFBUF shadow (2026-12-15)
+
+Scope narrowed by parent update: (1) TSC IRQ was already fixed by
+§210 (SVD-census overrides incl. U5/L5=92; grep-verified, tsc
+filter green) — not redone. (2) dma2d_job_done(): census bases
+0x4002B000 (F4/F7/U5), 0x52001000 (H7), 0x48021000 (N6); host fn
+matched only slot.start == 0x4002_B000 so H7/N6 jobs never
+completed through the JS-driver path. Fix: downcast slot lookup
+in Peripherals::dma2d_job_done (one instance per map; §208
+irq_num seats untouched). (3) SYSCFG dispatch window
+[syscfg_base,+0x100) precedes slots in read/write and shadowed
+the separate VREFBUF slot @+0x30 on G0/G4/L4/L5 maps (Syscfg
+internal regs mask CSR to 0x7, dropping G4 VRS[5:4]; slot stores
+verbatim). Fix: vrefbuf_slot_covers() downcast gate on the
+SYSCFG arms — bus routes to the Vrefbuf slot when one covers the
+address; no-slot maps unchanged (F303 SYSCFG_COMP_OPAMP +0x30 =
+COMP6_CSR, pinned bus-served; WB55 combined SYSCFG_VREFBUF).
+Pins seatfix2_* (fail-pre verified: N657 TCIF=0 via host fn;
+L552 CSR via bus 0x9 vs 0x21): N657/F429/H743 host-fn completion
+(IRQ60/56/90) + L552/G474/G071 VREFBUF through-bus (CSR/CCR
+stores, EXTICR1 window arm, F303 COMP6 non-regression). Gates
+(flock, single-threaded): seatfix2 2/2; area filter (dma2d/
+syscfg/vrefbuf/m33prove3/f0prove3/g4l4_wave2/tsc) 70/70;
+post-merge re-run 15/15 on the tree incl. concurrent FMC-span
+edits. Both wasm targets rebuilt (flock, LTO=off, wasm-opt -O4;
+first attempt caught the FMC lane's mid-edit E0599, retry after
+their edit settled), 41 SVDs backup/restore byte-identical
+(355e0f13...), vendor v261->v262 (re-checked at bump),
+test_versions PASS; node test_dma2d + test_blinky_f407g PASS.
+Record .pw-scratch/seatfix2/REPORT.md. Nothing committed (ban).
+
+## 213. AE3-CSI §206 residual closed: line-bit law falsified; gamma LUT was the zero-pixel cause (2026-12-15)
+
+Census (CAM_IRQHandler @0x8009ca34 + framebuffer_acquire/
+queue_pop disasm, .pw-scratch/ae3cam2/): acquire(fb,flags) queue
+= flags&2?ready([fb+0x48]):free([fb+0x4c]), peek=flags>>3&1.
+Bits 4–6 (0x70) take ca68: peek-free acquire, mark filling slot
+[slot+4]|=8. Frame-done: bit3 CLEAR → cb00 release (pop free →
+push ready, program next, callback — the only path snapshot's
+ready-peek wait completes on); bit3 SET → clear mark, refill
+SAME slot, no release/callback (discard path). Experiment
+(probe1, bits 4/5/6 at 3/6/9 of the 10-tick fill): stat
+0x10/0x20/0x41, fh+4 0→8, A refilled forever, ready empty,
+snapshot WALLCAP — §206's line-IRQ hypothesis FALSIFIED;
+healthy capture must not raise bits 4–6 (error/watermark class).
+Real zero-pixel cause (probe2/3 DEBAFTER + LUT dumps): debayer
+kernel gathers through gamma_table @0x200265b0, all zero —
+imlib_update_gamma_table runs only via alif_csi_isp_reset ←
+omv_csi_reset ([csi+9] bit5 gate) ← cam.reset(), which the
+§206 probe script never called (pixformat→framesize→snapshot).
+Canonical order CSI()→reset()→pixformat→framesize→snapshot
+(probe8/9): LUT built ([0,0x58575655,0x89898887,0xcccccbcb]),
+snap1/snap2 both 320x200 (206,134,0)(132,85,206)(0,125,189)
+pattern-derived — BAR MET, second snapshot after preview
+returns the new frame. No model defect (guest law, identical
+on silicon); alif_csi.rs functional code unchanged — census
+doc + pin csi_healthy_fill_sets_only_frame_done_bit0 (4/4;
+line-firing variant failed it pre-revert). Both wasm targets
+rebuilt (flock, LTO=off, wasm-opt -O4; first web attempt hit a
+concurrent FDCAN mid-edit break, retry clean), 41 SVDs
+byte-identical (3fb821b2…), vendor v262->v263 (re-checked at
+bump), __doomVer 254->255, emulator.js v66->v67, test_versions
+PASS; node probe9 + test_blinky_f407g PASS on shipped bytes.
+Parked precisely: bits 4–6 silicon trigger law (TRM-only, not
+in firmware — model never raises them); CR bit2 busy never
+reads set; 0x4903f000 clock-gate benign hole; QQVGA driver-
+unsupported. Record .pw-scratch/ae3cam2/REPORT.md (probes1–9).
+Nothing committed (ban).
+
+## 214. FMC/FSMC span law: segmented data-window slots over one shared core (2026-12-15)
+
+Closes the §208/§209 held FMC cells (11 ⚠️, the last WARN on those
+columns). Census: F4/F7/G4/L4/F3 seat FMC/FSMC at SVD base
+≥0x60000000 (0xA0000000; F413 0x60000000, F303 0xA0000400) → the one
+full-span slot (0x60000000..0xA0001000) already routes banks+regs
+(the F429 tap path). H7/U5/H5/L5/N6 seat the register window below
+0x60000000 (H7 0x52004000, U5 0x420D0400, H5 0x47000400, L5
+0x44020000, N6 FMC1 0x48024000; regs_at_zero) → the SVD slot spans
+only the register page, and the legacy fallback pushed a SECOND
+Fsmc instance over (0x60000000..0xA0001000): fail-pre census showed
+two Fsmc slots on H743 with NAND-bound data reads returning 0
+(bind/tap/ECC split-brain across instances).
+Fix (mod.rs + fsmc.rs): regs_at_zero claimants wrap the instance in
+a shared core (`Fsmc::new_rc`, Fdcan pattern); two `FsmcWin`
+segment slots alias it — NOR banks 1-4 (0x60000000..0xA0000000) +
+SDRAM1/2 (0xC0000000..0xE0000000), bias = seg_start−0xA0000000 —
+each usb_range_free-guarded (the H7/U5/N6 QSPI fallback slot
+@0xA0001000 stays untouched between segments; OCTOSPI/QSPI mmap
+@0x70000000/0x90000000 stays mem.rs-first live-gated, F4 precedent).
+Banks array 4→6: indices 4/5 = SDRAM plain-RAM backing (full
+overwrite; inert-0 unbound). with_fsmc, the reg_off flip and the
+m33 FMC pin unwrap FsmcWin aliases; F4/F7 full-span slots unchanged.
+Pins fmcspan_tests (fail-pre verified: H743 NAND read 0, H563 SDRAM
+read 0): bus-level NAND program/clear-only @0x60000000 + ECC fold
+(PCR2@regs+0x60 → ECCR2@regs+0x74 via 0x70000000 writes) on
+H743/U585/U575/H563/H573/L552/L562/N657 own maps; F767/F756/F765/
+F769 full-span regression x4; H563 SDRAM1 plain store @0xC0000000.
+Gates (flock, single-threaded): fmcspan 3/3; fsmc 11/11, octospi
+10/10, qspi 17/17, m33_fmc/f7prove3/h7prove3/variants3/dma2d clean;
+full lib 1292 pass / 1 fail (rcc wb_layout shift-overflow =
+documented concurrent-lane baseline §198, untouched) / 1 ign. Both
+wasm targets rebuilt (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical after restore (3fb821b2…), vendor v263->v264
+(re-checked at bump), test_versions PASS; node test_m33/
+test_m33_tz/test_tfm_e2e/test_fsmc/test_fsmc_dcmi/test_qspi/
+test_gpdma/test_blinky_f407g PASS on v264 bytes. Matrix:
+FSMC/FMC row F767ZI/F756ZG/F765II/F769II +
+U585AI/U575ZI/H563ZI/H573/L552ZE/L562/N657X0 ⚠️->✅ (FEATURES+
+AGENTS synced identical, self-check 0 diffs; all 11 columns now
+0 WARN). Residuals: SDRAM backing binds via the NAND harness API
+(plain semantics, no JS facade change); SDCR/SDTR register timing
+unmodelled (reads 0 — no decode arms); a segment occupied by a
+future SVD block stays a benign hole by the range guard. Record
+.pw-scratch/fmcspan/REPORT.md. Nothing committed (ban).
+
+## 215. Full acceptance battery: all gates PASS (2026-12-15)
+
+Verification-only lane (no code changes, no rebuild needed; logs in
+`.pw-scratch/battery/1_versions.log`, `2_cargo.log`, `3_mock.log`,
+`4_npm.log`, `5_matrix.log`), run sequentially on the quiet §214 tree:
+
+| Gate | Verdict | Evidence |
 |---|---|---|
-| main-thread (pre-worker) | 770–779M | 33.4ms |
-| worker, self-timed `MS_BUDGET` 28 | 668–681M | 16.8ms |
-| worker, self-timed `MS_BUDGET` 44 | 720–724M | 16.8ms |
-| worker, page-tick driven (shipped) | 762–780M | 16.8ms |
+| 1. `test_versions` | PASS | `VERSIONS PASS (22 references, 11 groups, vendor v264, __doomVer 255)` |
+| 2. Cargo full lib, single-threaded (`flock`, LTO=off `--release --lib --test-threads=1`) | PASS | `1293 passed; 0 failed; 1 ignored` in 41.31s |
+| 3. Mock consumer | PASS | `MOCK-PERIPH PASS (394 checks)` |
+| 4. `npm test` full chain | PASS | `NPM_EXIT:0`; all 99 tokens `test_stm32f4_api` … `test_fdcan_h7` completed; board matrix inside the chain `MATRIX pass=639 fail=0` |
+| 5. Matrix census (`matrixall/verify.py`) | PASS | `data rows: 50 \| bad rows: 0`; only WB09KE (4 ⚠️) and WB05KZ (2 ⚠️) carry WARN (census-absence holds); FEATURES chip-matrix block byte-identical to AGENTS block (58 lines, parent-extracted compare) |
 
-Things that bite here:
+Baseline classification (gate 2): the §198-documented
+`rcc::wb_layout_enr_cr_cfgr_csr` shift-overflow did **not** reproduce —
+it ran green in this battery (`... wb_layout_enr_cr_cfgr_csr ... ok`),
+so the §214 baseline line (1292 pass / 1 fail) is superseded by
+1293/0/1 on the current tree. Zero other failures; no new findings.
+Gate 4 key tails: `M33 PASS`, `TZ-VENEER PASS`, `WB0 FLASH PASS`,
+`IMU PEER PASS`, `INAV-CLI PASS`, `GPDMAEXEC TEST PASS`,
+`M33FPU PASS` (40800000/40700000/40800000/40600000 x7),
+`F072CAN PASS`, `FPUG4L4 PASS` (x3), final token
+`FDCAN-H7-GUEST PASS` (`tc=1 id=0x321 data=PING`). The only `FAIL`
+strings in the npm log are guest counters reading `FAIL: 00000000`
+(flash/SPI-flash summaries, i.e. zero failures) and negated ok-lines
+(`DCRCFAIL`/`DTIMEOUT` not pre-set) — no real FAIL token.
+Nothing committed (ban).
 
-- **No `SharedArrayBuffer`.** It needs COOP/COEP headers GitHub Pages cannot
-  set, and it would buy nothing: the CPU and peripheral WASM modules have
-  separate linear memories regardless.
-- **Never SKIP a queued tick.** A "minimum gap between bursts" guard that
-  dropped ticks arriving while a burst was still running cost a whole frame
-  each time and measured 413M vs 720M guest inst. The gap between bursts is
-  the message dispatch plus the rest of the frame — the same ~0.7ms the old
-  rAF loop ran with, and a real event-loop turn is all the TCI needs.
-- **The self-timed fallback is for when rAF is dead** (hidden tab). The
-  worker watches for ticks going stale (200ms) and then drives itself on a
-  `setTimeout`, with a bigger burst budget because `setTimeout` is clamped
-  to ~4ms once nested and that clamp is a pure duty-cycle tax (self-timed
-  at 28ms burst = 12% below baseline, at 44ms = ~6%). Verified with
-  `window.__doom.stopTicks()`: +131.5M inst over 8s with no ticks, and
-  resuming them does not wedge it.
-- **A `MessageChannel` yield is NOT a valid way to reclaim duty cycle**
-  (~99%, no clamp): over a 60s run it degraded to 760M inst at MIPS 1.1 —
-  the same class of stall §7/§16 describe. Do not "optimize" it back.
-- **(Removed with Unicorn in §23.)** The worker used to fetch and
-  indirect-`eval` the classic emscripten Unicorn script with an explicit
-  `locateFile` (no `document.currentScript` in a worker to derive the
-  `.wasm` path from). The worker now imports only the Rust CPU +
-  peripheral modules.
-- **Savegames are a round-trip.** Blobs live in guest EXTRAM but
-  `localStorage` is on the page, so a load request stops the stepping loop
-  (`loadPending`) until the answer arrives — the guest busy-waits on
-  `SAVEREADY`, so there is nothing to run meanwhile.
-- **Two cache-busting `?v=` values now.** `doom.js?v=` in `doom.html`, and
-  `doom-worker.js?v=` inside `doom.js`. Worker scripts cache exactly as hard
-  as module scripts. Bump the right one.
-- `window.__emu` / `window.__pump` / `window.__audioPumpTimer` are gone from
-  this page — the emulator is not on that thread. `window.__doom` exposes
-  `booted`, `paused`, `stats`, `key(code, pressed)`, `send(msg)` and the
-  `stopTicks()`/`startTicks()` test hooks.
+## 216. FE mirror refreshed to vendor v264 (2026-12-15)
 
----
+FE tree (wt-stm32f4) only; engine untouched except this record + scratch
+`.pw-scratch/femirror2/`; nothing committed either tree. Census before:
+4/18 matched-set copies equal (loaders ×2, vendor/package.json ×2 — the
+v229 sync state); 14 DIFFERENT. Synced byte-identically (sha-verified,
+engine guarded by test_versions PASS v264 at stage + copy): wasm
+4970baca5928… (×3), glue de3dca5d… (×3), d.ts 583c24d7… / bg.d.ts
+0b90a76d… (×2 each), emulator.js 990457b6… (×2), stm32f4.js 22251e99… (×2)
+— all three FE locations (src/engines/stm32f4-emu/vendor,
+public/vendor/board-engines/stm32f4-emu/site/vendor, public/wasm).
+After: 18/18 MATCH. SVD sets: 41/41 in both FE vendor dirs, 0 mismatched
+(sha-verified per file; no SVD copy needed — §163 expansion stands);
+loose public/vendor/stm32f407.svd also matches. SOURCE FLAG: the brief's
+"pkg web wasm 43373286…" is the BUNDLER target (CJS glue, 270 exports.*);
+FE consumes the site/vendor WEB set (ESM glue, check:engine-bytes
+ownerBuild=site, §162 precedent) — synced site wasm 4970baca…, pkg bytes
+deliberately not taken (would break the ONE-build pair + SAME verdict);
+facade 22251e99… matches either way. Verification: FE
+check:engine-bytes stm32f4-emu all SAME (wasm-pair + facades), overall
+exit 1 solely from pre-existing pico-emu MIRROR DRIFT (§162 class,
+unchanged); FE-bytes smoke PASS (usb_cdc_test.bin → "USB init done" on
+FE L1 glue+wasm+emulator+SVD). README md5 provenance tables updated in
+both mirror READMEs (glue b2181408…, wasm a3a32c2e…, emulator 5bf4f091…,
+stm32f4 caaf405b…, loaders abd3334f… unchanged); docs/engine-bytes.md:133
++ matrix.md:135,219 still carry 2026-11-28 hashes (FE-lane follow-up,
+noted in femirror2/REPORT.md). Backup of the 14 overwritten FE files in
+.pw-scratch/femirror2/backup-v264-before/. Nothing committed (ban).
 
-## 18. Low-power model + demo firmwares (2026-08-22)
+## 217. WB0 census-absence resolved: DFSDM/CRYP/COMP ⚠️→N/A, GPIO row stays (2026-12-15)
 
-### WFI/STOP/STANDBY low-power path (emulator-level)
-- **Model**: `stm32-periph-wasm/src/peripherals/pwr.rs` `wakeup()`
-  (sets `CSR` bit 0 = WUF — silicon/SVD position `PWR_CSR.WUF @0`,
-  `SBF @1`); `Peripherals::pwr_wakeup()` (mod.rs) downcasts the
-  `0x4000_7000` slot and calls it; `lib.rs` exports `pwr_wakeup()` (wasm).
-  STANDBY entry (`PDDS=1` + SLEEPDEEP WFI) latches SBF via
-  `pwr_enter_standby()` (CSR bit 1) and wakes via `pwr_wakeup_standby()`
-  (WUF set, SBF kept until the guest clears it via CR CSBF bit 3);
-  CR CWUF (bit 2) clears WUF, CR CSBF (bit 3) clears SBF — the old CR
-  write path that set SBF on magic values is gone, and direct CSR
-  writes can no longer set WUF/SBF (silicon: read-only, cleared via CR).
-- **RTC wakeup**: `rtc.rs` RTC alarm sets NVIC pending IRQ **41** (F407
-  `RTC_Alarm`; the model previously hardcoded 43 — wrong). The demo clears
-  RTC `ISR` bit 0 to "start" the counter (model gate in `advance_time`).
-- **emulator.js** (`lowpower` opt, default false; since §21 the Rust core
-  sleeps natively — no hook dispatch involved):
-  - The core traps `WFI`/`WFE` itself (16-bit `0xBF30`/`0xBF20`, 32-bit
-    `0xF3BF 0x8F4F`/`0x2F5F`) with `primask==0` and no pending interrupt →
-    `cpu.sleeping()` true (STOP vs SLEEP from SCR bit 2).
-  - `step()` top: if `sleeping`, `tick_n(WAKE_STEP=120000)`,
-    `periph_read(RTC_BASE=0x40002800,4)` (advances the virtual RTC → fires
-    alarm → NVIC pending), then if `has_pending_interrupt()` → STOP: call
-    `pwr_wakeup()` (sets WUF); STANDBY (PDDS=1 sampled from PWR_CR on
-    sleep entry, SBF latched at entry via `pwr_enter_standby()`): call
-    `pwr_wakeup_standby()` (sets WUF, keeps SBF); clear `sleeping`, and
-    fall through to run the
-    guest (the WFI becomes a no-op); else `instCount += WAKE_STEP; return`
-    (stay asleep). `has_pending_interrupt()` is the **non-consuming** check
-    from `lib.rs`:89 (use it for wakeup; `get_next_pending_interrupt()`
-    consumes and must NOT be used here).
-- **Browser**: `app.js` `LOWPOWER_FIRMWARES = new Set(['deep_sleep_demo', 'standby_demo'])`
-  passes `lowpower: true` to `createEmulator`.
+Full XML census of `site/vendor/stm32wb09.svd` + `stm32wb05.svd`
+(27 entries each, `derivedFrom` count 0 both; record
+`.pw-scratch/wb0census/REPORT.md`). Flipped assert-guarded (pre-state
+per cell verified): WB09KE DFSDM/CRYP/COMP and WB05KZ DFSDM
+⚠️→N/A — zero peripheral entries and zero DFSDM/sigma-delta/MDF/ADF/
+AESEN/CRYPEN/DFSDMEN substring hits. WB09 CRYP resolved definitively
+(the §210-vs-§152 conflict): no CPU-addressable AES/CRYP entry, no
+AES interrupt, no AESEN bit — AES exists only as TRNG entropy
+post-processing fields inside TRNG @0x48600000 (19 regs) and as
+BLE-radio manual-AES registers inside BLUE @0x60000000 (MANAES*/
+AESLEPRIV*, identical on WB05 whose CRYP was already N/A); COMP_1..4/
+COMP_SEL are ADC compensation registers inside ADC @0x41006000
+(identical on WB05, COMP already N/A there). GPIO·EXTI·watchdogs
+stays ⚠️ on both chips (mixed census, no flip): GPIOA @0x48000000
+IRQ15 / GPIOB @0x48100000 IRQ16, TIM2/16/17 and IWDG @0x40003000 are
+present + claimed, but EXTI and WWDG have zero hits anywhere in
+either SVD (only SYSCFG strings = RCC SYSCFGEN/SYSCFGRST fields, no
+SYSCFG block/base) — whole-row N/A would deny present silicon,
+whole-row ✅ needs an EXTI substitute (GPIOA/B port IRQs 15/16 are
+the proof lane's candidate). No present-unclaimed gaps (nothing
+exists to claim). FEATURES+AGENTS blocks byte-identical after sync;
+checker 50×44 0 bad (WB09KE/WB05KZ WARN 4→1 / 2→1, the GPIO row).
+Census + matrix only, no model/code changes. Nothing committed (ban).
 
-### Demo firmwares (added 2026-08-22, STANDBY added later — see below)
-- `deep_sleep_demo/` — arms RTC alarm ~3s ahead, enters STOP via WFI, the
-  emulator halts and advances the virtual RTC until the alarm wakes it; prints
-  `WOKE FROM STOP` + `Wakeup flag (WUF) set`. Node test: `site/test_lowpower.mjs`
-  (`npm run test:lowpower`).
-- `standby_demo/` — same RTC-alarm shape but enters STANDBY (`PDDS=1` +
-  SLEEPDEEP WFI); the emulator takes the standby path (SBF latched on
-  entry) and wakes with WUF set + SBF still set; prints
-  `WOKE FROM STANDBY` + `Wakeup flag (WUF) set` + `Standby flag (SBF) set`.
-  Node test: `site/test_standby.mjs` (`npm run test:standby`). Both demos
-  are built for f401/f411/f429 via `tools/build_family.mjs`
-  (`bare('standby_demo'/'deep_sleep_demo', ALL3, …, { lowpower: true })`
-  matrix entries) and wired into `tools/make_firmware.mjs` →
-  `site/firmware.js`, `site/boards.js`, and `site/app.js`
-  `LOWPOWER_FIRMWARES`.
-- `can_demo/` — friendly two-phase CAN showcase (single-node loopback +
-  two-node arbitration, lower ID wins, broadcast to both). Node test:
-  `site/test_candemo.mjs` (complements `can_test`/`test_can.mjs` which check
-  the raw model mechanics).
-- Both added to `tools/make_firmware.mjs` → `site/firmware.js` (35 firmwares),
-  so they appear in the browser dropdown.
+## 218. FE stale-hash docs refreshed to v264 (2026-12-15)
 
-### Edge-case tests (`site/test_edge_cases.mjs`, item 7)
-High-value emulator-edge coverage (not guest-library re-tests): bad-image
-rejection via `loaders.js` (non-HEX, HEX checksum, truncated ELF, ELF with no
-PT_LOAD), invalid-MMIO (unmapped `0x10000000` read/write rejected), reset/
-reload (fresh instance boots after a prior one), and multi-instance stress
-(five sequential `createEmulator` instances all boot — validates
-`reset_state`). Wired into `npm test`.
+FE tree only (docs/engine-bytes.md:133, matrix.md:135+219, plus a
+fourth stale copy found by grep in docs/speed-loop.md:132-138);
+stm32f4-emu md5/sha rows recomputed from the §216-mirrored files
+(glue b2181408, wasm a3a32c2e/4970baca, emulator 5bf4f091,
+stm32f4 caaf405b; loaders unchanged). Owner-build wording now
+explicit: site/ web-ESM set, not pkg/ bundler (§216 flag). Verified:
+check:engine-bytes stm32f4-emu SAME x5 (exit-1 = pre-existing
+pico-emu drift, untouched); old-hash grep CLEAN over living docs.
+Disclosed survivor: HANDOVER-LANE-matrix.md:47 dated 2026-10-20
+snapshot left as historical record. Record .pw-scratch/fedocs/.
+Nothing committed (ban, both trees).
 
-### Gotchas
-- The WFI trap lives in the Rust core (`cpu.sleeping()`); there is no hook
-  to install and no dispatch chain to order (pre-§23 `codeHook`/
-  `blockCounting` ordering notes below are history).
-- RTC time only advances when `ISR` bit 0 is clear (a model gate); the
-  deep-sleep demo clears it (`RTC_ISR &= ~1u`) to "start" the counter.
-- Writing a multi-instance test: always `close()` each emulator (each holds
-  its own WASM memories) and run `step()` inside the drain loop — a loop that only
-  calls `drainUart()` produces empty UART (the guest never executes).
+## 219. WB0 GPIO row earned: present-subparts judgment, WARN→0 (2026-12-15)
 
-### CAN host-injection API (2026-08-23)
-- **Rust**: `can.rs::can_inject(sys, id, dlc, data, ext, rtr)` delivers a frame
-  from an external transmitter onto the shared bus — broadcast to every CAN
-  node (CAN1/CAN2) whose accept filters pass it, via `Can::receive_frame`.
-  Exported to wasm as `can_inject(id: u32, dlc: u32, data: &[u8])` (standard
-  11-bit frames; `ext`/`rtr` hardcoded false in the binding).
-- **emulator.js**: `emu.canInject(id, dlc, data)` → `can_inject(id & 0x7FF,
-  dlc & 0xF, new Uint8Array(data))`. Mirrors `injectFrame` (ETH) as the CAN
-  equivalent for host-driven RX demos/tests.
-- **Firmware**: `can_host_rx/` — CAN1 with pass-all filter, polls RX FIFO,
-  prints `RX id=0xNNN data=...` for each injected frame. Node test:
-  `site/test_can_inject.mjs` (asserts `RX id=0x00000123 data=HELLO!!!`). Added
-  to `tools/make_firmware.mjs` → `site/firmware.js` (36 firmwares).
+Test-only `wb0prove_tests` (3 pins, peripherals/mod.rs append) drive
+each WB0 chip's own SVD map (stm32wb09/stm32wb05, 27 peripherals
+each): `wb0_gpio_through_maps` (GPIOA @0x48000000 + GPIOB
+@0x48100000: MODER/OTYPER/OSPEEDR/PUPDR/AFR readbacks, ODR direct
+write, BSRR set+reset halves, BRR clears, IDR output-level +
+pull-up resolution), `wb0_iwdg_kr_gating_sr_through_maps` (IWDG
+@0x40003000: KR=0x5555 gating — locked PR/RLR writes ignored,
+unlocked PR=5/RLR=0x2AB read back, SR PVU|RVU=3; WINR is the
+iwdg.rs documented store, unasserted), `wb0_absent_subblocks_census`
+(GPIOA/GPIOB/IWDG carried; EXTI/DFSDM/WWDG/CRYP zero substring hits,
+no COMP peripheral, no slot at 0x50060000/0x58001800/0x58000800).
+Row judgment (FLIP): the bundled GPIO·EXTI·watchdogs row is judged
+on its present subparts — EXTI is N/A-by-silicon on WB0 (no EXTI
+block/SYSCFG in either SVD) and WWDG likewise absent (IWDG is the
+only watchdog silicon), so under the FEATURES header definition
+they cannot be ⚠️ blockers; GPIO+watchdogs are now functionally
+proven through-map (cf. I2S/SAI ✅ on F401/F411 with SAI absent;
+the L432 GPIO-only hold at FEATURES:316 is distinguished — EXTI
+silicon is present-but-unproven there, absent here). Disclosed
+residual: GPIOA/GPIOB port-IRQ pend (IRQ15/16 vectors in census)
+is not exercised — no EXTI-block interrupt datapath exists on WB0
+to substitute; same disclosed-residual class as the CRS/SPI seat
+rows. DFSDM (×2)/CRYP/COMP cells were already ⚠️→N/A by the
+concurrent census lane (§217, assert-verified pre-state N/A, not
+touched). Flips: GPIO row WB09KE/WB05KZ ⚠️→✅ (assert-guarded;
+FEATURES+AGENTS blocks byte-identical re-synced after flip);
+checker 50×44 0 bad (WB09KE/WB05KZ OK=14 WARN=0 NA=36 — the last
+WARN cells in the matrix). Gates (flock-style single-threaded):
+wb0prove 3/3, f0prove2 13/13, wb0 filter 39/39 PASS (one transient
+red during the run was a concurrent hrtim.rs mid-edit compile
+break, cleared on retry; zero failures in wb0prove/mod.rs).
+Record .pw-scratch/wb0prove/REPORT.md. Nothing committed (ban).
 
-### CLI `--lowpower` flag (2026-08-23)
-- `cli.mjs` (the `stm32f4-emu` bin) delegates to `createEmulator`, which already
-  implements the low-power halt/wake path (`lowpower` opt). Added `-l` /
-  `--lowpower` parsing that passes `lowpower: true` through, so firmware that
-  enters STOP/SLEEP via WFI runs end-to-end from the CLI:
-  `stm32f4-emu deep_sleep_demo.bin --lowpower`. Each sleeping `step()` advances
-  the virtual RTC by `WAKE_STEP=120000` instructions (consuming budget) until
-  the RTC alarm fires and `pwr_wakeup()` clears the halt. Without the flag the
-  firmware still wakes (the CLI's codeHook calls `tick_n` which advances the
-  RTC), but it spins the full instruction budget instead of halting.
+## 220. FDCAN dedicated RxBuffer datapath (SFEC/EFEC=7) landed (2026-12-15)
 
-- **Browser UI**: `site/index.html` has a "CAN injection" sidebar panel (ID
-  hex + up to 8 hex data bytes + "Inject CAN frame" / "Inject HELLO!!!"
-  buttons); `site/app.js` wires them to `emu.canInject` (validates 11-bit ID
-  and hex bytes, shows status in `#canStatus`). `can_host_rx` and `can_demo`
-  were added to the Firmware dropdown so the feature is demoable in the page.
-  Verified by headless-Chrome CDP smoke (`/tmp/opencode/canui_smoke.mjs`):
-  boots `?fw=can_host_rx`, clicks Inject, asserts `RX id=0x00000123
-  data=HELLO!!!`.
+Closes the §211 residual ("dedicated RxBuffer datapath (SFEC=7)
+still unmodelled"). Census (H7 HAL ConfigFilter +
+IsRxBufferMessageAvailable + stm32h743xx.h + SVDs h743/n657 vs
+g474/h563/u585): std TO_RXBUFFER matches SFID1 only and takes the
+buffer index from filter word bits[5:0] (NOT the filter slot);
+ext TO_RXBUFFER matches EFID1 only, index = word2 bits[5:0];
+element at RBSA + idx*elem_words(RXESC RBDS) in the shared
+SRAMCAN array (§211 law), NDAT1/2 New-Data bit set (w1c clear),
+IR.DRX bit19. Programmable variant only — compact SVDs carry no
+NDAT/RXBC seats and compact HAL defines configs 0..6, so
+Variant::G4 keeps SFEC=7 disabled. Implemented in fdcan.rs:
+RxDest::{Fifo,RxBuf} from eval_filter, write_rx_element extracted
+verbatim from the FIFO store (FIFO path byte-identical), HPMS
+BIDX|MSI=2|FIDX|FLST, pend() routes DRX by ILS bit19 (H7 ils
+store widened; all other IR bits keep the compact group mapping
+— pre-existing, fdcan_h7_test polls compact TC bit7). Also fixed:
+H7 NDAT1/2 reads returned tx_pending (TXBRP duplicate) — now the
+Rx New-Data registers. TX dedicated buffers unchanged (TXBAR
+staging already covered). Pins (fail-pre RxBuf5 ID left=0):
+h7_rxbuffer_dedicated_std_ext_ndta_drx (std->buf5, overwrite,
+NDTA w1c, ext->buf40/NDAT2, ANFS reject, FIFO0 regression, ILS19
+->IT1, LBCK dedicated-TX->RxBuf5) + g4_sfec7_stays_disabled_
+no_rxbuffer. Guest: fdcan_h7_test phase-2 SFEC=7 loopback +
+test_fdcan_h7 requires both markers (fail-pre on v264 bytes:
+PROG PASS, RXBUF FAIL fl=2). Gates (flock, single-threaded,
+LTO=off): fdcan 23/23; full lib 1310 pass / 7 fail / 1 ign —
+all 7 concurrent-lane/baseline (gpdma x3, hrtim x3, rand168
+§174), zero fdcan. Both wasm targets rebuilt (LTO=off,
+wasm-opt -O4; first attempt collided with a concurrent lane's
+unflocked build in the wasm-bindgen install step, retry clean),
+41 SVDs byte-identical after restore (355e0f13...), vendor
+v264->v265 by this lane (concurrent lane ->v266), test_versions
+PASS @v266; node test_fdcan_h7 PASS (PROG+RXBUF markers).
+Record .pw-scratch/fdcanrxbuf/REPORT.md. Nothing committed (ban).
 
-### Watchdog (IWDG/WWDG) — 2026-08-23
-- **Model**: `iwdg.rs` + `wwdg.rs` were already registered in the peripheral
-  map (0x40003000 / 0x40002C00). Previously they only *requested* a reset and
-  the JS driver merely stopped — the guest never actually rebooted. Fixed:
-  - The countdown now runs **continuously off the virtual (instruction-count)
-    clock** via `Peripheral::tick` (driven by `tick_n`), not only on register
-    access — so the counter reaches 0 even while the firmware is idle.
-  - On expiry `request_watchdog_reset(cause)` latches a per-source reset-cause
-    bit (`IWDG_RESET_FLAG` / `WWDG_RESET_FLAG`) and the JS driver **reboots the
-    guest to the reset vector** (SP/PC from 0x08000000/0x08000004) instead of
-    stopping, so the firmware's startup re-runs. The model also disables the
-    watchdog on fire so the reboot doesn't immediately re-trigger.
-  - `rcc.rs` now reflects the cause in `RCC->CSR`: `IWDGRSTF` (bit 29) /
-    `WWDGRSTF` (bit 30), cleared on the firmware's `RMVF` (bit 24) write.
-  - New exports `iwdg_reset_flag()`, `wwdg_reset_flag()`,
-    `clear_watchdog_reset_flags()` (cause-aware `request_watchdog_reset(u8)`).
-- **Firmware `watchdog_demo/`**: starts IWDG (prescaler /8, max reload ≈1 s),
-  pets it through an "alive" loop, then stops petting so it expires → MCU
-  resets → reboots → reads `RCC->CSR` and prints `IWDG reset detected`.
-  Note: STM32F4 `RCC_CSR` is at **offset 0x74** (0x40023874), not 0x24.
-- **Firmware `wwdg_demo/`**: starts the window watchdog with prescaler /8 and
-  window `W=0x7F` (no early-window restriction, so it behaves as a plain
-  down-counter), pets it every 2 ms through an "alive" loop, then stops
-  petting → counter underflows → MCU resets → reboots → prints
-  `WWDG reset detected` (reads `RCC->CSR` `WWDGRSTF` bit 30). The WWDG model
-  supports the full window semantics (a `W < 0x7F` rejects refreshes while
-  counter > W) plus the early-wakeup interrupt (CFR bit 9 / SR bit 0); the
-  demo exercises the reset path.
-- **Firmware `wwdg_window_demo/`**: sets a *real* window `W=0x50` (early-window
-  restriction active). The alive loop polls the counter and only refreshes
-  when it has dropped into the legal window (`counter <= W`), proving correct
-  refreshes survive; then it deliberately refreshes while the counter is still
-  above `W`, triggering a **window violation** reset. On reboot prints
-  `WWDG reset detected`. Exposes both previously-untested model paths.
-- **Tests**: `site/test_watchdog.mjs` (IWDG, **WDOG PASS**),
-  `site/test_wwdg.mjs` (WWDG underflow, **WDOG-WW PASS**), and
-  `site/test_wwdg_window.mjs` (WWDG window violation, **WDOG-WW-WIN PASS**),
-  all wired into `npm test`. The Wwdg Rust module also has two unit tests:
-  `window_violation_reset` and `ewi_fires_at_window` (EWI fires at the window
-  edge + NVIC IRQ 0 pending). `cargo test` 31/31.
+## 220. §177 WB0 FLASH residuals closed: DMA-from-OTP + OTP census (2026-12-15)
 
-### TIM input capture (2026-08-23)
-- The TIM model already implemented **output compare / PWM** (up/down/center
-  counting, CC match + PWM-duty tracking, UIF/CCxIF interrupts) — so the
-  `buzzer_test` JS probe was redundant, not a missing model. The genuinely
-  missing path was **input capture**: a TIx edge latching the live counter
-  into `CCR[ch]`.
-- **Model**: `tim.rs` now decodes `CCxS` (CCMR1/CCMR2) to tell input from
-  output capture; `capture_trigger(ch)` latches `CNT` into `CCR[ch]`, sets
-  `CCxIF`, and sets `CCxOF` on an overrun before the first is serviced. Output
-  channels no longer latch on a capture trigger. A host-injection entry point
-  `tim_inject_capture(name, ch)` (mirrors `can_inject`) simulates a TIx edge
-  since the emulator has no external signal source; exported to wasm and
-  `emu.timInjectCapture(name, ch)` in `emulator.js`.
-- **Firmware `tim_capture_demo/`**: configures TIM3 CH1 as input capture
-  (CCMR1 CC1S=0b01, CCER CC1E), then prints `cap=N` for each injected edge.
-  `site/test_tim_capture.mjs` injects edges and asserts the captured counter
-  values (**TIMCAP PASS**). Three Rust unit tests in `tim.rs` cover
-  latch/overrun/output-ignore.
-- Note: ADC/DAC/SDIO/FSMC are **already fully modeled** (conversion, noise/
-  triangle waveforms, FSMC bank read/write, SDIO command state) — they were
-  not stubs. **QSPI** was the last gap: it is now modeled in `qspi.rs`
-  (QUADSPI register set at `0xA000_1000`; functional indirect read/write to an
-  optional external flash backend via `qspi_register_flash(name, data)`, plus
-  `BUSY`/`TC`/`FT` flag handling; 6 Rust unit tests in `qspi.rs`). The F407
-  SVD has no QSPI block, so it is registered explicitly in both `new_wasm`
-  and `from_svd` rather than via the SVD map.
-- **`qspi_test/` firmware** (bare-metal, same Makefile pattern as `blinky`):
-  drives the QUADSPI registers directly (no F4 QSPI HAL exists) — indirect
-  write then read of four 32-bit words round-tripped through a driver-
-  registered flash image, printing `QSPI OK` / `QSPI FAIL`. Built with the
-  Arduino-provided xpack gcc (`make -C qspi_test`, `TOOLCHAIN` env override).
-  `node site/test_qspi.mjs` registers a 256-byte flash via
-  `bindings.qspi_register_flash('QUADSPI', ...)` *before* `createEmulator`
-  and asserts the `QSPI OK` marker (wired into `npm test`).
-- **QSPI is fully wired end-to-end (2026-08-23):**
-  - `stm32-periph-wasm/pkg/cli.mjs` registers the QSPI flash before
-    `init_svd` in **both** positional mode (auto-enabled when the firmware
-    path contains `qspi` → loads `qspi_flash.bin` if present else a default
-    256-byte image) and config mode (`config.devices.qspi`), and supports a
-    `qspi` device type in the config `devices` loop. Verified:
-    `node cli.mjs ../../qspi_test/qspi_test.bin 2000000` and
-    `node cli.mjs --config=../../qspi_test/config.yaml 2000000` both print
-    `QSPI OK`.
-  - **Browser demo:** `site/vendor` was rebuilt (`wasm-pack build --release
-    --target web --out-dir ../site/vendor`, then `stm32f407.svd`
-    restored and `vendor/.gitignore` removed). `qspi_test`
-    is in `site/firmware.js` (regenerated via `tools/make_firmware.mjs`,
-    now 41 firmwares), selectable in `site/index.html` (`?fw=qspi_test`),
-    mapped in `app.js` `DEVICE_FIRMWARES` (`qspi: [{ peripheral: 'QUADSPI',
-    size: 256 }]`), and `site/emulator.js` registers the flash via
-    `qspi_register_flash` *before* `init_svd` (Qspi::new clones the backend
-    at construction).
-  - **CDP smoke promoted into `npm test`:** `site/test_qspi_cdp.mjs` boots
-    `?fw=qspi_test` in headless Chrome (driven over the DevTools Protocol)
-    and asserts `QSPI OK` appears on the UART. Run standalone with
-    `npm run test:qspi:browser` (needs `google-chrome` or `CHROME_BIN` +
-    `python3`); it is the final step of `npm test`. The page-level debugger
-    socket must be used (list `/json`, connect to the `page` target), not
-    the browser-level one.
-  - **Reusable CDP harness + broader browser coverage:** `site/cdp_smoke.mjs`
-    exports `runCdpSmoke({ fw, markers, failMarkers, timeoutMs })` (spins up
-    `python3 -m http.server site/`, launches headless Chrome, connects to the
-    page-level debugger socket, navigates to `?fw=<preset>`, polls `#uart`
-    for any marker). `site/test_browser.mjs` runs it over **10 presets** and is
-    the **last step of `npm test`** (standalone: `npm run test:browser`). The
-    markers are chosen to prove the *peripheral itself ran*, not just that the
-    firmware booted:
-    - `blinky` → `LED=ON`, `eth_http` → `TCP connected`,
-      `oled_test` → `OLED draw done`, `tft_test` → `TFT fill done`,
-      `ltdc_test` → `LTDC pixels OK`,
-    - `can_test` → `CAN loopback OK` (fail: `CAN Test: FAIL`),
-      `watchdog_demo` → `IWDG reset detected`,
-      `rtc_test` → `RTC verify OK` (fail: `RTC verify FAIL`),
-      `audio_play_test` → `I2S1 TX sine 256 samples`,
-      `deep_sleep_demo` → `WOKE FROM STOP`.
-    `deep_sleep_demo` was also added to the `site/index.html` firmware
-    dropdown (it was in `firmware.js` but missing an `<option>`, which made
-    the auto-boot resolve `fwSelect.value=''` and crash). True in-browser
-    regression coverage for the demo, not just the node path.
-- **Bug fixed in this pass**: the window-violation check previously fired on
-  the *enable* write too — it compared the stale pre-enable counter (0x7F)
-  against `W` and tripped a false violation. Now gated on `initialized` so only
-  subsequent refreshes are checked (the initial load is always allowed).
+(1) DMA read_ram_byte now consults wb0_otp after the RAM/extra
+arms (CPU read8 precedence, same WB0 flash-base gate via
+wb0_otp_off): service_sync_dma MemCopy sourced from the OTP
+window lands programmed bytes instead of the RAM-view 0.
+Pin wb0_dma_mem2mem_from_otp_lands_programmed_word (fail-pre
+dst=0; WB09 map, 0x0BADF00D at OTP+0x10 per the §177 probe,
+CH1 MEM2MEM 1x32b OTP->RAM; CPU readback asserted first).
+(2) Census (.pw-scratch/wb0otp2/CENSUS.md): window is exactly
+1 KB @0x10001800-0x10001BFF (RM0505 map + Table 20 User OTP,
+DS14210 §3.4.4 last word 0x10001BFC, SEGGER ST_STM32WB0 OTP
+bank) — store size/base unchanged. Boundary semantics split by
+layer: absolute flash_program_word applies outside/straddling
+the window drop whole (silicon-true, already pinned by the
+§177 tail asserts), while FLASH_CTRL OTPWRITE ignores ADDRESS
+page bits (RM0505 §9.4.6 frozen page; HAL masks the byte offset
+&0x300|&0xFF) — arm now queues byte_off & 0x3FF, pin
+wb0_otpwrite_address_high_bits_are_dont_care (fail-pre queued
+OTP+0x810; ADDRESS=0x204 -> OTP+0x10). Disclosed stores
+unchanged: last-word+reset OTP lock freeze unmodelled; NOR-only
+stands for "no second programming". Gates (flock, LTO=off,
+single-threaded): otp 5/5, wb0 39/39, flash_ctrl 18/18,
+dma 119/119, full lib 1317/0/1 (transient reds = concurrent
+lanes' mid-edit breaks, cleared on retry; zero in these files).
+Both wasm targets rebuilt (wasm-opt -O4), 41 SVDs byte-identical
+after restore (355e0f13…), vendor v265->v266 re-checked at bump,
+test_versions PASS; node test_wb0flash + test_blinky_f407g PASS
+on shipped bytes. Record .pw-scratch/wb0otp2/REPORT.md.
+Nothing committed (ban).
 
----
+## 220b. Duplicate §220 numbering note (append-order artifact)
 
-## 19. STM32F4 high-level facade (Wokwi-style API, 2026-08-27)
+The FDCAN RxBuffer record above and the WB0-OTP record share the
+220 slot by completion order (both re-read a §219 tail and
+appended as §220 in sequence; clerical only, §165b precedent).
+Nothing committed (ban).
 
-A typed, rp2040js/avr8js-style wrapper over the Rust-CPU emulator, so
-firmware can be driven like a real chip (`gpio`, `usart`, `spi`, `i2c`,
-`dma`) without touching the `createEmulator` plumbing.
+## 220b. Duplicate §220 numbering (append-order artifact)
 
-### Files
-- `site/stm32f4.js` — `STM32F4`, `GPIOPin`, `GPIO`, `USART` (per-chip live
-  slots), `SPI`, `I2C`, `DMAStream`, `DMAController`, `Display` classes,
-  `CHIPS`/`chipInfo`/`resolveChip` + the `parseSpi`/`parseI2c` helpers.
-  Pure JS; zero runtime overhead (every call delegates to the underlying
-  `emu`).
-- `index.mjs` — re-exports the facade classes and binds
-  `STM32F4.create` to the resolved Node assets
-  (`bindings`/`wasmInit` from the local `vendor/` — SVD is resolved per
-  `chip` inside `_create`, never a shared F407 default).
-- `index.d.ts` — facade types (result shapes, callback signatures, DMA/
-  display/debug/power methods, `ChipRecord`). `package.json` —
-  `"./stm32f4"` export → `site/stm32f4.js`.
-- Tests: `site/test_stm32f4_api.mjs` (facade + GPIO/USART + platform
-  surface + 4-chip boot) and `site/test_stm32f4_periph.mjs` (Wokwi
-  SPI/I2C), both wired into `npm test`. Full surface documented in
-  `docs/facade.md` (incl. the per-chip support matrix).
+FDCAN RxBuffer and WB0 OTP lanes both appended as §220 in sequence
+(completion order); numbering collision is clerical only, both
+records stand. Nothing committed (ban).
 
-### Usage
-```js
-import { STM32F4, decodeFirmware } from 'stm32f4-emu'; // or the local path
-const mcu = await STM32F4.create({
-  // optional firmware (else loadBin/loadHex/loadELF before execute)
-  firmware: /* Uint8Array flash */,
-  spi: [{ peripheral: 'SPI2', cs: 'PB12', dc: 'PB11', onTransfer: (ch, tx, rx) => {...} }],
-  i2c: [{ peripheral: 'I2C1', address: 0x3C,
-          onStart: (addr, isRead) => {}, onWrite: (b) => {}, onStop: () => {} }],
-});
-mcu.mcu.gpio.pin('PA5').on('change', (level) => console.log('LED', level));
-mcu.usart.onData = (bytes) => process.stdout.write(bytes);   // Buffer
-mcu.usart1.sendData('hi');                                  // alias of usart
-mcu.execute(1_000_000);                                     // run N cycles
-mcu.reset(); mcu.close();
-```
-- Firmware loading: `loadBin(bytes, base?)`, `loadHex(text)`, `loadELF(bytes)`.
-  Each writes flash (and any ELF/Intel-Hex RAM segments) and resets SP/PC from
-  the loaded vector table. A non-zero `PLACEHOLDER_VECTOR` (SP=0x20000000,
-  PC=0x08000185) is used when no firmware is given so `createEmulator`'s
-  reset-vector check passes; the real firmware replaces it.
-- `execute(cycles)` returns `{instCount, stopped}`, `step(cycles)` returns
-  `{pc, instCount, stopped}` (both drain UART into `usart1` and run the
-  event poll below).
-- `read32/write32`, `memRead32/memWriteBytes` (probe-style via the `uc`
-  shim), `periphRead/periphWrite`, `getRegisters/getPc/getSp`,
-  `faultInfo/takeFault`, `setSymbols/resolveSymbol` (pure-JS map symbols),
-  `stop()`, `reset()`, `close()` delegate.
+## 221. rand168 BFARVALID over-latch fixed: fetch faults set IBUSERR only (2026-12-15)
 
-### Platform integration surface (Wokwi/OpenHW/Velxio, 2026-09-20)
-Documented in `docs/facade.md`. Polled event callbacks (set directly,
-default null, dispatched once per `execute`/`step` from model-readable
-registers — the F4 model has no core event queue):
-`onExtiEdge` (EXTI PR w1c, verified live on `exti_test`),
-`onCanTx` (TSR edge), `onCanRx` (FMP level + mailbox, verified live on
-`can_host_rx`), `onTimUpdate`/`onTimCapture` (SR w1c + CCR),
-`onDmaTc` (LISR/HISR TCIF), `onWdogReset` (1=IWDG/2=WWDG),
-`onUsbIn`/`onItmByte` (take-drains), `onFsmcAccess` (bank taps, needs
-`fsmcDevices` at create). Absent by design (no model source):
-`onAdcDone/onDacWrite/onCrcResult/onRtcAlarm/onHostTx/onHostRx/onI2cAlert`.
-- DMA: `dmaController(1|2)` → `DMAController` (LISR/HISR, TCIF/HTIF,
-  CR/NDTR/PAR/MxAR/FCR per stream); `dma.stream(i)` is the legacy flat
-  helper. DMA bases are SVD-verified (DMA1 @0x40026000, DMA2 @0x40026400).
-- Display ("DRM"): `mcu.display` — live `oled`/`tft` framebuffers +
-  `ltdc()` layer0 scanout from guest RAM (null when not enabled, or when
-  the chip has no LTDC silicon like F401/F411).
-- Debug/power: honest SWD/JTAG shim (no DP on the model — `swdRegRead`
-  reads the live file, `jtagIdcode` the live IDCODE), `pwrMode/pwrEstimate`
-  (PWR_CR classes; RUN scaled by chip clock), `addJsPeripheral` (recorded
-  JS region — no model MMIO hook table exists).
+Closes the §169/§174 last CFSR-only S6 residue (ours=0x8100 vs
+rsemu=0x0100, sole diff). Discrimination (s6oracle seed 0x5eed1234,
+S6_ONLY=rand168 reproduced pre-fix): Absent tier, BUSFAULTENA set,
+stream `bgt +0; bl 0x07b808e6` — BL to an unmapped target, fetch
+faults at the loop-top unmapped-pc check, spinning BusFault handler
+(one fault; second-fault-overwrite and clear-on-entry hypotheses
+excluded by trace). Law: rsemu `bus_fault` Fetch => status
+BF_IBUSERR only, far=None (no BFAR write); data =>
+BF_PRECISERR|BF_BFARVALID + far. Silicon corroboration (Cortex-M3/M4
+manual BFSR table): IBUSERR "does not write a fault address to the
+BFAR", PRECISERR writes it, BFARVALID set only where the address is
+known. Ours latched (1<<8)|(1<<15) + BFAR=addr for both classes in
+the single latch site `raise_bus`.
+Fix (cpu/mod.rs): exec => 1<<8 only, BFAR written only on data
+faults; data path byte-identical. Covers all exec call sites
+(deferred fetch_byte pend, loop-top unmapped-pc, GTZC fetch gate).
+Pins: new `precise_fetch_busfault_ibuserr_no_bfarvalid_rand168`
+(fail-pre left=0x8100 vs right=0x0100; spinning handler = exactly
+one fault, BFAR sentinel 0x0BADF00D seeded and asserted untouched —
+a bit-mask-only fix would still fail it) + `busfault_unmapped_fetch`
+expectations updated (IBUSERR only, BFAR=0). Gates (flock, LTO=off,
+single-threaded): new pin 1/1, busfault_unmapped 2/2, precise_ 3/3,
+tz_cfsr 2/2, full lib 1317/0/1. S6 post-fix: rand168 PASS; 240
+window 226 pass / 14 diff, zero new diffs vs the §174 baseline
+(rand019/rand062 BFSR part aligned to 0x0100; their remaining diff
+is the pre-existing MemManage-vs-BusFault routing class). Both wasm
+targets rebuilt (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical after restore (355e0f13…), vendor v267->v268
+(re-checked at bump), test_versions PASS; node test_blinky_f407g +
+test_mpu + test_fpu_irq PASS on shipped bytes. Residual (unchanged,
+rsemu parity): BFARVALID stickiness across later faults is OR-latch
+on both sides.
+Record .pw-scratch/rand168/REPORT.md. Nothing committed (ban).
 
-### Chip option — the API covers all F4 chips (2026-09-20)
-`create({ chip })` with `stm32f401`/`stm32f411`/`stm32f407`/`stm32f407ve`/
-`stm32f429` (default `stm32f407`; `board` is an alias). One shared M4F
-core — the `CHIPS` table resolves SVD text + flash/RAM + clock + IDCODE
-+ presence lists; explicit `svdXml`/`flash_size`/`ram_size` override it.
-Gating: absent-silicon USART slots are `null` (F401/F411: 3,4,5), CAN
-polls iterate `chip.can`, TIM polls `chip.timers`, `ltdc()` nulls without
-silicon, `gpio.pin()` rejects past-bank pins (A-F on F401/F411), loaders
-size to chip flash/RAM. Verified by Test 7 in `test_stm32f4_api.mjs`
-(4-chip blinky boot + LED + IDCODE). Full matrix in `docs/facade.md`.
+## 222. GPDMA parked modes landed: fixed-side, exchange, 2D/BRC (2026-12-15)
 
-### Wokwi-style virtual peripherals
-Built on the EXISTING bus taps — **no Rust change**:
-- `mcu.spi` — declared via the `spi:[{peripheral, cs?, dc?, onTransfer?, onByte?}]`
-  create option. `onTransfer(ch, tx, rx)` fires at CS deassert; `onByte(ch, byte,
-  pushMiso, dc)` per byte. `mcu.spi.pushMiso(peripheral, bytes)` injects MISO.
-- `mcu.i2c` — `i2c:[{peripheral, address, onStart?, onWrite?, onRead?, onStop?}]`.
-  `mcu.i2c.pushRx(peripheral, bytes)` pre-supplies master-read responses.
-- Why declared at `create()`: the Rust Spi/I2c peripheral snapshots its
-  device list once at `init_svd()` (see `emulator.js` line ~172), so the taps
-  are registered *before* init via `ext_devices.spiDevices`/`i2cDevices`.
+Closes the §199 parked shapes except trigger-conditioned (stays
+parked-forever: no trigger fabric — TRIGSEL/TRIGM have no
+in-model producer; documented in gpdma.rs header). Law: RM0456
+ch.17 fetched online (§17.4.10 Table 140/141 data-handling order
+SBX pre-PAM → PAM → DBX/DHX post-PAM; §17.8.12-17 BRC/SDEC/
+DDEC/BRSDEC/BRDDEC, TR3 SAO/DAO, BR2 BRSAO/BRDAO) + SVD census
+(U575 GPDMA1; N657 HPDMA DWX bit28, SDW/DDW=3 double-word iff
+SAP/DAP=0). Design: ONE descriptor job on the shared
+DmaTransfer (append-only serialized idx15 exch_mode, idx16..24
+src/dst burst + signed sao/dao/brsao/brdao + block_src/nblocks/
+sinc/dinc; active iff src_burst!=0 — concurrent MDMA lane's
+idx12..14 stride/endian untouched, all other engines stage
+zeros, legacy walk byte-identical). Stage: fixed-side mem2mem +
+memory-side-fixed peripheral + 2D (ch12-15, BRC>0 or any offset
+nonzero) stage size=BNDT*(BRC+1) with SBL_1/DBL_1 bursts; new
+USEF arms for offset alignment + HPDMA double-width gating;
+latch settles SAR/DAR at staged finals and consumes BRC.
+Drains mirror (MDMA pack seam): Rust service_sync_dma walks
+`Gpdma::desc_segments` per-burst (judged per segment), SBX via
+mdma::sbx_block (middle-byte swap, word sources), DBX/DHX/DWX
+via the existing endian_block permute per dst element; JS
+wProcessDma mirrors (wSbxBlock/wDescSegments in
+gatherMem/scatterMem/xform). Peripheral-side burst/block jumps
+park (JS periph walk is pinc-only) — documented, no silent
+mis-copy. Pins (fail-pre 5/5): gpdma_fixed_side_*/exchange_and_2d_*
+stage+settle, hpdma_doubleword_dwx_stages, cpu
+gpdma_fixed_exchange_2d_core_drain + hpdma_dwx_core_drain
+(bytes-land exact incl. 2D DAO/BRDAO image + SAO law), node
+test_gpdma phases C/D/E PASS. Gates (flock, single-threaded):
+pins 5/5, dma-substring 119/119; both wasm targets (LTO=off,
+wasm-opt -O4), 41 SVDs per-file cmp-identical after restore;
+vendor bumped v266->v267 (+emulator v68) at build, concurrent
+rand168 lane rebuilt merged tree ->v268, test_versions PASS;
+one descriptor job = one TCF (house TCEM simplification stands).
+Record .pw-scratch/gpdmaexec2/REPORT.md. Nothing committed (ban).
 
-### Event-stream gotchas (the two bugs that bit us)
-1. **State must persist across `parseSpi`/`parseI2c` calls.** The model drains
-   the event queue once per `step`, so a single CS-active SPI transfer (or one
-   I2C START..STOP) is usually split across several handler invocations. The
-   transfer state therefore lives on `spec._st`, NOT in local variables —
-   locals reset to zero every call and the transfer never completes.
-2. **Edge encoding (Rust is authoritative; the §13 doc is WRONG):** CS/START
-   edges have bit31 set and **bit30 = 1 means asserted/START**, 0 means
-   deasserted/STOP. Start a transfer on bit30-set, finish on bit30-clear.
-3. **I2C address byte is not in the stream.** The model pushes only START/STOP
-   edges + master-*written* data bytes; the address+R/W byte is consumed
-   internally and never reaches the tap. So `onStart(addr)` is called with the
-   device's *configured* `address`, not a value parsed from the wire, and read
-   transactions (which emit no master-written data) are served entirely from
-   the `pushRx` queue. Master reads are NOT delivered as `onWrite` events.
+## 223. CAN FINIT gate + GTZC storage residuals closed (§165/§180 leftovers) (2026-12-15)
 
----
+(1) CAN FINIT (RM0090 §32.4.1 Note: "When FINIT=1, CAN reception is
+deactivated" — fetched): receive_frame is the sole reception choke
+point (arbitrate loopback/broadcast, can_inject, can_inject_fd all
+funnel through it) and now returns lost/no-flags under FINIT=1
+(no FIFO store, no FOVR). Dual-CAN gates on the CAN1 master's FMR
+(CAN2 compat window mirrors there); CAN3/single on own FMR bit0.
+FINIT entry still does NOT clear filter registers (§165 law kept,
+FA1R assert in pin). TX ungated (loopback TX completes under FINIT,
+self-RX gated). Pins finit_gates_reception_until_cleared +
+finit_gates_can2_via_master_fmr (fail-pre verified); in-tree guests
+(can_demo/can_test/can_host_rx/m0_can) all clear FINIT in init :=
+node test_can/test_can_inject/test_candemo/test_m0_can/test_f072_can
++ board-matrix can 27/0 PASS on built bytes.
+(2a) L5 NSWMR saturation-store (RM0438 §5.5.6/7 fetched): START+
+LENGTH over 2048 truncates the STORED LENGTH to (0x800-START),
+reads return it — implemented in write_tzsc (geom3 arm, 0x30..0x44)
+keyed on the instance's GTZC_TZSC spelling (l5_tzsc claim flag;
+sys-geometry keying broke the foreign-System unit shape, instance
+key is exact). Judge end-clamp unchanged.
+(2b) Reserved-bit masking where RM text is explicit ("must be kept
+at reset value"): MPCWM CFGR 0x303 (RM0456 §5.6.8), MPCWM R
+0x0FFF_07FF (§5.6.9/10), MPCBB CR 0xC000_0001 (§5.8.1/RM0438 §5.6.1 —
+exactly the judge-read bits), TZSC CR 0x1 (§5.6.1). Geom1/2 R
+length keeps verbatim store (RM0456 saturation is effective-only,
+no stored-truncation sentence — judge clamps; L5 is the stored law).
+SECCFGR/PRIVCFGR stay verbatim (per-die defined-bit maps differ).
+Pins gtzc_l5_nswmr_saturation_stores_truncated_length +
+gtzc_reserved_bits_masked_on_cfgr_r_and_cr (fail-pre verified);
+four pre-existing verbatim smoke asserts updated to masked readbacks
+(R 0x1234→0x0234 ×2, SEC FFFFFFFF→0x0FFF07FF, MPCBB3_CR 0x3→0x1,
+L552 TZSC_CR 0x5→0x1). Gates (flock, single-threaded): can::+gtzc::
+62/62; fdcan-solo/prove/tz_/m33 169/169 (one combined-run fdcan red
+= §209 order-flake class, solo-green). Both wasm targets rebuilt
+(flock, LTO=off, wasm-opt -O4; node retry after §220-class install
+collision), 41 SVDs byte-identical after restore, vendor raced
+264→268 by concurrent lanes (§220/§221/§222; final 267→268 converged
+by both this lane and §221), test_versions PASS; shipped bytes =
+§221 lane's merged-tree rebuild incl. this change (sha b034dc70…),
+test_m33 + test_m33_tz PASS on them. Record .pw-scratch/finitgtzc/.
+Nothing committed (ban).
 
-## 20. WebSocket bridge (headless Node ↔ browser UI, 2026-08-31)
+## 224. HRTIM documented stores closed: chopper/burst/ADC-trigger/cross-capture live (2026-12-15)
 
-A binary WebSocket protocol so the browser console (`site/app.js`) can drive
-the emulator running headlessly in Node (`site/ws-bridge.mjs`). The browser
-becomes a thin UI; all WASM execution happens in Node. Zero impact on the
-existing local WASM path — the bridge is opt-in via `?bridge=ws://…`.
+Law hunt (RM0440 Rev 9 fetched to .pw-scratch/hrtim2/ + in-repo SVD +
+Arduino-cache HAL/LL/CMSIS). Demand census: ZERO for all four items
+(no in-tree HRTIM guests, no Arduino examples, no Zephyr hrtim
+burst/chopper driver) — law-only landing per §173 precedent; every
+item had complete pinnable law + observable datapath, so all four
+implemented, none closed as store:
+(1) Chopper (OUTR CHPx): §28.3.16 start pulse (STRPW+1)*16 ticks +
+carrier 16*(CARFRQ+1) at CARDTY/8 duty (0 = start only), AND before
+polarity, phase at the physical rising edge (rise_at stamped on
+immediate + deadtime-flush rises). The old "RM-only table" claim was
+stale — tables are in stm32g4xx_hal_hrtim.h. Also landed the missing
+SRT software-reset edge (RSTxR bit0, mirror of SST).
+(2) Burst mode: SW + BMTRG timer/master triggers (CMSIS bit map —
+SVD BMTRG names diverge at bit23, RM+CMSIS agree TFCMP1, used),
+BMCLK roll-over (0..5/11) + prescaled fHRTIM (10), idle BMCMPR+1
+anchored at trigger, TxBM/MTBM hold+reset, IDLEM->IDLES forcing
+with DIDL deadtime-delayed entry, BMPER flag/IRQ (ISR.17), BMSTAT
+rc_w0 termination, BMPREN preload + BMPER-write-blocks quirk;
+EEV7/8 + TAEEV7/TDEEV8 pendings ride hrtim_inject_event. Stores:
+BMCLK 6..9 on-chip clocks + OCHPEV (pin layer), continuous phase
+rotation vs Fig 263 (lengths exact).
+(3) ADC triggers: ADC1R..4R ORed bits + ADCER single-source codes
+(trig 5..10, odd/even tables), ADCPSx postscaler, broadcast to Adc
+instances via new `Adc::hrtim_adc_trigger` (RM Table 67 EXTSEL map,
+ADC1/2 vs ADC3/4/5 groups, regular+injected; falling-edge EXTEN
+documented no-fire). Adjacent fix: CFGR EXTSEL bit9 was dropped by
+the canonical CR2 translation and JEXTSEL/JEXTEN had no home —
+full-width fields + readback now. Stores: ADCUR update selection
+(immediate = PREEN-off behavior), ADROM center-aligned gating.
+(4) Cross-timer capture: CPTxCR[31:12] per SVD rotation (CPT_SRC,
+5 groups [SET,RST,CMP1,CMP2]); compares from tick batch, output-1
+edges from the apply_latch choke point.
+Pins (4 new, fail-pre verified through intermediate reds):
+chopper_carrier_modulates_output, burst_single_shot_sw_trigger_
+idles_outputs, capture_cross_timer_cmp_and_output_set,
+adc_trigger_from_master_cmp_converts (real-map system: master CMP1
+-> ADC1 EOC/DR override, deselect stops). Gates (flock, LTO=off,
+single-threaded): hrtim 19/19, adc 30/30, full lib 1317/0/1. Both
+wasm targets rebuilt (flock, LTO=off, wasm-opt -O4), 41 SVDs
+byte-identical after restore (3fb821b2…), shipped wasm b034dc70…
+(merged tree), vendor v268->v269 re-checked at bump, test_versions
+PASS; node test_hrtim_capture + test_blinky_f407g PASS on shipped
+bytes. FEATURES store prose updated. Record
+.pw-scratch/hrtim2/REPORT.md. Nothing committed (ban).
 
-### Files
+## 225. MDMA stored modes landed: endian exchange + SINCOS/DINCOS strides (§83 residuals)
 
-| File | Purpose |
-|---|---|
-| `site/ws-bridge.mjs` | Node-side WebSocket server + emulator proxy. Loads firmware, exposes STEP/READ32/WRITE32/GET_REGS/RESET/STOP, pushes UART/ETH/GPIO state to browser. CLI: `--port`, `--firmware`, `--verbose`, `--lowpower`, `--inst`. |
-| `site/remote-emu.js` | Browser-side adapter. Drop-in replacement for the local `emu` object — same `step()`/`drainUart()`/`read32()`/`write32()` API, all proxied over binary WebSocket. Auto-reconnect with exponential backoff, ping/pong keepalive, per-request timeout, firmware re-send on reconnect. Exports `ConnectionState` enum and `createRemoteEmulator()`. |
-| `site/test_ws_bridge.mjs` | In-process smoke test (11 assertions: LOAD_IMAGE, STEP, READ32, GET_REGS, STOP round-trips). |
+Closes the §83 header residuals (endian/burst modes and
+SINCOS/DINCOS≠0 stored raw). Law: RM0433 §14.3.6/§14.5.5/§14.5.6 +
+stm32h743.svd MDMA_C0CR/C0TCR census + ST HAL increment/endian macro
+encodings (record .pw-scratch/mdma2/LAW.md).
+(1) Endianness exchange (CR BEX[12]/HEX[13]/WEX[14], already stored
+via CR_MASK): per DSIZE element, BEX swaps bytes in each halfword,
+HEX halfwords in each word, WEX words in a doubleword (byte-position
+XOR permute; the three compose — all-bits on a dword = full reversal).
+Stage gates by RM applicability (BEX DSIZE>byte, HEX DSIZE>=word,
+WEX DSIZE=dword). Applied post-pack in both drains
+(`endian_block` in mdma.rs; `wEndianBlock` JS mirror).
+(2) Increment offsets: SINC/DINC 00 fixed / 10 inc / 11 dec (01
+reserved → fixed, documented), step = SINCOS/DINCOS size (1/2/4/8)
+independent of SSIZE/DSIZE; pointer advance at block end =
+stride × elems (per-channel `src_adv`/`dst_adv`). Plumbing:
+DmaTransfer append-only vec idx12..14 (src_stride, dst_stride,
+flags|mask<<2|width<<5); Rust MemCopy drain + JS wProcessDma gather/
+scatter per element (pack now composes with strides — the old
+decline-while-offset pin superseded). DELIBERATE COMPAT SHIM: the
+bare reset config (mode=00+offset=00, every legacy guest/pin) keeps
+its pre-existing "increment by element" meaning instead of silicon
+fixed; any explicit mode/offset programming follows silicon exactly
+(mode=00 behavior otherwise unchanged, existing pins green).
+(3) Bursts (SBURST/DBURST): bus-arbitration grouping only (2^N
+beats) — no effect on landing addresses/order/final SAR/DAR in this
+atomic-stage model; stored in TCR, pinned no-op.
+Pins (fail-pre verified on v264 bytes: MDMA-MODES FAIL 24 checks —
+raw/contiguous landings; pins fail-pre per mode): native
+stride_decode_table, endian_transform_exact (BEX/HEX/WEX/composed,
+tail guard), stride_and_endian_stage_and_latch_advance (dec SAR
+−16, DSIZE=byte mask-out, legacy SAR+=bytes); node
+site/test_mdma_modes.mjs (33 checks: BEX/HEX/WEX/reversal exact
+bytes, src-stride gather + SAR+=32, dst-stride scatter + gap
+sentinel, dec-source landing/SAR, fixed-source repeat, pack+stride
+compose, pack+BEX, burst no-op, legacy identity) wired into the
+package.json test chain after test_mdma_pack.mjs. Gates (flock,
+single-threaded): mdma 22/22, dma 119/119; node test_mdma_modes +
+test_mdma_pack + test_gpdma PASS, board matrix 639/0 on this lane's
+build. Both wasm targets rebuilt by this lane (flock, LTO=off,
+wasm-opt -O4; first web attempt hit the §220-class wasm-bindgen
+install collision, outputs verified by execution), 41 SVDs
+byte-identical after restore (355e0f13…), vendor bumped v266->v267
+by this lane (concurrent §221/§222/§223/§224 lanes rebuilt the
+merged tree ->v269; test_versions PASS @v269, mdma_modes/pack/
+gpdma PASS on shipped v269 bytes). Concurrent-lane note: the
+GPDMA lane (§222) appended DmaTransfer fields at vec idx15..24
+after this lane's idx12..14 cleanly; its in-flight test_gpdma
+C/D reds during this lane were theirs (settled PASS @v269).
+FEATURES + §83-era prose updated. Nothing committed (ban).
 
-### Protocol (binary WebSocket, little-endian)
+## 226. FEATURES prose audit: stale residual/store claims refreshed (2026-12-15)
 
-**Browser → Node (requests):**
+Docs-only lane (`.pw-scratch/docsaudit/`; FEATURES.md prose outside the
+chip-matrix block only — matrix cells untouched, block sha256
+63159648… identical FEATURES==AGENTS before/after; checker
+50×44 0 bad, output byte-identical before/after). Grep census
+(documented store/remain/residual/unmodelled/unexecuted/held/
+skeleton/store-only/not yet/pending) cross-checked per hit against
+the § records. Changes (before→after):
+(1) HRTIM (§224): G474 bullet "fully claimed apart from documented
+stores (…stores landed … AGENTS §220" → "apart from narrow documented
+HRTIM sub-stores (BMCLK on-chip clocks/OCHPEV, ADCUR/ADROM gating —
+§224; capture/chopper/burst/ADC-trigger/cross-capture landed live)".
+The §220 cite was wrong (§220 = FDCAN RxBuffer / WB0-OTP duplicates);
+H743 bullet §220→§224 likewise. MDMA (§225) verified already landed
+in both FEATURES spots (H743 bullet endian/SINCOS live, bursts
+store-only-by-design pinned no-op; chip-table "MDMA modeled") — no
+edit.
+(2) GTZC (§171/§178/§180/§181/§182/§223): U585AI intro clause "its
+security rows are ⚠️ (claimed; TF-M crypto not attributable)" →
+"rows are ✅ via wave-2/3 through-map pins (AES/HASH vectors, not
+TF-M attribution alone)"; cite list extended §181/§182/§223. Chip-table
+GTZC "full enforcement" notes (U575/H563/L552) verified current.
+(3) GPDMA (§199/§222) + RAMCFG/RISAF/LPTIM (§170/§209): N657X0 chip
+note "GPDMA/HPDMA/LPTIM/RAMCFG/RISAF-class blocks benign-0" → claimed/
+executing (fixed-side/exchange/2D live, trigger-conditioned parked),
+RAMCFG/RISAF storage+locks (§170), LPTIM claimed; remaining-25 bullet
+N657 parenthetical "unclaimed benign-0" → claimed and executing /
+pin-proven (§196/§199/§202/§209/§222), and the bullet head now
+qualified "wave-1/wave-2 audit state — since superseded … (all 44
+columns now 0 ✗ / 0 ⚠️)" covering its other dated ⚠️ clauses (F769
+CEC/LPTIM/CAN3, G431 CAN/CORDIC/FMAC, H742/H750/F7/F765 holds).
+(4) SPDIFRX (§196): smallprove residual "IRQ pend hardcoded 97 vs
+F446 94, no per-map hook" → per-map seats landed (94/97/152).
+(5) G4/L4 seat defects (§205) + wave-3 (§210): wave-2 bullet Held
+sentence annotated (COMP/USB seats fixed §205; FPU/SD/SAI earned
+§210) and residuals clause annotated (OPAMP-detector/CRS/BTR/BKPR
+fixed §205; EXTI bank-2 seat remains as stated — no §205 arm).
+(6) v8m EXTI (§204): M33 wave-2 disclosed gap annotated (IMR1@0x80
+split flip landed, pins x7); H5/L5 FLASH-lock clause left as
+disclosed. F767 intro ⚠️-cells clause past-tensed (column 0 ⚠️ via
+wave-2/3 pins; bare-demo expectFail rationale retained).
+(7) Chip-table notes: F412 I2C4 "unclaimed benign-0" → claimed (pin
+`f412_dfsdm_i2c4_claimed`); F769 "CAN3/I2C4/SAI2 unmodelled" → claimed
+(§165 CAN3; I2C/SAI name arms, SAI2 capture pin); G431 "the rest ⚠️"
+→ FDCAN/CORDIC/FMAC ✅ (wave-2/3 pins); WB0x pseudo-row "Not wired
+(documented blocker) … no board record" → wired via WB09KE/WB05KZ
+records (SVD count 28 also stale vs §217 census 27).
+(8) I2C §: "under re-verification" → "in-app re-verified (limitation
+#4, RESOLVED)". Speed/RAM §: "remain frontend-lane verification" →
+FE-verified (limitation #7 PASS), pace cells remain (limitation #13,
+text untouched per instruction).
+Checked and left untouched (still true): WB0 FLASH (§177/second-§220
+— FEATURES claims only "programming executes", no residual sentence
+exists to close); CAN FINIT (§223) and FDCAN RxBuffer (§220) — zero
+hits in FEATURES (no leniency/unmodelled claim present); FMC span
+(§214 — already earned in the FMC-span bullet; wave-3 "cells held —
+see below" resolves in the next bullet); AE3 (§206/§213 — the only
+FEATURES AE3 clause is the N657-map note, still true: AE3 images
+fault on the N657 map, stand-in map carries the camera proofs);
+SpiRegFile LOC — no figure quoted in FEATURES (recomputed anyway:
+`stm32-periph-wasm/src/ext_devices/spi_regfile.rs` = 1056 lines);
+CSELR store-only by design; ADC injected/watchdog + stop/standby
+sweep cells still pending; OCREF combining still unmodeled (#11);
+NRF24 simplifications (#8 dangling clause verified true — CE timing,
+role/CRC/data-rate gating, pipes 1–5, shared default bus, §186
+residuals); WB0 GPIO port-IRQ disclosed residual (§219); Limitations
+#1–#12 residual clauses all verified (resolved/done as headed; #7
+remaining = #13 pace only); F767 DSI/MDIOS unclaimed; F405 SPI4-6
+SVD-omission. Note: AGENTS.md head is a diverged older FEATURES copy
+— not synced by this lane (matrix block remains the synced surface);
+its pre-§171 GTZC/store sentences are superseded by §171+ records.
+Scratch `.pw-scratch/docsaudit/` (before-copies, checker before/after,
+diff). Nothing committed (ban).
 
-| Type | Code | Payload | Response |
-|---|---|---|---|
-| STEP | `0x01` | `[id:u32] [max_inst:u32]` | STEP_RESP `[id] [inst_count:u32] [stopped:u8]` |
-| STOP | `0x02` | (none) | (fire-and-forget) |
-| RESET | `0x03` | (none) | (fire-and-forget) |
-| LOAD_IMAGE | `0x04` | `[id:u32] [flash_len:u32] [flash bytes…]` | LOAD_OK `[id]` or ERROR `[id] [msg]` |
-| READ32 | `0x10` | `[id:u32] [addr:u32]` | READ32_RESP `[id] [value:u32]` |
-| WRITE32 | `0x11` | `[id:u32] [addr:u32] [value:u32]` | WRITE32_OK `[id]` |
-| GET_REGS | `0x12` | `[id:u32]` | REGS_RESP `[id] [36 × u32: R0-R12,SP,LR,PC]` |
-| ETH_RX | `0x20` | `[len:u32] [frame bytes…]` | (none) |
-| CAN_RX | `0x21` | `[id:u16] [dlc:u8] [8B data]` | (none) |
-| UART_TX | `0x22` | `[len:u16] [bytes…]` | (none) |
-| SET_INPUT | `0x40` | `[pin_len:u8] [pin str] [level:u8]` | (none) |
-| PING | `0xFE` | (none) | PONG `[0xFF]` |
+## 227. Final S6 rsemu-differential recount: 974/1040, zero new diffs (2026-12-15)
 
-**Node → Browser (pushes):**
+Verification-only lane (no model changes, no rebuild; scratch
+`.pw-scratch/s6final/REPORT.md` + logs/traces). Vendor re-check first:
+`test_versions` PASS (vendor v269, 22 refs/11 groups). Harness
+`.pw-scratch/s6oracle` rebuilt on the current tree (flock, LTO=off);
+seed 0x5eed1234 default corpus (40 curated + N random).
+Counts: full 1040 (`S6_N=1000`) **974 PASS / 66 DIFF** = §174 baseline
+973/67 + rand168 fixed by §221 (single-vector `S6_ONLY=rand168` PASS
+confirmed); window 240 **226 PASS / 14 DIFF** — identical count,
+diff-name set, and diff lines to §221. Curated 40/40 PASS both runs.
+Per-vector comparison vs §174/§221 baselines: zero new diffs, zero
+regressions; only changed lines anywhere are rand019/rand062 CFSR BFSR
+byte 0x8100→0x0100 (the §221 IBUSERR fix itself; their remaining split
+is §221's documented MM-vs-BF routing). Per-class census of the 66
+(trace-verified per signature group; §169/§221 named assignments kept):
+class-10 benign-0 hole policy 26 (incl. downstream USG-spin finals +
+reconverged), addr-0 alias 16 (incl. rand272 vector-through-alias +
+§169-named rand381/599/981), fetch-attribution 6 (rand324/730 §169,
+rand145 BX→0 proven, rand277/488/504 wild-fetch), ram/frame residue
+9/11 5 (ram-only rand047/152/306/559 + rand327), cross-state
+SVC/attribution destination split 5 (REPORT2 class-9 family:
+rand111/531/649 HF-vs-SF, rand398/853 SVC entry), MM/USG-vs-BF routing
+4 (rand019/062 §221, rand378/692 UNALIGNED-vs-PRECISERR), INVSTATE
+branch-even routing 3 (§169 rand451/489/588; rand451 BX-even proven),
+MRS-sysm split 1 (rand137 §169). Window-14 subset: A4 B1 C9 1 D1 E3
+F2 G2. No new diff classes. Nothing committed (ban).
 
-| Type | Code | Payload |
+## 228. Full acceptance battery (post-§220–§225 tree): all gates PASS (2026-12-15)
+
+Verification-only lane (no code changes; logs in
+`.pw-scratch/battery2/1_versions.log`, `2_cargo.log`, `3_mock.log`,
+`4_npm.log` + `4_npm.exit`, `5_matrix.log`/`5b_block_identity.log`/
+`5c_matrix_recheck.log`, matrix extracts `matrix_FEATURES.md.txt`/
+`matrix_AGENTS.md.txt`), run on the v269 tree (§220 FDCAN RxBuffer,
+second-§220 WB0-OTP DMA, §221 rand168, §222 GPDMA parked modes,
+§223 CAN FINIT+GTZC masks, §224 HRTIM stores, §225 MDMA modes):
+
+| Gate | Verdict | Evidence |
 |---|---|---|
-| PUSH_UART | `0x80` | `[len:u16] [bytes…]` |
-| PUSH_ETH | `0x81` | `[len:u32] [frame bytes…]` |
-| PUSH_GPIO | `0x82` | `[bank:u8] [idr:u32] [odr:u32] [moder:u32]` |
-| STOPPED | `0x8A` | (none — unsolicited when emu halts) |
-| PONG | `0xFF` | (response to client PING) |
-
-Request IDs are monotonically increasing u32s. The bridge matches responses
-to requests by ID. PUSH_UART/PUSH_ETH/PUSH_GPIO are unsolicited (no ID).
-
-### Usage
-
-```bash
-# 1. Start the bridge in Node (serves the emulator over WS on port 8234)
-node site/ws-bridge.mjs blinky/blinky.bin
-# or with npm script:
-npm run bridge -- eth_http/eth_http.bin --port 8234
-
-# 2. Open the browser console with the bridge URL param
-# (local dev server: npm run serve → http://127.0.0.1:8123)
-open "http://127.0.0.1:8123/?bridge=ws://127.0.0.1:8234"
-```
-
-Without `?fw=`, the page boots whatever firmware the bridge was started with.
-With `?fw=blinky&bridge=ws://…`, the browser sends the firmware image over
-LOAD_IMAGE and the bridge creates a fresh emulator for it.
-
-### Integration in app.js
-
-- `?bridge=ws://…` URL param switches to remote mode.
-- `boot()` creates a `RemoteEmu` instead of local `createEmulator()`.
-- `emu.loadImage(flash)` sends the firmware to Node.
-- `emu.step()` returns a Promise (WS round-trip). `drainUart()` is
-  synchronous (buffered from PUSH_UART messages).
-- `getRegisters()`/`read32()`/`write32()` return Promises.
-- `refreshGpio()`/`refreshPeriph()`/`refreshWatch()` are async.
-- Local mode (no `?bridge=`) is completely unchanged.
-
-### Robustness (reconnect, keepalive, timeout)
-
-The `RemoteEmu` adapter (`remote-emu.js`) handles connection failures:
-
-- **Auto-reconnect**: exponential backoff (500ms → 1s → 2s → 4s → 5s cap)
-  on connection drop. The firmware image is re-sent automatically via
-  `LOAD_IMAGE` after reconnecting, so the new emulator instance is ready
-  without manual intervention.
-- **Ping/pong keepalive**: the server sends `PING` (0xFE) every 30s; the
-  client must respond with `PONG` (0xFF). If 3 pongs are missed (90s),
-  the connection is considered dead and reconnect fires.
-- **Per-request timeout**: every request (step, read32, getRegisters, etc.)
-  has a configurable timeout (default 10s). A stuck server won't hang the
-  browser.
-- **Connection state**: `emu.connectionState` returns `'connecting'`,
-  `'connected'`, `'reconnecting'`, or `'disconnected'`. Callbacks:
-  `onDisconnect`, `onReconnect`, `onStateChanged`.
-- **Disconnect indicator**: `app.js` shows "bridge disconnected —
-  reconnecting…" in the status bar when the connection drops, and clears
-  it on reconnect.
-
-### Multi-firmware (hot-swap)
-
-In bridge mode, switching firmwares does NOT tear down the WebSocket. The
-"Boot preset" button handler checks `emu.connectionState === 'connected'`
-and, if so, sends `LOAD_IMAGE` over the existing connection instead of
-calling `boot()` (which closes and recreates the connection). The bridge
-closes the old emulator, creates a new one, and the browser resumes
-stepping. File uploads (`.bin`/`.hex`/`.elf`) still call `boot()`, which
-works but is slower (reconnects).
-
-### npm package compatibility
-
-- `ws` is a runtime dependency (`dependencies` in package.json).
-- `ws-bridge.mjs` and `remote-emu.js` are in the `files` array.
-- Exports: `./remote` → `site/remote-emu.js`, `./ws-bridge` → `site/ws-bridge.mjs`.
-- `npm pack` includes both files; `npm run bridge` starts the server.
-- `npm run test:bridge` runs the in-process smoke test.
-
----
-
-## 21. WASM-native Thumb-2 CPU (sole backend since §23, 2026-09-03)
-
-A pure-Rust Cortex-M4 interpreter (`stm32-periph-wasm/src/cpu/`) that runs
-firmware WITHOUT Unicorn. **Since 2026-09-04 it has been the DEFAULT backend,
-and since §23 the ONLY backend** (Unicorn removed after bit-identical parity
-was proven; the `cpu_backend`/`unicorn` opts and the old ISR-pump path are
-gone). Status: boots blinky/eth_http/eth_test/can_test/hal_test/
-audio (DMA+I2S)/exti/rtc to markers, and runs eth_http DHCP→TCP→HTTP
-end-to-end (2 rounds, `npm run test:wasm`). ~20x faster than Unicorn on
-compute (~50 MIPS vs ~2-3). DOOM: title renders, menu → New Game → E1M1
-play + quick-save + audio, `site/test_doom_wasm.mjs` PASS (see below).
-
-### Files
-- `stm32-periph-wasm/src/cpu/thumb.rs` (~1700 lines) — the decoder. Every
-  encoding verified against `arm-none-eabi-as`/`objdump` output for repo
-  firmware (probes in /tmp/opencode: `t32.s`, `it*.s`, `dsp.s`, `br.s`,
-  `strd.s`, `bcc*.s`, `ext.s`, `ldrd.s`, `it2/it3.s`). Key rules:
-  - Data-proc op nibble `X=(op1>>5)&0xF` maps `{0:AND,1:BIC,2:ORR,3:MVN,
-    4:EOR,8:ADD,10:ADC,11:SBC,13:SUB,14:RSB}` uniformly across F
-    (modified-imm) and EA/EB (shifted-reg); `S=op1[4]`, `Rn=op1&0xF`.
-  - `ThumbExpandImm` per ARM ARM (rotation uses `'1':imm12[6:0]` by
-    `imm12[11:7]`; replication cases for `[11:10]==00`).
-  - IT: slot j>=2 uses `cond` iff mask bit (5-j) equals cond bit 0
-    (GAS-verified: identical patterns assemble to different masks per cond).
-    `n = 4 - trailing_zeros(mask)`.
-  - BL op2 is `0xFxxx` (not `0xDxxx`); B.W/Bcc.W share `op2[15:14]==10`
-    with `op2[12]` selecting; B.W is 25-bit `S:I1:I2:imm10:imm11` with
-    J-inversion, Bcc.W is 21-bit `S:J1:J2:imm6:imm11` with J direct.
-  - 16-bit LDR/STR-reg class is `op[11:9]` (3 bits), not `op[15:12]`.
-  - F8 T2 (`c>=8`) is always imm12; T3 (`c<8`) is imm8-P/U/W except c=4/5
-    with `op2[11]==0` which is register-offset.
-  - LDRD/STRD select is `(op1&0x0E40)==0x0840` (bit6 set) vs LDM/STM
-    `0x0800`; `Rt=op2[15:12]`, `Rt2=op2[11:8]` (GAS-verified, was swapped).
-  - FA shifts: value=Rn(op1), amount=Rm(op2)&0xFF (was swapped).
-  - CBZ offset is `imm6*2 + op[9]*64`, base pc+4 (was `op[2]`).
-  - 16-bit B/B.cond/CBZ use pc+4 base (was pc+2).
-  - F3 must precede the F-bucket with exact gates (else `ubfx` decodes as
-    RSB, `bgt.w`/`MSR` collide); F3AF needs `op2==0x8000`.
-  - EA/EB op1 `0xEB00` bit11=1 (an `& 0x0800 == 0` guard silently dropped
-    all of EB — removed).
-  - SMLAxy/SMULxy/SMLAD/SMULW (FB op 1/2/3) per GAS layouts.
-- `stm32-periph-wasm/src/cpu/mem.rs` — `FlatMemory` (flash + SRAM + auto-
-  extending extra regions for EXTRAM/WAD) + `load()` that writes through
-  flash protection (the old `write8` path silently dropped firmware!).
-  Peripheral accesses are single width-correct model calls (a byte-split
-  RMW emitted 4 UART chars per store — observed).
-- `stm32-periph-wasm/src/cpu/mod.rs` — `Cpu` + `CpuFault` (loud halts with
-  pc/op, never silent wrongness) + `deliver_irqs` gate (default false, so
-  polling firmware runs full budgets uninterrupted).
-- `stm32-periph-wasm/src/cpu/tests.rs` — native boot tests (blinky;
-  eth_http DHCP incl. Offer/Ack replay from `site/testdata_offer.bin` /
-  `testdata_ack.bin`, captured via `site/save_rx.mjs`). `BOOT_LOCK`
-  serializes on the shared SYS global. `cargo test` 40/40.
-- `site/emulator.js` — the driver around the Rust core: byte-correct `uc`
-  shim, `wProcessEth`/`wProcessDma` mirrors, `injectFrame`/`sendUart`/`pin`/
-  `takeSpeakerSamples`/`faultInfo`/`reset`, watchdog reboot. Warns (not
-  throws) for `enable_irqs`/`irq_eth`/`freertos`/`lowpower`, which need
-  exception delivery (not implemented — SVC/BKPT/RFE record faults).
-- Tests: `site/test_wasm_cpu.mjs` (blinky), `site/test_flow_wasm.mjs`
-  (netsim ETH flow), `site/test_audio_wasm.mjs` (DMA+I2S),
-  `site/test_wasm_multi.mjs` (7 firmware smoke). `npm run test:wasm`.
-- `package.json`: `test:wasm` script. `test:wasm_multi` hal_test passes on
-  wasm.
-
-### Bugs fixed along the way (all verified by boot/packet traces)
-BL `0xFxxx`, SP-sub mask, hi-reg selector bits[9:8], CBZ imm, B pc+4 base,
-F3 shadowing, E9 entry mask, UXTB mask, F8 T2/imm12, EA/EB `0x0800` guard,
-FA value/amount swap, 16-bit reg-group class, STRD Rt/Rt2 swap, LDRD gate,
-CBZ `op[9]`, Bcc.W no-inversion+imm6, REV entry mask, SMLABB, LDRH-as-STRH,
-register-shift-by-0 is a no-op (not imm-#0-means-32).
-
-### Exceptions + FreeRTOS + WFI on wasm (2026-09-04, branch `feature/wasm-cpu`)
-- Inline delivery (`deliver_irqs`, set via `enable_irqs`/`irq_eth`/`freertos`/
-  `lowpower`): SVC/PendSV/SysTick entry (exact stacking, handler on MSP) +
-  `exception_return` (F9/FD/F1+E1 with PSP/MSP banking, CONTROL.SPSEL
-  coherence (return + MSR swap), post-frame PSP advance, even-stacked-PC
-  tolerance (FreeRTOS stores task entries BIC'd), per-instruction bank sync.
-- Priority fidelity (2026-09-10): BASEPRI/FAULTMASK masking is real (MRS/MSR
-  wired, MAX raise-only); selection is priority-then-vector order (the old
-  vector-order scan is gone); preemptive nesting (F1 returns, ipsr restore
-  from the entry stack, FAULTMASK cleared on entry except NMI);
-  tail-chaining (frame reuse when sizes match, else unstack+deliver);
-  SLEEPONEXIT naps on thread return; DWT CYCCNT counts the instruction
-  clock when CYCCNTENA+TRCENA (new `dwt.rs`: DWT + DEMCR slots, both maps).
-  Synchronous SVC/UsageFault/MPU faults escalate to HardFault past masks,
-  pend when deferred-and-masked, lock up loudly when HardFault is blocked.
-  11 native tests (synthetic vector-table image in tests.rs). Priority
-  fidelity, part 2 (2026-09-10): AIRCR.PRIGROUP split is real (group
-  decides preemption + BASEPRI masking, subpriority only tie-breaks —
-  selection order is unchanged by construction, so old tests hold);
-  fixing it exposed a double-stacked AIRCR bug (VECTKEY gate checked the
-  low half AND the store mask kept the high half — PRIGROUP/SYSRESETREQ
-  never applied); SEV event register modeled (SEV sets, WFE consumes,
-  entry/return set; wake stays eager, entry predicate-gated). 5 more
-  native tests (16 interrupt tests; 21 with the audit pass below). Deliberately still out: ITM (dropped
-  reads-as-0, writes ignored — matches a debugger-disconnected target:
-  CMSIS ITM_SendChar gates on TCR/TER, both reset 0 here, so stimulus can
-  neither send nor spin; no trace port exists to sink packets into).
-
-### M4 CPU completeness audit (2026-09-10) — method + verdict
-Prompted by reuse for micro:bit v2 (nRF52833, M4F) and UNO R4 (RA4M1;
-verified M4F, not M33). Method: family-by-family decoder census against
-the ARMv7-M set (every parallel/Q/saturating/DSP/ext-add/mul/misc family
-grep-verified as GAS-probed implementations, e.g. QASX/SHASX, SMLALD/
-SMLSLD, UMAAL, SXTAH16-class, SEL, RBIT, CLZ) plus system-item checks in
-code, closed by the execution battery (cargo + full device sweep).
-Verdict: the M4 core is complete except the approximations below — all
-deliberate, all documented, none reachable by compiler-emitted code.
-- Closed in this pass (each with a native test): CPS F-target went to
-  PRIMASK instead of FAULTMASK; STKALIGN (CCR reset now 0x200, align-down
-  on take, xPSR[9] pad, skip on return); SHCSR active bits RMW on
-  take/return; ICSR.VECTACTIVE via a tracked-IPSR global; ICSR SET-bit
-  staleness (take clears stored bit, reads compose live model state);
-  NVIC IPR word arms (single-byte arm dropped bytes 1-3).
-- Closed in the follow-up pass (same method, each tested): LDRT/STRT
-  probe as-unprivileged (op2[11:8]==0xE gate, GAS tform.s probes, Drop
-  guard holds a force-unpriv flag for exactly one access); opt-in traps
-  UNALIGN_TRP (deferred channel, UNALIGNED sticky) and DIV_0_TRP
-  (DIVBYZERO sticky, all three divide arms); FPCCR.USER gates unpriv FPU
-  (plus FPCCR mask fix: THREAD is bit 3, not 2); MSR CONTROL ignores
-  nPRIV/SPSEL from unprivileged; USERSETMPEND gates unpriv ICSR pends.
-- Closed in the third pass (same method, each tested): precise + deferred
-  BusFault for wild memory (PRECISERR/IACCVIOL + BFARVALID + BFAR,
-  BUSFAULTENA routing, HardFault escalation; peripheral-space holes stay
-  benign-0 by design); NONBASETHRDENA faults boosted thread returns
-  (INVPC, with an abandon-return helper so the replacement fault nests
-  cleanly); ITM port-0 stimulus to the UART console when TCR.ITMENA +
-  TER[0] (gated, zero effect otherwise); DWT EXCCNT counts takes under
-  TRCENA.
-- Closed in the fourth pass (the "nothing is impossible" sweep — each
-  residue re-examined, each survivor implemented or else proven
-  vacuous): unaligned *Device* access faults via the MPU TEX/S/C/B
-  attribute (the one observable memory-type rule — shareable Device
-  TEX=0,C=0,B=1 or Device TEX=2; background is Normal); SEVONPEND
-  pending-wakes-WFE (SCR bit 4 + any enabled-pending exception skips
-  sleep, no take needed); STIR software-trigger (own 4-byte slot +
-  USERSETMPEND gating); DWT FOLDCNT (exact IT-skip counts via the
-  decoder hook).
-- Loud-by-policy (fault stops the run instead of taking a guest fault —
-  surfaces decoder/model gaps instead of hanging in a default handler):
-  UNDEFINSTR (bad opcode), BKPT. Any valid encoding that reaches these
-  is a bug in us, not the firmware.
-- What remains unimplemented, and why (three buckets — nothing here is
-  reachable by compiler-emitted code; see the contract below):
-  1. Vacuous without hardware (implementing would be dead code, not
-     fidelity): MPU memory types ignored (no caches, so types are
-     unobservable — except Device-ness for unaligned faults, which is
-     itself an uncertain rule, see below); exclusive monitors always
-     succeed (single core); DWT FOLD/CPI counters would be fake
-     precision in an interpreter (CYCCNT-as-clock plus the exact EXC
-     event count are the honest ones); SysTick CALIB reads
-     0, which means "no calibration data" and correctly steers
-     firmware to the LOAD path; FPB/ETM/TPIU unmapped-benign
-     (debugger fabric with no debugger attached); endianness is LE-only
-     (the F4 has no big-endian mode).
-  2. Deliberate policy (silicon behavior would be worse for a dev tool):
-     UNDEFINSTR/BKPT halt loudly with pc+opcode (above); peripheral-
-     space holes read-as-0 instead of BusFaulting (HALs probe
-     reserved registers; wild *memory* still BusFaults — the split is
-     documented at the channel). The FSMC window (0x60000000-0xA0000000)
-     is routed to the model, not the fault arms: untapped banks must
-     read inert-0 (the fsmc_test BANK4 probe), which caught an
-     `is_periph` window that was 128KB short the moment BusFaults went
-     live — proof the battery earns its keep.
-  3. Genuinely uncertain: nothing left. The last two candidates
-     (unaligned-Device rule, SEVONPEND pending edge) were both resolved
-     above — the bucket is empty by construction now, not by declaration.
-  Also documented as checked-and-correct (not gaps): MPU subregions
-  below 256B are UNPREDICTABLE on silicon and deny-closed here; reset
-  values match silicon (VTOR/CONTROL/PRIMASK/BASEPRI/FAULTMASK/FPSCR/
-  IPSR zero, CCR 0x200, S-regs zeroed where silicon says UNKNOWN);
-  stacked xPSR reserved bits dropped and LR constants exact on every
-  take; SVC from unprivileged is allowed (it IS the privilege gate);
-  synchronous faults escalate when blocked, never pend (a blocked
-  deferred fault pending forever was wrong — fixed with the LDRT work);
-  PRIGROUP/BASEPRI compared raw in group space (exact under the CMSIS
-  shifted-value convention); SEVONPEND subsumed by entry-always-sets
-  (differs only for pending-without-entry before WFE); STIR stays
-  unmapped-benign (writes ignored, no fault — revisit if firmware ever
-  software-triggers IRQs).
-- Contract for board agents (micro:bit v2, UNO R4): the residue above is
-  unreachable by compiler-emitted code, so a port should never trip it.
-  If one ever does, it fails LOUDLY with the exact pc/opcode (never a
-  silent wrong result) — send that failure back and it gets implemented
-  with a native test, same method as this audit.
-- Native tests: `exception_svc_roundtrip`, `freertos_tasks_run` (SVC start,
-  PendSV switches, TIM2 ISR sem, TASK1/2 ticks); `cargo test` 55/55.
-- `site/probe_freertos_wasm.mjs`: PROBE PASS (4 TCBs; 37k batches + 3×500-inst
-  mini-samples — HIGH/TASK2 slices are ~100s of inst and fall between sparse
-  samples).
-- WFI/WFE sleeps with delivery on (RTC alarm wakes via `wake()` + `pwr_wakeup`);
-  `site/test_lowpower_wasm.mjs` (deep_sleep_demo: WOKE FROM STOP, WUF) in
-  `test:wasm`. No ISR pump needed (stacking exact, no mid-`str` hazard).
-
-### DOOM on wasm: title + menu->play (2026-09-04)
-- Decoder fixes (each silent-wrong, found by GAS + native ring traces):
-  T3 register-offset for all classes + `o2[11:10]==00` gate (strh-reg did
-  imm8 post-indexed writeback, ate collump); SDIV/SMLAL F:F select (divides
-  returned dividend; viewheight 1680); ADDW/SUBW plain imm12 (AND/fault);
-  USAT + SSAT(N-1 encoding) with Q; TBB/TBH index-by-value + unmasked base
-  (misaligned TBB read shifted table: wrong demo, no title); F9 LDRSB/H-reg
-  (P_LoadVertexes stuck); predicated T1 MOVS/ADD-reg/SUB-reg preserve flags
-  via `it_pred` snapshot (it_ok resets it_n before handlers read it; without
-  this the title never advances and E1M1 music dies) — matches GCC/
-  vanilla semantics (verified: predicated mov preserves N, predicated str takes).
-- 16-bit MOVS-imm C-preserve (`0x30000000` mask typo cleared C);
-  16-bit ADD/SUB-reg DO set flags unpredicated (GAS `adds`/`subs`; reverting
-  broke strcasecmp/title), preserve only when predicated.
-- `site/test_doom_wasm.mjs` (port of test_doom.mjs): PASS (menu, 72 frames,
-  SAVE ok slot 0, LOAD ok slot 0 via the F9+'y' reverse handshake, peak 0.5,
-  0% clip) in `test:wasm`. Speaker shim converts
-  signed (was unsigned: 57% clipped, peak 2.0).
-- Native units: tbb/sdiv(+IT taken+skipped)/usat-ssat-Q/addw-subw/t3-reg/
-  ldrsh-reg/cmp13/strcasecmp-pairs/it_pred/bare-flag counterparts;
-  `doom_title_renders` (TITLEPIC, 60k px, no fault/bad-mem).
-- Gotcha: objdump strips one leading zero (`8002004` = 0x08002004, NOT
-  0x08020004) — double-check 7-digit addresses against `nm` before trusting
-  breakpoints/pools. And `doom.bin` file offset == LMA-0x08000000 (flat).
-
-### Open / not supported on the wasm backend
-- Device parsers (OLED/TFT/buzzer/RTC/DCMI JS-side) now run on BOTH backends
-  (shared device layer in `site/emulator.js`, driven per step; verified by
-  `npm run test:browser` 10/10 on the wasm default).
-- `test_fsmc.mjs` used to fail (pre-existing register-shift-by-0 bug); the
-  fix cured it and the full `npm test` is green end-to-end.
-
-## 22. Headed-browser sweep + DOOM fixes (2026-09-04)
-
-41/41 console presets PASS live in headed Chrome (Playwright, fullscreen,
-fresh profile each launch). Harness: `/tmp/opencode/pw_sweep1.py` (21) +
-`pw_sweep2.py` (23). Relaunch the browser every 4 presets — wasm heaps
-accumulate across same-page boots (§11) and the renderer dies ~boot 6.
-
-- **eth_dhcp / eth_test need `irq_eth`** (app.js `IRQ_ETH_FIRMWARES`): their
-  `static` ETH globals sit at different SRAM addresses than eth_http's
-  hardcoded `E` layout in emulator.js, so the polling driver's SRAM
-  flag writes miss and TX stalls (`ARP TX timeout`). Both firmwares enable
-  NVIC ETH IRQ 61 + DMAIER and own an `ETH_IRQHandler`, so IRQ delivery
-  (wasm `deliver_irqs`) drives them with no layout dependency.
-- **netsim answers ARP for ANY target IP** (was: only `SERVER_IP`;
-  eth_dhcp ARPs 10.0.2.2 → infinite ARP loop). Claims the requested IP
-  with SERVER_MAC.
-- **`injectRxIrq` (emulator.js, both backends)**: irq_eth RX walks the
-  guest's RX list from the model's poll address (`eth_get_rx_desc_addr` =
-  DMARDLAR base) for the first DMA-owned descriptor and delivers there —
-  the guest ISR scans the list itself. The old code wrote every frame to
-  eth_http's `rxDesc`/`rxBuf` even in irq_eth mode, so DHCP Offers landed
-  in the wrong RAM and `eth_recv_packet` never saw them. Polling path
-  unchanged (static layout + idx rotation = the §16 anti-clobber fix).
-- **Low-detail toggle REMOVED** (doom.html/js/worker; `?v=` bumped):
-  always high detail — at ~65 MIPS the core holds 35/35 high. Booting low
-  and flipping to high live left the 3D view ~208px wide + black right bar
-  (the guest's mid-game `R_SetViewSize` re-tune doesn't fully take); that
-  path is now unreachable from the UI (worker `detail` message + firmware
-  ABI slot kept for protocol compat). The "band through menu text" seen in
-  screenshots is the authentic menu-over-attract-demo (not a defect).
-- **Clock AFTER step (worker)**: the page used to write the absolute clock
-  BEFORE each step while the guest's `DG_SleepMs` does `+=ms` during it —
-  each frame advanced game time by FRAME_MS *plus* ~15ms (~1.5x speed).
-  Overwriting after the step keeps exactly one frame-period per rendered
-  frame. Proven: `gametic +349/10s` wall. Node harness unaffected (no page
-  writer; guest `+=` self-drives).
-- **Backlog-drop (worker v12→v13)**: the wall lock never *dropped* backlog,
-  so every stall (loaded box, devtools, GC) was followed by a STEP_BUDGET-
-  limited sprint (this theory died below — the meter was lying; kept as
-  history). Fix: backlog older than ~2
-  frames is dropped (slow-mo under load, never fast-forward). Threshold 2,
-  not 1, so normal rAF phase jitter (≤1 frame) still smooths instead of
-  stuttering. `__doomVer` 37.
-- **37 was meter noise (worker v15)**: 3-minute scripted-play capture
-  (telemetry + 121 screenshots) showed FPS 37–38 episodes with **tics/s
-  34.6–35.5, `budget:0`, `jump:1`** — logic exact, no sprint, no inflation.
-  Integer frames over jittered 0.5s windows swing ±2 around true 35.0, so
-  the meter lied and there was no pacing bug left to find. FPS is now
-  smoothed over 2s (`fpsSmooth`; rest of stats stay 0.5s). `__doomVer` 41.
-- **RANGECHECK abort → clamp (firmware rebuild)**: user hit
-  `R_DrawColumn: -10 to 47 at 33` → `I_Error` → `for(;;)` hang (vanilla
-  behavior on tall close-up walls; `doomdef.h` defines RANGECHECK).
-  All 4 column renderers in `doom/engine/r_draw.c` now clip instead of
-  aborting (count recomputed, frac alignment preserved — the stale `count`
-  would overdraw). On the emulator an abort hangs the game and an
-  unclamped draw wild-writes guest memory (MMIO risk). Rebuilt
-  (`make -C doom`, `tools/make_firmware.mjs` → `firmware.js?v=2`, imported
-  as `firmware.js?v=2` in doom.js/app.js) and `test_doom_wasm.mjs` PASSes
-  (save ok, 0% clip). Dark areas render WITH detail (tech lamps/panels
-  visible) — unlit black is correct lighting, not missing draws.
-- **Lockstep wasm-vs-Unicorn** (`.pw-scratch/lockstep*.mjs`): same doom.bin
-  + WAD, no inputs (deterministic demo): 20M→150M **bit-identical**
-  (fb hash, gametic, framecount). Later diffs (same gt, ±2 fc, same
-  palette) match sampling phase (Unicorn overshoots each stepped batch by
-  a translation block), not divergence. Rust CPU exonerated as the black/
-  speed cause.
-- **Differential fuzz (fuzz_test/) — the parity proof behind §23.**
-  Historical record (the Unicorn oracle is gone, so this cannot be re-run;
-  the vectors live on in `fuzz_test/main.c`): fixed SMLAL-arm,
-  SMLSD-arm, SSAT/USAT shift-field (imm3:imm2, not contiguous), USAT
-   signedness, SMLAD/SMLSD-Q, PKH top/bottom swap, QADD gate+operand order,
-   LDRD post-index, UADD8/USUB8/SEL (+GE), UMLAL. MRS-APSR now returns
-   NZCVQ+GE (was dropping GE, hiding correct behavior). Census method:
-   every opcode form in all shipped `.elf`s checked against decoder arms.
-   Full-program differential was **FUZZ-IDENTICAL, 525/525 lines**
-   (harness was `site/test_fuzz.mjs`, `npm run test:fuzz` — removed in §23
-   with the oracle): all flag corners (FSUB/FADD/SBC0/ADC1, masked
-   to NZCVQ like the other APSR ops — Unicorn's real MRS leaves low-bit EPSR
-   residue `...01D3` vs our masked `...0000`), SMUAD/SMUSD/SMLAWT/PKHS5/
-   SSATSH/USATSH, stamps + iter array identical. Scares along the way, all
-   harness artifacts, not guest divergence: (a) the fault-phase `bkpt #0`
-   raises **UC_ERR_EXCEPTION (code 21)** on Unicorn instead of a clean stop —
-   expected, the fault loop treats any stop as FAULTOK; (b) a step that throws
-   strands that step's UART in the model buffer — the phase-1 catch MUST
-   `drainUart()` before giving up, else ~30 lines (SMUAD tail + FUZZ-FAULTS
-   marker) go missing and it looks like an early crash at a truncated
-   `FADD` line; (c) post-exception the Unicorn instance is wedged at the bkpt
-   (every later step re-throws — the §7 rule), so fault-phase drains stay
-   empty. Harness diagnostics go to console, never into the compared buffer.
-   IT flag-setting vectors (ITF1-4, 2026-09-06): skipped SUBS/MOVS/ADDS
-   preserve NZCV + Rd, later slots see LIVE flags (ITF4 r6 = 1/5/3/7 across
-   ttt/tte/tet/tee — entry-flag evaluation would give 7/7/3/7), first mask
-   slot is always T by encoding (`ieee` rejected by GAS). FUZZ-IDENTICAL
-   543/543 with the `ITF*` mask rule in test_fuzz.mjs (likewise removed).
-- **BKPT is a clean stop (2026-09-06, emulator.js; Unicorn leg removed in
-  §23)**: the Unicorn path used to convert a BKPT fault-PC
-  `UC_ERR_EXCEPTION` into `stopRequested = true` (scoped to the
-  `0xBE00+imm8` halfword at PC/PC-2; all other exceptions still threw),
-  matching the wasm `faulted -> stopped:true`, so the differential fuzz's
-  unicorn leg stopped with zero harness noise. On the sole Rust core a fault
-  (including BKPT) returns `stopped:true` natively.
-- **Green board 2026-09-08 @ `3c8ffe5`** (`.pw-scratch/greenboard.sh` runs all
-  three to a verdict file): `cargo test` 57/57, `npm run test:wasm` 7/7
-  (doom 80M inst, SAVE ok slot 0, peak 0.508, 0% clip), `npm test` all green
-  incl. `test_browser` 11 passed / 0 failed. Full battery ≈ 2 min wall
-  (wasm default backend).
-- **Post-removal browser validation (2026-09-08, headless Chrome):**
-  `.pw-scratch/pw_sweep.py` 36/41 console presets PASS (fresh profile every
-  4 boots; serves `site/` on 8173 — 8123 belongs to another project).
-  The 5 failures (periph/edge slowness, new/deep_periph DCMI+TIM+DMA,
-  spi_tft SPI-status) reproduce IDENTICALLY on the pre-removal tree
-  (worktree control @ `b059cbc`, same uart tails) — pre-existing
-  headless-timing/preset-config issues, not removal regressions.
-  `.pw-scratch/pw_doom.py` PASSes 11/11: boot → menu → E1M1 (720u move,
-  13.7° turn, 16000px canvas, 53 MIPS / 34 FPS / audio 1.00x) → quick-save
-  `qpk` stored. `?cpu=`/`btnCpu*`/`MUnicorn` are fully gone from the pages.
-- **doom turn is load-flaky (2026-09-09, 3 consecutive FAILs at 0.4°/6.7°/
-  5.6° vs the 10° bar, all else green):** gametic advances ~full speed
-  (94/105 in the 3s hold) while turning runs ~1/60th rate; repeated taps
-  accumulate but one hold saturates — an input-delivery pathology, not
-  emulation. Ruled out vs the tree three ways: doom.elf contains 0 VFP
-  insns (decoder unreachable — any EE/EC/ED coproc insn would fault
-  loudly), doom runs with delivery off (exception code unreachable; and
-  the 8-word path is byte-identical anyway), and 'a'/ArrowLeft map to
-  the SAME keycode (a code defect cannot slow one and not the other).
-  The box was saturated by other users' jobs (esp32 emu @98% CPU) at the
-  time; W still passes because 720u is a wall-capped ceiling that hides
-  the rate deficit. Rerun on a quiet box before touching any code.
-  **Resolved 2026-09-10:** fresh-box rerun (after a reboot cleared the
-  load) PASSes 11/11 with turn 143.8° — same tree, same harness. The
-  three fails were environmental (a loaded-box sweep in the same window
-  also failed with Page.goto navigation timeouts, and the gateway WS
-  dropped mid-TCP). No code changed.
-- **`doom_sym()` in cpu/tests.rs**: resolves test addresses from
-  doom.elf's symtab at test time — hardcoded addresses rot on every
-  firmware rebuild (strcasecmp moved twice).
-- **Trajectory overlap (the actual verdict)**: per-tic player positions,
-  both backends: same-tic distance max 132u/mean 33u, but best-lag
-  (nearest-point-on-path) distance max 21u/mean 5u. The two cores traverse
-  THE SAME PATH time-shifted ~1-3 tics — no physics/arithmetic divergence.
-  The split is input-application timing on the Unicorn harness path
-  (stale players.cmd + shorter travel both fit application lag, and the
-  lagging side still matches demo bytes when shifted). Combined with
-  457/457 fuzz vectors + deterministic wasm replay, the Rust core is
-  cleared; remaining autopilot wobble is harness-stepping interaction,
-  invisible in play (all 41 presets + doom play/save green on both).
-- **Boot-time `initAudio` + resume** (doom.js): audio was keydown-gated, so
-  watch-only/scripted sessions stayed silent, and the `if (audioCtx) return`
-  early-return never resumed a pre-gesture (suspended) context. Now init at
-  boot; keydown/mousedown resumes if suspended. User-confirmed audible on
-  v34 (`__audioState()` = `'running'`). The earlier "error from the audio
-  device" lines were contention/starved-context cascade on a stale tab, not
-  the worklet (re-audited clean: no NaN/poison path).
-- **`window.__doom.read(addrs)` + worker `read`/`readResult`**: guest-word
-  reads for state-gated smokes (menuactive 0xC00166F8, gamestate 0xC00153AC,
-  currentMenu 0xC0016820, itemOn 0xC0016824, gametic 0xC000F350,
-  SaveDef 0xC000BBF0 — all verified against current `nm`). Fixed sleeps
-  mis-navigate (an Enter eaten mid-boot shifts the whole menu walk).
-- Playwright gotchas: Chrome steals **F6** (address-bar focus) — drive it
-  via `__doom.key(0xC0)`; UART box needs **Shift+Enter** for `\n`
-  (Enter sends `\r` — rx_crypto_test CRCs `Hello\n`, so `\r` FAILs it).
-- **Browser save names must avoid w/a/s/d** (`pw_savey` FAIL→PASS):
-  doom.js maps those DOM keys to movement codes before the raw-ASCII
-  passthrough, so typing `a` in the save slot sends strafe (0xAC), which
-  the name entry ignores (`saveCharIndex` stays 0 — diagnosed via the
-  `read` hook). Node harness sends raw 0x61 and is unaffected. In-browser,
-  name the save e.g. `qpk`. (Same reason `y` works for NIGHTMARE confirm.)
-- **Pointer-lock SecurityError** (user-reported): newer Chrome returns a
-  promise from `requestPointerLock()` that rejects if re-clicked right
-  after Esc — now swallowed with `.catch(()=>{})` (doom.js?v=30).
-- **User-side observability** (doom.js?v=31): `window.__doomLog()` journal
-  (boot/audio created+resumed+failed/state-flips/worker booted+errors/
-  save stored) + `__audioState()`/`__audioStat`/`__audioTotal`. Speed is
-  already on the stats line (`FPS: 35/35` = guest frames/sec; 35 exact).
-  Verified headless: journal shows boot→audio suspended→worker booted,
-  zero page errors.
-- **`window.__doomVer`** (v34): build stamp — if the console doesn't print
-  the current number, the tab runs a cached copy (Ctrl+Shift+R).
-- **audio_test in-browser seed** (app.js, `app.js?v=1`): the browser never
-  loaded the 64-sample WAV the node harness feeds via `audio_load_wav`,
-  so I2S DMA read fallback audio and the firmware's checksum FAILed
-  (`sum=0013F7E0` vs `93C40`) — the DMA path itself was fine (`n=64`).
-  app.js now builds the identical PCM16 WAV (`makeAudioTestWav`) and loads
-  it on `audio_test` boot; browser prints `DMA RX OK` + `TX n=16 OK`.
-
----
-
-## 23. Unicorn removal (sole Rust-CPU tree)
-
-Unicorn 2.1.4 (vendored `unicorn_arm.{cjs,js}`, the `cpu_backend`/`unicorn`
-opts, the ISR-pump/`processInterrupts` path, per-inst/per-block JS hooks)
-was removed after bit-identical parity was proven (§22 fuzz 543/543 +
-lockstep + trajectory overlap). The Rust Thumb-2 core in
-`stm32-periph-wasm/src/cpu/` is the only backend; there is no `cpu_backend`
-flag anymore. Everything below in §§1–22 that describes Unicorn mechanisms
-(hooks, pump, wedge, `?cpu=unicorn`, `probe_freertos` ISR-pump pin,
-`test_doom` TCI guard, `test_fuzz` oracle) is preserved as archaeology —
-operational notes were updated in place where they stated current facts.
-
-What was removed or rewritten:
-- `site/vendor/unicorn_arm.{cjs,js}` + `stm32-periph-wasm/pkg/unicorn_arm.{cjs,js}`
-  (both copies), `pkg/{test_unicorn.cjs,test_svd_run.cjs,test_esm.mjs,extract_wasm.mjs}`.
-- `site/emulator.js`: the entire Unicorn path (~830 lines: mmap, mem hooks,
-  code/block hooks, ISR pump, WFI trap, watchdog reboot) + the
-  `unicorn`/`cpu_backend`/`tickEvery`/`pollEvery`/`minimalPolls`/`blockCounting`/
-  `noCountHook`/`perInstHook`/`maxBatch`/`verbose` opts. The wasm branch is
-  now the whole factory (~710 lines).
-- `site/probe_freertos.mjs` (Unicorn ISR-pump pin) — replaced in the `npm test`
-  chain by the same-name `probe_freertos_wasm.mjs` (renamed; inline delivery).
-  `site/test_doom.mjs` (TCI guard) — `test_doom_wasm.mjs` covers it.
-  `site/test_fuzz.mjs` + `test:fuzz` — the oracle is gone, cannot re-run.
-- `pkg/cli.mjs` ported to `createEmulator` (config/region/patch parsing and
-  the gateway WS/spawn/restart logic unchanged; stepping/TX/RX/IRQs are the
-  shared driver's). See the §10 port note for the polling-vs-irq_eth rule.
-- Callers: `app.js`/`doom.js` (CPU buttons + `?cpu=` gone), `doom-worker.js`
-  (Unicorn fetch path gone), `index.mjs`/`stm32f4.js` (facade),
-  `site/ws-bridge.mjs` (`--verbose` gone), root `cli.mjs` (`--verbose` is now
-  a capped guest-PC trace via the core trace API), `index.html` (script tag +
-  buttons + copy), `emulator.d.ts`, `package.json` (export/keyword/scripts).
-- Docs: README, `site/about.html`, `PERIPHERAL_TESTS.md`, Rust doc-comments
-  describing Unicorn paths. Generated `site/vendor/stm32_periph_wasm.*`
-  still contains old Unicorn mentions in comments — they refresh on rebuild.
-- `scripts/verify_ethernet.sh` passes repo-root-relative firmware paths
-  (`../$name/$name.bin`) that only resolve next to `pkg/` — invoke the ported
-  CLI with explicit `../../eth_http/eth_http.bin`-style paths instead.
-
-What was deliberately kept: the differential-fuzz RECORD in §22 (why the
-decoder is trusted), the wedge/pump archaeology in §§7/9/11/16–17 (why the
-code looks the way it does), and the gateway protocol notes in §10 (unchanged).
-
----
-
-## 24. Peripheral-model live-evaluation fixes (2026-09-09)
-
-Five headless-Chrome sweep failures (36/41 PASS), all proven pre-existing
-via a worktree control @ `b059cbc` (identical uart tails), then fixed.
-Pattern behind most of them: polled model state that only advanced in the
-post-step `tick_n`, so same-step firmware checks saw frozen state.
-
-- **Sync mem-to-mem DMA** (`cpu/mem.rs` + `system.rs`): the Rust core drains
-  staged `MemCopy && !peripheral` transfers inline after the guest EN store
-  (memmove in guest RAM + `mark_dma_completed`). Fixes `edge_test`/`periph_test`
-  immediate NDTR/dst/TCIF checks. Peripheral transfers still stage for JS.
-- **Live instruction clock** (`cpu/mod.rs` + `lib.rs`): the core publishes
-  executed counts in 16-inst chunks (`INSTRUCTION_COUNT`), so mid-step model
-  reads observe time. The post-step driver tick switched to count-less
-  `tick_peripherals()` (keeps `tick_n` for sleep paths; native-test
-  semantics unchanged). Verified totals identical (cargo 57/57, soaks).
-- **TIM CNT live** (`tim.rs`): the `0x24` early-return skipped `advance()`;
-  now advances on read (delta-partitioned, exact). Fixes `TIM CNT advances`.
-  Also fixed the PWM duty div-by-zero (`ARR==0xFFFFFFFF` transient → u64
-  math; this crashed `test_component_pwm` with `unreachable` at tim.rs:162).
-- **WWDG live + WDGA semantics** (`wwdg.rs`): SR read evaluates the
-  countdown; the counter runs once a CR write starts it **regardless of
-  WDGA** (WDGA gates only reset generation — firmware observes EWIF
-  reset-free, matching silicon). Default-state SR stays 0 (no counting
-  before first CR write). Fixes `WWDG EWIF set`.
-- **DCMI FNE + live-pull** (`dcmi.rs`): SR bit 2 reports FIFO-nonempty OR
-  capture-with-data-remaining; polled DR reads pull one live pixel when the
-  FIFO is empty mid-capture (no spurious OVR — push only happens on empty).
-- **Demo harness wiring** (`site/app.js`): `spi_tft_test`/`edge_test` SPI3
-  flash (PB12 / no-CS), `periph_test`+`edge_test` I2C EEPROM @0x50 (their
-  wait loops hang without a slave), DCMI ramp camera + boot-time feed for
-  `new_periph_test`/`deep_periph_test` (sensor data must predate CAPTURE),
-  `edge_test`+`periph_test` into `IRQ_FIRMWARES` (their DMA-IRQ waits need
-  delivery; neither enables SysTick-IRQ/ETH so nothing spurious fires).
-- **edge_test SPI clocking** (firmware bug, fails on silicon too): JEDEC /
-  device-ID / 16-bit reads now discard the command-phase dummy byte first
-  (reads never clock). Rebuilt via arduino-cli + `tools/make_firmware.mjs`.
-- `scripts/verify_ethernet.sh`: fixed repo-root-relative firmware paths
-  (`../../$name`) and moved logs to `.pw-scratch/`.
-- `pkg/cli.mjs` debug kept: `DBG_TX` (len + 48 B), `RX_HEX`, `DBG_RX`;
-  the case-specific `DBG_RXDESC`/`RXT` traces were removed after use.
-
----
-
-## 25. VFPv4-SP FPU (single-precision, 2026-09-09)
-
-The Rust core now executes the M4F floating-point unit: S0–S31 + FPSCR in
-the CPU (`cpu/regs.rs`), VFP data-processing + moves + load/store in the
-decoder (`cpu/thumb.rs`), and the system side (FPCCR/FPCAR/FPDSCR/MVFR0–2,
-CPACR gating) in the model (`peripherals/fpu.rs`, `scb.rs`). Census of all
-shipped firmware shows 0 VFP insns, so this is green-field coverage for
-"professional" use — validated by 17 native unit tests
-(`cpu/tests.rs`, `run_fpu_snippet` helper: CPACR enable + S/FPSCR seeding),
-cargo 85/85, greenboard 3/3, sweep 41/41, doom 11/11, gateway trio.
-
-### What is implemented
-- Moves: vmov-imm/reg, core<->S, 2-core<->D, vmrs (APSR_nzcv + Rt) / vmsr
-  (masked `0xFFC001FF`: NZCVQC+AHP/DN/FZ/RMode+enables/flags), vmrs
-  MVFR0/MVFR1/MVFR2 (EEF7/EEF6/EEF5 — MVFR2's nibble-5 selector came from
-  a neon-fp-armv8 probe; GAS rejects the mnemonic on fpv4-sp), VMRS/VMSR
-  FPEXC (EEF8/EEE8: EX=live LSPACT, EN=CPACR-full&&stored-shadow —
-  clearing EN bricks FPU access exactly like silicon, VMSR included).
-- Memory: vldr/vstr (offset-only; GAS rejects writeback — fault on P=0/W=1),
-  vldm/vstm/vpush/vpop (IA: P=0,U=1,W optional; DB: P=1,U=0, W REQUIRED —
-  both GAS-probed rejections; D-lists gated to D0–D15, imm8 odd faults).
-  Compiler-output coverage: fpu_test's SPILL path runs real `vpush.64
-  {d8-d10}`/`vpop` through a call/return (GCC never emits S-list
-  multiples — tried; S-lists execute via inline asm in fpu_test instead,
-  same as the parallel-DSP sample (QADD8/SHADD16/SMLAD/USADA8) and
-  D-single VLDR/VSTR — all GAS-verified at build, bit-checked at run).
-- Arithmetic: add/sub/mul/div/mla/mls/nmul/nmla/nmls (UNFUSED, never
-  `mul_add`), vsqrt, vabs/vneg (pure bit ops, never raise — even SNaN).
-- Fused VFMA/VFMS/VFNMA/VFNMS: SINGLE rounding, exact via u128 integer
-  accumulation (never f64 — double-rounds near boundaries). The money test:
-  a=b=1+2^-23, acc=-(1+2^-22) gives exactly 2^-46 fused vs 0 unfused.
-- vcvt int<->float (RNE ties-even: 2.5->2, not 3), fixed<->float
-  (frac N = 32-2*imm4-opbit; FIXED FORMS REQUIRE Sd==Sm — GAS rejects
-  distinct regs), f16<->f32 both halves (manual bit logic, top/bottom
-  preserving, subnormal/overflow/underflow paths).
-- vcmp (+#0): NZCV into FPSCR (never xPSR); unordered = C|V; SNaN -> IOC.
-- IEEE state: FZ (sign-preserving flush), DN (default NaN), RMode honored
-  everywhere: vcvt/vcvtf16/fused fully; add/sub/mul exact via f64;
-  div/sqrt exact via integer long-division (u128, 27 quotient bits) and
-  digit-recurrence sqrt (Newton isqrt on u128) sharing one `fpu_pack`
-  round/overflow/subnormal tail — no double-rounding caveat remains.
-  Cumulative IOC/DZC/OFC/UFC/IXC (UFC: subnormal result; IXC whenever the
-  delivered result differs from the infinitely-precise value), CONTROL.FPCA
-  set on first FPU use. Overflow clamps per RMode (`fpu_overflow`:
-  directed modes take finite max on the bounded side, not inf).
-- VFPExpandImm pinned by GAS: 0x70->1.0, 0x00->2.0, 0xE0->-0.5, 0x1B->6.75.
-- Lazy stacking (implemented 2026-09-09, was the v1 gap): exception entry
-  with CONTROL.FPCA + FPCCR.ASPEN reserves the 26-word extended frame
-  (R0-R3/R12/LR/PC/xPSR +0..28, S0-S15 +32..92, FPSCR +96); lazy
-  (LSPEN=1, reset state) writes FPSCR only + FPCAR=sp+32 + LSPACT, and the
-  first handler FPU use stacks S0-S15 (thumb.rs hook, keys off LSPACT);
-  eager (LSPEN=0) stacks all at entry. EXC_RETURN carries FType=0
-  (0xFFFFFFE9/0xFFFFFFED); return with LSPACT restores FPSCR only, else
-  the full S file. An `fp_stack` (mirroring `it_stack`) preserves
-  LSPACT/FPCAR across nested reserves. No S-reg is modifiable except via
-  hooked FPU insns, so lazy-always-stacks-live is airtight by
-  construction (no eager-on-entry rule needed).
-- End-to-end proof: `fpu_irq_test/` (SysTick + FPU, 18 IRQs, S0-S3 +
-  FPSCR verified intact) + native `fpu_irq_firmware` test. Native
-  delivery tests MUST pump `sys.tick()` per loop (what the JS driver's
-  post-step tick does) — without it INSTRUCTION_COUNT never advances for
-  the model, no IRQ fires, and the run passes vacuously (assert IRQ
-  count, like that test does).
-
-### Encoding rules (all GAS-probed, probes in `docs/encodings/fpu*.s`)
-- Sd=(Vd<<1)|D, Sn=(Vn<<1)|N, Sm=(Vm<<1)|M (extension bit is the LOW bit).
-  D-lists use D:Vd with D HIGH. VLDM counts imm8 S-regs / imm8/2 D-regs.
-- VCMP's first source is the Sd FIELD (op1[19:16] is opc2=4/5, not Vn).
-- VMOV-imm opc1-field is 1D11 (0xB/0xF — D=1 form is 0xF, e.g. EEFE 2A00).
-- EE data-processing opcode EXCLUDES the D bit:
-  `opc = bit23 : bits21:20 : op2[6]` (4 bits). 0 MLA, 1 MLS, 2 NMLS,
-  3 NMLA, 4 MUL, 5 NMUL, 6 ADD, 7 SUB, 8 DIV, 10 FNMS, 11 FNMA, 12 FMA,
-  13 FMS (9 = no op). sz (op2[8]) and op2[4] must be 0 throughout.
-- B-group zone is opc 14/15 (bit23=1, bits21:20=3); the op selector is
-  op2[7,6,4] (opb3 — op2[5] is M data and must not participate):
-  (0,2)MOV (0,6)ABS (1,2)NEG (1,6)SQRT (4,2)CMP (5,2)CMP#0 (4,6)CMPE
-  (5,6)CMPE#0, int->float (8,6-signed/2-unsigned via op2[7:6]) +
-  float->int (C/D with opb3==6, opc2[0]=signed), fixed (A/B,to-float)/
-  (E/F,to-fixed, opc2[0]=signed, opc2[2]=direction), f16 (2,2/6)b/t->f32
-  (3,2/6)f32->b/t (b/t = op2[7]).
-- VMRS/VMSR (EEF1/EEE1) and VMOV-core (EE10/EE00) shapes are SHARED with
-  B-group/3-reg ops — claim only on the FULL shape (op2lo 0x10 [+sz 0]
-  for VMRS; op2lo 0x10/0x90 [+sz 0] for VMOV-core) and fall through
-  otherwise: vsqrt s17,s18 (EEF1 8AC9) and vmla (EE00 0A81) live there.
-
-### Model/decoder gotchas found implementing this (do not re-break)
-- The SVD splits CPACR into its own `FPU_CPACR` peripheral at 0xE000ED88
-  (slot was dropped — CPACR reads 0 forever). Served by a CPACR-only SCB
-  view (`cpacr_slot`, offset 0 == CPACR). The SVD SCB itself ends at AFSR
-  (0x3C); the SVD FPU block (0xE000EF34) has only FPCCR/FPCAR/FPDSCR, so
-  `from_svd` special-cases the FPU slot to +0x18 to cover MVFR0–2, and
-  `new_wasm` gained the `(0xE000EF34, "FPU")` entry (dedicated `fpu.rs`).
-- CPACR write mask was `0x0F00_0000` (bits 24–27) — zeroes CP10/11 (bits
-  23:20). Correct mask `0x00F00000` (pre-existing bug, fixed in both SCB
-  write arms). Debugging note: the write arm RAN with the right value but
-  the mask ate it — always verify masks when "writes vanish".
-- EE decode arms need the EE prefix gate: VPOP (ECBD 0A04) matches the
-  VMOV-imm shape (opc1==0xB via o1[7:4], op2lo-hi==0). VMOV-core (EE10/EE00
-  op1) is shared with VNMLA/VNMLS/VMLA/VMLS — gate on the FULL shape
-  (op2lo 0x10/0x90) and fall through otherwise (faulting there broke vmla).
-- Hex-literal vigilance: `0x4400|0x2C0 = 0x46C0`, not 0x46E0 (do the
-  addition, don't eyeball it); 2^-126 (0x00800000) is min-NORMAL, not
-  subnormal (UFC test needs 2^-127 x 0.5). (An earlier draft of this note
-  claimed `0x7F80_0000` was 7 digits — wrong, underscores don't count;
-  both forms are 0x7F800000. Verified, not assumed.)
-- `fpu_fma`: product mantissa is 48-bit (scale 2^(p_exp-46)) — the addend
-  needs `<<23` to the same scale, final exp is E'-22. acc==0 must shortcut
-  to `fpu_mul` (fpu_norm(0) is garbage). Magnitude-subtract sign: larger
-  magnitude's sign wins (`cm>=pm -> sa`, not `pm>=cm -> sa`).
-- VMSR mask must include RMode (0xFFC001FF, not 0xFF0001FF) or the RMode
-  test silently runs RNE.
-- Fixed-VCVT direction bit is opc2[2] (value 4): A/B to-float, E/F
-  to-fixed. Bit 1 is set in all four — `(opc2&2)` is always true.
-- FB Rd-gates must exclude Rd/Ra (o2[15:8]): the op5/6/7 masks covered
-  Rd and faulted every nonzero-Rd SMMLA/SMMLS/USADA8 (all GAS probes
-  used Rd=0 — the firmware's `usada8 r4,r1,lr,r3` = FB71 340E caught
-  it). Gate only true op bits (`0x00E0`/`0x00F0`). The FA group never
-  had this bug (fixed-F nibbles, Rd as data — documented at the QADD
-  arm). Regression: `dsp_nonzero_regs` (regmatrix.s GAS vectors).
-- The opc used for 3-reg/fused EXCLUDES D (bit22): the first cut used
-  `(o1>>4)&0xF` and misdecoded every odd-high-reg arithmetic op (the
-  firmware's `vadd s15,s13,s15` = EE76 7AA7 faulted). All D=0 unit tests
-  passed — only the firmware run caught it. Regression cover:
-  `fpu_high_regs_and_even_sm` (fpu13.s/fpu14.s GAS vectors).
-- B-group op selection must exclude M (op2[5], Sm data): the first cut
-  matched the op2[7:4] nibble and missed every even-Sm form (vcvt s4,s5,
-  f16 with M=0, vmov/cmp/neg/abs M=0 all faulted). Selector is op2[7,6,4].
-  Same test guards it. Int->float signedness is op2[7:6] (11/01), not
-  op2[6] — the old `(o2&0x40)` called unsigned (0x40) signed.
-- Bridge u32 fields MUST be read with `>>> 0`: JS bitwise ops are
-  int32-signed, so `0xDEADBEEF` parses as -559038737 and `=== 0xDEADBEEF`
-  fails even when the bytes on the wire are perfect (verified by byte
-  dump). remote-emu.js already did this; the test helper didn't — an hour
-  of phantom "bridge corruption". Any new protocol field with bit31 set
-  trips it.
-- `branch()`'s EXC_RETURN mask must ignore FType (bit 4): the old
-  `(t & 0x0FFFFFF0) == 0x0FFFFFF0` rejected E9/ED, so the first lazy-
-  stacked `bx lr` "branched" to wilderness (PC=0x783 with a valid frame
-  on the stack — deeply misleading). Now `(t & 0x0FFFFFE0) == 0x0FFFFFE0`
-  with exact validation inside exception_return. Caught by fpu_irq_test,
-  never by unit tests (they call exception_return directly).
-- Extended-frame layout: integer regs at frame+0..28 with FP above
-  (S0-S15 +32..92, FPSCR +96). The first lazy cut pushed integer first
-  and FP below (FPSCR landing on the stacked PC slot) — native unit
-  tests still passed (they never ran a real handler epilogue); only the
-  firmware run caught it.
-- NVIC SysTick `n - last` must be `saturating_sub`: parallel cargo tests
-  share the process-global INSTRUCTION_COUNT, so another thread's tick
-  can store a newer `last_systick_trigger` than this thread's Relaxed
-  `n` load observes (debug-panic on underflow; release would wrap into a
-  spurious fire). Single-threaded `last <= n` always holds, so the fix
-  changes no production behavior. Found as a 1-in-3 `freertos_tasks_run`
-  flake after the FPU tick-pumping test joined the suite.
-- NVIC IPR arms must unpack/pack the full word: the bus layer merges
-  byte/halfword accesses into an aligned word before dispatch, so a
-  single-byte arm silently sets only IRQ[n*4] and drops the rest (every
-  IPR1+ write landed wrong; only SHPR users like FreeRTOS ever worked).
-  Found while writing the priority-order tests.
-
-### Deliberate v1 limitations — ALL CLOSED (2026-09-09 sessions)
-- ~~MVFR reads via MRC ID encodings fault~~ — served (EEF7/EEF6/EEF5, same
-  M4F constants as MMIO; FPEXC served too, see above).
-- ~~S/D files and FPSCR are core-side only~~ — exposed: wasm `get_sregs/
-  get_fpscr/set_sreg/set_fpscr`, `emu.getFpuState/setSreg/setFpscr`,
-  bridge `GET_FPREGS/SET_FPREG` (0x13/0x14 → 0x95/0x96) + remote-emu
-  methods, covered by test_ws_bridge (raw + adapter, 23/23).
-- ~~div/sqrt directed rounding via f64~~ — exact integer cores now
-  (u128 long division to 27 quotient bits; Newton isqrt digit-recurrence),
-  sharing `fpu_pack` with fused MLA. Overflow clamps per RMode via
-  `fpu_overflow` (directed modes take finite max, not inf).
-- ~~MPU unmodeled (silent-ignore)~~ — full enforcement since 2026-09-10
-  (`mpu.rs` `check_range`: region/AP/XN/subregion/highest-number-wins,
-  background priv-iff-PRIVDEFENA, HFNMI bypass; `Peripherals::mpu_check`
-  scans by slot base; `CURRENT_PRIV/HFNMI` context updated at
-  new/reset/entry/return/MSR-CONTROL with handler-privileged stacking;
-  `mem.rs` `mpu_deny` gates every access with a deferred data-fault channel
-  (first-wins — RAM write32 splits into 4x write8, last-wins would report
-  MMFAR+3); fetch XN precise at loop-top; stacking/unstacking/FPCAR-lazy
-  pre-validated (MSTKERR/MUNSTKERR/MLSPERR, loud halt, no MMFAR);
-  SHCSR write mask widened to `0x0007FFFF` so MEMFAULTENA sticks;
-  `is_mpu_enabled`/`modelHaltInfo` removed (no halt anymore).
-  Proven by `mpu_test/` (5 regions, MemManage with exact MMFSR/MMFAR per
-  probe, stacked-LR XN resume, SVC back — `MPU all PASS`). Firmware-side
-  traps found writing it: (1) stale .bin hid the SHCSR write (escalated to
-  HardFault/Default loop — always touch+rebuild, objdump-verify); (2) GCC
-  14 sinks the volatile resume store below the faulting op AND misplaces
-  `&&label` values after block reordering — handler resumes data faults
-  implicitly (deferred PC already past) and XN via stacked LR, no labels;
-  (3) the handler's own push shifts SP — naked trampoline captures the
-  frame pointer pre-push; (4) PSP must sit strictly inside its region
-  (0x20001400 is past a 0x20001000+1KB region's end — even [sp,#4] spills
-  fault). The SVD FPU_CPACR slot (ED88+0x10) overlaps the MPU slot —
-  claimed at +0x4 with a hard overlap assert guarding the map (it fired
-  during bring-up).
-
----
-
-## 26. Board ports + CPU bug tracker (2026-09-10)
-
-- The `boards/` workspaces were moved out of this repo (their agents work
-  from copies + the plans supplied separately). The keep/replace/rewire
-  contract stands: never hand-edit a snapshot's `cpu/` — CPU bugs are
-  main-repo bugs, filed as below.
-- `cpu_bug.md` (repo root) is the shared tracker: workflow (claim →
-  repro with pc/opcode → fix + native test in main repo → report),
-  the OPEN/POLICY items (M0+ strict mode is the one known task; the
-  rest is policy + watch items), and the new-entry template. Board
-  agents read it first and file there; the maintainer lands fixes. The
-  closed record stays here in §25 — not duplicated there.
-
-## 27. USB OTG FS device (2026-09-10)
-
-Model (`stm32-periph-wasm/src/peripherals/usb.rs`, combined
-0x50000000–0x50005000 slot covering regs + EP0–3 FIFO strides; the four
-SVD OTG_FS_* entries stay dropped, HS untouched): GOTGCTL/GOTGINT/
-GAHBCFG/GUSBCFG/GRSTCTL (CSRST + TX/RX flush, self-clearing) / GINTSTS+
-GINTMSK (USBRST, ENUMDNE, RXFLVL, NPTXFE, IEPINT, OEPINT; W1C) /
-GRXSTSP(pop)+GRXSTSR(peek) / GRXFSIZ / GNPTXFSIZ+DIEPTXF1-3 / GNPTXSTS /
-GCCFG / device block (DCFG/DCTL/DSTS + ENUMSPD, DIEPMSK/DOEPMSK,
-live DAINT(+MSK), DVBUSDIS/PULSE, DIEPEMPMSK) / EP0–3 IN+OUT
-(CTL/INT(XFRC+EPDISD, W1C)/TSIZ/DMA/DTXFSTS-from-programmed-sizes) /
-PCGCCTL / FIFO window (RXFIFO pop at EP0 slot, TX reads 0, word pushes).
-
-Semantics that matter: IN completes synchronously at EPENA into a
-whole-blob ready slot (harness slices by MPSIZ; ZLP = empty blob);
-EPENA clears on complete (re-arm re-triggers — missing this stalls);
-OUT completes on short packet or drained XFRSIZ (DOEPTSIZ residue IS
-decremented, so both RXFLVL+BCNT and XFRC styles work); EP0 needs no
-arming; STALL tracked per EP; NPTXFE/DTXFSTS derive from programmed
-FSIZ (program first, like silicon); NVIC 67 pends when masked+live
-(for future IRQ firmware — the shipped path polls).
-
-Host side is harness-driven (netsim pattern): `usb_reset`,
-`usb_enumerated(FS)`, `usb_inject_setup(8B)`, `usb_inject_out(ep,
-bytes)`, `usb_take_in(ep)`, `usb_in_status(ep)` (0 none/1 data/2
-stall) + `usb_out_status(ep)` (0/2), all in `lib.rs` + `site/vendor`.
-Firmware `usb_cdc_test/`
-(CDC-ACM 0483:5740, polling): init → USBRST → ENUMDNE → EP0 control
-(descriptors/address/config/CDC line coding) → 2× EP1 bulk echo, plus a
-STALL round-trip on GET_DESCRIPTOR string 9 (missing index): firmware
-stalls EP0 via CTL bit 21 (`USB stall set`), host samples status 2, firmware
-clears (`USB stall clear`), host samples status 0 both dirs.
-Test `site/test_usb.mjs` asserts markers + byte-equal echoes + the STALL
-set/clear sequence; browser
-preset `?fw=usb_cdc_test` runs the same script via `site/usbhost.js`
-(one frame-step per rAF, `takeStall`/`waitClear` steps mirror the node
-probe); `test_browser.mjs` asserts `USB echo OK`.
-
-Out of scope: host mode, OTG_HS, SOF/suspend, VBUS sensing, DMA,
-GNPINNAK gating. Gotchas that bit during bring-up (both fixed same
-day): (1) EPENA must clear on complete or re-arming never re-triggers;
-(2) word-padded FIFO tails leak into the next transfer — flush TX
-before each EP0 IN like stock drivers (the config-desc readback
-shifted by 2 stale bytes before the flush).
-
----
-
-## 28. Board variants (2026-09-11)
-
-All supported boards are Cortex-M4F — one shared CPU core, no decoder
-work per board. A variant is: SVD (`site/vendor/stm32f*.svd`, Keil DFP
-3.1.1; wasm-pack deletes the dir on rebuild — restore + drop its
-`.gitignore` like the F407 one), sizes + label in `site/boards.js`
-(`BOARD_OF_FIRMWARE`, default F407), firmware with the right link
-script/SP/top RAM + the board's real LED pin, a Node harness through
-that board's SVD map, dropdown entries, and `test_browser` markers.
-Coverage rule: diff the chip's SVD names against the model claims —
-F401/F411 need zero new models; F429 needs DMA2D only (GPIOK free).
-`is_periph` covers the whole FSMC window (0x60000000-0xA0000000) so all
-FSMC-banked boards route; peripheral-space holes stay benign-0.
-Keil DFP SVDs contain NO system peripherals (`0xE000Exxx` absent), so
-`from_svd` maps have no SCB/MPU/SysTick/FPU until `ensure_core_system_slots()`
-(2026-09-11, `peripherals/mod.rs`) registers the core windows whenever their
-bases are empty — without it VTOR reads 0 and every vector fetch BusFaults
-(immediate STOP, empty UART, `pc=0`). Sizes must be exact per chip, from the
-datasheet not memory: F401RE is 512K/96K (0x80000/0x18000 — NOT 256K/64K like
-the CC), F407VG/VE/ZE all 192K RAM, F429ZI 2M/256K. `_estack` in the ELF is
-the authority (`nm ... | grep _estack`).
-
-### Real-firmware board validation (2026-09-11)
-`arduino_board/arduino_board.ino` (Serial prints + LED blink + SysTick
-`delay()`) compiles under Arduino-Core for all 8 targets
-(`.pw-scratch/build_arduino.sh`, FQBNs `GenF4:BLACKPILL_F401CC/F411CE,
-BLACK_F407VE/ZE`, `Nucleo_64:NUCLEO_F401RE/F411RE`, `Disco:DISCO_F407VG/F429ZI`;
-binaries in `arduino_board/build-<key>/`), and `site/test_arduino_boards.mjs`
-(wired into `npm test`) runs each against its board SVD + sizes, asserting
-boot banner + `tick 0 LED=ON` + `tick 2 LED=OFF` + `Arduino done` + ≥2 ODR
-toggles + no fault. 8/8 PASS — full Arduino stack (SystemInit PLL, .data/.bss,
-GPIO, SysTick IRQs, USART TX) on every variant.
-
-### Web UI board selector + preset filter (2026-09-11)
-The console page has a Board dropdown (`#boardSelect`, populated from
-`BOARDS`) above the firmware list. Picking a board filters both the custom
-dropdown and the hidden `<select>` to presets in `BOARDS_OF_FIRMWARE`
-(`boards.js`; default = F407-only, first entry = primary board); empty
-groups hide, an incompatible selection falls back to the first visible
-preset, and `?board=` deep-links (a `?fw=` link auto-selects its primary
-board). Boot uses the selection when compatible (`boardForSelection`).
-67 presets: +8 Arduino per-board builds, +exti/flash/spi-flash/freertos,
-and dropdown entries for the already-bundled fsmc/dcmi. Wiring per preset
-in `app.js`: Arduino set in `IRQ_FIRMWARES` (SysTick `delay()`),
-`UART2_FIRMWARES` (Nucleo/Disc-F407 Serial), `FREERTOS_FIRMWARES`
-(`freertos: true`), `DEVICE_FIRMWARES` SPI-flash for spi_flash_test and an
-RDDID→0x9341 FSMC sink for fsmc_test, boot + `PHASE2`/`ovr OK` scripted
-DCMI feeds for dcmi_test. GPIO pins are clickable inputs (`gpio_set_input`
-via the `#gpio` grid, input-mode pins only — drives exti_test through both
-edges to `EXTI TEST DONE`). `test_browser.mjs` covers arduino_f407vg/
-f401re, flash, spi_flash, fsmc, dcmi, freertos. `?v=` bumps: app.js 20,
-firmware.js 11, boards.js 1 (new query — it was unversioned).
-
-### Console redesign (2026-09-11)
-`site/index.html` `<style>` only (zero JS-behavior change, except one
-class): `color-scheme: dark` + explicit `option` rule fix the white native
-popup (the board `<select>` opened OS-white); `#status` is now a pill;
-`#btnRun` fixed width (Run/Stop toggle no longer shifts the row); custom
-dropdown has sticky group labels + ✓ on the selected preset; input-mode
-GPIO pins get a `drivable` class (pointer cursor + hover ring, toggled in
-`refreshGpio`); global dark scrollbars, `::selection`, slimmer footer.
-Verified by headless-Chrome screenshots (`.pw-scratch/ui_*.png`, deleted
-after) with the dropdown open and `?fw=blinky` running.
-
-### site/ unification (2026-09-11)
-One command serves everything: `python3 -m http.server 8123 --directory
-site` (aka `npm run serve`). `site/index.html` is now the LANDING page
-(static launcher: Console / DOOM / bring-firmware cards + try-now deep
-links); the live console moved to `site/console.html` (git mv, history
-kept); `site/doom.html` + `about.html` unchanged in place. Deep links are
-`console.html?fw=<preset>` / `console.html?board=<key>` — pre-move history
-throughout this file says `?fw=` at root (and `site/index.html` for the
-console page), read those as `console.html?fw=` / `site/console.html`.
-Code updated: `cdp_smoke.mjs` navigate, `test_bridge_cdp.mjs` URL,
-`about.html` nav + serve line. Docs updated: README `?fw=`/`?bridge=`
-examples, `usage.md` (serve + 67-preset count).
-
-### Landing redirect + boards doc (2026-09-11)
-Single-landing policy: `website/src/pages/index.js` is now a redirect to
-`/STM32F4-emulator/console/` (meta refresh + JS replace + manual link;
-docs unaffected) — the site/ launcher is the one landing. Deployed,
-`/console/` = copy of `site/` (pages.yml), so root → site landing →
-console/doom. Verified: built + served, redirect fires (lands on 404
-locally ONLY because `console/` is assembled at deploy time), boards page
-200 with correct table/sidebar. New `website/docs/boards.md` (sidebar
-Getting Started): variant table (chip sizes + Arduino LED/Serial, all
-cross-checked vs `test_arduino_boards.mjs`), implemented list, gaps
-(DMA2D F429 / F429 ETH untested / GPIOK undriven / F407-only demos /
-M0+ out of scope), add-a-board recipe. The earlier full landing rebuild
-(index.js content + module.css sections) was reverted as superseded.
-
-### All-boards port, everything except ETH (2026-09-11) — ~125 new presets (193 firmwares in the bundle): every portable demo on
-every compatible map. Method: `tools/build_family.mjs` (bare-metal: same
-sources, family link script + `-DSTACK_TOP`/`-DEXPECT_SP`) + Arduino FQBN
-matrix (`.pw-scratch/build_arduino_matrix.sh`, 80/88 compile — only
-`rx_interrupt_test` fails everywhere: sketch ISR collides with the core's
-USART1 handler); `site/test_board_matrix.mjs` (in `npm test`, 138/138)
-boots every build and asserts completion markers. Results — not guesses —
-define `BOARDS_OF_FIRMWARE`; F407 builds additionally blanket `ve`
-(bin-size asserted < 512K, spot-booted).
-- `startup.c` carries `STACK_TOP` (default 0x20020000 — rebuilt bins are
-  byte-identical, zero impact); `mpu_test` also takes `EXPECT_SP` (its
-  UPRIV-RO check hardcoded the F407 SP — that "failure" was firmware).
-- `expectFail` entries in the matrix assert honest incompatibilities
-  (no-CRYP/SAI/UART4 silicon, comprehensive's 2 known model gaps) and
-  ALERT (`UNEXPECTEDLY PASSED`) if they ever start passing.
-- Model gaps the matrix exposed, all fixed: Keil `SAI`/`DBG` aliases,
-  FSMC full-range fallback in `from_svd` (Keil calls it FMC/omits it —
-  BCR1 read 0), `test_usb.mjs` bin/svd/size argv.
-- Stepping rules learned: freertos needs ≤100k steps (200k wedges the
-  handshake — the browser default 100k is exactly safe); `expectFail`
-  UART4 hangs are empty-uart + no-fault (not faults).
-- Pre-existing, NOT board issues (fail identically on stock 407 — then
-  FIXED, see below): DCMI empty-capture IRQ + SDIO CMDSENT. Root causes:
-  (1) the SDIO ISR clears STA via ICR before the firmware's poll sees it
-  (inline delivery wins the race the test created) — fixed by polling
-  CMDREND before enabling IRQ49; (2) the DCMI check locked an old-model
-  quirk (phantom RIS on bare DR read) — replaced with silicon-true
-  checks (quiet + DR-zero + CR readback), which exposed a REAL mask bug
-  (0x7FFF_3FFF dropped ENABLE bit 14; now 0x57F7 per RM0090).
-  comprehensive_test 43/43 on 407 + 429; f429 preset added.
-- new/deep_periph: model-regression probes, never green anywhere —
-  deliberately: PROVEN step-cadence sensitive (same bin+model+feeds:
-  100k-inst steps red, 5k-inst steps green, browser green) — coarse
-  steps starve the one-shot capture (tick drain outruns feed refresh
-  between the CR write and the DR reads), fine steps keep the stream
-  alive. Same class as the freertos ≤100k rule. So they stay out of the
-  node matrix (which steps 100k) and boot-only F407; the browser
-  (continuous run + camera) passes them deterministically (sweep green
-  twice). dcmi_test remains the DCMI proof.
-- UI wiring is generated (`.pw-scratch/gen_presets.py`, rerunnable):
-  bundle + compat + dropdown + IRQ/UART4/FREERTOS/DEVICE/startsWith gates.
-  Gotchas it hit: hidden-select anchor must be `fwSelect`'s close (the
-  board selector's matched first — 125 options landed in the wrong
-  select, boot broke with `FIRMWARES[fw]` undefined); `failMarkers:['FAIL']`
-  false-positives on zero-count summaries (use `'FAIL '`); mpu/fpu_irq
-  family presets need IRQ delivery like their F407 originals.
-
-### cpu_bug #11 + leftovers + DMA2D (2026-09-11)
-- **#11 nested-SP (verified shared, fixed)**: F4 entry already stacked
-  at live r13, but return unstacked from the MSP bank, which goes stale
-  whenever a handler moves SP (handler-mode bank sync skipped by design).
-  Fix: unstack base is live r13 for F1/E1/F9/ED, PSP bank only for FD/ED;
-  dead `r13 = msp` reload removed. Test
-  `nested_push_outer_returns_clean` (pushing outer + preempting inner)
-  fails pre-fix (bad access via stale unstack), passes post-fix. Existing
-  nesting tests used spinning (stackless) handlers — the hole. Details +
-  report in `cpu_bug.md` #11.
-- **comprehensive 43/43 both maps**: SDIO CMDSENT was an ISR race the
-  test created (ISR clears STA via ICR before the poll; inline delivery
-  wins) — fixed by polling CMDREND before enabling IRQ49. DCMI check
-  locked an old-model phantom-RIS quirk — replaced with silicon-true
-  checks (quiet + DR-zero + CR readback), exposing a REAL mask bug
-  (`0x7FFF_3FFF` dropped ENABLE bit 14; now `0x57F7` per RM0090). F429
-  preset added; f401/f411 stay expect-fail (absent silicon).
-- **rx_interrupt bare-metal**: the sketch's USART1_IRQHandler collides
-  with core 2.12 SrcWrapper on every FQBN (the committed .bin predates
-  the core) — converted to bare-metal (main/startup/link/Makefile,
-  same logic), all 4 maps pass with identical CRC. Stale .ino/build
-  removed; preset path now `rx_interrupt_test/rx_interrupt_test*.bin`.
-- **DMA2D (F429, closes the peripheral gap)**: `dma2d.rs` (regs + job
-  staging + TCIF/IRQ56/CEIF) with pure `convert_px`/`blend_px` (ARGB8888/
-  RGB888/RGB565, over-operator, 6 unit tests); JS `wProcessDma2d` gathers
-  lines, converts, scatters with OR offsets; `dma2d_test/` firmware
-  (R2M/M2M/PFC/blend/stride through the IRQ path, 5 phases).   Gotchas:
-  `Dma::new` prefix-matched "DMA2D" and panicked (now exact DMA1/DMA2);
-  startup `.data` isn't copied (const-ify init tables — black PFC
-  output). VENDOR_V 16, app 22, boards 3, firmware 13,
-  doom 61/worker 34.
-- new/deep verdict stays: model-regression probes, boot-only F407 (feed-
-  lifecycle documented above); their DCMI sections see feed timing.
-- Silicon-absent list is FINAL (CAN/DAC/CRYP/SAI/UART4/USB-411): no
-  firmware can complete them — matrix expect-fails + no presets encode
-  it. SAI-on-F401 re-verified absent (no silicon, not just SVD).
-
-### F429 Ethernet, all protocols (2026-09-12)
-Same sources + family link/SP (`STACK_TOP`, byte-identical stock
-rebuilds) for eth_http/dhcp/test/irq_test; SRAM layouts nm-verified
-IDENTICAL to F407 (the polling driver's hardcoded E addrs keep working).
-`cli.mjs` now honors `config.cpu.svd` (was hard-coded to the default F407 SVD — the field
-existed but dead); 4× `config_f429.yaml` (Keil SVD, 256K RAM).
-- Gateway: http 3 rounds/0 fail, dhcp SUCCESS ×2, test done (all on the
-  Keil map, port 5070). irq_test via scripted PONG harness.
-- Netsim: full flow boot/dhcp/tcp/http/fin ×2 rounds; irq PING/PONG.
-- Protocols available everywhere: ARP (both directions), IPv4, UDP/
-  DHCP, TCP (handshake/data/FIN), HTTP, custom 0x1234 PING/PONG. No
-  firmware speaks ICMP/DNS/other-UDP — nothing to verify there (gVisor
-  would carry them).
-- Model finding: with a poll armed but `polladdr == 0`, `injectRxIrq`
-  falls back to the static E layout — right for eth_http, void for
-  irq-layout firmware. eth_irq_test_f429 passes the explicit
-  `eth: {rxDesc 0x20000050...}` like its F407 twin (not investigated
-  further; the walk works for dhcp/test).
-- `verify_ethernet.sh` now runs both trios (dir+bin args added) with a
-  TCP-fail gate per map. Browser: eth_http_f429 + eth_irq_test_f429
-  cases (IRQ_ETH wiring + ETH_RX_MAP entry). `pollingEth` substring
-  match covers `eth_http_f429` automatically.
-- VENDOR unchanged (no Rust this round); app 25, boards 5, firmware 16.
-
-### Landing page rebuild (2026-09-11)
-`website/src/pages/index.js` + sections of `index.module.css` + config
-tagline. The old page described the pre-§23 tree (Unicorn CPU card,
-`unicorn_arm.cjs`, MMIO-hook driver, 33 peripherals, 44 demos, npm-install
-fiction — the package was never published). New: Live Demo primary button,
-static UART transcript hero card (real blinky output), stats 40/67/8/35,
-6 feature cards (Rust CPU Core + Multi-Board replace Browser+Node/AI —
-AI/MCP lives in docs now), "One core, five chips" boards band (sizes from
-`boards.js`), rewritten 3-step architecture (honest tags: 1.6 MB wasm,
-730-line driver), QuickStart with verified commands only (`python3
--m http.server 8123 --directory site`, `node cli.mjs … --inst`, both
-checked). Verified via `docusaurus build` + served screenshot
-(`docusaurus serve`, NOT python http.server — baseUrl 404s otherwise).
-
-### Flash program/erase driver restored (2026-09-11)
-`flash_test` stalled at BSY in BOTH node and browser (pre-existing — the
-harness was orphaned, never in `npm test`). Root cause: the §23 emulator.js
-rewrite kept the `flash_take_erase`/`flash_erase_applied` imports but dropped
-every call, and guest flash stores are silently ignored by the core, so there
-was no path for either half of the R/W cycle. Restored on both sides:
-- Rust (`cpu/mem.rs`): `write8` to flash applies with NOR 1→0 semantics
-  while `flash_is_programming()` (unlocked + PG set); new
-  `FlatMemory::fill_flash_erase` (0xFF fill, clamped) + `WasmCpu::
-  flash_fill_erase` export (a free export can't reach core memory — it had
-  to be a method).
-- JS (`emulator.js` `wProcessFlash`, per step): take queue → fill → applied.
-- Native: `cpu/tests.rs::flash_test_programs_and_erases` runs the real
-  firmware with the JS role played natively (asserts the sector-5 range).
-- `test_flash.mjs` + `test_spi_flash.mjs` + `test_exti.mjs` wired into
-  `npm test` (all three were orphaned harnesses). `VENDOR_V` 13→14
-  (app.js/doom.js/doom-worker.js together) + `__doomVer`/script-query bumps.
-- Marker convention: spi_flash prints a zero-count `FAIL: 00000000` summary
-  on success (same artifact as comprehensive_test) — its browser case has
-  NO 'FAIL' failMarker; DONE is the signal.
-
-## 29. Ethernet completeness: PHY / offload / filters / VLAN / PTP / WOL / pacing / sockets (2026-09-12)
-
-The §28 "silicon-absent / deliberate-gap" list for Ethernet is now closed.
-Real F407/F429 silicon has MAC-only Ethernet (external PHY); everything
-above frames is firmware. What the model + drivers + firmware now cover:
-
-- **PHY/MDIO peer** (`eth.rs` PHY block, DP83848-style reg set @ addr 0):
-  BCR (reset self-clears + re-runs AN, AN restart schedules completion
-  ~20000 virt inst out, forced speed/duplex immediate with `done_at=MAX`
-  so the tick completion can't instantly re-resolve AN over it), BMSR
-  live (link always up — the peer is the cable), ANAR writable, ANLPAR
-  canned partner, PHYSTS (0x10) + reg 0x1F speed/duplex/link mirrors.
-  MB stays set until the next tick completes the op (firmware polls MB);
-  the outcome is REPORTED only — like silicon, the driver programs
-  MACCR FES/DM itself. PHY ID1/ID2 read LAN8720A 0x0007/0xC0F1 (the old
-  canned 0x0001/0x0000 are gone; nothing read them).
-- **TX checksum offload** (TDES0 CIC[23:22]): `txInsertCsum` (emulator.js)
-  inserts IP header + TCP/UDP/ICMP checksums into guest buffer + capture
-  before onTx. Untagged L3 is at offset 14 (an `off=12` cut wrote checksums
-  into TTL/proto — caught by CSUM tests, don't regress it).
-- **RX checksum status**: `eth_rx_csum_status` → RDES0 IPHCE(7)/PCE(0),
-  written by the driver on both polling + irq paths.
-- **Accept filtering** (`eth_mac_accept`, driver drops with no RS):
-  perfect slots 0-3 (slot 0 always on; 1-3 honor AE + MBC byte masks +
-  SA/DA select), CRC32 hash (HU/HM, upper 6 bits), broadcast (DBF),
-  multicast (PM), promiscuous (PR), DAIF inversion, ROD drop-own
-  (loopback path). **MAC register byte order is MSB-first (IEEE)**:
-  wire 02:00:...:01 = HR 0x0200 / LR 0x00000001 — eth_test/eth_irq_test
-  wrote HR 0xFFFF/LR 0x02000001 (latent wrong, invisible until filtering);
-  fixed to match eth_http/eth_dhcp. Any new firmware must program the
-  regs to its wire MAC or all RX is dropped.
-- **VLAN**: MACVLANTR mask widened to 0x3FFFF (was 0x300FF, ate VID bits
-  8-15); gate requires matching tagged VID (12/16-bit per VLANTC, bit 17
-  inverts), applies even in promiscuous mode. Untagged under a NORMAL gate
-  drops (no match); under an INVERTED gate it passes (absent tag never
-  matches; invert turns that into accept). Firmware proof: `eth_feat_test`
-  "VLAN OK" (tagged-7 in, untagged dropped) + "VLAN INV OK" (12-bit
-  inverted: tagged-7 drops, untagged passes — netsim replies carry its OWN
-  'V'/'N' payloads, so the probe matches on content like VLAN-OK, never on
-  the sent byte; matrix runs it at 6000x20000).
-- **PTP**: binary-2^31 timebase on the virtual clock (SSINC override),
-  TSSTI/TSSTU init/update (self-clearing edge bits), target + TSITE →
-  IRQ61, live SHR/SLR reads, TX snapshot to TDES6/7 (TTSE) + RX snapshot
-  to RDES6/7 (TSE, needs 32-byte descriptors — the polling E-layout has
-  8-byte descs, so RX snapshots are irq-path only). TSFCU/TTSARU drift
-  correction stored, no drift model. PPS pin not modeled (no pin layer).
-- **WOL**: magic-packet detect (6xFF + 16x MACA0 scan) latches MPR when
-  MPE + pends IRQ62 when PMTIM; MPR/RWKPR are W1C (the old PMT arm
-  preserved MPR on write — fixed, mask 0x687). Wakeup-frame CRC matching
-  NOT modeled (RWKPR never sets); filter regs stored.
-- **Wire pacing**: `eth_tx_wire_busy(len)` arms `tx_busy_until` from
-  (len+20B) at MACCR FES speed on the 168 MHz virtual clock; TS waits.
-  Delay lands on step boundaries (driver runs between steps), so rate
-  tests must use small steps (feat matrix entry: 8000x5000) and wide
-  bands (1200B frame asserts 10k<d<40k cycles; instant would be <=5k).
-- **LwIP-style sockets** (`lwip_demo/`, clean-room API clone, no LwIP
-  sources): `lwip_socket/connect/send/recv/close` (TCP) +
-  `sendto/recvfrom` (UDP) + `gethostbyname` over the raw driver; demo =
-  DNS → TCP echo port 7 → UDP echo. Needs netsim TCP-echo (port 7:
-  SYN→SYN-ACK, data→ACK+echo, FIN→FIN-ACK) + UDP echo + canned DNS.
-- **Loopback (MACCR LM)**: driver re-injects TX into rxQueue (never to
-  the wire); the accept filter APPLIES, so loopback self-tests must
-  address frames to themselves (dst=my_mac), like silicon.
-- **netsim TCP `dlen` comes from the IP total length**, not the frame
-  length (60B padding is not payload — the lwip echo caught this).
-- **netsim srcIp rule**: IP source is at `ipStart-8` (start of the IP
-  header); `ipStart+12` is inside the L4 payload (DNS-bytes-as-IP bug
-  caught 2026-09-12; UDP-echo had the same bug, fixed together).
-- Firmwares: `eth_feat_test/` (9 phases, all markers in matrix entry,
-  irq_eth + netsim) + `lwip_demo/` (matrix entry); both built for
-  f407 (stock) + f429 (`build_family` fams). `verify_ethernet.sh`
-  `run_check` takes an optional per-check budget (eth_test entries need
-  200M — tolerated timeouts on the real gateway).
-- Versions: VENDOR_V 18→19 (app.js/doom.js/doom-worker.js + entry
-  queries app 25→26/doom 63→64/worker 36→37/__doomVer 64, firmware 16→17).
-
-### Gap closure (2026-09-12): wakeup-filter CRC, addend drift, PPS counter
-- **Wakeup-frame CRC matching is modeled** (the "RWKPR never sets" gap is
-  closed): 4 filters, documented-simplified layout with silicon-like
-  sequential access — word[2i] = byte mask (bit j covers frame byte
-  [offset+j], j=0..31), word[2i+1] = (offset<<16)|crc16 (poly 0x1021,
-  init 0xFFFF). Writes to MACRWUFFR (0x28) fill words sequentially;
-  PMTCTL WFFRPR resets the pointer (reads return the last word). Any
-  match sets RWKPR (when WFE) + IRQ62 (when PMTIM); `eth_check_wol`
-  returns bit 1 for it. NOTE: neither SVD lists MACRWUFFR, but the slot
-  range covers 0x28 on both maps (verified live on the Keil F429 map) —
-  no fallback needed. `eth_feat_test` programs filter 0 ("WAKE" @42) and
-  asserts match (RWKPR + IRQ62) + mismatch silence.
-- **Driver-pattern gotcha (real silicon race, caught by the test):** the
-  WKUP ISR must ack ONLY the bit it services —
-  `MACPMTCTL = (MACPMTCTL & ~0x40u) | 0x20` — because the status bits are
-  W1C. A blanket `(ctl | 0x20)` acks-and-clears a just-latched RWKPR
-  before the main loop observes it (handler always wins the race: the
-  IRQ pends in the same model call that latches the bit). The magic path
-  never noticed (it checks only the flag, not MPR).
-- **PTP drift correction is real** (silicon fine-correction algorithm):
-  TSFCU latches SAR/SSINC into working copies; every core tick adds the
-  latched addend to a 64-bit accumulator and each 2^32 wrap adds latched
-  SSINC subsecond units. Addend 0 (reset) = clock stopped — drivers must
-  program it (feat firmware: 0x80000000 + SSINC 26 + TSFCU, same 13
-  sub-units/tick as the old fixed step). TSSTI also clears the
-  accumulator. `eth_feat_test` asserts a 1:2 rate ratio over identical
-  CYCCNT windows after halving the addend ("PTP drift OK", band 40-60%).
-- **PPS has an observable sink**: edges accumulate at 2^n Hz from
-  PTPPPSCR (0000 = 1 Hz .. 1111 = 32768 Hz), gated by TSE alongside the
-  clock (including in live reads). `eth_pps_count()` export is the scope
-  probe — the guest can't see it, like silicon. `eth_feat_test` runs a
-  CYCCNT-measured 200k-inst window at 32768 Hz ("PPS window done",
-  last phase so post-window 1 Hz accumulation is ~0); the matrix has a
-  generic `post(bindings, uart)` hook (10th E.push element, runs before
-  close) asserting the count in [20, 60] (~39 expected).
-- Remaining deliberate non-models: PPS pin itself (no pin layer — the
-  counter IS the sink), addend values as anything but rate control.
-- Versions: VENDOR_V 19→20 (app 26→27/doom 64→65/worker 37→38/
-  __doomVer 65, firmware 17→18).
-
-### Round 2 (2026-09-12): RX pacing, collisions, PMC, PPS level + phase fix
-- **RX wire pacing** mirrors TX (`eth_rx_wire_busy`, RS gated on
-  `rx_busy_until`); driver arms it at delivery on both paths.
-  `eth_feat_test` "RX RATE OK" (loopback 1200 B send→recv 20k<d<80k).
-- **Collision reporting** (`eth_arm_collision` one-shot +
-  `eth_take_collision`): driver ORs EC + CC=15 into the TX writeback
-  only when DM==0 (dropped full-duplex). Matrix `collideDone` hook arms
-  once per `COLLIDE ARM` print; the guest spins first so the arm lands
-  before poll processing (EC is decided at writeback, not at TS).
-  Markers "COLLIDE OK" + "COLLIDE DROP OK".
-- **SYSCFG PMC** (MII_RMII_SEL) was already modeled — feat asserts
-  RMII/MII select + traffic ("PHY media … OK").
-- **PPS level** (`eth_pps_level`, 50% duty from the edge residue) is the
-  readable pin model; native toggle test programs everything via MMIO.
-- **PPS residue-burst fix**: the edge residue accumulated unbounded
-  while the frequency was 1 Hz, then released ~2300 phantom edges the
-  moment the window set 32768 Hz (count read 2347 vs ~39 expected —
-  caught by the matrix band assert, not by review). Frequency changes
-  now preserve divider phase (rescale residue by new/old period).
-- **Missing PTPPPSCR write arm**: `PTPPPSCR = 15` vanished (`_ => {}`),
-  leaving n=0 — found because the level test programs everything via
-  MMIO and asserted toggling (the count test set the field directly
-  and could not see it).
-
-### Round 3 (2026-09-12): server role, STOP/WOL wake, USB matrix, GPIOK, dma2d
-- **Socket server role** (`lwip_bind/listen/accept` + netsim TCP client):
-  firmware trigger (UDP :5004) makes netsim SYN :7; accept fills
-  rip/rport and reuses send/recv/close. Netsim needed a data-ACK branch
-  (firmware `send` waits for it) and IP-length `dlen` (padding is not
-  payload — same fix as the echo path). Marker "LWIP TCP server OK".
-- **STOP + WOL wake** (`eth_feat_test` "WOKE BY WOL"): magic reply queues
-  synchronously at trigger TX; STOP via WFI (SLEEPDEEP); the sleep drain
-  (`wDeliverRx(true)` — extracted from the RX branch so the sleeping
-  step can call it; the wire delivers though the guest can't re-arm)
-  injects it; IRQ62 wakes; CYCCNT>50k across WFI proves real sleep vs a
-  nop fall-through. Gotcha (second W1C-ack race in one week): the WKUP
-  ISR must not ack MPR/RWKPR on entry — acking destroys the evidence
-  before thread mode asserts it. ISR only sets the flag now; thread
-  mode acks after observing (and the STOP arming W1Cs stale MPR away).
-  Needs `lowpower: true` in the matrix opts (new IRQETHLP).
-- **USB in the matrix** (`usb` script hook in runOne, `bare usb_cdc`
-  f401+f429): replicates test_usb.mjs (reset/enum/setup chain/line
-  coding/2x echo) with byte-exact checks; mismatches append
-  `USBHOST FAIL` (anti-marker — runOne can only fail via markers).
-  Two hook bugs found by the f429 run: (1) op 0 must wait for the
-  firmware's ENUMDNE print (firing SETUP early desyncs EP0);
-  (2) the op-initiation branch must be `phase === 0` — `< 90` caught
-  take-wait phases too and re-injected SETUP forever.
-- **GPIOK** (`gpio_k_test/`, f429-only silicon): PK3 toggle + ODR
-  readback prints ("PK3=ON odr=1", "GPIOK OK"); family build (byte-
-  identical to stock), bundle + dropdown + boards entries.
-- **dma2d_test formal f429 build** (was stock-bin-on-f429-map by luck):
-  family build is byte-identical; matrix now uses the `_f429` path.
-
-### Round 4 (2026-09-12): sourced filter layout, carrier/deferral, real LwIP
-- **RWUFFR sourced from the ESP32 EMAC header** (same Synopsys DWC_gmac
-  core): masks ptr 0–3 (bits 30:0, MSB zero), per-filter command bytes
-  ptr 4 (bit 3/11/19/27 = multicast-only), offsets ptr 5, CRCs ptr 6–7.
-  Replaced the provisional mask+offset layout (firmware reprogrammed).
-  Same header corrected two model behaviors: **PMT status is read-to-
-  clear, not W1C** (rewrote the arms + tests; driver patterns that read-
-  then-write still converge), and gave **GLOBU** (unicast filter
-  eligibility) + **PWRDWN** (receiver drops all, WOL still sees — feat
-  asserts normal-drop + magic-during-PD).
-- **Carrier + deferral**: `eth_set_link` (harness is the peer) drives
-  BMSR/PHYSTS link bits; dead-wire TX completes with NC (TS still
-  raises: error completion — an earlier cut wrongly expected a timeout,
-  and the FAIL hex `00010400` already showed NC set); half-duplex TX
-  inside `rx_busy_until` reports DB. Matrix link/collide hooks.
-  `eth_tx_deferred` is pure-read (safe to log); `eth_take_collision` is
-  one-shot — LOGGING IT CONSUMED THE ARM and faked a failure. Never
-  instrument a consume-once path by calling it.
-- **JS `&` vs `===` precedence**: `tk && (m & 0x800) === 0` parses as
-  `tk && (m & (0x800 === 0))` = always false (`===` binds tighter than
-  `&`). Parenthesize the whole comparison. Same bug family as the
-  bridge-u32 issue: JS bitwise code needs parens by default.
-- **DEFER must pipeline**: blocking on TX#1's paced TS consumes the
-  whole RX window before TX#2 runs (identical on silicon) — queue TX#1,
-  take delivery#1, fire TX#2 immediately, join after. Runs at 10M
-  (~170k window vs ~15k path); the rate is proven by WIRE/RX bands.
-- **RS fires at delivery, not after wire time** (revert of a plausible
-  mistake): pacing RS delayed the guest past the busy window, making
-  deferral unobservable by construction. Wire-busy feeds ONLY deferral
-  now; RXRATE band widened to 12k–80k.
-- **STOP determinism via stale-poll clearing**: a stale RX poll +
-  synchronous reply always pre-delivers before WFI (alignment-luck in
-  the old runs). The driver now drops polls with an empty queue (all
-  firmware re-arms periodically — eth_test gained the standard 0x3FF
-  re-arm to conform), so the trigger's magic can only arrive during
-  the sleep drain. Removed the pre-WFI re-arm (it re-armed the race).
-- **Real LwIP 2.2.1, NO_SYS=1 raw API** (vendored subset in
-  `lwip_demo/lwip/`, ~25 C files + `arch/` + `lwipopts.h`): sys_arch
-  (DWT-ms clock, xorshift rand, tiny libc, mini-printf for
-  LWIP_PLATFORM_DIAG), netif glue (pbuf copy, static 1600B scratch),
-  demo does DHCP/DNS/TCP-echo/TCP-server/UDP-echo with real timers.
-  Porting lessons, each an hour-class trap: (1) `sys_init()` is NOT
-  called under NO_SYS — DWT stayed off, sys_now()=0, timers dead
-  (call it explicitly); (2) LWIP_NO_CTYPE_H=1 (freestanding has no
-  libc ctype; provide atoi/memmove); (3) cc.h must NOT typedef
-  mem_ptr_t (arch.h owns it) — use stdint types throughout;
-  (4) sys_arch_protect/unprotect must NOT exist under NO_SYS (sys.h
-  only declares them with an OS); (5) startup must copy .data + zero
-  .bss (repo startups don't!) — xorshift(0) locks at 0 and DNS spun
-  forever on ephemeral ports (plus a zero-guard in f4_rand);
-  (6) netsim server seq must start at ISN+1 (SYN consumes one —
-  real stacks enforce this; the old firmware tolerated the overlap).
-
-### Round 5 (2026-09-12): head-only RX delivery (RBUS, no forward scan)
-- **The irq RX walk scanned forward past the head descriptor into guest
-  RAM** looking for any OWN entry. With single-desc guests (eth_test,
-  eth_irq_test, lwip) a frame arriving while the head still held an
-  unconsumed frame (2-step ISR latency vs back-to-back deliveries) read
-  garbage words as descriptors — an OWN-looking word diverted the frame
-  into the wild (or threw, caught silently). Symptom: the netsim return
-  ping vanished while its reply survived (`ICMP RX reply sent` missing).
-  Caught by tracing the walk's `[i]/rdes0` reads, not by review.
-- **Fix: head-only delivery (silicon RBUS semantics).** The DMA takes the
-  frame only if the polled head is DMA-owned; otherwise the frame stays
-  queued (and the poll stays armed) for the next poll. Never scan
-  forward — past a one-entry ring lies ordinary RAM. `injectRxIrq`
-  returns bool; `wDeliverRx` peeks (no consume on busy/drop paths) and
-  only shifts + clears poll on delivery; queue capped at 32 against a
-  hung guest. All irq firmwares re-arm the consumed head, so nothing
-  starves (eth_dhcp's 4-desc ring degrades to head-use, fine at DHCP
-  rates). Verified: eth_test + feat all-markers green.
-
-### Round 6 (2026-09-12): link/defer, USB/GPIO/DMA2D matrix, server role, STOP, real LwIP, PPS UI, head-only RX
-- **Link/carrier + deferral (model)**: `eth_set_link` (harness = peer)
-  drives BMSR/PHYSTS; dead-wire TX completes with NC (TS raises: error
-  completion); `eth_tx_deferred` reports half-duplex TX inside
-  `rx_busy_until` (driver ORs DB). Feat "LINK DOWN/UP OK", "DEFER OK",
-  "DEFER DROP OK" (full-duplex negative); `collideDone`/link hooks in
-  runOne (guest spins first so arms land before poll processing).
-- **USB in the matrix** (`usb` hook, `bare usb_cdc` f401+f429): replicates
-  test_usb.mjs with byte-exact checks; mismatches append `USBHOST FAIL`.
-  Hook bugs: op 0 must wait for ENUMDNE (early SETUP desyncs EP0); the
-  initiation branch must be `phase === 0` (`< 90` re-injected SETUP
-  forever — take-wait never ran).
-- **GPIOK** (`gpio_k_test/`, PK3 + ODR readback) and **dma2d_test formal
-  f429 build** (byte-identical to stock) with bundle/dropdown/boards
-  wiring for both.
-- **Socket server role** (`lwip_bind/listen/accept` shim + netsim TCP
-  client on UDP-:5004 trigger, with data-ACK branch): superseded below
-  by the real port (shim main.c replaced).
-- **STOP + WOL wake** ("WOKE BY WOL"): trigger reply queues at trigger
-  TX; STOP via WFI; sleep drain (`wDeliverRx(true)`) injects during
-  sleep; IRQ62 wakes; CYCCNT>50k proves real sleep. WKUP ISR acks
-  nothing on entry (W1C-ack race); thread mode acks after observing;
-  STOP arming W1Cs stale MPR away. Needs `lowpower: true` (IRQETHLP).
-- **Real LwIP 2.2.1, NO_SYS=1 raw API** (vendored `lwip_demo/lwip/` +
-  `arch/` + `lwipopts.h`, ~25 C files): sys_arch (DWT-ms clock,
-  xorshift rand + zero-guard, tiny libc, mini-printf), netif glue,
-  demo = real DHCP client → real DNS resolver → TCP echo client →
-  TCP echo server (listen/accept) → UDP echo. Netsim serves as
-  DHCP-server/DNS/echo peer (its server seq starts at ISN+1 — SYN
-  consumes one; the old firmware tolerated the overlap, lwIP doesn't).
-  Porting traps, each hour-class: `sys_init()` never runs under NO_SYS
-  (call it — DWT/timers dead otherwise); LWIP_NO_CTYPE_H=1; cc.h must
-  not typedef mem_ptr_t; sys_arch_protect must not exist under NO_SYS;
-  startup must copy .data + zero .bss (repo startups don't — xorshift(0)
-  locked at 0, DNS spun forever on ports); provide atoi/memmove.
-- **PPS UI**: `#ppsDot` + `#ppsInfo` panel (renderPps per frame, reset
-  per boot); `domChecks` in cdp_smoke (`[{sel, contains}]` after the
-  marker); `eth_feat_pps` browser case (full run to WOKE BY WOL +
-  ppsInfo edges). app.js arms collide/link hooks for `eth_feat_*` and
-  steps them at 20k (rate bands need fine steps; 100k overshoots all).
-- **Head-only RX (the lost-ping root cause)**: the irq walk scanned
-  forward into guest RAM for any OWN desc; a frame arriving during the
-  2-step ISR latency read garbage as descriptors (OWN-looking word
-  diverted it into the wild). Now: deliver only at the polled head or
-  hold queued with poll kept (silicon RBUS); queue capped at 32.
-  Stale polls (armed, queue empty) are dropped so a synchronous reply
-  can't pre-deliver before WFI (STOP determinism); all firmware re-arms
-  periodically (eth_test gained the 0x3FF re-arm).
-- **RS fires at delivery, not after wire time** (revert): pacing RS
-  delayed the guest past the busy window, making deferral unobservable
-  by construction; wire-busy feeds only deferral. RXRATE band 12k–80k.
-- **DEFER must pipeline** (queue TX#1, take delivery#1, fire TX#2,
-  join after): blocking on TX#1's paced TS eats the window first.
-  Runs at 10M (~170k vs ~15k path); rate proven by WIRE/RX bands.
-
-### Round 7 (2026-09-12): pin mirrors, BSD sockets over real LwIP
-- **MII/RMII pin mirrors (the observable half of "pin voltages")**:
-  `register_eth_mirrors` in `GpioPorts::default()` ORs activity levels
-  into IDR reads — TX_EN PB11 across the paced TX window, CRS_DV PA7 +
-  RXD PC4/PC5 across the RX window, COL PA3 stretched across a collided
-  TX, MDIO/MDC idle HIGH; RMII set gated on PMC==RMII, COL on PMC==MII.
-  Firmware muxes AF11 itself. Nibble data + clocks stay electrical-only
-  (Nyquist: no firmware can sample 25/50 MHz) — levels + COL events are
-  the complete contract. `eth_pins_test/` proves every pin HIGH and LOW.
-- **Reentrancy rule (hard-won, document-or-repeat)**: the `with_*` slot
-  scanners iterate + borrow EVERY peripheral slot, so calling one from
-  inside any slot-held context (Peripheral::read/write/tick, or GPIO
-  read callbacks) panics with "already borrowed". Pin callbacks (and
-  anything in a peripheral path) may touch ONLY process-global atomics
-  — hence `ETH_*_BUSY_UNTIL`/`COL_UNTIL` mirrors in system.rs (also in
-  `reset_globals`), and `eth_mii_signals` reads atomics, never slots.
-- **BSD sockets over real lwIP** (`lwip_demo/lwip_sock.c`): socket/bind/
-  listen/accept/connect/send/recv/sendto/recvfrom/close/select/gethostby-
-  name over raw PCBs with a pumploop (blocking calls pump netif +
-  timers); `select()` is level-triggered polling with real timeout;
-  real `err_t` codes flow through (misuse probes assert ERR_VAL/
-  ERR_CONN). Byte-order contract: API u32s are human order
-  (0xC0A80401), converted at the lwIP boundary (h2n/n2h) — mixing raw
-  pointer casts with shifts silently reverses octets on LE.
-
----
-
-## 30. Peripheral docs all-Detailed + PWR PVDO firmware fix (2026-09-15)
-
-`docs/peripherals.md` (+ `site/docs-src/` + `website/docs/` copies, website
-with front-matter) is now **41/41 Detailed, 0 Partial** — the last three
-(DCMI/FSMC/PWR) were promoted with real behavior, not reworded:
-
-- **DCMI**: full camera pipeline (VSYNC/LINE/FRAME/ERR/OVR, CROP window,
-  JPEG word-pack, FIFO, IRQ78), fed by `dcmi_feed_frame` (JS camera).
-- **FSMC**: real NAND ECC engine (order-sensitive 24-bit parity over
-  data-space writes while ECCEN set, reset on ECCEN rise; vendor Hamming
-  matrix is proprietary so codes differ bit-for-bit — the round-trip
-  contract is what firmware checks) + FMC alias for the Keil F429 map.
-- **PWR**: family fields (VOS/ODEN/ODSWEN/UDEN) stored, VOS settle window
-  (~1000 inst), F429 overdrive/under-drive handshake
-  (ODEN→ODRDY/ODSWRDY/UDRDY after ~5000-inst windows).
-- **ETH row refreshed**: was stale ("311", PHY-only). Now 2530 lines with
-  WOL wakeup-filter CRC, addend drift, PPS counter/level, VLAN gate+invert,
-  PTP snapshots, TX csum insert, RX csum status, accept filtering, wire
-  pacing, deferral/collision reports, RBUS head-only RX, DP83848-style PHY,
-  MII/RMII pin mirrors, BSD sockets over real LwIP.
-- **Loc counts refreshed via `wc -l`** (ADC 517, CAN 519, EXTI 118, FLASH
-  149, GPIO 272, HASH 165, I2C 216, LTDC 295, NVIC 335, RCC 224, RNG 86,
-  RTC 199, SCB 195, SDIO 144, SPI 319, SW_SPI 110, SYSTICK 56, TIM 612,
-  USART 127); **tick column fixed** (Y for EXTI/DCMI/LTDC/IWDG/WWDG — all
-  five implement `fn tick()`); **ext column fixed** (Y for FSMC/QSPI/USB/
-  ETH/DCMI — FSMC/QSPI bind device images, USB is host-driven via `usb_*`
-  exports, ETH consumes netsim/gateway frames, DCMI consumes the JS camera
-  feed; ADC's only hit is a unit-test default, not a device path).
-- **SYSCFG/DBGMCU unification** (single shared SYSCFG instance for all maps;
-  `DBGMCU`+`DBG` / `ADC_Common`+`C_ADC` / `SAI1`+`SAI` / `FSMC`+`FMC` aliases)
-  is now documented in both rows. Board docs synced: f401/f411 PWR rows and
-  the f429 FMC row no longer say "VOSRDY=1" / "ECC not computed".
-
-Firmware fix in this pass: `comprehensive_test/main.c` PWR probe read
-**CSR bit 1 (SBF)** and called it "PVDO" — PVDO is CSR **bit 2** (RM0090
-§5.4.2; SBF@1, PVDO@2). `PWR_CR=0x1F` sets PVDE with a pinned-healthy rail,
-so the correct assert is `(PWR_CSR & (1<<2)) == 0`. Rebuilt all three
-family bins + `firmware.js?v=24`.
-
-Greenboard (`.pw-scratch/greenboard_all4.sh` → `greenboard_all4.verdict`):
-cargo 200/200, mock-periph 34/34, matrix 156/156, feat f407 1/1, feat f429
-1/1 — all EXIT 0.
-
----
-
-## 31. Five honest gaps closed: HS microframes, ULPI rates, FDCAN timing, SMBus ARP, host entropy (2026-09-15)
-
-The board-doc "NOT modeled" column named five gaps that were real model
-absences (not doc wording). All five are now implemented, natively tested,
-mock-pinned (mock-periph 141 checks), and doc-synced (x3 copies). Commit
-`6a07187`; greenboard: cargo 213/213, mock 141/141, matrix 156/156, feat
-1/1 both maps; browser smoke v33 (usb/dcmi/blinky) all EXIT 0.
-
-- **USB HS microframes + EOPF** (`usb.rs::tick_sof`): the HS instance ticks
-  8 microframes per 1 kHz frame (21000 virt inst each, 125 us). The
-  microframe index lives in DSTS FNSOF low 3 bits (scope probe
-  `usb_hs_uframe`/`usb_uframe`, wasm exports); every 8th microframe rolls
-  the 14-bit frame number and latches EOPF (bit 15). FS has no microframes
-  (uframe always 0, EOPF never sets — asserted in both native + mock).
-  Gotcha: `tick_n(N)` may deliver N±1 microframes when the clock sits
-  mid-microframe at entry — the mock asserts roll-adjacency (±1), with
-  EOPF + FNSOF pinning the actual roll, not exact equality.
-- **ULPI PHY rates** (`ulpi_rate_mbps`): 480 HS / 12 FS, reported in the
-  reserved field of GUSBCFG (bits 31:20 — first cut used 31:28 and could
-  not fit 480; fixed same session) + scope exports `usb_ulpi_rate` /
-  `usb_hs_ulpi_rate`. Contract: firmware sizing DMA/FIFO budgets by rate
-  observes exactly this; packet-rate simulation itself stays out of scope.
-- **FDCAN bit-timing** (`can.rs` NBTP/DBTP @0x3E0/0x3E4): FDCAN layouts
-  stored verbatim; `fd_frame_cost` splits arbitration (nominal) vs payload
-  (data iff BRS) in virtual instructions. Reset costs: nominal 500k
-  (336/bit), data 2M (84/bit). Layout gotcha: the FD window sits at
-  0x320+slot*0x40 / F1 at 0x3E8 (NBTP/DBTP live between F0 end 0x3E0 and
-  F1 base 0x3E8); F1 slot 1-2 shadow F0 slot 0/1, F1 slot 2 reads 0
-  (documented alias — firmware uses FIFO0 for FD). Second gotcha: the bus
-  layer aligns every access to words, so the window returns LE words, not
-  bytes; the native test reads word-aligned (`(i&!3)` + shift).
-- **SMBus GCALL/ALERT/ARP + host-notify** (`i2c.rs::smbus_special_match`):
-  model-level answers with no registered device needed — GCALL 0x00 iff
-  ENGC (GENCALL in SR2, bytes sink), ALERT 0x0C iff ALERT bit (SMBALERT +
-  DR = harness-armed address via `i2c_arm_smbus_alert`), ARP 0x61 iff
-  ENARP. Two firmware-visible model fixes fell out: (1) NACK is AF
-  **bit 10**, not bit 9 (bit 9 is ARLO) — the model set bit 9 and
-  `edge_test.ino` probed bit 9, so both were wrong together; fixed model
-  + 4 firmware sites + rebuilt all 8 edge_test Arduino bins +
-  `firmware.js?v=25` / `app.js?v=40`; (2) CR1 START/STOP writes are
-  action-OR (config bits survive) while plain config writes replace, so
-  firmware CAN clear ENGC/SMBUS/ENPEC (a keep-always-OR made disables
-  impossible — caught by the GCALL-without-ENGC mock case).
-- **RNG host entropy** (`rng.rs` pool + `rng_seed_entropy` /
-  `rng_entropy_avail` exports): FIFO, one word per regen; SECS (SR bit 5)
-  reports LCG-fallback-active. Pool drains to LCG; `reset_globals` clears
-  it (no cross-instance leak). Native test is last_regen-based (parallel
-  cargo threads share INSTRUCTION_COUNT — never assert exact DR values).
-- **RNG base address is 0x50060800** (SVD RNG peripheral), not 0x40023C00
-  — the mock used the wrong base and read zeros until fixed. No doc or
-  firmware referenced the wrong address (checked).
-- **?v= discipline held**: vendor wasm rebuilt 3× this session
-  (RNG-tick/RCC-RDY/HS + AF-fix + all-5); v32→v33 bumped together across
-  app.js/doom.js/doom-worker.js + console.html v39→v40 / doom.html v74→v75
-  (`__doomVer` 74→75) + firmware.js v24→v25. `site/usbhost.js` gained the
-  `{hs:true}` api-switch (zero behavior change for FS callers).
-
----
-
-## 32. §31 follow-up: docs sync + v33→v34 + flaky-cargo note (2026-09-15)
-
-Follow-up to §31 (the five-gap commit `6a07187` landed the model code but
-not the doc rows for it). No model changes in this pass — docs + versions
-only, verified by the `chain_all5_final` battery.
-
-- **peripherals.md USB/I2C/CAN/RNG rows** now name the 5-gap surface:
-  USB = microframes/EOPF/`usb_hs_uframe` + ULPI 480/12 + `usb_set_vbus` +
-  `usb_dma_progress` (Loc 1129→1229); I2C = GCALL/ALERT/ARP +
-  `i2c_arm_smbus_alert` (Loc 466→558); CAN = NBTP/DBTP + `can_fd_cost`
-  (Loc 700→785); RNG = `rng_seed_entropy` pool + SECS (Loc 131→222).
-- **Board USB-FS/USB-HS rows** (407/407ve/429 + 401/411 FS-only) synced to
-  the same wording, x3 copies (`docs/` + `site/docs-src/` + `website/docs/`).
-- **?v= 33→34** across app.js/doom.js/doom-worker.js + console.html v40→v41
-  / doom.html v75→v76 (`__doomVer` 75→76): the committed vendor wasm
-  predates the §31 model code (RNG-tick/RCC-RDY/HS + AF-fix + all-5), so
-  browsers ran the stale model until this bump. The chain rebuilds vendor
-  wasm first, so the bump matches the fresh build.
-- **Cargo 101 flake note**: the chained `cargo test --release` exited 101
-  with no failing test name in the log (lib-harness error line only);
-  6 consecutive standalone re-runs after (incl. `--test-threads=1`) all
-  pass 213/213 with no code change. Recorded in
-  `.pw-scratch/chain_all5_final.verdict`, not investigated further.
-- Battery (`.pw-scratch/chain_all5_final.{log,verdict}`): BUILD 0, mock
-  141/141, matrix 156/156, feat 1/1 both maps, browser smoke v34
-  (usb/dcmi/blinky) all EXIT 0.
-
----
-
-## 33. §32 follow-up: stale-ETH-ULPI wording + ?v=/map-hygiene notes (2026-09-15)
-
-Docs-only follow-up to §32 (no model changes — the 5-gap model code from
-§31 stands; this pass only repairs wording the audits below caught).
-
-- **Stale `t_ulpi` wording**: the old ETH-Peripheral row + the 407/407ve/
-  429 board ETH rows still said "no ULPI PHY (viewport benign-0 —
-  mock `t_ulpi`)", but the §31 model reports ULPI rates (480/12) in
-  GUSBCFG + scope probes (`t_ulpi_rate`). Both rows now say "ULPI rate
-  report 480/12 … (mock `t_ulpi_rate`)". The old `t_ulpi` mock section
-  (viewport benign-0) is superseded by `t_ulpi_rate` — flagged for
-  removal/merge on the next mock edit, not deleted here.
-- **Loc audit**: scripted `wc -l` check over
-  `stm32-periph-wasm/src/peripherals/*.rs` vs every `| PERIPH | Loc |`
-  row in `docs/peripherals.md` — all 41 match (no drift).
-- **?v= hygiene**: v34 bump (app.js/doom.js/doom-worker.js + console.html
-  v41 / doom.html v76 / `__doomVer` 76) is committed and matches the
-  rebuilt vendor wasm (19:53 build). Rule restated: bump `?v=` on every
-  edited served file + all `VENDOR_V` assets together after each
-  `wasm-pack` rebuild (AGENTS §0); record `__doomVer`.
-- **Committed `.map` paths**: the tracked `edge_test/build-*/**.map`
-  files embed absolute local toolchain paths
-  (`/home/danish1075/.cache/arduino/...`, `/home/danish1075/.arduino15/...`).
-  Precedent, not a leak introduced here — committed maps already carried
-  local paths before this session. The *current* unstaged `.map` diff is
-  path-churn only (cache-dir rename, zero code change); the `.hex` diff
-  is the real AF-fix payload (3 changed lines). Left uncommitted on
-  purpose — commit only the `.hex`/`.bin`/`.elf` side if a clean
-  map-regeneration is ever needed.
-
-## 34. Mock-consumer wiring for the §31-gap model code + PTP/PB5 + CSR fixes (2026-09-16)
-
-The §31 model code (HMAC, ADC dual latch, TIM encoder, RCC fail-inject,
-FSMC NAND + wait states, DCMI pin-sync, CAN error counters, PPS PB5
-mirror, PWR stop-regulator, USART/SPI/DAC probes) landed WITHOUT its
-mock-consumer pins — the imports sat unused in
-`site/test_periph_mock_consumer.mjs` and the old NOT-modeled asserts
-(HMAC-ignores-key, encoder-holds, sources-always-lock, TEC-stays-0,
-untapped-reads-0, free-run DCMI) FAILed against the new model. This
-session wired all of it: mock 141 → **168 checks PASS** (169 with t_ulpi, removed below), cargo **217**,
-matrix **156/156**, feat 1/1 both maps (greenboard_all4 green).
-
-- **Probes that needed NO export** (`slave_selected`, `lin/sc/irda_active`,
-  `sink_sample`): model methods existed but were never exported — the mock
-  asserts the MMIO-observable behavior (MSTR stores, mode bits store, DOR
-  mirrors), so no new export was added. Rule: only add a wasm export when
-  the behavior is NOT MMIO-observable (harness-driven inputs like
-  `can_note_error`, or cross-peripheral state like `adc_dual_latched`).
-- **Real bugs found by the wiring** (each caught by the mock, not review):
-  1. **PTP dashboard staleness**: `with_ptp` was a pure read — `ptp_advance`
-     only ran on PTP-block ticks, so scope loops (`eth_pps_level()` with no
-     register traffic) froze. Fix: `with_ptp` advances to the live
-     instruction count first (saturating elapsed = idempotent).
-  2. **PB5 mirror reentrancy**: the GPIO IDR callback runs under the GPIO
-     slot borrow, so it must NOT call the slot-scanning `with_ptp`
-     (panics "already borrowed"). It borrows the PTP block directly
-     (`try_borrow_mut`), advances, and calls `pps_pin_level()` — which is
-     why `ptp_advance` had to go `pub`. Same rule as the existing
-     `pmt_irq62` deferred-drain pattern.
-  3. **PB5/PPS test-phase bug**: two loops 200k inst apart CAN sit in
-     opposite halves of a 32768 Hz square wave — pair mirror+dashboard per
-     sample at the same instant instead of loop-vs-loop "both toggle".
-  4. **ADC CSR mirror consumed EOCs**: `csr_bits` went through the ADC SR
-     read arm (which clears SR), so sampling CSR ate both EOCs and the dual
-     latch could never hold. Added `sr_eoc()`/`sr_ovr()` non-consuming
-     peeks; CSR/CDR mirrors use them, clearing stays on SR/DR read arms.
-  5. **Mock self-consumption trap**: any SR/DR/CR2-trigger read of EITHER
-     ADC between two CDR reads legitimately ends the latched state (EOC
-     clears on SR/DR read) — the reconversion sequence must use write-edge
-     + ticks with NO reads between the CDR pair, else the test pins a
-     REFRESH as HOLD and the failure is the test's.
-- **Docs**: `docs/peripherals.md` rows now describe the live behavior
-  (HMAC FIPS-198, dual latch, encoder, fail-inject, NAND + BUSY, DCMI sync,
-  CAN errors, PB5 mirror) with `wc -l` Loc refreshed; board-doc mock names
-  normalized to the real test fn names (`t_pps`, `t_hash`, `t_rcc`,
-  `t_can_err`, `t_adc_dual`, `t_tim_enc`, `t_fsmc`, `t_dcmi`, …) and
-  re-synced x3 via `tools/sync-docs.mjs` + `sync-website-docs.mjs`.
-- **?v= 34→35** (app.js/doom.js/doom-worker.js vendor literals) for the
-  rebuilt vendor wasm. `pkg/` (nodejs target) rebuilt alongside so both
-  artifacts match the same source.
-- **Removed superseded `t_ulpi`** (per the §33 flag): the viewport-benign-0
-  assert duplicated `t_ulpi_rate` ground (same HS ULPI window, now a real
-  rate report). 169 → 168 checks, still green.
-- **Browser smoke v35: 40/41 PASS, 1 pre-existing FAIL** (`standby_demo`
-  times out in headless Chrome; node `test_standby.mjs` PASSes — the STANDBY
-  sleep path works, the browser harness times out on it. Same single failure
-  class as the pre-removal sweeps in §22, not a v35 regression: blinky, both
-  eth_http maps, usb, dcmi, doom-adjacent presets all green on the new bytes).
-- **CLI check on the rebuilt `pkg/`**: `verify_ethernet.sh` (gateway path)
-  gives eth_test PASS both maps; eth_http/eth_dhcp stall at DHCP→TCP under a
-  2M budget with the gateway's port-forward/DHCP chatter in the log — same
-  behavior class as the documented gateway-timing sensitivity (§10: dead/
-  stale gateway burns budget in DHCP wait). The in-repo netsim path
-  (matrix `test_board_matrix.mjs` + feat probes, both green above) is the
-  authoritative ETH proof; the gateway run needs a quiet box + longer budget
-  before it means anything. `pkg/` (nodejs target) rebuilt alongside so both
-  artifacts match the same source.
-
-## 35. Gap batch 6: FLASH errors, SPI CRC/flags, USART flow+faults, SDIO ACMD, RTC WUT/stamp (2026-09-17)
-
-Five "Partial" rows closed to honest live behavior (each with mock pins in
-`site/test_periph_mock_consumer.mjs` Group 6 + native/rust coverage where it
-fits + board-doc row updates, all x3 via sync scripts). Mock 168 → **205
-checks PASS**; cargo **217**; matrix **156/156**; feat 1/1 both maps
-(greenboard_gap6 green); browser standby CDP PASS.
-
-- **FLASH** (`flash.rs` + `cpu/mem.rs`): WRPERR (nWRP-protected sector erase
-  via `wrp_error`, MER-any-protected, locked OPTSTRT)/PGSERR (bad SNB,
-  broken KEYR/OPTKEYR second key)/PGAERR (STRT while BSY); OPTLOCK latch
-  (correct OPTKEYR sequence clears, broken sequence sets + PGSERR) with
-  OPTSTRT self-clear + BSY pulse + EOP; `program_error(addr,width)` gate in
-  the mem.rs flash path (out-of-array PGSERR). Deliberate leniency,
-  documented: width-vs-PSIZE mismatch is NOT faulted (reset PSIZE x8 would
-  fault every working word program — no guest observes the rule).
-- **SPI** (`spi.rs`): HW CRC — CRCPR poly, live RXCRCR/TXCRCR while CRCEN,
-  CRC regs reset on CRCEN/SPE set, per-transfer advance, CRCNEXT compare
-  latches CRCERR on mismatch (self-clears; no SR→DR wipe on the CRCNEXT
-  transfer itself or the flag dies before observation); OVR (unread
-  overrun)/MODF (harness `spi_fault_modf`, drops MSTR+SPE on SR→DR)/FRE
-  (FRF-gated)/BSY (transfer-in-flight latch, NOT bare SPE — the old mirror
-  broke the i2s_sai SR-default check, caught by matrix i2s_sai_test/f429).
-  CRCNEXT match path needs a MISO tap peer (loopback 0xFF can never match)
-  — mock registers `spi_tap('SPI1')` pre-init like the i2c regfile.
-- **USART** (`usart.rs`): CTSE gates TX on harness CTS (`uart_set_cts`;
-  held bytes never sink, TXE/TC clear); FE/PE fault injection
-  (`uart_fault_rx`; PE PCE-gated, both clear on DR read); EIE/CTSIE pend
-  IRQs; SR CTS bit 9 live from harness level + w1c. No TXEIE/TCIE behavior
-  change (all existing UART tests green).
-- **SDIO** (`sdio.rs`): APP_CMD latch (CMD55 arms, consumed by next cmd);
-  ACMD41 answers OCR-ready only under prefix (bare 41 illegal, no
-  response); ACMD6 latches WIDBUS + CLKCR mirror (`sdio_bus_width` probe);
-  ACMD13/51 canned; DAT1 card IRQ (`sdio_card_irq` → SDIOIT + IRQ49,
-  ICR-cleared). Existing CMD55-as-status behavior kept (R1 response still
-  returns alongside the latch).
-- **RTC** (`rtc.rs`): wakeup timer (WUTR reload + WUTE countdown → WUTF +
-  IRQ 2 when WUTIE); timestamp capture (TR/DR/SSR → TSTR/TSDR/TSSSR + TSF,
-  TSOVF on overrun, IRQ 2 when TSIE); tamper (TAMP1F, IRQ 2 when TAMPIE);
-  smooth calibration (CALR CALM/CALP net rate over 512 s windows via a
-  process-global accumulator). Wasm exports: `uart_set_cts`,
-  `uart_fault_rx`, `uart_tx_len`, `spi_fault_modf`, `spi_fault_crc`,
-  `sdio_bus_width`, `sdio_card_irq`, `rtc_tamper`, `rtc_timestamp`.
-- **?v= 35→36** (app.js/doom.js/doom-worker.js vendor literals) +
-  console.html app.js v42→v43 for the rebuilt vendor wasm; `pkg/` (nodejs)
-  rebuilt alongside so both artifacts match.
-- Battery: `.pw-scratch/greenboard_gap6.{log,verdict}` (cargo/mock/matrix/
-  feat407/feat429 all green) + `.pw-scratch/chain_gap6_final.verdict`
-  (same + browser standby PASS). Standby CDP log:
-  `.pw-scratch/standby_gap6.log`.
-
-## 36. Gap batch 7: SDIO timing, USART protocols, SPI slave, tamper physics, RDP (2026-09-17)
-
-Second gap batch (each with mock pins in `site/test_periph_mock_consumer.mjs`
-Group 7 + board-doc row updates, all x3 via sync scripts). Mock 205 → **246
-checks PASS**; cargo **217 single-threaded** (parallel 24-flake is the known
-shared-INSTRUCTION_COUNT race, same class as §31 note); matrix **156/156**;
-feat 1/1 both maps (greenboard_gap7 green); browser standby CDP PASS.
-
-- **SDIO data timing** (`sdio.rs`): CMD17/18 completion is width-scaled
-  (`data_cost`: bytes×8/lines×divider + overhead; 4-bit beats 1-bit) with
-  DATAEND/DBCKEND latched at `data_done_at` (not instantly) via STA-read +
-  tick polling; DTIMER shorter than the cost latches DTIMEOUT; armed
-  `sdio_fault_data_crc` latches DCRCFAIL instead; zero-length stages
-  RXOVERR/TXUNDERR by DTDIR; FIFO words drain DCOUNT. Gotcha: the mock must
-  select width via ACMD6 (direct CLKCR writes never reach the `wide_bus`
-  latch — first cut compared equal costs and "proved" nothing).
-- **USART protocols** (`usart.rs`): LIN break (`uart_lin_break`: LBD + RXNE/
-  0x00 + IRQ when LBDIE, LINEN-gated — off-port drops; LBD has no F4 w1c
-  path so the mock drains RXNE and asserts no NEW byte); Smartcard T=0 NACK
-  loop (`uart_sc_nack`: TC held across retries, `uart_sc_retries` probe;
-  F4 has NO SCARCNT field — CR3[7:5] is DMAT/DMAR/SCEN, caught by reading
-  the SVD, so the model caps at fixed 8 with NE on exhaustion); IrDA pulse
-  envelope (`uart_irda_rx` byte+class, NE on class-vs-IRLP mismatch;
-  `uart_irda_tx_class` probe). GTPR stored, guard delay untimed (no baud
-  domain — documented).
-- **SPI slave gating** (`spi.rs`): MSTR=0 gates on NSS (`spi_slave_select`;
-  SSM+SSI opens internally); DR writes preload MISO (no self-clock);
-  `spi_slave_clock(mosi)` shifts MOSI in + preloaded word out (+RXNE/CRC/
-  OVR semantics); gated clocks return idle, move nothing. Exports:
-  `spi_slave_select/clock/gate`.
-- **RTC tamper physics** (`rtc.rs`): TAMP1E/TRG-gated, TAMPFLT counts
-  consecutive SAMPLES at the assertive level (not edges — an edge counter
-  resets every other sample so x4/x8 could never fire, caught by the mock);
-  firing erases all 20 BKPR + optional TAMPTS timestamp first. Export:
-  `rtc_tamper_pin(level)` (legacy `rtc_tamper` kept).
-- **FLASH RDP** (`flash.rs`): `rdp_level()` L0/L1/L2 from the OPTCR RDP byte
-  (0xAA/0xCC/other) + `flash_set_rdp()` harness (OPTLOCK-respecting);
-  MER holds BSY across a width-scaled tick window (`mer_ticks_left`,
-  in-model completion so polling firmware terminates without JS confirm).
-  Exports: `flash_rdp_level/set_rdp`, `sdio_fault_data_crc`,
-  `uart_lin_break/sc_nack/sc_retries/irda_rx/irda_tx_class`.
-- **?v= 36→37** (app.js/doom.js/doom-worker.js vendor literals) +
-  console.html app.js v43→v44 for the rebuilt vendor wasm; `pkg/` (nodejs)
-  rebuilt alongside so both artifacts match.
-- Battery: `.pw-scratch/greenboard_gap7.{log,verdict}` (cargo-st/mock/
-  matrix/feat407/feat429 all green — note the verdict file's cargo lines
-  show the PARALLEL run (193/24-flake, the known shared-INSTRUCTION_COUNT
-  race also noted in §31); the chained single-threaded re-run is 217/217)
-  + `.pw-scratch/chain_gap7_final.verdict` (same + browser standby PASS).
-
-## 37. Honor pass: ADC OVR + USART IDLE/SBK/PEIE/LBDIE + TIM OPM + GPIO LCKR (2026-09-18)
-
-Uncommitted honor-session work found while wiring the last unpinned model
-behaviors (each with a mock pin in `t_honor_pass` + board-doc row updates,
-all x3 via sync scripts). Mock 246 → **262 checks PASS**; cargo **217
-single-threaded** (parallel flake is the known shared-INSTRUCTION_COUNT
-race, §31/§36); matrix **156/156**; feat 1/1 both maps; standby/lowpower
-node PASS; browser **41/41**.
-
-- **ADC** (`adc.rs`): overrun — a conversion completing with EOC still set
-  latches OVR (SR bit 5); DR read clears the EOC/OVR pair (silicon: the DR
-  read acknowledges both).
-- **USART** (`usart.rs`): IDLE latch (`uart_idle` harness, IDLEIE IRQ,
-  DR-read clear); SBK TX break (queued flag, self-clearing CR1 bit,
-  consumed by the next DR write, `uart_break_pending` probe —
-  `uart_break_tx` export also added); IRQ routing fix — PE moved from EIE
-  to PEIE (silicon: PE is PEIE-gated, EIE covers FE/NE/ORE only); LBDIE
-  IRQ path. Exports: `uart_idle`, `uart_break_tx`, `uart_break_pending`.
-- **TIM** (`tim.rs`): OPM one-pulse — CEN self-clears at the update event
-  in every counting mode (up/down/center).
-- **GPIO** (`gpio.rs`): LCKR key sequence (W(1<<16+LCKk)→W(LCKk)→
-  W(1<<16+LCKk)→R confirms LCKK) + per-pin config freeze of
-  MODER/OTYPER/OSPEEDR/PUPDR/AFRL/AFRH under engaged LCKK. Real bug found
-  by the pin: the OTYPER arm read `value & !self.lck & 0xFFFF` —
-  `&` binds tighter than `===`-style comparisons but the mask mixed the
-  LCKK bit into the value (locked pin1 froze at the wrong value);
-  parenthesized to `(value & !locked) | (otype & locked)`. Mock seeds
-  pin1=00 explicitly (a 0x5 seed sets pin0+pin1 to 01 — re-derive, don't
-  eyeball nibble splits).
-- **?v= 37→38** (app.js/doom.js/doom-worker.js vendor literals) +
-  console.html app.js v44→v45, doom.html doom.js v76→v77 (`__doomVer` 77),
-  worker v48→v49 for the rebuilt vendor wasm; `pkg/` (nodejs) rebuilt
-  alongside so both artifacts match.
-- Battery: mock 262 (this session) + cargo-st 217 + matrix 156/156 +
-  feat407/feat429 + standby/lowpower node + browser 41/41, all green.
-
-## 38. Gap batch 10: the six "out of scope" walls, knocked down (2026-09-18)
-
-The user rejected "wall" as a concept — no `NOT modeled`, no `electrical-only`,
-no `single-master otherwise`, no `would be fake precision`. Every wall below
-got a real mechanism, a native test, a mock pin (`t_gap10`, 262 → **312 checks
-PASS**, then `t_dbgmcu_idcode` → **317**), and a compiled bare-metal firmware
-proving it on the guest (6/6 PASS on guest + 6/6 in-browser CDP smoke).
-Battery: cargo **242** single-threaded (+2 dbgmcu idcode tests),
-matrix **174/174**, browser **41/41**. `gap10_*/` firmware dirs are new
-(untracked until committed); family builds via `tools/build_family.mjs`.
-
-- **SDIO CMD24** (`sdio.rs`): single-block host-to-card write — FIFO TX words
-  stage and commit into the bound `sdio_bind_card` image at completion; CMD17
-  reads back through the FIFO port (image round-trip). Two real bugs found by
-  the round-trip, both the same class (stale `cmd` after overwrite):
-  (1) direction re-derived from `self.cmd` at completion/read time misroutes
-  once the NEXT command lands — latched `xfer_is_write` at CMD time;
-  (2) completion zeroes DCOUNT but firmware drains AFTER DATAEND — the image
-  offset is now a `fifo_done` snapshot that survives completion (reset only
-  by the next CMD arm). `sdio_read_block`/`sdio_card_blocks` probes.
-  Firmware `gap10_sdio/` (matrix `ext_devices.sdio blocks:4` — the model
-  boots cardless like silicon boots slot-empty; the DRIVER binds the image
-  pre-boot, same pattern as qspi; new `sdio_bind_card` landing in
-  `site/emulator.js` post-init with old-bundle guard).
-- **QSPI mmap** (`qspi.rs` + `cpu/mem.rs`): FMODE=11 latches `xfer_mode=4`;
-  guest AHB reads at 0x90000000+offset come live from the image
-  (`mmap_read` LE-assembled, unaligned-safe) via `is_qspi_mmap` checked
-  FIRST in `read8`/`read16`/`mapped` (the window sits inside the FSMC
-  window — a live mmap wins over FSMC inert-0, unmapped stays erased).
-  `complete()` preserves mode 4 across indirect completions (an indirect
-  read finishing must not take the window down). Firmware bug caught:
-  polling BUSY without draining deadlocks (BUSY falls on FIFO drain) —
-  `gap10_qspi/` follows the `qspi_test/` pattern (DR pop first, then TC).
-  `qspi_mmap_live`/`qspi_mmap_read` exports.
-- **LTDC CLUT** (`ltdc.rs`): per-layer 256-entry table, CLUTWR loads
-  address+RGB with auto-increment, readback shows the load pointer,
-  `lut_pixel` resolves L8/AL44 (nibble index + alpha expand)/AL88.
-  Firmware `gap10_ltdc/` (CLUTADD pointer assert).
-- **I2C slave** (`i2c.rs`): OAR1/OAR2 own-address match → ADDR (OR-latched,
-  never wipes pending RXNE — the gap10_i2c TX phase overwrote a live RXNE
-  and hung the guest's RXNE wait) → DR rx-drain/tx-stage (AddrSent AND
-  Active AND Idle arms — pre-address staging held for the first read)
-  → STOP. Harness: `i2c_slave_address/write/read/stop/status` (+ wasm
-  exports). Three firmware bugs caught, all sequencing (not model):
-  address-TX-after-OK vs before, TX-stage-only-under-read-address
-  (rewrote `gap10_i2c/` to wait ADDR before staging), and the QSPI-style
-  BUSY-vs-drain lesson re-applied. `gap10_i2c/` matrix entry asserts the
-  harness-absent ARMED line (full duplex proven by the harness script +
-  mock + native). Also fixed: unaddressed-Idle DR writes ignored (was
-  latching TXE → broke `periph_test` SR1==0-after-reset on all 8 boards;
-  matrix went 166/8 red → green on the rebuild).
-- **DMA FCR/DBM** (`dma.rs` + `system.rs`): FTH→words threshold probe,
-  burst-vs-threshold FEIF stall (FIFO mode, +IRQ on TEIE, nothing queued),
-  DBM-direct TEIF config error, CT recomposed from the latch on every CR
-  read (never stored — a stored bit goes stale after TC), target flip in
-  `mark_dma_completed` (both controllers fanned out). `dma_stream_feif/
-  ct/fifo_threshold` exports. Firmware `gap10_dma/`.
-- **DAC DMAUDR/TSEL** (`dac.rs`): TSEL mux (TEN-gated source match, SW
-  always fires), DMAEN+unstaged trigger latches DMAUDR and holds DOR,
-  staged loads, w1c clear. `dac_hw_trigger`/`dac_underrun` exports.
-  Firmware `gap10_dac/` (register contract; trigger path host-side).
-- **?v= 39→40** (app.js/doom.js/doom-worker.js vendor literals) +
-  console.html app.js v46→v47, doom.html doom.js v78→v79 (`__doomVer` 79),
-  worker v50→v51 for the rebuilt vendor wasm; `pkg/` (nodejs) rebuilt
-  to byte-identical parity with `site/vendor` right after (verified with
-  `cmp` + a 9-export `typeof` check — import from either path).
-- Battery: cargo-st 242 + mock 317 + matrix 174/174 + browser 41/41 +
-  gap10 guest 6/6 + gap10 CDP 6/6, all green.
-- Follow-up (same session, committed together): per-map DBGMCU IDCODE
-  (`init_svd_chip` export + `Dbgmcu::set_idcode` + emulator.js `svdFile`/
-  `chipHint` plumbing through app.js/boards.js, matrix, and cli.mjs;
-  verified DEV_IDs 0x413/0x423/0x431/0x419) + CR mask 0x1F_0077→0x1F_E0F7
-  (keeps the shipped 0x1F0077 probes green) + dropped a DBGMCU-PWR
-  cross-talk sentence that described hardware that does not exist. Stale-wasm trap hit again:
-  the periph SR1 probe read TXE because `site/vendor` predated the Idle
-  guard by 90 s — always rebuild + re-probe in the same chain
-  (source mtime vs wasm mtime check earns its keep).
-
-## 39. eth_adv: L3/L4 + link-scope protocol suite (2026-09-18)
-
-New guest firmware `eth_adv/` proving the network paths the base `eth_*`
-firmwares never exercise: RST / RTO-blackhole / MSS-echo / window-1000 /
-IP-frag-reassembly / ICMP-port-unreachable / DHCP-NAK / DHCP-renew /
-IGMP-query+group / IPv6-NS / LLDP-chassis / STP-root (12 phases, one
-observable each, `ADV Test: done`). irq_eth + netsim, F407 + F429 builds
-(`tools/build_family.mjs` `eth_adv` entry), matrix entries
-(`IRQETHADV`, `ADV_MARKERS`, 6000x20000), browser wiring (firmware.js 26,
-boards.js compat, ETH_RX_MAP `rxDesc 0x20000c40`, IRQ_ETH set, console.html
-options, test_browser `eth_adv` case).
-
-- **netsim peers** (`site/netsim.js`, trigger ports 5010-5018): RST abort,
-  RTO blackhole (SYN-ACK then silence), MSS-echo SYN-ACK + win-1000 ACKs
-  (window patched post-`tcpSeg` with checksum repair), real RFC 791 frag
-  pair (UDP hdr only in frag0, off=2 `!` tail), ICMP quote of exactly
-  `innerTotal` bytes, DHCP NAK for `0xDEADBEEF`, IGMP query + group traffic
-  on 2nd report, NS/LLDP/STP frames. `learnMac` seeds the dst MAC from TX
-  (eth_adv never runs DHCP, so the canned CLIENT_MAC would misdeliver).
-- **Guest ISR consume-on-entry** (`eth_adv/main.c`): the ISR latches
-  `last_rdes0`, re-arms the head (`0x80000000|1536` + DMARPDR), then sets
-  `rx_flag`; thread mode uses the latch on the flag path and only re-arms
-  on the OWN-fallback path. Without both halves the synchronous delivery
-  races the wait loop (ICMP parsed a re-armed head while the frame sat
-  unconsumed). Matrix `rxDesc` MUST be the nm-verified `rx_desc`
-  (`0x20000c40` — `0x20000c48` is `rx_desc[2]`, reads back a re-armed head
-  and masks every delivery).
-- **Bugs caught by the suite** (each a real wire/guest defect, not test
-  theatre): DHCP fixed-header short by 6 (236-byte RFC 2131 layout);
-  ICMP quote sliced at L4 not L3 (read sport as totlen); frag pair with UDP
-  hdr in both halves; STP pad byte shifting the BPDU; quoted-sport vs
-  dport compare in ICMPERR; IGMP/ND multicast dropped by the stale hash
-  table (needs HM then PM widening); `undefined` netsim `advUl` helper
-  removed.
-- Battery at commit: cargo 243, mock 317, matrix 176/176, eth_adv node 2/2.
-
----
-
-## 40. edge_test base-bin staleness + OLED graphics fixes (2026-09-30)
-
-### edge_test base bin rebuilt (AF=bit10)
-The committed base bin `firmware/edge_test/edge_test.ino.bin` predated the
-AF=bit10 firmware fix (commit 8b4056a): it still probed ARLO bit 9
-(`lsls r1,r1,#22` at file offset 0x970), while the model has latched AF at
-SR1 bit 10 since §31 and all 8 board bins already check bit 10
-(`lsls r1,r1,#21`). The browser boots the base bin, so `edge_test`
-printed `FAIL I2C NACK on invalid address` + `FAIL: 00000001` while the
-node matrix (8 board bins) passed 8/8 — a stale-binary failure, not a
-model failure. Proof: byte-scan of all 9 bins (only the base had the old
-pattern), plus a manual NACK sequence in the live page latching
-SR1=0x400 (AF set, model correct). Fix: rebuilt the base bin with
-`arduino-cli GENERIC_F407VGTX` into `firmware/edge_test/build/`, copied
-to the base path, regenerated `site/firmware.js` (225 firmwares).
-Verified: node matrix edge_test 8/8 + periph 8/8, browser edge_test
-`FAIL: 00000000`, 12-preset browser verify 12/12. `.map` path-churn
-reverted (tracked maps embed local cache paths).
-
-### OLED graphics: firmware font indexing + canvas quarter-size
-User report with screenshot: the OLED panel showed garbled text
-(`HAAAR:ARAA`-style rows) in the top-left quarter of the canvas.
-Two independent bugs, both fixed:
-1. **Firmware font indexing** (`firmware/oled_test/main.c`
-   `oled_putchar`): the digit index `0x30-0x41+(c-0x30)` goes negative
-   (0x30 < 0x41) and reads wild memory — digits rendered as garbage;
-   `':'` indexed entry 28 (`'"'`) instead of the last entry (52); no
-   lowercase handling (guest prints `Hello from`, table is A-Z only).
-   Fixed: lowercase folds to uppercase, digits use index `42+(c-0x30)`
-   (26 letters + 16 punctuation entries `' '`-`'/'`), `':'` uses 52.
-   Rebuilt stock + f401/f411/f429 bins (manual gcc, same flags as the
-   Makefile; `build_family.mjs` path is broken — it resolves
-   `root/demo` instead of `root/firmware/demo`).
-2. **Canvas quarter-size** (`site/console.html`): `#oledCanvas` was
-   `256x128` while `renderOled` (app.js) blits a native `128x64`
-   ImageData with `putImageData` (1:1, ignores CSS scaling — same class
-   as the §16 DOOM quarter-size bug). Three quarters stayed black and CSS
-   scaled the mostly-empty buffer. Fixed: canvas attributes now `128x64`.
-Verified: node `test_oled.mjs` PASS (lit=1428, bar=1024), matrix oled 3/3,
-browser CDP: canvas `128x64`, `nonblack=1428/8192`, readable
-`F407 OLED` / `HELLO FROM` / `STM32F407` + solid bottom bar
-(`/tmp/oled_render.png`). `?v=` bumps: firmware.js 26→27 (app.js/doom.js),
-app.js 53→54 (console.html), doom.js 82→83 + `__doomVer` 81→82
-(doom.html). NOTE: the OLED panel starts **collapsed** (device panels are
-collapsed by default in console.html) — a blank screenshot of the sidebar
-top is expected until the panel is expanded.
-
-### DOOM firmware split + dead modifier keys (2026-10-04)
-The MIT slim-down removed the `doom` blob from `site/firmware.js`
-(223 entries, doom absent — correct for npm) while `site/doom.js:494`
-still read `FIRMWARES.doom.bytes` → boot crashed with
-`TypeError: Cannot read properties of undefined (reading 'bytes')`.
-Fix keeps npm MIT-clean AND the demo working: `tools/make_firmware.mjs`
-now always writes slim `site/firmware.js` **plus**
-`site/firmware-doom.js` (`FIRMWARES_DOOM`, doom blob only — NOT in
-`package.json` `files`, so the tarball stays clean; Pages serves it
-because `pages.yml` copies all of `site/` flat). `site/doom.js` imports
-the blob from there. Also fixed a latent `slim.length` crash in the same
-script (variable removed by the split edit).
-Playwright-verified `.pw-scratch/probe_menukeys.py` (new): ArrowDown
-moves `itemOn` 3/3 taps, ArrowUp moves back, all 17 mapped keys advance
-the guest ring — EXCEPT it caught Shift/Ctrl as dead (`+0` advance):
-the map holds `e.code` spellings (`ShiftLeft`/`ControlLeft`) but the
-handlers look up `e.key` (bare `'Shift'`/`'Control'`), so strafe + fire
-never reached the guest. Fix: `doomCodeFor(e)` falls back to `e.code`
-for bare modifiers (ShiftRight→STRAFE_R). `?v=` bumps: doom.js 83→84
-(doom.html), 84→85 with this fix; `__doomVer` 82→83→84;
-firmware-doom.js?v=1 (new). Speed, measured holding W+ArrowLeft in E1M1:
-core MIPS rock-steady 32–39, game 30–34 t/s typical with transient
-windows down to ~16–24 on a loaded box (another tenant's chrome eating
-CPU at the time) — that is the designed backlog-drop slow-mo, never
-fast-forward; audio rate tracks continuously (0.6–1.0x, no starvation
-gaps). Solo-box runs hold 34–36 t/s. Menu-hint for users: arrows do
-nothing on the TITLE screen by engine design — press Enter to open the
-menu first.
-Sprint-hunt `.pw-scratch/probe_doomspan.py` (2026-10-04, v85): 90s
-W-hold in E1M1 sampling GAMETIC deltas (ground truth, not the meter) +
-pace telemetry, with a 5s mid-run pause. Result: NO fast-forward — max
-window 22.6 t/s over 45 windows, `jump=1` in every window (never a
-multi-frame jump), pause drift exactly 0 with a clean no-burst resume,
-zero pageerrors, node `test_doom_wasm.mjs` PASS alongside. Mean rate
-sits wherever the host allows (20–30 t/s on the loaded box, 34–36
-solo); that slowdown IS the backlog-drop design, and slowness must not
-be "fixed" by chasing backlog (that reintroduces the sprint).
-"16fps + low-bitrate look" diagnosis (2026-10-04, user report):
-`FPS: 16/35` is real slow-mo (guest frames, 2s-smoothed — not meter
-noise), and the chunky look is auto-detail LOW (double-width columns
-across the 3D view; HUD stays crisp — compare `.pw-scratch/perf_auto.png`
-vs `perf_high.png`). Both share one cause: the host can't deliver the
-~38 MIPS E1M1-high needs, so auto drops to low after 4s under 30 t/s
-and the game still can't hold 35. Forced-High reboot on the same box
-holds 35/35 (reboot path has no 208px bar), proving the renderer is
-fine. No pacing/render change fixes a slow host — forcing high only
-slows it further. User guidance: Detail→High (reboots) for full quality
-where the machine holds it; the hidden "High detail" button appears on
-sustained headroom; close other tabs; desktop Chrome for full speed.
-Do NOT "fix" slowness by chasing backlog or shrinking batches.
-
-### Touch deck for mobile (2026-10-04)
-`site/doom.html` now has a retro-handheld deck (display on top, controls
-below): D-pad dish, A (fire) / B (use), L/R strafe shoulders, START
-(Enter) / SELECT (Esc), SAVE (F6 quicksave) / LOAD (F9) / Y (confirm
-prompts). Auto-shows on coarse pointers (`matchMedia('(pointer:
-coarse)')`, override in `localStorage doom-touch`), toggle is the
-topbar Controls button. All buttons go through the same `press()` path
-as the keyboard (held-gated D, worker-gated U), so taps deliver exactly
-one (D,U) pair and multi-touch holds work (dish-Up + A together). The
-dish derives direction from the touch vector with a ~30% dead zone, so a
-thumb can roll Up→Left without lifting; one pointerId owns the dish.
-`touch-action: none` + `user-scalable=no` viewport + contextmenu
-suppression keep taps responsive (no scroll/zoom/callout).
-This fixed a real bug the probe caught: Shift/Ctrl were dead
-(`DOM_TO_DOOM` holds `e.code` spellings but handlers used `e.key`) —
-`doomCodeFor()` now falls back to `e.code` for bare modifiers.
-Verified `.pw-scratch/probe_touch.py` (mobile 390×844 touch context):
-deck auto-shows, START opens menu, dish down/up move `itemOn`,
-all 8 deck buttons + 4 dish zones advance the ring, desktop toggle
-works, zero pageerrors, deck screenshot readable. `?v=`: doom.js 85→86
-(doom.html), `__doomVer` 84→85, firmware-doom.js?v=1 (unchanged file).
-
-### Smooth upscale + budget 28 + idle render skip (2026-10-05)
-User report with two screenshots: ours (high manual, 26 FPS) vs a "WASM
-JIT" page with excellent detail. Controlled Node captures at E1M1 spawn
-(`.pw-scratch/cap_spawn.mjs`, fb+palette bins kept, PNGs deleted after
-viewing) prove high is true vanilla-high: guest `colfunc=R_DrawColumn`,
-`view=320`, crops show single-pixel features where low shows doubled
-pairs. The gap is presentation + position, not rendering: the other page
-bilinear-smooths its upscale (and screenshots a different spot), while our
-canvas is `image-rendering: pixelated`. Speed side is arithmetic the user's
-own stats confirm: 36.1 MIPS / ~1.4M inst per E1M1-high frame ≈ 25 t/s —
-high needs ~43 MIPS for 35, no setting prints MIPS (release already
-`opt-level=3`+LTO, batches measured flat). Shipped:
-- **Smooth toggle** (`#btnSmooth`, `canvas.smooth` rule, `doomSmooth`
-  localStorage): bilinear vs crisp, presentation only, guest fb stays
-  320x200.
-- **Budget 24→28** (worker): +~15% wall time when behind; input latency up
-  to ~28ms on the worker queue, paint unaffected (main thread free). Even
-  at 100% duty a ~36 MIPS box tops ~29-30 t/s E1M1-high — rest needs core
-  speed or low detail; never chase backlog (sprint) or bigger budgets.
-- **Idle-burst render skip**: `renderFb()` runs only when the burst
-  executed steps (`burstSteps > 0`). Zero-step ⇒ guest wrote nothing, so
-  the 64KB read+hash is pure waste. Deliberately NOT framecounter-gated:
-  the melt wipe animates the fb while FRAMECOUNT stalls (spins on
-  I_GetTime) — counter-gating would freeze level transitions.
-Verified `.pw-scratch/verify_doom.py` (chain_doomverify 11/11 incl. boot,
-menu walk to E1M1, stats, smooth on/off + persistence, zero pageerrors;
-rerun hit 35/35, 35t/s, audio 1.01x in auto-low at spawn). `?v=`:
-doom.js 87→88 (doom.html), worker 54→55, `__doomVer` 86→87. Vendor
-untouched (no wasm rebuild, no VENDOR_V bump).
-
-### Device-panel reset + UART echo demo (2026-10-05)
-User report: boot tft_test then oled_test on the same page — the TFT image
-stayed painted behind the "no TFT firmware" label (LED panel itself was
-fine; it reads live GPIO for any firmware). Root cause: `renderOled`/
-`renderTft`/`renderLtdc` only set the info text on the no-device path and
-never cleared the canvas; `boot()` reset the text keys but not
-`ltdcCacheKey`, and no path ever blanked a canvas. Fix (`site/app.js`):
-`clearCanvas()` helper (fill black) + once-per-absence `'none'`-keyed
-clearing in all three no-device/idle paths + `ltdcCacheKey` in the boot
-reset. Verified `.pw-scratch/verify_panels.py`: same-page tft→oled switch
-gives TFT canvas all-black + `no TFT firmware`, OLED lit, LED alive, zero
-pageerrors. `?v=`: app.js 55→56 (console.html).
-UART echo demo: `echo_test` (UART4 Arduino echo) was already bundled with
-dropdown + auto rxPort routing, but had zero tests. Added
-`site/test_uart_echo.mjs` (node: banner + `sendUartTo(UART4,'hello')` →
-`\nhello`, wired into `npm test`), a `sendText`/`sendExpect` step in
-`site/cdp_smoke.mjs` (types into `#rxInput`, clicks `#btnSend`, then waits
-for the firmware's own reply — `\nhello`, which the page's `\n> hello`
-input-echo cannot match), and the `echo` case in `site/test_browser.mjs`.
-Chain `chain_echopanels` (node + CDP + panels, then full `npm test`):
-ECHO-NODE / ECHO-CDP / PANELS PASS, NPMTEST PASS.
-
-### SPI SD card: model-side engine + clearMiso contract (2026-10-07)
-User report: SPI writes proven (MAX7219), SD init green (CMD0/CMD8/R7),
-but CMD17 block reads return empty (`SD_INIT` … `SD_DONE`, file empty).
-Root cause is structural, not timing: the JS tap path (`spi_tap` +
-`parseSpi`/`onByte` + `spi_push_miso`) drains AFTER `cpu.step` while the
-Rust engine pops MISO synchronously per DR write DURING the step
-(`spi.rs` master path: `d.write()` then `d.read()` per byte). A whole
-CMD17 data phase fits one coarse execute batch, so JS-computed replies
-land one transfer late; init converges only via retries, single-block
-reads never retry. Proven unfixable by quanta (512: init green/read red;
-64/256: init itself breaks). Fix, mirroring SpiFlash (synchronous
-per-byte answers, no round-trip):
-- New `ext_devices/sd_card.rs`: SD SPI-mode card — CMD0/8/55/41/58/16/
-  13/9/10/17/18/24/25/12, ACMD23 (CMD55-gated pre-erase count for
-  writeStart; bare CMD23 illegal like silicon), R1/R7/OCR/CSD/CID, 0xFE
-  token + 512B + CRC,
-  CMD24 commit on packet-complete (CS deassert drops partials), SDHC
-  block addressing (CCS=1), Ncr=2 (TWO idle pads before every response:
-  the CRC byte's paired read AND the driver's discard each eat one —
-  Ncr=1 still starved SdFat, whose discard ate R1; poll-until-non-FF
-  drivers skip both pads harmlessly). CRC bytes consumed, never
-  re-decoded as command tokens (a CRC with 01xxxxxx bits would
-  phantom-start a command and desync the stream). CMD25 multi-block
-  write (0xFC packets, block auto-increment, 0xFD STOP_TRAN — SdFat
-  DEDICATED_SPI routes EVERY write through CMD25, so the Arduino path
-  failed at writeStart with ec=0xE while raw CMD24 tests stayed green;
-  verified against SdFat 2.3.0 source: R1B/CMD12 only on the read
-  path, no ACMD23 in this version).
-- `add_spi_sd_card(peripheral, blocks, cs)` + `spi_clear_miso(peripheral)`
-  exports (F1 `clearRx` parity); `ext_devices.spi_sd` registration in
-  `site/emulator.js` (same before-init rule as spi_flash);
-  `spi.clearMiso`/`spi.clearRx` on the facade with the structural-limit
-  note (prefills stay one transfer late for single-step transactions —
-  protocol work belongs model-side).
-- Tests: 10 Rust unit tests (init incl. raw wire-order pin, exact-512
-  CMD17 incl. through-SPI3-registers GPIO-CS integration, CMD24
-  round-trip, CMD25 multi-until-STOP, ACMD23 CMD55-gating, erased/OOB,
-  CRC/erase answers, image seeding, CS-drop)
-  + `t_spi_sd`/`t_spi_miso_clear` in `test_periph_mock_consumer.mjs`
-  (mock 351 checks) + `clearMiso` callable pin + `site/test_spi_sd.mjs`
-  (end-to-end through createEmulator `ext_devices.spi_sd`, wired into
-  the `npm test` chain next to `test_spi_flash`) +
-  `site/test_spi_sd_arduino.mjs` (classic-Arduino-SD exact wire sequence:
-  poll-only cardCommand, CMD0/8/55/41(HCS)/58, MBR-then-superfloppy
-  mount, FAT walk to HELLO.TXT bytes, CMD24+CMD13 write, ACMD23+CMD25+
-  STOP_TRAN). Vendor wasm rebuilt
-  (`npm run build:wasm`). Full gate: cargo 254/254 + `npm test` green.
-  Left uncommitted per standing rule.
-
-## 41. Interpreter speed run: wasm-opt + MMIO fast path (2026-10-10)
-
-Pill: `.pw-scratch/pill_mips.mjs` (blinky nop-loop, median-of-5) +
-`.pw-scratch/doom_pill.mjs` (title attract). Box is noisy (±10% with
-other tenants) — compare back-to-back, best-of-5, and distrust any
-delta under ~8%.
-
-- **wasm-opt -Oz: +14%, adopted.** Standalone wasm-opt needs explicit
-  feature flags or validation fails on bulk-memory (`--enable-bulk-
-  memory --enable-nontrapping-float-to-int --enable-sign-ext
-  --enable-mutable-globals --enable-multivalue`). A/B: orig 31.3,
-  -Oz 35.9, -O3 35.0 → -Oz wins and is smaller. wasm-opt symlinked
-  into `~/.local/bin`; `build:wasm`/`build:wasm:opt` tails pinned to
-  the -Oz invocation (keep `wasm-opt = false` in Cargo.toml so
-  wasm-pack never runs its own default pass).
-- **MMIO fast path (cpu/mem.rs): +2-3x combined, adopted.** Every access
-  used to touch the SYS global (QSPI liveness borrow), walk regions
-  repeatedly (read32 = 4× read8 = 4× full checks), and probe MPU/
-  unaligned per byte. Now: `fast_plain()` gate (MPU off + no
-  UNALIGN_TRP, two atomics) + direct flash/RAM slice access; fetch16
-  needs no gate at all (its slow path never checked MPU/unalign).
-  Ranges are disjoint from all device windows by construction.
-  cargo 258/258 green.
-- **Dispatch table: implemented, validated, REVERTED.** exec16 +
-  exec32 converted to top-byte match (B-range order verified arm by
-  arm; F3 cascade kept ahead of the F-bucket). 258/258 green, compiles
-  warning-free — but same-window A/B says if-chain wins or ties
-  (blinky 86.28 vs 83.6 best, DOOM 62.84 vs ~59.7). V8 handles the
-  predictable branches fine; the bigger function tiers up worse. If
-  this ever gets revisited, the failure to beat is documented here,
-  not in the code.
-- **RefCell (task 3): declined with numbers.** `Peripherals::read/
-  write` already binary-searches sorted slots with exactly ONE borrow
-  per access; periph_read measures 0.1µs total per call, of which the
-  borrow is ~1ns. Restructuring GPIO/USART/RCC buys ~0.1-0.3% on
-  eth_http for real reentrancy risk. Not done.
-- **Tick batching (task 5): confirmed optimal, no change.** No
-  per-instruction tick exists (run() only publishes INSTRUCTION_COUNT
-  in +16 chunks); tick runs once per JS step at 1.1µs/call (0.007%
-  of a 500k-inst step).
-- **Follow-up (done): `&mut dyn Memory` → `&mut FlatMemory`** (11
-  sites, sole implementor) — validated green, measured NEUTRAL on
-  both pills (V8 already devirtualizes the monomorphic indirect
-  call). Kept: tiny, locks in the invariant.
-- **Follow-up (done): fault-channel peek-gating** — 3 atomic swaps per
-  instruction → 3 plain loads + conditional take (identical semantics,
-  single-thread safe by construction). Green suites. Measured WITHIN
-  NOISE (±4 MIPS run variance both sides; blinky 86.3→82-86,
-  heavy-ETH 72.2→71.7): kept on mechanism (15 lines, zero risk), NOT
-  claimed as a win. If a future clean A/B shows negative, revert.
-- **Inline audit #1 (done 2026-10-10): `fetch16 #[inline]` — NEUTRAL,
-  reverted.** Same-box-state A/B (box depression lifted mid-session:
-  ~80 both sides): with 79.23/70.75 vs without 79.95/67.79 (blinky ±1%,
-  heavy +4.4% < 8% bar). rustc inlines it on its own heuristics; the
-  attribute adds nothing. Remaining queue: read8, is_periph/is_qspi_mmap,
-  cond_ok, read16/32, write8, branch — one at a time, pill each.
-- **Inline audit #2 (done 2026-10-10): `read8 #[inline]` — NEUTRAL,
-  reverted.** With-inline 81.74/75.68 vs without-inline 81.43/73.29
-  (blinky ±0.4%, heavy +3.3% < 8% bar). The raw +11.6% vs the older
-  67.79 baseline was box drift, not the attribute — the A/B caught it
-  (that baseline re-measured 73.29 with zero source change; heavy-pill
-  variance exceeds blinky's since it includes JS driver work per step).
-  rustc inlines hot call sites on its own; attributes add nothing so far.
-- **Inline audits #3–#9 (done 2026-10-10, group-tested): `is_qspi_mmap`,
-  `is_periph`, `read16`, `read32`, `write8`, `cond_ok`, `branch` —
-  ALL NEUTRAL, all reverted.** Cargo 258/258 green with the group in.
-  Group build 79.55/74.17 vs no-inline 81.43/73.29 (blinky -2.3%, heavy
-  +1.2%, both noise) → no bisect (a hidden win would need exact
-  cancellation across members — implausible for pure hints). Final
-  reverted tree rebuilt + confirmed: 82.35/74.58, binary matches source.
-  Audit closed: rustc's own heuristics already inline every hot call
-  site; hand-placed `#[inline]` on this interpreter is exhausted as a
-  lever. Pre-existing attributes (rr/adv/fast_plain/mapped/...) untouched.
-- **Heavy-ETH gap root-caused (done 2026-10-10, no rebuild): per-step
-  servicing is NOT the gap.** 100k vs 500k batches back-to-back: MIPS
-  identical (70.30 vs 70.33) but rounds collapse 124→24 (58.1/s →
-  11.3/s) — the documented trap in miniature (MIPS flat, work 5x down:
-  RX is serviced between steps, so big batches spin in recv-wait). The
-  80→70 gap is per-instruction MMIO slow-path cost (model call per
-  access), and bigger batches are actively harmful, never an
-  optimization. No safe change; servicing stays as-is.
-- **Heavy firmware (eth_http netsim, no DOOM): 72.2 MIPS, 124 rounds
-  (59.7/s)** — I/O-bound workloads sit ~16% under the compute pill
-  (MMIO slow path + per-step driver servicing), as expected.
-- Superfusing deferred: with dispatch+devirt both neutral, no
-  profiled pair justifies hand-fusing; revisit only for a hard fps
-  target with pair-frequency data. Concrete method when that day comes
-  (no instrumentation exists today): counting build with a
-  (prev_opclass, opclass) histogram at exec16/exec32 entry over a
-  representative workload, fuse top pairs covering >50% of dynamic
-  pairs, differential-test vs the unfused decoder. Never hand-pick
-  pairs by reading code — frequency data first, always.
-
-Standing (reproducible 2026-10-10, this box): page-side **~95 MIPS**
-(blinky/eth/tft, -O4 build) — the 80+ target is met. Node ~82 (diagnostic).
-Earlier depressed-era numbers (blinky ~43, HEAD ~18) were box state, not
-code — only back-to-back comparisons count. `VENDOR_V ?v=49` + `__doomVer`
-89 + app.js?v=62 / doom.js?v=90 / worker?v=57 + emu-worker.js?v=3 for the rebuilt vendor.
-Page-side probe history (`.pw-scratch/cdp_mips.mjs`, headless Chrome,
-rAF loop stopped): ~45 across classes on the -Oz build; ~95 on the -O4
-build (same tree — the flag was the whole gap). Interactive page runs
-slightly lower (DOM/canvas per frame not included in the probe).
-
-## 42. Future plan: page-side 80+ MIPS (prepared 2026-10-10, NOT started)
-
-PRIORITY (user, 2026-10-10): WASM-in-browser is the first-priority metric,
-always. Node MIPS is diagnostic only (tells whether a change helped the
-engine); acceptance is ALWAYS the page-side `cdp_mips.mjs` probe. Never
-present a Node number as a result without its page-side counterpart.
-DIRECTIVE (user, 2026-10-10): push page-side past 60 MIPS even if it
-takes a rewrite — the end goal is a usable-speed emulator, not a slow
-one. The §42 stop rule below is SUPERSEDED for this push: continue
-through larger changes (targeted fusion, variant sweeps) while each
-step measures green; stop only if two consecutive structural attempts
-both fail their A/B.
-REWRITE AUTHORIZED (user, 2026-10-10): static binary translation
-(Thumb blocks → WASM at load) may proceed. Standing constraints for
-it: (a) NO commit of work-in-progress without a separate order
-(commit answers stay per-round); (b) every slice lands behind the
-full battery + a same-box A/B; (c) kill criterion: if the mechanism
-microbenchmark (emitted-WASM-with-imports vs interpreter, same
-engines) fails to beat interpretation, stop before building the
-translator. Architecture analysis + first slice below.
-MECHANISM PROVEN 2026-10-10 (`.pw-scratch/tb_uarch.mjs`, hand-emitted
-WASM, counts verified exact): LOCAL-mem loop 622 Node / 616 page,
-IMPORT-call loop 292 / 283 MIPS-equiv (interpreter: 82 / 46).
-Verdict: RAM-mirror design WINS (7-13x ceiling even before sync tax;
-proceed), import-per-access REJECTED for hot paths (tiny-callee
-number is inlining-optimistic; real model calls won't inline —
-MMIO-only). Two real bugs found building it, both mine not V8's:
-i32.lt_s is 0x48 (0x4B is gt_u — silent always-exit), and i32.store
-takes [addr, value] (addr pushed FIRST — swapped operands silently
-write m[v+1]=addr). Architecture: translated module with PRIVATE
-RAM mirror + dirty-page sync on block exit, MMIO via imports;
-translator lives in Rust (emits bytes), compile+instantiate in JS
-via WebAssembly.Module (no SharedArrayBuffer possible — separate
-linear memories regardless, same constraint as doom-worker).
-SLICE 1 DONE 2026-10-10 (`stm32-periph-wasm/src/tb_emit.rs`, wired as
-`mod tb_emit`, zero behavior change): LEB128 + section/code builders
-for the hot-path op subset, 2 native tests green (LEB vectors +
-byte-identical rebuild of the proven 87-byte LOCAL-mem module —
-golden-pinned against the lt_s/store-operand lessons). Next slices:
-Thumb-block translator (decoder → Code calls) → JS compile/link +
-block cache → RAM-mirror sync protocol → integration, each behind
-battery + A/B.
-SLICE 2 DONE 2026-10-10 (`tb_xlate.rs` + `tb_translate`/
-`tb_translate_consumed` exports): straight-line MOVS/ADDS/SUBS/CMP
-imm8 + NOP with ARM-exact flags (add/sub formulas + NZ/C-preserve/
-V-clear rules mirrored arm-for-arm; predicated forms stay with the
-driver). Proven by `test_tb_diff.mjs` 11/11 through REAL execution:
-borrow/carry/overflow corners, C-recomputation (not sticky), V-clear,
-low-28-bit preservation, stop-before-branch/wide. Bugs caught, both
-real: (1) unsigned-minimal LEB is WRONG for i32.const with 0x40 set
-in the top group (0x0FFFFFFF decoded as negative — kept V alive;
-proper sleb now); (2) V check needs the &0x80000000 mask (bare !=0
-fails whenever low bits differ). Zero existing behavior touched
-(new files + 2 exports; full suite unaffected).
-SLICE 3 DONE 2026-10-10 (JS block cache + driver,
-`.pw-scratch/test_tb_driver.mjs` 7/7): keyed compile cache (no
-recompile on repeat), multi-op borrow/carry chains + mixed-flags
-programs + stop-splitting through translate→compile→instantiate→
-seed→run→compare, all flag-exact. Remaining slices: load/store +
-branches (needs RAM-mirror sync design below) → emulator sync →
-integration.
-SLICE 4 DONE 2026-10-10 (load/store + exit protocol,
-`test_tb_mem.mjs` 7/7): LDR/STR imm + SP-rel word forms with a
-runtime mirror guard (out-of-mirror → tb_exit=1/tb_addr set/return
-ops-before-fault so the driver re-runs it interpreted); RAM
-round-trips (incl. overlap + SP), boundary edge (last word in /
-first word out), mid-block partial application. Lessons, both test
-bugs not model bugs: (1) fixtures must live INSIDE the mirror window
-(0x100+ addrs correctly missed a 256 B mirror — the translator was
-right); (2) driver advances by runtime `ret`, not static consumed
-(they differ exactly on miss). MPU-guarded RAM stays driver-side
-(documented v1 limit). Next: emulator sync (state in/out around
-translated blocks) → integration.
-SLICE 5 DONE 2026-10-10 (loop regions + unified `(fuel)->i64` ABI,
-`test_tb_loop.mjs` 4/4): backward-edge latch into the submitted run
-(mem-free body required — poll loops stay straight, still
-translated); run-to-completion + fuel-out with exact insts accounting
-(iters × cycle + prefix) and resume-at-top semantics; spin proved to
-completion (100 iters, exact flags) + fuel exhaustion (exact partial
-state). Real bug caught (not a test bug): the straight pass emitted
-the loop body AND the loop re-emitted it — first iterations executed
-twice (spin-once ran 1001 SUBS, insts 3002). Fixed by
-prefix/body split (straight [0..T], loop [T..li]). Full battery now
-29/29 differential checks green (11 ALU + 7 driver + 7 mem + 4
-loop). Next: emulator sync → integration.
-SLICE 6 DONE 2026-10-11 (poll-loop translator + mirror sync +
-driver integration, UNCOMMITTED): the v1 mem-free rule fused nothing
-in steady state (chunk-start census: top 0/125, latch 35, mid-body 54 —
-the hot loops are countdown+poll hybrids [SUBS,BEQ.W-fwd,LDR.W,LSLS,
-BPL-back], not pure spins). Translator now covers LSLS-imm (V-preserve
-+ im==0 carry-preserve), LDR.W/LDR16/SP-rel mirror loads, Bcc(.N/.W)
-latches + forward exits (kind 3 + tb_addr), loads-only regions
-(stores stop), SRAM-sized mirror pages, `tb_translate_loads` slots.
-Driver: per-run 4KB page sync, kind-3 pc set, kind-1 sync+restore+retry
-(≤2). Assists: latch-entry (pc==back-edge only — resubmitting behind
-pc re-entered an exited spin with r3=0, 4G wrap, stalled boot) +
-mid-body (NOP-prefix only). Real bugs caught: iters++ placement
-over/under-counted exits by a cycle (now back-edge + completion +1);
-u32 target wrap masqueraded below-base as forward (signed math now).
-Battery 40/40 differential (11+7+7+4+11) + integration 49/49 rounds
-identical, 702 translated hits, inst-match. Rule changes: loop_closed
-DELETED (live-ins are stable — runs are atomic, no mid-run interrupts;
-the stale-flag case was the broken zeroed-mirror load, not live-ins).
-Battery 2026-10-11 (all repo-local logs, .pw-scratch/battery3/): cargo
-264/264 EXIT 0; npm steps EXIT 0 through board matrix 176/176 +
-QSPI CDP PASS; test_browser 44/44 PASS standalone (the in-chain run
-stalled 25 min on a stale-chrome :9337 cascade — killed by PID, fresh
-run clean; environmental, also seen pre-change); test_npm_demo PASS;
-test:wasm EXIT 0 (incl. doom save/load + audio).
-A/B 2026-10-11 (pill_tb_ab, 3 reps back-to-back, noisy box load ~10):
-eth-heavy off 23.8/25.5/24.6 MIPS (19.5–20.8 rounds/s) → on
-40.2/50.3/57.5 MIPS (32.8–46.9 rounds/s), 51% insts translated,
-kind3=0, missRetry=2 total; blinky neutral (43/42/31 vs 38/38/38 —
-no loops in subset, variance is box). Direction consistent 3/3, clears
-8% even at the low end. Page-side wiring (app.js opt-in) is the next
-slice, with its own battery + cdp_mips A/B — NOT in this slice.
-PAGE SLICE 2026-10-11 (`?tb=1` opt-in: app.js cfg + legacy path,
-emu-worker `tb: !!c.tb`, console.html app.js v64→65, worker v8→9;
-cdp_mips `--tb`): page A/B back-to-back — blinky 49.1/46.2 →
-46.2/45.3 (neutral, expected), eth_http 45.1/42.9 → 87.3/83.1
-(+94% best/median, tight spread, TCP connected). Battery: test_browser
-default path 44/44 EXIT 0 + ?tb=1 subset 6/6 (blinky/eth/oled/tft/can/
-usb echo, all on-page through the worker). Nothing committed.
-DOOM NOTE 2026-10-11 (user: heaviest firmware, 80 MIPS bar): doom pill
-A/B off 24.1 vs tb 23.8 (neutral) with ZERO hits / 6584 fallbacks —
-the subset cannot see DOOM's loops. Census (5k chunk-starts): 54%
-V_DrawPatch column loop [SUBS,BCS,LDRB,ADDS,ADDhi,B,LDRB.W-postidx,
-STRB.W,ADD.W,B-back] + 36% newlib memcpy [LDRB.W-postidx,
-STRB.W-preidx-wb,CMP,BNE-back]. Both need byte mirror access +
-stores with writeback + index writeback + a little 32-bit ALU —
-exactly the two things v2 lacks (loads-only, word-only). Next slice:
-dirty-page writeback (i64 page mask, mirror-is-GO within runs) +
-byte xfer + post/pre-index + ADD.W/hi-ADD. No commit.
-
-NEXT PHASE (done 2026-10-11, UNCOMMITTED): per-hit overhead + share work.
-1. mem.rs fast path DONE (read_range/write_range + mem_write_multi;
-   crossings 44->4us; bulk parity + multi parity pinned).
-2. Pre-sync neighborhoods REMOVED (isolated 3x3 A/B: identical retries +
-   MIPS; cold-submit volume tripled for nothing). Exact slot spans +
-   demand-miss paging + validity gating instead (doom missRetry 47->22,
-   pagesIn 87->23).
-3. Outer-loop shapes DONE: internal-skip translator (scan-past-below-base
-   BUn, conditional skip-blocks, skipAdj exact counting, 19th global) fuses
-   the VDP column loop (mechanism proven: 17-check TB-SKIP differential +
-   native tests); run-length gate (TB_MIN_RUN=20000, 2 free runs, 128th
-   re-probe, permanent decline at 256) declines sub-profitable shapes.
-   Census data drove both; straight-block fusion skipped (per-iteration
-   sync floor makes single-iteration blocks unprofitable by construction).
-4. Page DOOM DONE (?tb=1 doom.js->worker->createEmulator passthrough).
-State: eth_heavy +70-80% Node, blinky neutral, DOOM Node tb -4..-8%
-(transient-heavy pill + noisy box; a rep hit parity 30.82). write_seq +
-syncGen + validity-gated sync + batched writeback + TB_PROFILE infra in.
-PAGE 2026-10-11 (cdp_mips best-of-5, back-to-back): blinky 40.78->42.44,
-eth_http 30.18->89.13 median (+195%, best 91.07) with ?tb=1 — the 80 MIPS
-page bar is MET for the heavy class. Doom page ?tb=1 smoke PASS both modes
-(I_InitGraphics + 35t/s + zero pageerrors; title-phase snapshots, not A/B).
-?v=: vendor 50, emulator v4, doom 91/worker 58/__doomVer 90, app 66/worker 10.
-REMAINING: quiet-box A/B for final numbers; nested-loop fusion iff a
-census shows long nested runs; commit only on explicit user order.
-
-DOOM SLICE 2026-10-11 (UNCOMMITTED): byte ops (LDRB/STRB 16/.W/PUW),
-word stores, post/pre-index wb (incl. Rt==Rn load-wins), ADD.W-imm/reg,
-ADD(2)/CMP(2), T1 ALU/imm3/CMP-reg, B.N latch+exits, high-reg ABI
-(r8-r12,lr), segmented mirror (SRAM+flash+extra_ram, 256KB scratch),
-exact-range dirty trailer + coalesced writeback, driver resync without
-writeback on miss. Real bugs caught: load8_u opcode was load8_s (0x2C
-vs 0x2D — every LDRB sign-extended); stores used guest addr not mirror
-idx (straight STRB OOB); driver/ABI scratch mismatch 64K vs 256K
-(silent stale loads); 'r14' vs 'lr' export name (every run threw).
-Battery: cargo 265/265, 54 differentials, eth integration 49/49.
-DOOM A/B: 1263 hits, 1.4M translated, kind3=1, zero errors — but
-NEUTRAL within noise (off 30.0/26.5 vs on 25.3/26.6). Telemetry:
-translated execution runs ~500 MIPS; per-hit overhead (~32us:
-sync+writeback+regs) cancels it, and only ~8% of insts translate
-(mid-body store loops decline — re-executing store prefixes is
-unsound). Next: entry-offset translation (exact mid-body entry) +
-further overhead cuts. 80 needs ~90% share at ~5us/hit. No commit.
-ENTRY + VALIDITY 2026-10-11 (UNCOMMITTED): entry-offset translation
-(partial-first, exact — mid-body store loops now fuse), demand-paged
-mirror (validity bits, miss+restore+retry), exact-range trailer +
-coalesced writeback, segmented mirror incl. EXTRAM/WAD, bulk regs,
-meta caching, span-batched sync. Real bugs caught: cross-if stack
-value breaks V8 validation (kept pidx in a local instead); load8_u
-opcode 0x2D (not 0x2C); stores used guest addr; scratch/driver offset
-mismatches (twice — exports tb_scratch_bytes/tb_valid_base now);
-'r14' vs 'lr'; u32 target wrap; iters/completion off-by-cycle (twice);
-pack bit decoder inverted; stale test mirror offsets (twice). THE big
-one: SCRATCH (263168) wasn't 4KB-aligned, so mirror pages stopped
-matching guest pages — every validity check read next-door bits
-(silent zeros, boot failure); fixed + compile-time alignment asserts.
-Also fixed: clear-per-run caused retry storms on fuel-out resubmits
-(gen-based clearing: per-tbRun + post-native-chunk only).
-Battery: cargo 265/265, 60 differentials, eth integration 49/49, DOOM
-boots end-to-end. DOOM A/B still NEUTRAL-to-negative (off ~31 vs on
-~24-26): execution runs ~500 MIPS but per-hit overhead + retry waste
-+ only ~8% share. Next: mem.rs contiguous-RAM fast path (44us/4KB
-crossings dominate), bigger pre-sync neighborhoods, outer-loop shapes.
-No commit.
-
-Target as defined by the user: browser page-side 80+ MIPS (Node already
-clears ~82; page sits ~45). Acceptance harness EXISTS:
-`.pw-scratch/cdp_mips.mjs` (headless Chrome, rAF loop stopped, 5x5M-inst
-best-of-5 inside one evaluate). Any future push is judged ONLY by that
-probe, back-to-back, same box state. Order below is cheapest-first; stop
-the moment the target is met (revert-if-neutral at every step).
-
-1. **Page overhead reduction (no wasm change).** Batch UART DOM appends,
-   throttle panel/canvas refreshes (GPIO grid, periph/watch, packet
-   viewer) to every Nth frame. Drawback: livelier UI gets coarser.
-   Overcome: adaptive refresh — full rate while interacting, throttled
-   while running flat (the doom worker already renders change-gated).
-   VERDICT 2026-10-10, SHIPPED in app.js: UI throttling alone did NOTHING
-   (6.0→6.0 — the loop was never UI-bound). The real cap was
-   rAF_rate x step_size (1 step/frame = 6 MIPS @60 Hz). Fix: burst 6
-   steps/frame, UI refresh once (fine-step firmware keeps 20k
-   granularity; bridge mode stays burst=1 — WS round trips). Measured
-   live-UI with full UI: blinky/eth_http 6.0 → **35.9 MIPS** (6x),
-   browser suite EXIT=0 / 0 FAILs. New live cap ~= rAF x 600k.
-   FOLLOW-UP (same day): worker BURST_STEPS 6→12 confirmed by A/B/A
-   sandwich (eth 19.2/22.2 vs 25.7 → ~+24%, blinky flat) — bigger
-   bursts amortize the worker→page message toll without touching
-   per-step RX granularity. Packet-viewer DOM batched (metadata buffer
-   + one innerHTML paint on cadence) after telemetry proved per-frame
-   prepend/trim stalled dispatch ~12 ms on traffic-heavy bursts.
-   stRounds regex made incremental (was: 200k scan per stats refresh).
-   Live now (post-revert, adjacent-stable): blinky ~42 / eth ~23,
-   suite 0 FAILs. Worker at 12-step bursts, full state every burst.
-   app.js?v=63, emu-worker.js?v=6.
-   PHASE-1 TOLL WORK (same day): full UI state every 2nd burst
-   was SHIPPED, then RETRACTED: the "doubling" (blinky 41→86,
-   eth 23→46) did not survive an adjacent A/B/A/B (slim 25.5 vs
-   full 24.9/25.4 vs slim 22.9 — all ±5%, neutral). It was box drift,
-   not code; reverted to full state every burst (simpler, panels
-   every frame-cadence). The TX-transfer probe also failed
-   (46→26, reverted; pkt is a fresh alloc so aliasing was never the
-   mechanism — unexplained single-run dip, likely the same drift).
-   Lesson: single runs prove nothing on this box, however large the
-   delta; only adjacent A/B/A counts. Worker stays at 12-step bursts
-   (that A/B/A held: 19.2/25.7/22.2).
-2. **Console-page worker (mirror doom-worker).** Move stepping off the
-   main thread; page posts ticks like doom.js. Drawback: GPIO panel,
-   memory-watch pokes, and UART RX need round trips (latency + complexity).
-   Overcome: async batched state transfer per burst; keep pokes on a
-   priority channel. Doom's worker is the working template.
-   VERDICT 2026-10-10, SHIPPED (`site/emu-worker.js`, `?noworker=1`
-   escape keeps the legacy loop): page boots everything in the worker
-   by default (bridge mode stays main-thread). Same-API adapter so all
-   renderers are unchanged; netsim/usbhost/seeds/feat-hooks moved
-   worker-side; gateway frames relay via page socket. Measured:
-   engine parity (loop-stopped worker 46 ≈ main-thread 45 all classes),
-   live-UI blinky 35.9→**40.5**, eth 35.9→21.5 (traffic-message toll —
-   worker→page dispatch ~13 ms on eth vs ~2 ms blinky on this loaded
-   box; main thread free either way, which was the goal). Suite EXIT=0
-   / 0 FAILs. Bugs caught by the suite, both fixed: (a) adapter
-   device slots must be null when absent (a dead TFT object crashed
-   renderTft and froze the loop — plus a render-guard so no renderer
-   can freeze stepping again); (b) worker driveDcmi used boot-param
-   `c` out of scope (silent ReferenceError → phases never fed) + the
-   missing `dcmiPhases` cfg flag.
-   FOLLOW-UP (same day): depth-2 pipeline (two bursts always in flight;
-   replies arrive in tick order so one waiter slot suffices; paused
-   bursts still reply or Stop-races hang the loop). Measured live-UI
-   blinky 42→**48**, eth 23→**37** (+14%/+61% — overlap is real).
-   Suite cases 44 PASS / 0 FAIL on the pipeline (harness teardown hung
-   post-completion with 0.1% CPU — likely /tmp-quota rm stall, not
-   product; killed by pid, ports freed). Bugs fixed en route: waiter
-   resolving without the message tripped the new null-guard every
-   burst (0.00 MIPS loop — always resolve WITH the message).
-   SELF-DRIVE detour (same day): fire-and-forget bursts with no page
-   pacing measured WORSE on both classes (32/25 vs 48/37 — the 4 ms
-   timer gaps + lost overlap) — REVERTED to depth-2 same session.
-   Suite re-verified on the restored tree (44/0).
-3. **Wasm build re-tune.** Re-run the -Oz vs -O3 A/B per workload class
-   (the §41 verdict was DOOM-pill-specific; blinky-class may prefer -O3
-   inlining). Drawback: -O3 grows the binary (slower page loads).
-   Overcome: ship per-page builds only if a class wins >8% (else keep one).
-   VERDICT 2026-10-10, single-variable A/B (same source+flags, one
-   wasm-pack base): -O3 is +1.4% bytes (23 KB) and wins NOTHING —
-   page probe blinky/eth/tft all within ±3% (46ish across the board),
-   Node blinky flat; heavy-Node +9% noted but single-run on the
-   high-variance pill and Node is diagnostic-only. KEEP -Oz (shipped
-   binary restored byte-identical after the test).
-   SUPERSEDED same day: the "keep -Oz" verdict was box drift (Oz=46
-   measured depressed, Oz=88 hours later). Proper back-to-back triple
-   (O4/RAW/OZ, same box state): O4 blinky 96/94 + eth 93/92 vs RAW
-   89/83 + 82/80 vs OZ 86/86 + 85/80 — **-O4 wins ~+12% and is the new
-   shipped build** (deterministic rebuild verified by cmp, +1.4%
-   bytes). Lesson re-learned the hard way: an A/B is only valid
-   back-to-back; the earlier Oz-vs-O3 "proof" compared across box
-   states. **Page-side 80+ TARGET MET: ~95 MIPS** (blinky/eth/tft).
-4. **Decoder fusion (last resort).** Counting build first:
-   (prev_opclass, opclass) histogram at exec16/exec32 entry over
-   representative workloads; fuse only top pairs covering >50% of dynamic
-   pairs; differential-test vs unfused (cargo + npm + matrix + browser +
-   old-vs-new lockstep — the Unicorn oracle is gone, so lockstep + suites
-   are the whole safety net). Drawback: silent-divergence risk +
-   binary bloat + harder census. Overcome: fuse one pair per commit,
-   pill + full battery each, revert-if-neutral; never hand-pick pairs.
-   DATA COLLECTED 2026-10-10 (temp counting build, native release,
-   fully reverted after — zero instrumentation ships): objdump-verified
-   against the firmware ELFs (example PCs disassembled, never decoded
-   from memory):
-   - blinky 10M: 6 pairs = 100% — one delay loop
-     LDR→CMP.W→BGE→LDR→ADDS→STR (`for(n=0;n<4000;n++)` @0x190-0x19E).
-   - eth DHCP 17.6M: 7 pairs = 98.4% — countdown spin SUBS→BNE→NOP
-     (74%: 5.08M+4.0M+4.0M) + flag-poll LDR→LSLS→BPL (~13%).
-   - freertos 5M: 5 pairs = 99.9% — pvPortMalloc heap walk
-     (LDR→MOVhi/ALU) + timeout-list walk (CMP→BLS).
-   FUSION CANDIDATES (each >50% of its workload by the rule): the
-   countdown-spin triple, the flag-poll triple, the blinky sextuple,
-   the malloc-walk chain. Honest math: these loops are dispatch-heavy
-   (1-2-cycle bodies), so fusing a 3-cycle ~triples that stretch's
-   dispatch efficiency — but dispatch is only ~40% of total profile,
-   so whole-workload gains stay single-digit per fusion. Spin + poll
-   IMPLEMENTED (status above); blinky sextuple DELIBERATELY SKIPPED
-   (blinky is already the fastest class at 86 live — fusing it serves
-   no goal metric; revisit only if blinky ever becomes the bottleneck).
-   FUSION #1 STATUS (2026-10-10, IN TREE UNCOMMITTED): countdown-spin
-   (SUBS+BNE, NOP executes normally) implemented arm-for-arm in
-   thumb.rs + run-loop hook with 5 bail conditions (shape/mapped/MPU/
-   trace/IT); guard ordered mask-first. Caught mid-build: the P+4-NOP
-   requirement fused NOTHING (exit lands on an LDR — objdump, not
-   review). Cargo 258/258 green WITH live fused execution (millions of
-   fused triples through DHCP assertions). Speed UNPROVEN (depressed
-   box — within noise, A/B pending). NOTE: fusion attacks the burst
-   term (~16 ms of ~44 ms eth-live frames); the toll dominates, so
-   even perfect fusion caps ~40 live — the pipeline below matters more.
-   FUSION #2 STATUS (2026-10-10, IN TREE UNCOMMITTED): flag-poll
-   (LDR→LSLS→BPL, ~13% of eth) same method; LDR goes through
-   mem.read32 so MPU/MMIO/fault paths are exact by construction;
-   counted returns (spin 2 / poll 3) after catching a done+=2 bug
-   that would have undercounted poll-fused steps. Cargo 258/258 green
-   with both live. Speed UNPROVEN (same depressed box). KEPT ANYWAY:
-   correctness proven by battery, guard cost is one mask-check on
-   SUBS/LDR only, and the coverage (74%+13% of eth dynamic) is real —
-   quiet-box A/B will decide keep/revert finally.
-   FUSION A/B (2026-10-10, stash-isolated revert, same chain): Node
-   F 42.9 / R 23.9 / F2 44.3, page F 49/47 → R 37/39 → F2 49/47.
-   The single R dip (half speed, exactly one window) is DISREGARDED
-   per the single-run rule — blinky has no fusable pairs so fusion
-   cannot explain a 2x swing; box dip is the only consistent story.
-   F/F2 replication is tight; fusion stays (correctness-proven).
-   Live-UI on fused tree: blinky 45.5 / eth 35.6 (best eth-live yet).
-   FULL `npm test` EXIT=0 on the fused tree (incl. browser suite;
-   zero-count FAIL artifacts only). Quiet-box battery pre-staged at
-   `.pw-scratch/chain_quietbox.sh` (load+calibration gated, Node A/B
-   + page A/B + live, auto-restore to fused) — run it the next quiet
-   morning for the keep/revert verdict.
-   BURST SWEEP (2026-10-10): 24-step + 40 ms budget adjacent A/B
-   34.4 vs 37.0 (+7.5%, under the bar) — REVERTED to 12/20 ms.
-   Eth-live variance (±50% across box states) swallows burst-size
-   effects; the toll hunt continues, not the burst knob.
-   TOLL HUNT (2026-10-10, `.pw-scratch/cdp_toll.mjs` — pure observation,
-   zero code): 8 s live window shows ZERO longtasks + 18 MB heap
-   (page JS is NOT blocking dispatch) but headless rAF at ~28 fps
-   med 35.7 ms (not 60 Hz — any raf-coupled loop caps at ~28×steps
-   headless; depth-2/skipRaf is immune, legacy+bridge+measure paths
-   are not). Dispatch latency itself is scheduler/box-load shaped
-   (load 14 during the run) — unfixable in code. HUNT CLOSED:
-   remaining toll is environmental + rAF-coupling (already removed
-   where it counts).
-5. **Explicitly OUT:** bigger step batches (proven harmful — MIPS flat,
-   rounds 124→24, §41), variable virtual clock as a speedup (fidelity
-   knob, not speed — same section), chasing box-state noise.
-
-Preconditions before starting: quiet box, green `npm test` baseline,
-fresh `cdp_mips` baseline trio on the same day. Expected total IF every
-step pays (unlikely): page 45 → ~60-70. 80+ is NOT promised — if steps
-1-3 stall below target, stop and say so rather than fusing blindly.
-
-## 43. Interpreter fusion #3 (memcpy) + the wrong-origin find (2026-10-14)
-
-FUSION #1 (countdown-spin) and #2 (flag-poll) from §42 NEVER FIRED — both
-carried the same wrong branch-origin formula, and nothing caught it because
-correctness holds via the unfused fallback and the speed A/B compared
-identical code paths. The fire-counter tests below are the regression pins.
-
-- **The bug**: a 16-bit B.cond at address A targets A+4+imm (the
-  interpreter's own 0xD000 arm is ground truth). All three fused forms
-  computed the target from the LOOP TOP instead of the branch address:
-  spin used P+4 (branch at P+2, true origin P+6 — selected imm=-6, real
-  loops carry -8, shape never matched); poll used P+4 (branch at P+4,
-  origin P+8); memcpy used P+4 (branch at P+10, origin P+14, real imm=-14).
-  The taken-branch write used the same wrong origin (would have jumped
-  mid-instruction — lucky it never fired). Fixed all three (check + taken).
-- **FUSION #3 (new)**: newlib memcpy inner loop [LDRB.W-postidx, STRB.W-
-  preidxWB, CMP-reg, BNE-back] (doom.elf memcpy+0xe @0x0801c5ce, 35% of
-  gameplay chunk-starts). Generic over regs/PUW/sign; bails on reg-offset,
-  unpriv variants, any r13/r15, and Rt==Rn on the load (the interpreter's
-  F8 arm writes back TWICE, so unfused `ldrb.w r1,[r1],#1` leaves base+off
-  — observed live r1=src+2 — while silicon order leaves the byte; the
-  corner is UNPREDICTABLE and never compiler-emitted, stays interpreted).
-  Caller guard in mod.rs (mask + nibble + IT/trace, zero fetches on miss).
-- **Firing proof (anti-vacuous rule)**: cfg(test) counters FUSED_SPIN/
-  POLL/MEMCPY_FIRES + native tests asserting exact end state AND exact
-  dispatch counts AND fires>0 (n counts run(1) dispatches: memcpy 5 =
-  5x1 fused, spin 5 = 3 fused + 2 NOP, poll 2+1 across taken/exit cases).
-- **Measured (back-to-back, same box)**: DOOM Node attract 30.6→34.9
-  (+14%), gameplay 30.2→34.0 (+13%), eth node off-path up slightly;
-  page eth_http+tb 90.7→95.2 median (best 95.8). tb-driver still neutral
-  on DOOM (0.14% fusable share — structural, see §42 DOOM NOTE).
-- Debug scaffolding stripped before commit (TB_PROF/TB_BIGRUNS/TB_MINRUN
-  env → const TB_MIN_RUN=5000). `?v=`: vendor 51, emulator 4/5/5,
-  app 67, worker 11, doom 92/worker 59/__doomVer 91.
-
-## 44. Shared-memory translated blocks (S1+S2): direct emission
-
-The mirror (S0..§43) kept a private RAM copy: every translated hit synced
-pages in, every store recorded a dirty range, every demand-page miss
-re-executed the whole attempt (dropping its instruction count), and each
-hit paid ~32us of JS sync/writeback bookkeeping. S1+S2 remove all of it
-by emitting translated blocks against the MODEL'S OWN linear memory.
-
-### S1 — layout stability (committed `0853e70`)
-- `FlatMemory.layout_version` bumps ONLY where a region buffer can move:
-  `load()` (flash/RAM sizing) and `map_extra()`. Plain guest stores never
-  grow a buffer, so pointers are stable for the life of a loaded image.
-- `FlatMemory::region_offsets()` / wasm `WasmCpu::region_offsets` export a
-  flat [guest_base, buffer_ptr_offset, len] triple table, flash FIRST.
-  A wasm32 pointer IS an offset into the module's memory, so a guest byte
-  maps to `ptr_off + (addr - base)`.
-- `WasmCpu::layout_version()` exposes the stability key. The driver keys
-  its translation cache on it and clears every cached module when it
-  changes (baked offsets just died). Native tests:
-  `layout_version_bumps_on_grow_only`, `layout_stable_across_doom_run`.
-
-### S2 — direct emission (`tb_translate*_direct`)
-- `tb_xlate.rs`: `translate_direct` / `translate_at_direct` emit the same
-  shapes with the region table offset appended as an internal sentinel
-  (`DIRECT_MARK`), so no signature churn. In direct mode:
-  - segment offsets are host-memory offsets (no mirror base),
-  - the validity bitmap and dirty trailer are NOT emitted,
-  - the module IMPORTS `env.memory` (min 1 page) instead of declaring and
-    exporting its own (`export_mem` is skipped) — mirror modules stay
-    self-contained for the Node glue,
-  - bit31 of a segment offset marks it STORE-READ-ONLY (flash): stores
-    there skip the segment and miss-exit, so flash protection/programming
-    keep the model's semantics; loads stay direct.
-- Miss protocol: on a miss the block sets global 21 (`tb_pc`) to the PC of
-  the FAULTING ITEM and returns kind 1 with the exact prefix count. The
-  driver sets pc = tb_pc and resumes interpretation there — no retry, since
-  every preceding store is already committed to live memory (a retry would
-  re-execute them). Mirror mode keeps the retry-from-entry protocol.
-- Driver (`site/emulator.js`): `tb_direct` option (null = auto). Auto is
-  ON when the glue's `__wbg_init()` returns exports with `memory` (the web
-  build); the nodejs glue is synchronous and hands back no memory handle,
-  so Node/`pkg` keeps the mirror path. `tbExec` is split into
-  `tbExecMirror` (unchanged) + `tbExecDirect` (regs in, run, regs out,
-  resume pc; no mirror globals beyond dirtyCount/validity, which are
-  unused). `?tb=1&tbmirror=1` forces mirror in the page for A/B.
-
-### Correctness pins
-- `.pw-scratch/test_tb_direct.mjs 20` — eth_http 20M inst: tb-off / mirror
-  / direct produce a BYTE-IDENTICAL UART transcript over the whole common
-  prefix (25724 B, 83 HTTP rounds); direct 170 hits / 0.73M translated /
-  miss=1 vs mirror 23 hits / 0.10M / miss=17. Direct is never behind.
-- `.pw-scratch/test_tb_direct_sem.mjs` (14 checks) — byte memcpy loop with
-  post-index writeback, poll loop, RO-flash store miss (kind 1, tb_pc,
-  prefix regs, memory untouched), unmapped load miss, mid-body entry.
-- All 15 TB differential harnesses still PASS; cargo 279/279.
-
-### Default ON for the console page (2026-10-20)
-`site/app.js` boots every preset with translated blocks enabled
-(`tb: !params.has('notb')`), so the direct path is what users get.
-Escapes: `?notb=1` = plain interpreter, `?tbmirror=1` = mirror path.
-- Page probe WITHOUT the `?tb` flag (i.e. the shipped default):
-  eth_http best 91.74 / median 88.50 vs `?notb=1` best 41.95 / median
-  41.43 — **2.14x** and the 80+ target is met by default. Re-measured
-  after the delivery gate below (paired, loaded box): 89.77 / 88.03
-  median vs notb 42.37 — unchanged.
-- Live-UI A/B (`.pw-scratch/cdp_live_ab.mjs`, the console page's own
-  worker loop at its real 6 x 20k burst cadence, `#stMips` sampled for
-  8 s after TCP traffic starts, order-discriminated both ways):
-  off 23.5/28.4/28.3/20.3 vs tb 36.1/36.7/33.7/37.4 → **~+30%** in the
-  configuration a user actually plays with (both orders agree; the
-  earlier always-off-first run could have been a warm-up artifact, the
-  reversed order rules that out).
-
-### Delivery gate + host-script pacing (found by the default-on suite)
-Turning TB on for every preset made the 44-preset browser suite fail four
-cases; both root causes are structural, not tuning:
-- **TB declines while guest exception delivery is on** (`deliverIrqs` =
-  `enable_irqs || irq_eth || freertos || lowpower`). Translated blocks run
-  guest instructions in their own module and never touch the NVIC, so a
-  pending SysTick/ETH exception cannot be taken while one runs — it waits
-  for the next interpreter dispatch, which on a tight translated loop may
-  never come. Symptom: `fpu_irq_test` (`FPU IRQ all PASS` → `FAIL`),
-  `eth_adv` (`ADV Test: done` → `FAIL`), `eth_feat_pps` (timeout) — all
-  three are IRQ firmware, all three pass again with the gate. The gate is
-  in `tbEnabled` (`site/emulator.js`), so those presets run exactly the
-  interpreter path they were validated on; polling firmware is unaffected.
-  (A finer fix — cap translated fuel and drain `has_pending_interrupt()`
-  to the interpreter between slices — is possible but changes interrupt
-  latency; do it only with the rate-sensitive presets as the gate.)
-- **Host-scripted devices must advance per STEP, not per burst**
-  (`site/emu-worker.js`). The worker used to call `usbhost.frame()` /
-  `driveDcmi()` / `driveFeatHooks()` once after a burst of up to 12 steps
-  or 20 ms of wall time. Translated bursts run ~2x faster, so the guest
-  advanced ~2x further per host tick and `usb_cdc_test` began timing out
-  (`USB FAIL`). They now advance inside the step loop whenever a host
-  script is active (`hosted` = usbhost || dcmiPhases || featHooks), which
-  is also the node-harness cadence they were validated at. Cost is a
-  string `includes` per step for those presets only.
-
-### Measured
-- Page probe (`.pw-scratch/cdp_mips.mjs --tb eth_http`, paired A/B same
-  box, 500k-inst bursts): direct best 91.07/90.58, median 90.09/88.65;
-  mirror best 81.57/89.93, median 79.49/79.24 → direct ~+11% on medians,
-  and the 80+ MIPS page target holds.
-- Spin-heavy Node A/B (`.pw-scratch/eth_spin_ab.mjs`, 200k steps, 55%
-  translated): off 36.1, mirror 68.0, direct 67.0 MIPS — parity, because
-  in that shape the mirror's per-hit tax is amortized over ~94k translated
-  instructions per hit. Direct's win is on the page, where hits are
-  shorter-lived.
-- DOOM gameplay: TB share is ~0.1% in a 30M window (chunk starts rarely
-  land on loop tops; the memcpy/VDP loops are entered from straight-line
-  code), so no TB mode moves DOOM — measure it with the interpreter, not
-  the TB driver. The honest DOOM pill harness is
-  `.pw-scratch/doom_play_modes.mjs` (drive to menuActive==0/gs==0 first;
-  an early "phase==play" exit still sits at the NIGHTMARE confirm).
-- Blinky has 0 TB hits in every mode (its delay loop is not a translatable
-  shape) — blinky MIPS is interpreter-only by construction.
-
-### S2.5 — IRQ delivery predicate: TB on for interrupt firmware (2026-10-20)
-
-S2 shipped with TB declining every delivery-enabled preset
-(`deliverIrqs`), because a translated run never touches the NVIC, so a
-pending SysTick/ETH exception waited for the next interpreter dispatch —
-on a tight translated loop that could be never (`fpu_irq_test`,
-`eth_adv`, `eth_feat_pps` all failed under default-on). S2.5 keeps TB
-for those classes by handing control back to the interpreter exactly
-when an exception is deliverable:
-
-- **Core** (`cpu/mod.rs`): `Cpu::pending_ready()` — the same selection
-  predicate the delivery path itself uses: enabled + unmasked
-  (PRIMASK/BASEPRI/FAULTMASK) + preempting (priority vs active). Raw
-  NVIC pending is NOT usable: disabled or masked IRQs stay pending
-  forever and the driver would spin delivering nothing. Exported as
-  `pending_exception_ready()` (`lib.rs`). Native test
-  `pending_ready_matches_delivery_gates` pins the gates.
-- **Driver** (`site/emulator.js`): `tbEnabled` requires
-  `!deliverIrqs || typeof cpu.pending_exception_ready === 'function'`
-  (old bundles keep the S2 gate). `tbRun` checks
-  `cpu.pending_exception_ready()` before every submission and runs
-  `cpu.step(1)`, which takes the exception exactly like the interpreter.
-  Model pends arrive at run boundaries (`tick_n` after each translated
-  run, MMIO misses, step-end `tick_peripherals`), so no pending can
-  appear mid-translated-run and be missed; one is delivered at the next
-  boundary.
-
-**SysTick cadence note (why freertos_test's TIM2 print moved).**
-`Nvic::maybe_set_systick_intr_pending` pends at most ONE tick per check
-and resets `last = n` (no accumulation). The interpreter checks once per
-JS step, so at 100k steps and ~61k-instruction periods it drops ticks;
-TB checks per translated run and delivers a near-nominal rate. TIM2 is
-instruction-clocked, so the same guest busy-loop sees a slightly larger
-advance under TB (6000 → 6220 counts, +3.7%) because more ISR work runs
-inside the window. The functional transcript and every PASS marker are
-identical, and `site/probe_freertos.mjs` PASSes with `TB=1` (4 TCBs,
-maxTick 100). This is TB being *closer* to silicon (SysTick would fire
-during a long step on hardware too), not a regression — but any guest
-that measures tick cadence inside one step will see the difference.
-`.pw-scratch/tb_irq_diff.mjs` normalizes that one timing line for
-freertos and keeps every other byte strict.
-
-Measured (`.pw-scratch/tb_irq_diff.mjs`, same box, back-to-back):
-
-| case | UART | hits | translated / executed | tb-off → tb-on wall |
-|---|---|---|---|---|
-| fpu_irq (SysTick + FPU) | identical | 18 | 1.73M / 1.90M (91%) | 0.07 → 0.02 s |
-| freertos (SVC/PendSV/SysTick) | identical (timing line normalized) | 61 | 5.88M / 6.10M (96%) | 0.16 → 0.03 s |
-| eth_dhcp (irq_eth) | identical | 10 | 0.61M / 1.00M (61%) | 0.06 → 0.02 s |
-| eth_irq (irq_eth) | identical | 6 | 0.31M / 0.70M (44%) | 0.02 → 0.01 s |
-
-`TB=1` existing harnesses all PASS: `test_fpu_irq.mjs` (18 IRQs, S0–S3 +
-FPSCR intact), `test_eth_irq_wasm.mjs` (PING → ISR → PONG),
-`test_flow_wasm.mjs` (2 DHCP/TCP/HTTP rounds), `probe_freertos.mjs`.
-Page-side: `fpu_irq_test` boots to `FPU IRQ all PASS` with default TB
-(`.pw-scratch/one_case.mjs fpu`).
-
-### LE condition bug: a silent-wrong latch, found by eth_feat_test (2026-10-20)
-
-`emit_cond`'s LE arm emitted `Z || N==V` — the **GE** test — instead of
-`Z || N!=V`. Every pre-existing TB test loop used BNE/BCS/BGE (the DOOM
-copy/VDP loops are BNE/BCS/BGE too), so the arm was never exercised until
-`eth_feat_test`'s `for (volatile int i = 0; i < 20000; i++);` delay spins
-(`ble.n` latches). Under TB those spins collapsed from 20000 iterations to
-**one**: the guest finished a "20 ms" delay inside a single 20k-instruction
-step, so the PHY read landed before the harness hook could raise link —
-`LINK UP FAIL`, then RBUS/MFC/ROS/RXWOL cascaded off the same shortened
-delays. Tells to recognize it elsewhere: translated runs whose reported
-`insts` disagree with `iterations x body`, and firmware delays vanishing.
-
-Fix: `i32_eq` → `i32_ne` (the code comment already said `N!=V`; the
-condition was the only disagreement). Pinned by
-**`site/test_tb_xlate.mjs`** (wired into `npm test` and `test:unit`):
-- all 14 condition codes x all 16 NZCV patterns against an independent JS
-  truth table (224 cases, taken = fuel-out kind 2, not-taken = kind 0),
-- the exact firmware spin halfwords (`9b0a 3301 930a 9b0a 4293 ddf9`,
-  base 0x0801b4c) with exact accounting: 120000 instructions for the full
-  20000-iteration run, 6 instructions for a residual counter at the bound,
-  18 at fuel 20 (kind 2).
-The pre-fix build fails `spin-full` (6 instructions, slot 1) and the
-`cc-le-*` rows, so the pin is anti-vacuous. Treat `emit_cond` as a
-silent-wrongness surface: any edit there must keep that sweep green.
-
-### Gotchas
-- Direct stores bypass `write_seq`/`note_write`; only the mirror driver
-  consumed them, so this is safe — do not resurface them as a correctness
-  signal.
-- MPU: both translate paths decline while `is_mpu_enabled()` (the driver
-  gate), because direct accesses would bypass the model's MPU check.
-- Buffers must not move at runtime: any new `Vec` growth path MUST bump
-  `layout_version` or cached blocks will write freed offsets.
-- `emit_cond` has one arm per ARM condition code; a wrong arm is silent
-  mis-execution, not a fault. `site/test_tb_xlate.mjs` sweeps all 14 x 16
-  NZCV — keep it green, and add a shape test when adding a new latch kind.
-- `tb_translate` declines a region whose forward exit sits **before** the
-  latch target (`exit.hw < t`): `for (i=0;i<N;i++)` entered at the init is
-  straight code (the driver interprets the header, then fuses the loop at
-  its top). That is by design — the spin is still translated, one entry
-  later. Don't "fix" it by fusing pre-check branches into the loop.
-- `?v=`: VENDOR_V 55, app.js 73, emulator.js 8, emu-worker.js 17,
-  doom.js 96 / worker 63 / `__doomVer` 95.
-
-### Battery (2026-10-20, S1+S2 tree)
-- `cargo test --release` 279/279 (`.pw-scratch/cargo_s2.log`).
-- `npm test` EXIT=0 (`.pw-scratch/npmtest_s2.log`): all node suites incl.
-  board matrix 156/156, QSPI CDP PASS.
-- `npm run test:wasm` EXIT=0 (`.pw-scratch/wasm_s2.log`): doom PASS
-  (save/load `SAVE ok slot=0` + `LOAD ok slot=0`, peak 0.508, 0% clip).
-- 15 TB differential harnesses + direct_sem 14 checks PASS.
-- **Default-on battery**: first 44-preset browser run with TB everywhere
-  was 40/44 (the four failures above); after the delivery gate + per-step
-  host servicing the same suite is **44/44 PASS, EXIT=0**
-  (`.pw-scratch/browser_tbdef2.log`). Re-verified through `npm test`
-  (`.pw-scratch/npmtest_tbdef.log`).
-- `site/cdp_smoke.mjs` gained `extraQuery` (appended to the preset URL)
-  so a single preset can be run with `?notb=1`/`?tbmirror=1` for gating
-  diagnostics without duplicating the harness.
-
-### Battery (2026-10-20, S2.5 tree — the LE fix included)
-Everything below was run on the tree that ships the LE fix, the IRQ
-predicate, and the `site/test_tb_xlate.mjs` pin:
-- `cargo test --release -- --test-threads=1` **280/280** EXIT=0
-  (`.pw-scratch/cargo_s25.verdict`).
-- **Board matrix with `TB=1`** (every entry translated — IRQ, ETH,
-  peripheral, Arduino): **176/176 pass, 0 fail**, EXIT 0
-  (`.pw-scratch/matrix_tb.log`). This is the coverage number that matters
-  for S2.5: prior to the LE fix this same run failed `eth_feat_test`
-  (`LINK UP FAIL`) on both maps.
-- TB differentials: all 16 scratch harnesses PASS
-  (`test_tb_diff/driver/mem/loop/poll/copy/skip/nest/regidx/call/
-  callmem/midentry/entry/direct_sem` + `test_tb_direct.mjs 20` 25724 B
-  byte-identical UART + `test_tb_integration.mjs`), and the new in-repo
-  `site/test_tb_xlate.mjs` 227 checks PASS (cond sweep + firmware spin).
-- IRQ differential (`.pw-scratch/tb_irq_diff.mjs`): all four cases
-  UART-identical with `direct=true` (fpu_irq 91% translated, freertos
-  96%, eth_dhcp 61%, eth_irq 44%).
-- `site/test_browser.mjs` (44 presets, TB default-on, rebuilt wasm):
-  **44/44 PASS, 0 FAIL**, EXIT 0 (`.pw-scratch/browser_s25b.log`) —
-  `eth_feat_pps` now passes (`WOKE BY WOL`), which was the LE-bug case.
-- `npm test` EXIT=0 (`.pw-scratch/final_npmtest.log`, includes the
-  44/44 browser suite and the QSPI CDP step).
-- `npm run test:wasm` EXIT=0 (`.pw-scratch/final_wasm.log`): doom PASS
-  (`SAVE ok slot=0 bytes=25350`, `LOAD ok slot=0`, peak 0.508, 0.0%
-  clipped), multi-firmware 7/7, lowpower, freertos probe.
-- `.pw-scratch/final_chain.verdict`: `NPMTEST=0 WASM=0`.
-- Diagnostics removed from `site/test_board_matrix.mjs` after the
-  investigation; only two deliberate knobs remain: `tb: process.env.TB
-  === '1'` (run the matrix translated) and `STEP` (step-cadence
-  experiments — the new/deep_periph probes are cadence-sensitive).
-- **Page engine probe** (`.pw-scratch/cdp_mips.mjs`, shipped default,
-  stopped loop): `eth_http` best 89.93 / median 82.64 vs `--notb` best
-  33.05 / median 29.36 → **2.7x engine**. Blinky (0 TB hits) alternated
-  back-to-back, 2 reps each: 44.76/45.05 default vs 45.96/45.17 `--notb`
-  — neutral, as expected (an earlier 22-25 blinky reading was a transient
-  box dip, not a regression; re-measured per the box-noise rule).
-- **Live-UI** (`.pw-scratch/cdp_live_ab.mjs`, worker loop running):
-  `eth_http` off 36.7 vs tb 35.8 (off-first) and off 30.9 vs tb 34.9
-  (tb-first); blinky control 37.9 vs 37.7 (x1.00). Honest read: the
-  engine is 2.7x faster, but the console's live loop saturates at
-  ~35-37 MIPS on the worker→page state toll, so a noisy box cannot
-  resolve the earlier quiet-box +30% — today it is "no regression,
-  ceiling-bound". Raising the live ceiling needs less per-burst state,
-  not more engine speed (S3/S4 change nothing there).
-
-### Live console loop: the ceiling was duty cycle, not the state toll (2026-10-20)
-
-The "saturates at ~35-37 MIPS on the worker→page state toll" verdict above
-was measured but mis-attributed. Instrumenting the worker per burst
-(temporary `WPROF`: `step` / `gather` / `postMessage` / gap, since removed)
-showed **gather 0.05 ms + post 0.06 ms** — the state payload is free — while
-a 12-step burst finished in **18–19 ms of a ~30 ms rAF cycle**: the worker
-idled 35–40% of every frame. `BURST_STEPS` is therefore a throughput knob,
-not just a latency knob.
-
-- Shipped: **`BURST_STEPS` 12 → 24**, **`WALL_BUDGET_MS` 20 → 40**. The
-  2026-10-10 "24 steps is neutral (+7.5%), revert to 12" verdict predates
-  translated blocks: the engine has since ~doubled, so the old burst no
-  longer fills a frame. Numbers are in the code comment.
-- Measured live (`.pw-scratch/cdp_live_rate.mjs`, window rate from `#stInst`,
-  interleaved, 10 s windows): `eth_http` **53.2 / 57.6 MIPS and 44.3 / 48.0
-  HTTP rounds/s** vs `?notb=1` **40.3 / 31.2 MIPS, 33.6 / 26.1 rounds/s**.
-  Burst sweep: 12 → 39.7/41.5, 24 → 50.7/54.5/57.5, 32 → 47.8/58.6,
-  48 → 50.2 (92–97% duty, contention). Plateau 24–32; ship 24.
-- Depth-4 tick pipeline: 44.8/55.3 vs default 54.5/49.6 — noise, keep 2.
-- **Do not size `emu.step(n)` up to chase MIPS**: at 500k steps the meter
-  reads 70 MIPS but HTTP rounds per 20M instructions collapse 83 → 3 (RX is
-  serviced between steps). Step size = RX granularity (keep 100k); burst
-  steps per tick = throughput (24).
-- **`#stMips` is a 0.5 s window refreshed on UI frames** — a single read can
-  show 20 while the window is 55. Sample repeatedly (median) or derive the
-  rate from `#stInst`.
-- Final battery on this tree (`.pw-scratch/battery_final.sh` →
-  `battery_final.verdict`, `BATTERY_EXIT=0`): cargo **283/283**
-  (`--test-threads=1`), `site/test_tb_xlate.mjs` **231 checks**, 17 TB
-  differential harnesses, `TB=1` board matrix **176/176**, `npm test` EXIT 0
-  (44/44 browser presets), `npm run test:wasm` EXIT 0 (doom save/load,
-  peak 0.508, 0% clipped).
-- `?v=`: `VENDOR_V` **56**, `app.js?v=76`, `emulator.js?v=10`,
-  `emu-worker.js?v=21`, `doom.js?v=97`, `doom-worker.js?v=64`,
-  `__doomVer` **96**. The SVD fetches ride the same number (`board.svd +
-  '?v=56'` in app.js, `stm32f407.svd?v=56` in doom.js) — they were still
-  at 49; §0 says bump the vendor group together, and the files are
-  byte-identical, so this only forces a re-fetch. `app.js`/`emu-worker.js`
-  went 75/20 → 76/21 for the `?gate=` knob; `emulator.js` 9 → 10 for the
-  submit fast path (§ next block).
-- **Final engine numbers on the shipped bytes** (`.pw-scratch/cdp_mips.mjs
-  eth_http`, back-to-back pairs): TB best **86.81 / 87.41**, median
-  **85.32 / 86.51** vs `--notb` best **42.92 / 43.14**, median **42.81 /
-  41.74** → **~2.0x**, the 60 MIPS page bar met with margin. A spot
-  re-run after the SVD literal bump read 87.57 best / 86.21 median, and
-  `fpu_irq_test` (TB + IRQ predicate + SVD fetch) still passes in-page
-  with 0 errors.
-
-### Version guard: two stale vendor literals were shipping the old model (2026-10-20)
-
-`site/emu-worker.js` (the console page's default execution path) still
-imported `stm32_periph_wasm.js?v=55` and passed `wasmUrl .wasm?v=55`, while
-every other consumer had moved to 56 — so the worker ran the **previous**
-peripheral wasm against the current glue. Nothing failed (the S2 export set
-is a superset), which is exactly why it survived a green battery.
-
-- Fixed both literals (import + `wasmUrl`), and added
-  **`site/test_versions.mjs`** — a served-asset version guard wired into
-  `npm test` and `test:unit`. It asserts: one `?v=` per asset across
-  `site/*.js|html`, the **vendor group together** (glue + `.wasm` + the
-  `.svd` fetches), every referenced file exists on disk, `__doomVer`
-  numeric, and anti-vacuity counts (20 references / 10 groups, so a
-  silently-dropped reference fails the guard too). Verified anti-vacuous by
-  reverting one literal to 55 — it fails.
-- Gotcha that made the bug invisible: the wasm URL does **not** inherit the
-  JS import's query string, so both need the same literal **explicitly**
-  (that is the `wasmUrl` opt in `createEmulator`); the guard now pins the
-  pair.
-
-### `TB_MIN_RUN` gate: knob added, verdict "keep 5000" (2026-10-20)
-
-`tbMinRun` is now a `createEmulator` option (default 5000) reachable from the
-page as **`?gate=N`** (`app.js` → `emu-worker.js` → driver), so the
-share/overhead trade of the run-length gate can be swept without editing
-code.
-
-- Node sweep (eth_http 20M @20k, 3 reps): TB share 5000 → 44.5%, 2000 →
-  52.4%, 600 → 52.5% (i.e. the gate does cost real share).
-- **But Node wall MIPS for identical configs ranged 24.7–37.0**, so Node
-  cannot decide it; the page probe is the metric. Three interleaved page
-  rounds read 61.05/39.06/38.08, then 45.13/31.53/41.22, then
-  39.78/28.38/35.11 for 5000/2000/600 — every round's first slot (5000)
-  won and the absolute level decayed monotonically across rounds, which is
-  load drift (box at load 32 on 16 cores), not a code effect.
-- **Decision: keep `TB_MIN_RUN = 5000`.** The measurement is contaminated
-  and a 600-gate run buys share by paying a full probe (and possible
-  decline-thrash) on every short run — re-litigating it on a loaded box
-  would be chasing noise. Re-sweep on a quiet box if share ever needs a
-  bump.
-
-### Cost split (`TB_DIAG`) and the submit fast path (2026-10-20)
-
-The old bookkeeping could only say "probe = 26–30% of wall". `TB_DIAG=1`
-now times the parts separately (`probeNs/probeCalls`, `execNs/execCalls`,
-`interpNs/interpCalls`, `readNs/readCalls`, `metaNs/metaCalls`,
-`buildNs/buildCalls`, `cacheHit`, `fastHit`/`fastNs`, `tbDiag()`), and
-`.pw-scratch/tb_diag.mjs` prints the split. Units are **ms**, not ns.
-
-The split on eth_http (20M inst, TB on) said the probe was not just big but
-mostly wasted: every `tbRun` submit paid `wuc.mem_read(pc, 160)` (~6.6 µs)
-+ a `bytes.slice()` for the u16 view + the MPU/IT gates +
-`tb_translate_meta` (~16.5 µs) + a back-scan, and for a **mid-body** entry a
-**second** read + meta at the top. The entry was cached, but under
-`'top:'+top` while the submit was keyed by `pc` — so ~60% of submits missed
-and re-ran the whole discovery (`cacheHits 883/2460`).
-
-- **Fix (`site/emulator.js`, JS only — no wasm rebuild): a submit cache
-  `tbFast: pc → { e, base, meta, bytes, off }`.** Direct mode already
-  imports the model's `Memory` (it is the translation target), so the same
-  code bytes are readable in this thread with no wasm round trip:
-  `tbMemView()` keeps a `Uint8Array` over `tbMem.buffer` (rebuilt only when
-  the buffer object changes, i.e. after `memory.grow`), `tbGuestOff()` maps
-  a guest window to a wasm offset through the region table (the `list`
-  entries now carry `off`), and validation is a 160-byte compare
-  (`tbEqAt`) against the copy the entry was built from. A repeat submit is
-  `Map.get` + a 160-byte compare + the existing decline gates
-  (`declined` / `tbShort`) + `tbExec`.
-- **Soundness**: the compare is the same code-identity check the slow path
-  does, just against live memory instead of a fresh read; a changed byte
-  drops the fast entry and the slow path rebuilds. `tbSegsFor()` runs
-  **before** the map read (it is what notices a `layout_version` bump and
-  clears both caches), so a fast entry whose baked region offsets just died
-  can never be executed. Mirror mode never populates the map
-  (`tbGuestOff` → −1), `TB_NOMETACACHE` disables it, and
-  `layout_version` changes clear it with `tbCache`.
-- **Measured (cost split, load-robust ratio)**: lookup/interp
-  **0.333 → 0.147** (−56%); probe per submit 46.3 → **1.3 µs** at 500k steps
-  (2,414 fast hits vs 143 slow submits, `cacheHits 0/2460` — every repeat is
-  now a fast hit). Node wall on the same 20M budget 491 → ~310 ms (box
-  dependent; the ratio is the honest number).
-- **Page A/B** (interleaved 3×; A = pre-change driver, swapped by copying
-  `.pw-scratch/emulator_{A,B}.js` over `site/emulator.js`, same wasm, same
-  tree): `cdp_mips.mjs eth_http` best-of-5 **A 75.76 / 80.65 / 86.21** vs
-  **B 82.51 / 92.42 / 92.25** — the fast path wins all three rounds
-  (+9%, +15%, +7%; mean +10%). Medians A 66.84 / 76.45 / 78.99 vs B
-  53.19* / 89.61 / 83.89 (*round 1 B caught a boot-warmup outlier; the box
-  was at load 12–16).
-- **Live console rate** (12 s windows, same interleave): A 44.8 / 47.1 /
-  40.6 MIPS at 37.3 / 39.2 / 33.9 rounds/s vs B 40.1 / 48.3 / 47.5 at
-  33.4 / 40.2 / 39.6 — mean **+2.5%/+2.7%**, i.e. neutral within noise, as
-  expected: the live loop is duty/state-bound, not engine-bound (see the
-  "ceiling was duty cycle" block above). The engine win shows up in the
-  probe, not in the console meter.
-- **Battery on the fast-path tree** (`.pw-scratch/fast_verify.log`,
-  `fast_battery.log`, `browser_fast.log`, `fast_rest.log`): cargo
-  **283/283**, 17 TB differential harnesses + `site/test_tb_xlate.mjs`
-  **231 checks**, `TB=1` board matrix **176/176**, `site/test_browser.mjs`
-  **44/44**, `site/test_qspi_cdp.mjs` / `test_npm_demo.mjs` /
-  `npm run test:wasm` / `test_flow_wasm` / `test_eth_irq_wasm` /
-  `test_fpu_irq` all EXIT 0, and the byte-identical 20M transcript check
-  (`test_tb_direct.mjs 20`) still passes with translated instruction counts
-  bit-identical (12,771,547) before and after.
-  A detached `npm test` run was killed twice by the environment mid-chain
-  (no verdict line, log simply stops), so the gates were first proven
-  individually; **then one clean foreground `npm test` finished EXIT=0**
-  (`.pw-scratch/npmtest_final.log`, 25 min): board matrix **176/176**,
-  browser suite **44/44**, `TB-XLATE PASS 231 checks`, QSPI CDP PASS,
-  `VERSIONS PASS`, 27/27 node suites.
-- **Final engine pair on the shipped bytes** (after the layout-order
-  hardening, interleaved, same box): `?notb=1` best **35.31 / 44.13**
-  (median 32.13 / 30.64) vs TB best **71.43 / 95.06** (median 70.42 /
-  93.28) — 2.0-3.1x, bar cleared. In-page spot check on the same files:
-  `eth_http`, `fpu_irq_test`, `eth_adv`, `usb_cdc_test` all PASS.
-- **Measurement gotcha (new)**: this box runs the **`powersave`** CPU
-  governor, so the first samples of a `cdp_mips` run are at low clocks and
-  the last ones at boosted clocks — a 43→54→58→95 ramp is clock ramp, not
-  JIT warm-up or a code effect. Consequence: read the **last/median**
-  samples and **always interleave with `?notb=1`** for the ratio; a single
-  early sample can read ~40% low. (Also seen: a 99%-CPU esp32-emu process
-  and another project's vitest pinning cores — leave them alone, use the
-  ratio.)
-
-## 45. Interpreter fusion #4: bulk newlib memcpy (2026-10-22)
-
-DOOM's gameplay profile put **42.8% of all executed instructions** inside
-newlib's byte-at-a-time `memcpy` inner loop (`.pw-scratch/doom_prof.mjs`,
-PC samples aggregated by `doom.elf` symbol; next: R_DrawSpan 20.9%,
-wipe_doMelt 7.2%, R_DrawColumn 7.1%). The §43 fusion already collapsed
-that loop to one iteration per dispatch, which still cost a dispatch per
-byte. The bulk arm collapses the whole run instead — same guest
-semantics, same instruction charge, no quality knob anywhere.
-
-### Shape and contract (`cpu/thumb.rs::fused_memcpy`)
-The fused shape is exactly newlib's `memcpy` word loop as GCC 14 emits it
-(`ldrb.w Rt,[Rn],#1` / `strb.w Rt,[Rn2,#1]!` / `cmp Rn,Rm` / `bne P`):
-`F811 4B01` load, `F803 4F01` store, `4291` cmp, `D1F9` bne. Gate:
-- load POST-indexed `pa==0 && ua==1 && wa==1 && offa==1`,
-- store PRE-indexed `pb==1 && ub==1 && wb==1 && offb==1`,
-- `rta==rtb`, `rn2==rna`, `rm2` distinct from both pointers,
-  `rna!=rnb`, `rta!=rnb`, `budget_left>=4`.
-`remaining = end - src` (the loop is equality-terminated), and the bulk
-arm only runs for `0 < remaining <= 1<<24`; anything else falls through to
-the exact one-iteration arm.
-- Chunk cap `FUSED_MEMCPY_BULK_MAX = 4096` bytes (16k instructions),
-  **128 bytes when `deliver_irqs` is on** so exception latency stays
-  bounded (~512 instructions).
-- Copies through a stack `[u8; 4096]` via `mem.read_range`/`write_range`,
-  which refuse under MPU/UNALIGN_TRP, flash destinations and multi-region
-  spans — those all fall back to the one-iteration arm, so MPU and flash
-  programming are never bypassed.
-- Forward-overlap smear (`dst > src && dst-src < remaining`) bails to the
-  byte path; backward overlap is a valid memmove and bulk-copies.
-- End state is computed, not approximated: `Rn = src+n`, `Rn2 = dst+n`,
-  `Rt = last byte`, `CMP(src+n, end)` flags, `PC = pc+12`; a partial chunk
-  leaves `PC = pc|1` so the next step resumes at the loop top. Charged
-  `4*n` instructions, exactly the guest's own count.
-- `Cpu::run`'s 16-instruction clock publish is now delta-based
-  (`(done>>4) - (prev_done>>4)`); the old `done & 15 == 0` check would
-  skip boundaries once one dispatch charges thousands.
-
-### Tests (`cpu/tests.rs`, all with exact end-state comparison)
-`fused_memcpy_bulk_whole_run` (one dispatch, 20 inst),
-`fused_memcpy_bulk_chunks` (5000 B = 4096 + 904),
-`fused_memcpy_bulk_bails_on_forward_overlap` (smear proves the byte path
-ran), `fused_memcpy_bulk_declines_zero_remaining` (a `r1==r2` entry is a
-4G-byte runaway in silicon too; the guard must decline it), and
-`fused_memcpy_bulk_matches_byte_loop` — a differential over sizes
-1/2/7/64/4095/4096/4097/5000 comparing memory, **all registers, xPSR and
-the instruction charge** against the byte path. `cargo test --release --
---test-threads=1` **289/289**.
-
-### Measured
-- **Node DOOM gameplay pill** (`.pw-scratch/doom_play_modes.mjs
-  --mode=off`, tb off, interleaved N-O-N-O on the same box): old
-  67.97 / 69.25 / 70.12 / 67.96 MIPS (median 68.6) vs new
-  151.75 / 145.41 / 123.95 / 122.41 (median 134.7) — **1.96x median,
-  2.16x best**, and the end-of-run guest state is *identical* in every
-  run (`x=69206016 y=-236978176 angle=1073741824 framecount=45
-  gametic=5`), i.e. the guest executed the same program, not an
-  approximation of it.
-- **Page engine probe** (`.pw-scratch/cdp_mips.mjs eth_http --notb`,
-  interpreter only): new 65.45 / 65.62 vs old 68.21 best (medians 64.0 /
-  65.2 vs 67.4) — **neutral**, as expected: eth_http has no newlib
-  byte-copy hot loop, and the guard costs nothing measurable there.
-- **DOOM page** (`.pw-scratch/pw_doom_rate.py`, the stats line sampled
-  once per 0.5 s during a W-held gameplay window): with the box quiet-ish
-  the old build auto-dropped to **low detail and still sat at 30-33/35**
-  while the new build held **high detail at 35/35** (69.4 vs 57.8 MIPS in
-  the `pw_doom.py` run). Under heavy load (second pair, another tenant at
-  ~120% CPU) both dropped to low, but the old build fell to **13-34/35
-  FPS** while the new one held **35/35** — the auto-detail controller is
-  host-load driven, the headroom is what changed.
-- **Determinism/function gate**: `node site/test_doom_wasm.mjs` (80M
-  inst) PASS — menu walk, `menuActive=0`/`gamestate=0`, 106 framebuffer
-  changes, `SAVE ok slot=0 bytes=25350` + `LOAD ok slot=0`, audio peak
-  0.508, 0.0% clipped.
-
-### Battery (this tree, all EXIT 0)
-`cargo test --release -- --test-threads=1` **289/289** · 17 TB
-differential harnesses (`test_tb_diff/driver/mem/loop/poll/copy/skip/nest/
-regidx/call/callmem/midentry/entry/direct_sem` + `test_tb_direct.mjs 20`
-byte-identical transcript + `test_tb_integration.mjs`) · `TB=1`
-`test_board_matrix.mjs` **176/176** · `npm test` (matrix **176/176**,
-browser **44/44**, VERSIONS, TB-XLATE 237, QSPI CDP) · `npm run
-test:wasm` (doom save/load, 7/7 multi, lowpower, freertos probe) ·
-`pkg` rebuilt (`build:wasm:node`) and spot-checked through `pkg/cli.mjs`.
-
-### Versions
-`VENDOR_V` 57→**58** (app.js ×4, doom.js, doom-worker.js ×2,
-emu-worker.js ×2), `app.js?v=` 78→**79** (console.html), `emu-worker.js`
-23→**24**, `doom.js` 98→**99** (doom.html), `doom-worker.js` 65→**66**,
-`__doomVer` 97→**98**; `emulator.js?v=11` unchanged (no driver edit).
-
-### Next lever (not started)
-R_DrawSpan (20.9% of DOOM gameplay) is the next per-pixel loop, but it is
-fixed-point span math with per-pixel light/colormap lookups — it needs a
-shape-restricted body executor that must stay bit-exact, plus its own
-fire-counter and differential pins. Nothing in this fusion blocks it.
-
----
-
-## 46. Inline MMIO device service in translated blocks (2026-11-04)
-
-Closes the last systematic bail-out of the block translator: peripheral-space
-accesses (ETH/USART/RCC/SPI/I2C status polls — every wait loop in real
-firmware) no longer force an interpreter fallback inside a translated run.
-
-### How it works
-- Direct-mode translated modules now import `env.device`
-  (`(addr:i32, width:i32, mode:i32, value:i32) -> i64`): high 32 bits = status
-  (`0x1 IRQ pending`, `0x2 watchdog reset requested`, `0x4 service error`,
-  `0x8 NOT_DEVICE`), low 32 bits = read value (0 for writes).
-- `site/emulator.js` `tbDevice()` implements the service: `tb_mem_kind`
-  export (new, `lib.rs`) classifies the address. `1` = peripheral space →
-  `periph_read`/`periph_write` in the Rust model run inline; after any access
-  the service samples `has_pending_interrupt()` (delivery on only) and
-  `is_watchdog_reset_requested()`. `0`/`2` (unmapped/flash-adjacent/QSPI mmap)
-  → `NOT_DEVICE` with **zero side effects**; the translated block exits with
-  kind-1 and the interpreter re-executes the instruction (precise bus-fault /
-  benign-0 / QSPI-image semantics, unchanged).
-- A read/write that latches an IRQ or an IWDG/WWDG reset stops the translated
-  run with kind-4 (`pc` = next instruction, instruction count inclusive), so
-  the exception is delivered at exactly the boundary the interpreter would
-  have stopped at — never mid-instruction, never skipped.
-  `deliver_irqs == false` (polling firmware) never sets the IRQ bit.
-- The host service threw → kind-5, reported once (`tbFirstErr`), same
-  miss-exit shape with `pc` = the faulting item (deterministic retry in the
-  interpreter; the JS path cannot rethrow across the model call it already
-  made).
-- Mirror mode (`?tbmirror=1`) and mirror segments are untouched: the import
-  exists only in direct modules.
-- Rust changes: `tb_emit.rs` gains `import_func` (imports are ordered before
-  defined functions; `n_imported_funcs` tracked), `functype` returns the
-  index; `tb_xlate.rs` emits the import for direct modules
-  (`DEVICE_IMPORT_IDX = 0`, flat + nested paths) and a shared `$item_done`
-  block per memory item (stores/loads branch to it instead of duplicating the
-  epilogue). Mirror operands: the store value is spilled to `l1` before the
-  guard only in direct mode — the mirror sizing check clobbers `l1`
-  (regression caught by the spin tests: 196604 inst + kind-1 instead of the
-  exact 120000). Flat run func locals grew to `l1..l9` + `l10:i64` (device
-  result scratch) — both failure modes ("invalid local index 10") were
-  local-count mismatches.
-- JS additions: `tbDeviceCalls`/`tbDeviceNotDevice`/`tbDeviceErr`/`tbDeviceIrq`
-  /`tbDeviceReset` counters, exposed via `emu.tbStats()`; `tb_irq_diff`-style
-  differential protocol unchanged.
-
-### Measured (same box, interleaved)
-- eth_http page-MIPS: **94.3/96.0** best/median (default TB) vs 42.3
-  (`?notb=1`, interpreter) and 81.3 (`--tbmirror`, pre-change class). +16%
-  over mirror, 2.2× over the interpreter. Blinky/tft neutral (no translatable
-  shapes). 83 HTTP rounds per 20M budget maintained, transcript byte-identical
-  to interpreter (`test_tb_direct.mjs`), `dev=2316 nd=0 err=0` (anti-vacuous:
-  the import really fires).
-- Node: ~49 MIPS median (diagnostic only).
-- Coverage share unchanged by design (41.5%): the barrier removed was a
-  *latency* barrier (miss + interpreter + re-submit per poll), not a shape
-  barrier. Widening coverage remains the translator's shape-match job.
-
-### Validation
-cargo 289/289 (`-- --test-threads=1`), TB-XLATE 237/237 (cond 224 + spin 3 +
-rx-loop 4 + holes 6), 15 TB differential harnesses green,
-`test_tb_direct.mjs 20` PASS, `npm run test:wasm` PASS (DOOM save/load),
-browser `test_browser.mjs` **44/44 PASS**, `test_versions` PASS.
-
-### Versions (this change)
-VENDOR_V 58→59, emulator.js 11→12, app.js 79→80, emu-worker.js 24→25,
-doom.js 99→100 (`doom.html`) + `__doomVer` 98→99, doom-worker.js 66→67.
-SVDs restored, `.gitignore` dropped. `pkg/` rebuilt (node target) too.
-Commit: none — awaiting user order.
-
-### Addendum 2026-11-04: interpreter micro-wins, one revert, final state
-- **Bounds-check removal in FlatMemory fast paths** (fetch16/read8/16/32/
-  write8/16/32): index with `get_unchecked` after `flash_range`/`ram_range`
-  proof. Interleaved A/B (8 alternating reps, blinky 25M inst, eth_http 6M):
-  **+4.9% / +3.6%** medians, every sample monotonic. Kept (semantics
-  identical).
-- **fetch16_opt (fold `is_mapped` into one pass)**: measured **−2.7..−4.1%**
-  in the same interleaved setup even after `#[inline]`; **REVERTED** to the
-  `is_mapped` + `fetch16` split. Lesson re-confirmed: on this interpreter
-  two predictable branch-heavy passes beat one Option-plumbed pass.
-- **NVIC pending mirror** (`system.rs` `ANY_PENDING`, published on every
-  NVIC pending mutation; run loop reads it instead of `RefCell`
-  `any_pending()`): neutral within noise (blinky −1.0%, eth_http +1.3%
-  over 16 alternating reps). Kept — polling firmware sees the same single
-  predicted branch as before; IRQ-on firmware skips a borrow per instruction.
-- One test caught a real bug in the fold attempt: the unmapped-fetch path
-  latched a deferred bus fault via `fetch_byte` (side effects the old
-  `is_mapped` probe lacked), which re-faulted the handler round
-  (`busfault_unmapped_fetch`). Probe must stay side-effect-free.
-- Final validation on the shipping tree: cargo 289/289, TB-XLATE 237/237,
-  15 TB differentials, `test_tb_direct.mjs 20` (byte-identical transcript),
-  `npm run test:wasm` (DOOM save/load), browser **44/44**, `test_versions`
-  PASS, `VENDOR_V` **59→60** (third rebuild), emulator.js 12, app.js 81,
-  emu-worker.js 25, doom-worker.js 67, doom.html doom.js 101 / `__doomVer`
-  100, console.html app.js 81.
-- Node toolchain note: stable rustup briefly self-healed its broken proxy
-  (`rustc` inapplicable) mid-session; builds verified on 1.99.1 afterward.
-
-### Addendum 2026-11-04 (2): polish floor reached, TB coverage blocked by the cost model
-- **TRACE_ON hoisted** out of the per-instruction fused-shape guards (one
-  load instead of up to three), **is_mpu_enabled** Acquire→Relaxed
-  (single-threaded). Both neutral within noise; kept.
-- **Why the RX-poll loops were declined by TB (mystery solved)** — and why
-  emitting more shapes will NOT help: the loops ARE recognized as loops by
-  the translator (probed directly: `tb_translate_meta_direct` →
-  `is_loop=1` at 0x08000902/0x080008f8/0x08000956). The block is the
-  **run-length gate** (TB_MIN_RUN=5000, 2 free runs + 128-probe / 256
-  hard decline): packets arrive frequently, so these waits are short, the
-  average per hit stays below the amortization floor versus the fixed
-  ~10-15µs wasm↔JS crossing + register spill. The gate is *correct*;
-  forcing such loops into translation would be slower, not faster.
-  Coverage expansion is **cost-model-limited**, not opcode-limited. The
-  only universal structural escape is whole-program static translation
-  (different architecture, multi-week).
-- Measurement caveat on this box: interleaved A/B noise is ±8-10% over
-  hours (v2/v4/v6 builds are indistinguishable within it; one v2 sample
-  spiked to 0.406s vs its 0.316 floor). Sub-5% claims need many alternating
-  reps and are treated as noise regardless; the bounds-check removal stays
-  the only solid interpreter win (+3.6-4.9%).
-- Final shell commands: `cargo test --release -- --test-threads=1`
-  289/289; TB-XLATE 237/237; 15 TB differentials; `test_tb_direct` ok;
-  `npm run test:wasm` PASS; browser **44/44**, `test_versions` PASS;
-  v61 across the chain (VENDOR_V 61, app 82, doom.js 102/__doomVer 101,
-  doom.html, console.html).
-
-### Static-translation pilot: coverage census (2026-11-05)
-New tool: `tb_xlate::static_cover` (run via
-`cargo test --release cover_tests -- --nocapture`, `COVER_FW=<bin>` for
-other firmwares). Recursive-descent CFG walk from the vector table over the
-raw image, classifying every reachable instruction with the translator's own
-`classify()`. Three walker bugs found and fixed on the way (each would have
-silently starved the CFG): (1) `visited` marked `idx + k` for `k in 0..li`
-with `li` in BYTES — a 2-byte instruction killed the next halfword's slot,
-so every block stopped after one instruction; (2) the wide-branch gate
-tested `(op & 0xFF00) == 0xF000`, matching only `0xF0xx` and silently
-dropping every BL with imm10 ≥ 0x100 (`f7ff fa9b` = main's `bl setup`); (3)
-B.N/B.cond offsets missed the `<<1` (Thumb offsets are imm*2), landing
-every target 2 bytes off — mid-instruction, misaligning whole regions.
-
-**eth_http census (5934-byte image, 1351 real .text instructions):**
-- 1790 halfword-slots walked (≈440 are literal-pool words decoded as
-  instructions — the $d pools inside functions; pollution, not code).
-- **1221 supported (68.2% of counted, ≈90% of real instructions)** with
-  today's emitter + the whole-program dispatcher resolving BL/B.W/Bcc.W.
-- IT-predicated: 21 (1.2%) — out of scope, interpreter fallback.
-- Real remaining families (the ≈10-25% gap), by count: wide modified-imm
-  ALU (ORR/BIC/MOV-imm/MVN/EOR/AND/SUBS: F043/F023/F04F/F44F/F5B6...),
-  MOVW/MOVT (F242/F641/F649), wide halfword loads/stores (F8AE/F8DF...),
-  POP.W/PUSH.W (E8BD/E92D), MUL/MLA (FBA1-FBA3), extends (B29B), wide
-  reg-shift ALU (EA4F/EBA3/EB02 — ADD.W reg is already supported).
-- Per-instruction fallback for anything untranslatable reuses the existing
-  miss-exit protocol (kind-1, interpreter re-executes) — soundness is
-  inherited, not re-proven.
-
-**Pilot decision data:** ~90% real-instruction coverage says GO for a
-scoped flat-block pilot: translate the hot functions (setup/loop/
-eth_recv_packet/build_tcp_frame/handle_arp/uart_ip/ETH_IRQHandler ≈ all
-executed volume) as ONE wasm module — many block functions + an in-module
-`dispatch(pc)` (sorted table + binary search or if-chain), direct
-`call` for intra-module edges, kind-3 exit to the driver for inter-module
-edges, per-item miss-exit for unsupported instructions, existing S2.5 IRQ
-predicate at module entry. The run-length gate does not apply (flat runs
-cover whole function bodies, tens of thousands of instructions per entry).
-Expected win: replaces the interpreter for the ~60% of eth_http volume
-today's loop-only translator never touches.
-
-### OOM discipline (2026-11-05, kernel-log-proven)
-The `cargo build/test --release` **link step with fat LTO spikes to
-12.6-12.7 GB RSS** on this 16 GB box (`lto = true, codegen-units = 1` in
-Cargo.toml). The kernel OOM killer fired twice on 2026-11-05 (11:27, 11:30,
-`anon-rss: 12.7 GB`, dmesg/journalctl evidence) — the link runs inside
-OpenChamber's own cgroup scope, so the crash takes the desktop and the
-session with it (user-visible: OpenChamber dies mid-command, ~6 times).
-Rules, effective immediately:
-- **All iteration/test builds run with `CARGO_PROFILE_RELEASE_LTO=off`**
-  (correctness is LTO-independent; only shipped builds and performance
-  A/Bs need the fat link).
-- **Full-fat release builds: once per ship, memory-gated** (available
-  < 4 GB → do not launch).
-- **Heavy work: one consolidated background chain** (setsid nohup or a
-  background tool call with a verdict file), never repeated foreground
-  cargo invocations, never `pkill -f` patterns that match the pkill's own
-  command line (killed its own run once more today).
-
----
-
-## 47. Flat whole-program translation pilot — built, debugged, NOT shipped (2026-11-25)
-
-Pilot authorization: the user asked for scoped whole-program static
-translation as "a real project", with page-side MIPS as the metric,
-back-to-back same-box A/B for every claim, no quality reduction, and no
-commits without an explicit order. `HANDOVER.md` is the continuity file;
-this section is the durable record.
-
-### What was built (all uncommitted)
-- `tb_xlate.rs`: `flat_decode()` (branches/CBZ/B.W/Bcc.W/BL decoded
-  statically, PC-relative literals → `Item::MemConst`/`MovConst`, T1/T2
-  PUSH/POP decomposed to sp-relative `Item::Mem` stores/loads + trailing
-  `SpAdj`), `flat_blocks()` (recursive-descent CFG from vector-table roots,
-  dedup by pc, sorted), `translate_flat()` (one wasm module with a block
-  function per basic block, `dispatch(pc)` binary search, `covers(pc)`,
-  direct `call` for forward in-module edges, kind-3 exit for backward
-  edges/out-of-module, kind-1 per-item miss, exact instruction accounting
-  via `flatAcc` global 22 + LTOT). `lib.rs::tb_flat_build` export.
-- `site/emulator.js`: `flat` opt, `flatTry` (build once, covers check,
-  register sync, run, kind handling, sp writeback), called before
-  `tbTryLoop` in `step()`. `?flat=1` page opt-in through app.js/emu-worker.
-
-### Bugs found and fixed (each silent wrongness, each with a pin where noted)
-- **`flat_blocks()` never advanced `pc`** — the first straight-line
-  instruction was re-decoded forever, growing an item `Vec` to ~13 GB
-  until the kernel OOM-killed the Rust test binary **inside the
-  OpenChamber cgroup**, taking down the desktop/session (three identical
-  kills on 2026-11-25: `stm32_periph_wa`, anon-rss 12.8/13.0/13.1 GB,
-  `journalctl -k` evidence). This was the crash root cause — NOT the fat
-  LTO link (Cargo.toml is thin LTO now) and NOT host load. Fixed by
-  advancing `pc` on the last item of each decoded instruction (`tick`),
-  a 4096-item rail that declines a runaway block, and the anti-vacuous
-  `flat_blocks_advance_pc` unit test.
-- `Miss` ended the CFG walk, so one PUSH.W in a prologue hid the whole
-  call graph (18 blocks, 3/6 key functions) — now a block boundary that
-  queues the fall-through (576 blocks, all 6).
-- `flatTry` gated on a non-existent `tb_flat_translate` export — flat was
-  a silent no-op; the earlier "flat win" was loop TB. Gate fixed.
-- kind-1 miss set pc but never executed the faulting instruction (20M
-  miss-retries, zero UART) — fixed by `cpu.step(1)` in the flat miss path.
-- In-module backward branches used `call` → one wasm frame per loop
-  iteration → stack overflow — now kind-3 exit to the driver.
-- 16-bit POP used the PUSH (negative) offset formula and omitted the
-  `tick` flag → garbage return addresses (`pc=1`) and stalled walks;
-  fixed, plus added T2 PUSH/POP (E92D/E8BD) decoding.
-
-### Why it is NOT shipped (acceptance failed)
-- Page A/B (interleaved, 3 rounds): default loop TB medians 95.8/96.9/98.0
-  vs flat 97.3/97.5/96.5 — no ≥8% win (and the first A/B was the
-  silent-no-op bug, so it was really TB vs TB).
-- Two further attempts to fix the stall (env.device SERVICE status on a
-  rising TX/RX poll; bounded 5k-inst runs + ETH/DMA service at every
-  boundary) both **failed and were reverted** — do not re-propose them.
-- Final differential (`.pw-scratch/flat_diverge.mjs`): flat reaches
-  `DHCP Discover` at ~20k reported instructions vs interpreter ~60k
-  (blinky accounting matches exactly), and the 5M-iteration TX poll
-  "expires" in ~40k instructions. This is a path-specific instruction-
-  accounting / control-flow defect in the flat emitter, not a servicing
-  problem. Any future flat attempt MUST start with a block-level
-  differential harness (flat vs interpreter: registers, flags, counts)
-  before any speed measurement — more opcode coverage or service hooks
-  will not fix it.
-
-### Final state
-VENDOR_V **67**, `emulator.js` v17, `app.js` v83, `emu-worker.js` v26,
-`doom.js` v103 / `__doomVer` 102, `doom-worker.js` v68. Both wasm targets
-rebuilt, SVD restored, `site/vendor/.gitignore` removed, `test_versions`
-PASS. Full battery (`.pw-scratch/battery_final.sh`): cargo 292/292,
-TB-XLATE, 15 TB differentials, `TB=1` matrix, `npm test`, `npm run
-test:wasm` — `BATTERY_EXIT=0`. Nothing committed. The shipped loop-TB
-path stays the product: ~95 MIPS page-side, ~2× interpreter.
-
-### Follow-up 2026-11-26: flat emitter accounting bug found and fixed (still unshipped)
-The block-level differential prerequisite was built:
-`.pw-scratch/test_flat_block.mjs` — synthetic firmware image →
-`tb_flat_build` → execute the module with seeded globals, comparing regs,
-flags, instruction count and kind-3 re-entry against hand-computed values
-(4 vectors: countdown loop, straight ALU, forward branch, BL/call+return).
-It exposed a **real emitter bug**: branch/BL terminators were never
-charged (`FlatBlock` counted only `Item`s), and PUSH/POP decompositions
-charged once per register. Fixed by storing the group's `tick` flag in
-`FlatBlock.items` (charge one instruction per SOURCE instruction), charging
-the branch terminator, and not double-charging `pop {..,pc}` (its group
-already ticks). `flat_blocks_synthetic_items` Rust test pins the CFG shape.
-Result: `FLAT-BLOCK PASS 4/4`; on real eth_http, flat step 0 now matches the
-interpreter **exactly** (same pc 0x08000aa1, same UART) where before it was
-~3× ahead. Flat still does not ship: it now halts loudly (pc 0x080004F0,
-op E8BD/81F0 = `pop.w {r4-r8,pc}`, fault) with SP pointing at zeros — a
-separate stack-state defect, still being investigated. Diagnostic showed
-the fault persists with T2 PUSH/POP declined, so the corruption is earlier.
-Versions bumped to VENDOR_V **68**; both wasm targets rebuilt; full battery
-re-run green (`BATTERY_EXIT=0`, npmtest 249 s, wasm 6 s). The new
-accounting fix and scratch harnesses are **uncommitted**; the earlier tree
-was committed as `00aad61`.
-
----
-
-## 48. TB run-length gate: 5000 -> 600 (2026-11-26) — general speed win
-
-`TB_MIN_RUN` is the per-hit instruction average a translated loop must
-sustain before the translator keeps translating it. The old 5000 default
-was a "keep 5000" decision made on a **loaded box** (load ~32, handover
-§ "TB_MIN_RUN gate"), with contaminated measurements. On a quiet box
-(load 1.3) the sweep was repeated interleaved, page metric only:
-
-| gate | page MIPS (median, 2 rounds) | live window MIPS | HTTP rounds/s |
+| 1. `test_versions` | PASS | `VERSIONS PASS (22 references, 11 groups, vendor v269, __doomVer 255)` |
+| 2. Cargo full lib, single-threaded (`flock`, LTO=off `--release --lib --test-threads=1`) | PASS | `1317 passed; 0 failed; 1 ignored` in 38.00s; `rcc::wb_layout_enr_cr_cfgr_csr ... ok` (documented §198 baseline not reproducing, as §215) |
+| 3. Mock consumer | PASS | `MOCK-PERIPH PASS (394 checks)` (same count as §215) |
+| 4. `npm test` full chain | PASS | exit 0 (`4_npm.exit`=0); all 100 `&&`-chained `node site/…` invocations `test_stm32f4_api` … `test_fdcan_h7` completed (exit 0 on an `&&` chain proves every token); board matrix inside the chain `MATRIX pass=639 fail=0` |
+| 5. Matrix census (`matrixall/verify.py`) + block identity | PASS | `data rows: 50 \| bad rows: 0`; **zero WARN and zero ✗ on all 44 chips** (WB09KE/WB05KZ WARN 4/2 at §215 → 0/0 per §217/§219, OK=14 NA=36 each); FEATURES chip-matrix block byte-identical to AGENTS block (57 extracted lines, `cmp` clean, sha256 981c33e8… both) |
+
+Gate-4 key tails: `MDMA-MODES PASS (33 checks)`, `MDMA-PACK PASS
+(12 checks)`, `GPDMAEXEC TEST PASS` (phases A–E: mem2mem, linked
+ULEF, fixed-src, SBX+DBX+DHX exchange, 2D DAO/BRDAO), `M33FPU PASS`
+(exact bits 40800000/40700000/40800000/40600000 ×7),
+`F072CAN PASS`, `FPUG4L4 PASS` (×3), final token
+`FDCAN-H7-GUEST PASS` with both markers (`FDCAN PROG PASS` tc=1
+id=0x321 data=PING + `FDCAN RXBUF PASS` ndata=0x20 drx=1). Earlier
+tails also present: `WB0 FLASH PASS`, `IMU PEER PASS`,
+`INAV-CLI PASS`. FAIL-token census of the npm log: the only `FAIL`
+strings are the two benign guest-counter lines `FAIL: 00000000`
+(flash_test SUMMARY PASS:0000000B, spi_flash PASS:00000009 — zero
+failures counted), negated ok-lines (`DCRCFAIL`/`DTIMEOUT` not
+pre-set), and `PASS no guest FAIL lines` — no real FAIL token.
+Baseline comparison vs §215: vendor v264→v269, cargo 1293→1317
+(= the §224/§225 lane-close counts, zero failures by name — none),
+mock 394 unchanged, board matrix 639/0 unchanged, matrix WARN
+cells 6→0 (§217/§219). Mid-battery note: §226 (FEATURES prose
+audit, matrix block untouched) and §227 (S6 recount,
+verification-only) appended to this file while gates ran; Gate 5
+was re-run after both (`5c_matrix_recheck.log`: 50 rows/0 bad,
+identity still true), so the verdicts cover the current tail.
+Nothing committed (ban).
+
+## 229. Fresh-seed S6 sweep (0xC0FFEE01): 982/1040, one new-class candidate (2026-12-15)
+
+Verification-only (no model changes, no fix; scratch
+`.pw-scratch/s6seed2/REPORT.md` + logs/traces). Vendor v269 PASS first;
+harness rebuilt (flock, LTO=off). Seed passed decimal
+`S6_SEED=3237998081` (harness parses u64 decimal; binary echoes
+`seed=0xc0ffee01`). Counts vs §227 (seed 0x5eed1234): full **982 PASS /
+58 DIFF** (was 974/66), window **230/240** (was 226/240), curated **40/40**
+both runs. rand168-class does not recur: no CFSR-only diff, no
+(0x8100,0x0100) pair among the 22 CFSR pairs; positional rand168 PASS on
+the new seed and the original vector PASSes single (`S6_ONLY=rand168`,
+old seed). Census of the 58 (trace-verified, §227 discriminators):
+class-10 benign-0 22, addr-0 alias 18 (incl. first-data-divergence roots
+rand222/248/410), fetch-attribution 7, ram/frame 9/11 7, cross-state SVC
+split 2 (rand260/792 ip3/7), INVSTATE routing 1 (rand927 INVPC-vs-INVSTATE
+variant, BX→wild-even), MM-vs-BF 0, MRS-sysm 0, **NEW 1: rand071** —
+rsemu APSR.Q (bit27) + r6=0x007fffff appear in the traced step retiring
+TTA r7,[r2=0x5c7d] + MOVS r6,#0x17 (ours Q=0, r6=0x17, r7=TT-resp preserved
+vs rsemu r7=0 fault-dest-zeroing on the following STLEX), both sides then
+USG ip6 with no CFSR diff; rsemu's only exec.rs Q setters are DSP
+saturating ops and its TT arms set no Q, so ours-missing-TT-law vs rsemu
+pipeline artefact is undecided from the trace (both insns retire in one
+rsemu step) — fix-lane minimal probe needed, not attempted. Window-10:
+A2 D4 E1 G2 NEW1. Nothing committed (ban).
+
+## 230. Flat whole-program matrix subset: 5/8 PASS, CBZ always-taken proven (2026-12-15)
+
+Verification-only (no code changes; scratch `.pw-scratch/flatmatrix/REPORT.md`
++ per-entry logs/probes). Gate = harness's own `createEmulator({tb:true,
+flat:true})` (`site/test_tb_fetch.mjs:68`; `flatOn` emulator.js:3311 needs
+tbDirect⇒tb). test_board_matrix.mjs has no FLAT env (TB only, line 381), so
+subset ran via verbatim scratch copy `matrix_flat.mjs` (diff: path rebase,
+`flat: FLAT==='1'`, `[FLATINFO]` engagement log; site untouched). Each entry
+ran TB=1 vs TB=1+FLAT=1 on vendor v269 bytes (test_versions + test_tb_fetch
+PASS re-run in-lane). TB 8/8 PASS; FLAT **5/8**:
+
+| entry | TB | FLAT | flat engagement |
 |---|---|---|---|
-| 5000 (old) | 95.4 / 95.6 | 70.0 / 69.7 | 58.3 / 58.1 |
-| 2000 | 115.2 / 115.7 | — | — |
-| **600 (shipped)** | **167.8 / 171.8** | **87.2 / 86.0** | **72.7 / 71.8** |
-
-Shipped-default confirmation (no `?gate=`): page best 178.6/179.2,
-median 177.3/174.8; live 86.6/86.9 MIPS, 72.1/72.4 rounds/s. That is
-**+~85% page engine and +~24% live rounds/s** over the old default — the
-largest general (all-firmware) speed win since the direct emission.
-
-- Changed `tbMinRun` default in `site/emulator.js` 5000 -> 600 (with a
-  comment recording the sweep and why the old decision was wrong). The
-  `?gate=N` knob still overrides for A/B.
-- Larger interpreter fallback chunks were tested and REJECTED: 4096 ->
-  8192 dropped Node MIPS 42 -> 34 with identical rounds (do not retry).
-- Scratch harness `.pw-scratch/test_tb_direct.mjs`'s "direct count <=
-  mirror count" heuristic was relaxed to 0.1% tolerance: with more
-  translation, block-granularity overshoot shifted counts by 75/20M
-  (0.0004%) while transcripts and rounds matched exactly. Real assertions
-  (byte-identical transcript, rounds, no errors) are unchanged.
-- `emulator.js` v17 -> v18 in app.js/emu-worker.js/doom-worker.js;
-  VENDOR_V stays 68 (no wasm rebuild). Full battery after the change:
-  cargo 292, TB-XLATE, 15 differentials, `TB=1` matrix 176/176,
-  `npm test`, `npm run test:wasm` — `BATTERY_EXIT=0`.
-- **Reversal note:** do NOT restore 5000 based on the old contaminated
-  sweep. Re-sweep only on a quiet box with the page probe.
-- Second sweep (2026-11-26, quiet box): gate 300/100 were within noise of
-  600 (331/318 vs 327/305 vs 325/329 medians) — 600 stays the default.
-- Burst re-tune after the stack-counter fusion (which sped the engine up
-  again): with gate 600 + fusion, live windows were 64 -> 165 MIPS /
-  137 rounds/s, 96 -> 222 / 186, **128 -> 230-235 / 191-196**,
-  160 -> no better. Shipped BURST_STEPS = 128 (emu-worker v29 in app.js);
-  the 40 ms wall budget is the cap, so larger bursts add latency only.
-  Full battery green after the change (matrix 176/176, npmtest 135 s).
-
-### Burst re-tune after the gate win (same day)
-The 48-step worker burst was tuned for the OLD engine; at ~175 page MIPS
-it underfills the 40 ms wall budget. Interleaved live 10 s windows:
-48 -> 83.6/85.1 MIPS (69.7/70.8 rounds/s), 64 -> 91.8/92.0 MIPS
-(76.5/76.8 rounds/s). Kept `BURST_STEPS = 64` in `emu-worker.js` (v27 in
-app.js; VENDOR_V unchanged). 96 was already rejected (hits the 40 ms cap).
-Full battery after both changes: `BATTERY_EXIT=0` (matrix 176/176,
-npm test 281 s, wasm 7 s). Shipped live: ~92 MIPS / ~76 rounds/s.
-
-Cross-firmware page A/B (gate 600 vs 5000, 2 interleaved rounds):
-eth_http 175/181 vs 95/96 (+85%); blinky 47.2/47.2 vs 48.8/48.7 and
-tft_test 47.1/47.3 vs 48.4/47.4 (~2-4% lower, inside noise — both are
-interpreter-only classes with 16/34 TB hits out of ~900 steps and nothing
-to gain from the gate). Net: no meaningful regression, large win where
-translation applies. Blinky/tft remain interpreter-bound; TB_DIAG shows
-`shortDecl` dominance (477/439) — their delay loops are not a recognized
-shape (the §42 sextuple was deliberately skipped). That is the next
-project if those classes ever need work, not a gate problem.
-
----
-
-## 49. Fused stack-counter loop (blinky-class) — 6x on those classes (2026-11-26)
-
-The §42 blinky sextuple (deliberately skipped then) is now implemented as
-`fused_memcntdn` in `cpu/thumb.rs`, hooked in `cpu/mod.rs` on the
-`LDR Rd,[sp,#imm]` (0x9800) first opcode. Shape: LDR/ADDS/STR/LDR/CMP.W/
-B.cond back to top — the compiler's `for(n=0;n<N;n++)` with the counter in
-a stack slot. Every member is arm-for-arm: loads/stores via mem.read32/
-write32 (MPU/MMIO/faults exact), ADDS via add_flags, CMP.W via expand_imm
-+ alu_op(test), B.cond via cond_ok; branch origin is the B.cond's own
-address+4 (the §43 wrong-origin trap is avoided). Guards: mapped/MPU on
-all six fetch addresses and the data address, IT/trace/budget gates.
-Charge = 6 instructions per iteration (exact).
-
-- Anti-vacuous pin: `fused_memcntdn_fires` in cpu/tests.rs runs the REAL
-  blinky encodings (0x9B01/3301/9301/9B01/F5B3 6F7A/DBF8) with counter
-  3998→4000; asserts counter, Rt, Z, exit pc and fires==1 (one dispatch
-  for both iterations). Two real bugs caught by the pin: SP-relative
-  LDR/STR bit11 polarity backwards, and expecting 2 fires when one fused
-  dispatch correctly covers two iterations.
-- Controlled page A/B (same box, fresh Chrome, wasm bytes swapped):
-  no-fuse 47.35/47.30 best vs fused 287-301 best — **~6x** on blinky.
-  tft_test (same delay shape) 47 -> ~289. eth_http unchanged (~173-175).
-  Node blinky ~80 -> ~187.
-- Versions: VENDOR_V **69**, app.js v84 / console.html, emu-worker v28,
-  doom.js v104 / doom.html, `__doomVer` 102, emulator.js v18 (unchanged).
-  Both wasm targets rebuilt; SVD restored; `test_versions` PASS; full
-  battery green (`BATTERY_EXIT=0`: matrix 176/176, npm test 229 s).
-- The no-fuse measurement was made by temporarily disabling the hook and
-  rebuilding web wasm, then restoring the fused bytes byte-identically
-  (cmp verified) — no source left disabled. All uncommitted.
-
----
-
-## 50. Flat path now CORRECT but still not faster (2026-11-26)
-
-Two root causes of the flat stall/fault were found and fixed:
-- `WasmCpu::set_reg` deliberately ignores r13 (loop TB never moves SP),
-  so the flat driver's `set_reg(13, ex.sp.value)` was a **silent no-op**
-  and every translated PUSH/POP SP change reverted. Added `set_sp()`
-  export and use it in `flatTry`.
-- `flat_decode`'s BL set LR to even `pc+4`; the interpreter uses
-  `(pc+4)|1`. The even value got stacked and faulted at the callee's
-  `pop {pc}`. Fixed to `ret: (pc+4)|1` in the emitter (LR), while the
-  CFG walker explicitly does NOT queue call-return pcs.
-
-Result: `test_tb_flat.mjs 20` passes — **byte-identical 25,724 B
-transcript, 83 HTTP rounds, 6 misses**, 9.58M translated. The static CFG
-test (`flat_blocks_cover_call_graph`) now pins only main+setup: deeper
-functions sit behind call-return pcs, and both attempted fixes (masked
-return blocks, BL-target pre-pass) broke execution — verified. Deeper
-call-graph correctness is pinned by the transcript, not static reach.
-
-Page A/B (3 interleaved rounds, quiet box): flat 329/331/338 median vs
-default TB 318/325/325 — **2-4%, inside the noise bar**. Live: flat
-166/163 MIPS vs TB 167/166 (no gain, ~1% slower). So flat remains OFF by
-default: it is now correct, but the tuned loop-TB path is just as fast.
-
-Versions VENDOR_V **73**, emulator.js v20, app.js v84, emu-worker v28,
-doom.js v104 / `__doomVer` 102, doom-worker v72. Both wasm targets
-rebuilt, `test_versions` PASS, full battery green (`BATTERY_EXIT=0`,
-npmtest 134 s). All uncommitted.
-
-## 51. Delay-path batch: SysTick VAL, fused_delay, TB leaf-inline, WFI ff (2026-12-10)
-
-Arduino `delay()`/`millis()` busy-waits were the last interpreter-bound
-shape (loop body = BL yield / BL getCurrentMillis / SUBS / CMP / BCC —
-two calls per iteration, no translatable region). Four fixes, all
-behind native pins + full battery (`BATTERY_EXIT=0`: cargo 303/303,
-TB=1 matrix 176/176, npmtest incl. browser, test:wasm):
-
-- **SysTick VAL down-counter** (`systick.rs` rewritten): VAL =
-  `LOAD - phase` from the NVIC reload stamp (was a LOAD/0 toggle);
-  COUNTFLAG is a real sticky (fire sets it; CSR read returns +
-  read-to-clears, with a cleared-at stamp so same-count re-reads
-  stay cleared); VAL write reloads + clears COUNTFLAG; ENABLE
-  0->1 re-stamps (no spurious first fire); disable freezes VAL.
-  5 native pins. This is the micros()/DHT22 correctness fix.
-- **`fused_delay`** (`thumb.rs`, interpreter): BL-entry fusion of one
-  whole delay iteration — peeks both leaves (allowlist 16-bit insns,
-  ONE tail branch followed, <=8 insns, ends bx lr; yield/getNow
-  shapes), executes via the real exec16 arms, charges the exact 10.
-  Fire-counter pin `fused_delay_fires` (real core encodings).
-  BL gate note: BL = o2&0xC000==0xC000 AND bit12 set (BLX is bit12
-  clear) — an inverted first cut was caught while hand-encoding.
-- **TB leaf-inline** (`tb_xlate.rs`): the flat scan expands a BL to a
-  validated leaf as ordinary entries (SetConst LR tick + body items
-  size 0 + tail/bx NOP ticks), so every count formula stays exact;
-  callee bytes come from `WasmCpu::tb_translate_leaf*` methods
-  peeking live memory (peek16, side-effect-free; tail targets one
-  level). classify gained LDR-literal -> MemConst (HAL_GetTick's
-  first insn). `classify_body`'s walk is now group-based (leaf
-  followers share the BL's start). Pure free fns stay leaf-blind.
-  Pin `leaf_inline_delay_loop` (slots carry the inlined ldr only
-  with callees; nested-call leaf declines). Measured on arduino_board
-  (delay(100)x6): TB wall 0.16-0.19s vs interp 2.03-2.32s (**~12x**,
-  transcripts byte-identical, 1797 hits).
-- **Pre-existing enclosing-latch bug fixed** (found by the battery,
-  reproduced on clean HEAD): 2308b43's direct-mode top-latch skip
-  had no fallback — when no enclosing latch formed, the region
-  declined (hash-loop pin + direct eth 8 hits). The skipped latch's
-  scan state is now recorded and restored as a fallback candidate
-  before the nested fallback. Direct eth recovered to 4988 hits /
-  11.1M translated per 20M.
-- **WFI fast-forward** (`emulator.js` step): sleeping chunks jump to
-  the next SysTick fire (`systick_next_delta` export) in one tick_n
-  within the remaining budget — BUT the first chunk keeps the legacy
-  unclamped >=120000 semantics: eth_feat's WOL proof measures
-  CYCCNT > 50k across WFI (an exact 20k jump or a budget-clamped
-  slice fails it while sleeping perfectly; caught by matrix).
-
-Versions: VENDOR_V **75**, emulator.js v21, `__doomVer` 102
-unchanged. Both wasm targets rebuilt. Uncommitted (no order given).
-
-## 52. Console pace control (2026-12-10)
-
-`?pace=N` / topbar Pace select (Max/4x/2x/1x/0.5x/0.25x; default Max =
-unpaced, historical behavior). The multiplier keys off the BOARD's
-`maxClockMHz` (F401 84M, F411 100M, F407 168M, F429 180M), so 1x is
-true realtime on every variant. Gate lives in the worker burst
-(emu-worker.js): virtual-inst target = bootInst + wallElapsed x
-clockHz x pace; bursts stop at the allowance; backlog beyond ~2
-frames of pace budget is dropped (rebase — slow-mo under load, never
-a catch-up sprint). The legacy (?noworker) loop mirrors it. The
-measure probe bypasses pace by design (it calls emu.step directly).
-
-Measured on the page (arduino_disco_f407vg, LED=ON->done segment,
-ratio = virtual/wall): pace=1 -> 0.98-0.99x (exact realtime);
-pace=2 -> 1.74x cold / 1.94x warm; unpaced ~4x on delays. eth_http
-at pace=1: 117 rounds/s live (140 MIPS vs 168 target in headless —
-rAF ~28fps hits the backlog-drop; 60Hz displays hold the full rate).
-Versions: app.js v86, emu-worker.js v30; test_versions PASS;
-test_browser 44/44. DEFAULT = 1x realtime (user choice 2026-12-10);
-?pace=max or pace=0 opts back into unpaced.
-
-## 53. Real-firmware hunt fixes: VLDR negative offset, RCC ready bits, OTP window, CCM seats, H7 FMC/ETH/watchdog claims (2026-12-13)
-
-Downloading and booting REAL third-party firmware (Betaflight, iNav,
-CircuitPython, ArduPilot, Zephyr, PX4, Flipper) found five model defects,
-all fixed in the main tree (uncommitted; vendor v109):
-
-- **VLDR/VSTR negative-offset single form** (`cpu/thumb.rs`): the EC/ED
-  arm gated singles on `p==1 && u==1 && w==0`, rejecting the valid
-  P=1,U=0,W=0 form — iNav F405 died at its first `vstr s13,[r3,#-12]`.
-  Gate widened to `p==1 && w==0`. The `fpu_rejects` pin had enshrined
-  the wrong gate (its "DB store without !" case is a valid VSTR);
-  corrected to a VLDMIA imm8=0 case.
-- **RCC LSE/LSI ready bits** (`peripherals/rcc.rs`): LSERDY/LSIRDY were
-  write-time-only latches checked at delta 0, so they could NEVER read
-  1 in any layout arm — CircuitPython (LSERDY), ArduPilot and Zephyr
-  (LSIRDY) all deadlocked in clock init. Now composed live on read
-  (`build_bdcr`/`csr_with_lsi`, like `build_cr`), and the settle stamp
-  only starts on the 0->1 transition (RMW rewrites don't restart it).
-  Pin `lse_lsi_rdy_settle_on_read`. Zephyr shell now boots to `uart:~$`
-  on v107+; CircuitPython passes LSE into a later HAL poll (named).
-- **OTP window** (`cpu/mem.rs`): [0x1FFF7000, 0x1FFF8000) is mapped
-  factory OTP on silicon (F4 UID @0x1FFF7A10; WB55 OTP read by Flipper
-  at 0x1FFF7000). Reads return 0 (no per-device OTP contents modeled),
-  writes ignored after the MPU gate, bulk reads zero-fill. Pin
-  `otp_window_zero_reads_and_ignored_writes`. Flipper then progresses
-  to a `strlen(0x34)` garbage-pointer fault in its FreeRTOS log path
-  (blank-OTP downstream data, not a model bug — documented stall).
-- **CCM board records** (`site/boards.js`, `site/stm32f4.js`): F407/
-  F407VE/F429 records now carry `extra_ram [{0x10000000, 64K}]` — the
-  silicon CCM beside the flat main-RAM tail the Arduino linker expects.
-  Betaflight/iNav stack in CCM (SP=0x10010000), ChibiOS (ArduPilot)
-  puts its malloc heap at 0x10000000, NuttX (PX4) task stacks too.
-- **H7 claims** (`peripherals/mod.rs`, `fsmc.rs`, `iwdg.rs`, `wwdg.rs`):
-  FMC regs live AT the SVD slot base on H7 (0x52004000) — the full-span
-  slot-sizing special case swallowed that seat, and the reg_off flip
-  wrapped negative. Now: sizing special case only for bases >=
-  0x60000000; wrapped flip -> `regs_at_zero` (access() translates
-  +0x40000000 into the F4 register table), applied only to the SVD-seat
-  slot (fallback keeps legacy behaviour, non-wrapped bases still flip
-  the fallback for F303). Ethernet_DMA fallback on H745 (MAC claimed,
-  DMA block absent in H745 SVDs; MTL stays benign-hole as on H743).
-  IWDG1/2 + WWDG1/2 name aliases. Pins `regs_at_zero_seat_bcr1_at_offset_zero`,
-  `h7_fmc_eth_dma_watchdog_claims`. FEATURES flips: FMC H743/H745,
-  ETH H745, GPIO/watchdogs H745, COMP H745 (clone-corrected) -> ✅.
-  Remaining red: USB-OTG-FS on H743/H745 (EP0 DFIFO page is LTDC
-  silicon; H7-native FS core is OTG2 @0x40080000 — lane in flight).
-- **Census-brace bug**: `h743_map_claims_and_holes` had lost its closing
-  brace in an earlier lane edit, silently nesting (unregistering) the
-  fragmented-USB-FS smoke test and everything inserted after it.
-  Restored; smoke test passes when actually run. Lesson: after editing
-  test-module regions, verify with `cargo test -- --list` that the
-  tests around the edit still register.
-
-Cargo 635/635 (--test-threads=1), USB PASS, facade API PASS, versions
-PASS (v109, __doomVer 132). FE mirror refreshed to v109 (sha-verified).
-Third-party firmware state: Zephyr shell BOOTS; Betaflight/iNav stall
-in sensor-autodetect delay loops (no IMU peer — lane in flight);
-ArduPilot past clock+heap+UID (continuation lane); PX4/NuttX schedules
-then HardFaults on an EXC_RETURN bx lr (fix lane); CircuitPython past
-LSE into a later HAL poll (identification lane); Flipper stalls at
-strlen(0x34) post-OTP + core2 bins are FUS-encrypted (asset blocker).
-
-## 54. F8 PC-literal decoder gap closed (2026-12-13)
-
-MicroPython STM32F7DISC faulted on step 1 at `0x0807fd68` (`F85F F000`,
-`ldr.w pc,[pc]` veneer): the F8 arm routed Rn=15 literals only for
-`c>=8`, so the U=0 form fell into T3 register-offset (`addr = Align(pc+4)
-+ R0`). GAS-probed (`docs/encodings`-style probes in `.pw-scratch/f8probe*.s`):
-Rn=15 is ALWAYS the literal form in every F8/F9 load class (U = c bit3:
-add for c>=8, subtract for c<8, imm12); Rt=15 branches only in the word
-space (c=5/13) and is PLD/PLI in the byte/half/signed spaces (PLD `[pc]`
-= F89F F000, PLI `[pc]` = F99F F000). The fix unifies all of that in one
-Rn==15 arm before the T2/T3 split, and also stops the `c>=8, Rn!=15`
-arm PLD-skipping word load-to-PC (`ldr.w pc,[rn,#imm12]`). TB needs no
-change: its classifier already Stops every Rn/Rt=15 F8 form to the
-interpreter. Pin `f8_pc_literal_loads` (subtract/add veneers, subtract
-word+byte data loads, PLD/PLI skips, register-base veneer; each fails
-pre-fix). Cargo 642/642 single-threaded; vendor v115.
-
-F7DISC re-probe (`.pw-scratch/probe_mp_reprobe.mjs F7`, DFU
-178f0a35…): the fault is GONE — 200M inst fault-free, now stalled with
-no UART in a wait loop at 0x08076962 (the PYBV11-class USB-connect wait;
-next step is the USB-CDC enumeration harness lane, already running).
-PYBV11 itself still stalls at its USB wait (0x08055ecc) -> USB-CDC REPL
-poll (0x08043e58), zero UART — harness work, not a model change.
-(Corrected below in §55: the wait-exit was PB3-driven, and the real
-blockers were two USB model bugs.)
-
-## 55. Real-firmware batch 2: VCVT rounding, USB CMOD+pktsts, QSPI TC, SDIO slot-empty, PWR BRE/BRRDY, SFTRSTF (2026-12-13)
-
-Six more model defects found by booting real firmware (OpenMV, PYBV11,
-PX4, Betaflight MATEK, CircuitPython), each pinned + probe-verified.
-Cargo 651/651 single-threaded; vendor v118.
-
-- **VCVT rounding forms** (`cpu/thumb.rs`): the FE-space
-  `vcvtp/m/n.s32/u32.f32/f64` group (FEFE 7AC7…) never entered the FPU
-  block (`(o1 & 0xF000) == 0xE000` gate). Standalone FE arm after
-  S-numbering: opc2[1:0] 01=N (ties away, new rmode 4 in
-  `fpu_round_int`/`dp_round_up` via `dp_to_int_r`), 10=P (+inf),
-  11=M (−inf); signed = opb3==6. OpenMV4 died at `vcvtp.s32.f32` in
-  `stm_pwm_start`. Pin `fpu_vcvt_rounding_modes`.
-- **USB `GINTSTS.CMOD` polarity** (`usb.rs`): model had device=1;
-  RM0090 says 0=device, 1=host. HAL/TinyUSB handlers exit immediately
-  when CMOD≠0, so PYBV11 never serviced a single USB interrupt.
-  Flipped + 4 asserts. Polling firmware (usb_cdc_test) never checked
-  CMOD — invisible until real stacks ran.
-- **USB GRXSTSP layout** (`usb.rs` `rx_status_word`): STM32 silicon is
-  EPNUM[3:0] BCNT[14:4] DPID[16:15] PKTSTS[20:17] FRMNUM[24:21] (SVD
-  GRXSTSP_Device) — the model used generic DWC_otg PKTSTS[24:21], so
-  TinyUSB decoded every SETUP as pktsts=0 (global NAK) and discarded
-  it after popping the status word. Fixed encoder + 2 asserts +
-  `usb_cdc_test` firmware decode (>>21→>>17, BCNT mask 0x7FFF→0x7FF,
-  bins rebuilt + bundle regenerated).
-- **QSPI indirect-read TC** (`qspi.rs`): TC latched only after the
-  guest drained DR; HAL polls TCF *before* reading DR → deadlock
-  (OpenMV4P `qspi_read_cmd` burned 400M+ inst, SR stuck BUSY).
-  Refill now fills FIFO capacity; SR reads advance the transfer and
-  latch TC when the last byte lands (mode stays drainable until FIFO
-  empties). Pin `indirect_read_tc_before_drain_and_large_transfer`.
-- **SDIO slot-empty** (`sdio.rs`, lane-integrated): unbound card ⇒
-  commands never complete (CMDSENT-only or CTIMEOUT@128 clocks;
-  doomed DPSM for data), bound path byte-identical. 3 native pins +
-  mock checks; comprehensive/matrix/browser presets bind a card.
-- **PWR BRE/BRR (F4)** (`pwr.rs`): CSR writes dropped BRE (bit 9) and
-  BRR (bit 3) never composed — NuttX `stm32_pwr_enablebkp` (PX4)
-  spun forever. EWUP|BRE now replace on write; BRR := BRE on read.
-  Pin `bre_brr_handshake_and_ewup_replace`.
-- **PWR BRRDY (H7)** (`pwr.rs`): CR2 readback was verbatim storage;
-  BRRDY (bit16, read-only) could never set and VBAT bits were
-  writable. Read composes BRRDY after BREN (bit0) + 1000-inst settle;
-  write mask is BREN|MONEN only. Pin `h7_cr2_brrdy_after_bren_settle`.
-  (OpenMV4 burned its HAL 1000-tick timeout polling BRRDY.)
-- **RCC SFTRSTF** (`system.rs`/`scb.rs`/`rcc.rs`): AIRCR SYSRESETREQ
-  latched no reset-cause bit, so every software reset looked like
-  power-on — Betaflight MATEK looped 178 resets/120M inst zeroing
-  BKPDR[1] (HSE_VALUE) each boot. Cause bit 2 now latches
-  `SFTRST_FLAG`, composed at CSR bit 28, cleared by RMVF. Pin
-  `sftrst_set_by_sysresetreq_cleared_by_rmvf`. Post-fix MATEK boots
-  once, detects ICM42688 over SPI1/CS=PC14 (`gyrosDetected=1`), MSP
-  on UART1; unified target stays config-gated by design
-  (busType=NONE defaults — needs CLI board preset, not a model bug).
-
-PYBV11 status after CMOD+pktsts fixes: handler now runs, SETUP is
-consumed correctly (fifo read in handler), but EP0 IN is still never
-armed — TinyUSB task processing never produces a control transfer
-(event/tud_task scheduling inside the guest; dedicated lane). The
-earlier "60 s USB-connect wait" reading was wrong: the wait fn keys
-off GPIOB PB3 (IDR bit3), which the model's pull-up already reads
-high, so boot reaches the REPL poll loop immediately. PX4 status
-after GC-tap + BRE/BRR: boots 2B inst fault-free (!), silent stall
-after "[boot] Fault Log is Armed" (next-wall lane: tasks blocked on
-an event/DMA/SPI completion that never posts). CircuitPython's next
-wall is RTC HAL init (ISR bits poll loop @0x08037DCA), before SDIO
-is ever touched — separate lane.
-
-## 56. USB OEPINT composition + IN completion deferral (2026-12-13)
-
-Two more USB model bugs found by the PYBV11 TinyUSB lane (the guest
-stack was innocent — dispatch is ISR-synchronous, no tud_task needed):
-
-- **IEPINT/OEPINT masking** (`usb.rs` `gintsts()`): the composition
-  `(int & msk) & ((daintmsk >> i) & 1)` drops every interrupt whose
-  lowest set bit isn't bit0 — STUP-only DOEPINT (8 & 0xB) & 1 == 0, so
-  OEPINT never asserted and the guest handler beq'd past the whole
-  DAINT setup-event loop on every SETUP. Now `(int & msk) != 0 &&
-  daint_bit != 0` for both IEP and OEP. Pin
-  `oepint_asserts_on_stup_only_int`. (STM32 SVD offsets verified:
-  DAINT@0x818, DAINTMSK@0x81C — model was already correct there.)
-- **IN completion deferral** (`usb.rs` `in_send`): TinyUSB arms EPENA
-  *before* pushing FIFO payload (TSIZ -> EPENA -> FIFO). Completing
-  synchronously at EPENA produced a premature XFRC + empty blob.
-  FIFO mode now defers until tx_data reaches XFRSIZ (DFIFO write arm
-  retries via `in_pending`; ZLP completes immediately; DMA mode keeps
-  the synchronous EPENA contract). Pin
-  `in_epena_before_fifo_data_defers_until_filled`. Two H7 smoke tests
-  that pushed 4 of 64 XFRSIZ bytes now program XFRSIZ=4 (the deferred
-  contract is the silicon one). Cargo 654/654; vendor v120.
-
-## 57. TB-fetch ART integration + ADC latch + LISR firmware bits + USB OUT-XFRC deferral (2026-12-13)
-
-- **TB-fetch lane integrated** (item 9): one ART state machine shared by
-  interpreter, fused paths (spin/poll/delay/memcpy/memcntdn; multi-iter
-  fusions cycle-skip the fetch sim) and TB blocks (checks only at line
-  crossings/branch entries; stall-aware ticking; exact miss accounting).
-  LATENCY=0 bit-identical. Pins: 3 native ART tests + `site/test_tb_fetch.mjs`
-  (TB-on/off cycle delta identical at LATENCY=5). Also carried: PX4
-  `dma_periph_write` PINC (JS already passed it; Rust honored now).
-- **ADC single-shot consumed latch** (`adc.rs`): tick-driven
-  `start_conversion` re-completed single-shot conversions every tick
-  past the deadline — generation churn broke the CDR dual-latch hold
-  (mock caught it). `conv_consumed` set on completion, cleared on the
-  next SWSTART launch write (silicon HW-clears SWSTART at launch).
-  CDR latch refresh now requires BOTH ADC generations to advance.
-  Mock 370 PASS.
-- **LISR silicon bits broke our own test firmwares** (model correct
-  since the PX4 LISR fix; firmware authored vs the old positions):
-  edge/periph/audio checked TCIF at bit4/HTIF at bit3 — silicon is
-  TCIF=bit5, HTIF=bit4. Comprehensive additionally hung forever:
-  CR 0x4591 sets CIRC (bit8) unintentionally → sync drain completes
-  the requeue at the handler's own LIFCR store → re-pend inside the
-  handler → tail-chain trap (thread starves). Firmware fixes: bit
-  positions + handler clears (TCIF bit5) + CIRC bit cleared (0x4491)
-  + DEV_ID check accepts the four silicon values. All bins rebuilt
-  (bare + family + 8 Arduino boards ×2 + bases), bundle regen
-  (firmware.js?v=38). TB=1 matrix subset green.
-- **USB OUT XFRC deferral** (Betaflight lane, ported): FIFO-mode OUT
-  completion (+EPENA clear) deferred to the GRXSTSP pop (`rx_xfrc`
-  parallel queue), mirroring the STUP deferral — BF's ST-lib handler
-  services OEPINT before RXFLVL and stranded packets one behind.
-  Zero-length OUT completes immediately (polling firmware). Pin
-  `out_xfrc_defers_until_grxstsp_pop`; main's residue pin updated.
-  **Betaflight MATEKF405TE reaches CLI on main v134**: banner →
-  `version` → `ATEKF405TE` over EP1 (probe `.pw-scratch/probe_bf_cli_main.mjs`).
-  PYBV11 regression PASS. Cargo 686; vendor v134; `__doomVer` 157.
-
-## 58. VTOR poke for DFU images + SETUP_DATA_COMPLETE word (2026-12-14)
-
-- **VTOR bootloader poke** (`site/emulator.js`): direct-booting a
-  DFU-style image (vector_table != 0x08000000, e.g. OpenMV at
-  0x08040000) left SCB VTOR at its 0x08000000 reset value, so every
-  IRQ vector fetch hit zeros at flash base (OpenMV: pend consumed,
-  handler never entered, guest idle in WFI forever — traced).
-  createEmulator now pokes VTOR (0xE000ED08) after load and after
-  fullReset in loadImage/bootPreset — exactly what the on-chip
-  bootloader does before jumping.
-- **SETUP_DATA_COMPLETE word** (`usb.rs::inject_setup`): DWC2 silicon
-  queues PKTSTS=6 (SETUP data) then PKTSTS=4 (SETUP complete, BCNT=0).
-  dwc2 generations that raise DCD_EVENT_SETUP_RECEIVED on the complete
-  word (OpenMV's TinyUSB fork) stalled forever without it (setup bytes
-  copied to the driver buffer, event never called — full trace proof).
-  Our polling `usb_cdc_test` firmware learned to skip PKTSTS=4 words
-  in ep0_out_recv (rebuilt). Pin `setup_pushes_data_then_complete_status_words`.
-  Gates: cargo 687, USB/native 36, test_usb PASS, PYB PASS, BF CLI PASS.
-- **OpenMV4 state**: boots to MicroPython REPL idle + FULL EP0
-  enumeration (devdesc/cfg/strings/SET_ADDRESS/SET_CONFIG byte-correct,
-  byte counts from guest) on the H743 map. Remaining wall: EP1 OUT
-  never armed by guest (DOEPCTL1=0; DIEPCTL1/2 + DAINTMSK open fine;
-  GRXFSIZ=66 correct) — dfifo_alloc OUT path / GNPTXFSIZ seating
-  suspect; CR injections queue + XFRC raises but CDC RX never fires.
-  Probes: .pw-scratch/probe_openmv10_main.mjs (enum), probe_openmv_ep1.mjs.
-- Vendor v135; `__doomVer` 158; emulator.js v33; firmware.js v39.
-
-## 59. PX4 SDIO gates + CircuitPython GHWCFG2 (2026-12-14)
-
-- **PX4 SDIO-FIFO DMA deferral** (`system.rs`/`sdio.rs`): transfers to the
-  SDIO FIFO port hold in a deferred queue while the DPSM is idle
-  (`SDIO_DATA_ACTIVE` atomic mirror, ETH-mirror reentrancy pattern) and
-  release on tick once armed — the callback can no longer fire before
-  the guest writes CMD/DTEN. Pins `sdio_fifo_dma_deferred_until_data_armed`,
-  `cmd17_arm_publishes_dpsm_mirror`.
-- **PX4 DAT0 busy mirror** (`sdio.rs`/`system.rs`/`gpio.rs`): PC8 IDR
-  reads `!sdio_d0_busy()` (busy window = data window + 500k-inst settle,
-  POWER-gated) — `WRCOMPLETE` waits now complete. Pin
-  `d0_busy_mirror_write_window`. PX4 mkfatfs then runs to ~block 0x15f
-  before a context-corruption HardFault (next wall; control experiment
-  exonerates the gate; suspect deferred-release/FIFO-commit/CCM-stack;
-  a native `fp_chibi_epilogue_switch_vpush_vpop` test in tree fails
-  flakily — possibly the same PendSV-FP-restore defect).
-- **GHWCFG2 NUM_IN_EPS** (`usb.rs`): offset 0x48 now returns
-  `((N_EPS-1)&0xF)<<10` (was read-as-0). dwc2 ISRs bound their IN/OUT
-  endpoint loops by this field — at 0 only EP0 was serviced: EP≥1
-  transfers stalled with XFRC sticky and no xfer-complete event ever
-  posted (CircuitPython's banked "event queue empty" / `[0x20000adc]`
-  gate was a misidentified RTC-WUTF helper). Pin
-  `ghwcfg2_num_in_eps_covers_model_endpoints`. **CircuitPython 11.0.0
-  boots to REPL** (`>>> print(1+2)` → `3` over EP2, deterministic ×2;
-  probe `.pw-scratch/probe_cpy_usb.mjs`). Likely also closes OpenMV's
-  EP1 OUT wall (same OUT-loop bound) — re-probe queued.
-- Vendor v137; `__doomVer` 160; cargo 693+1 flaky (fp_chibi, PX4 lane).
-
-## 61. ArduPilot FP context-switch fixes + tail-chain restore (2026-12-14)
-
-Three core defects (each pinned by GAS-assembled native repros in
-`cpu/tests.rs`: `fp_lazy_irq_return_preserves_thread_sregs`,
-`fp_nested_irq_return_preserves_thread_sregs`,
-`fp_chibi_epilogue_switch_vpush_vpop`,
-`fp_chibi_epilogue_nested_preempt_during_craft`):
-1. **Lazy-return FP restore used the wrong frame's LSPACT**
-   (`cpu/mod.rs::exception_return`): fp_stack pop restored the outer
-   frame's LSPACT/FPCAR before the extended-frame restore consulted
-   it. Plain lazy return full-restored S0–S15 from never-written
-   reserved slots (thread FP := garbage); nested return skipped the
-   restore (inner clobbers leaked). Fix: capture `ret_lazy` first.
-2. **MSR CONTROL cleared FPCA** (`cpu/thumb.rs`): `control = v & 3`
-   destroyed the sticky FPCA bit; next entry took a basic frame.
-   Now preserved across writes.
-3. **Handler ran on the PSP stack** (`cpu/mod.rs::take_exception`):
-   thread-on-PSP entries set MSP:=frame, merging handler pushes into
-   the thread stack below the frame — exactly where ChibiOS crafts
-   its fake switch frame (watchpoint-proven overwrite of pushed r4 →
-   `ldr [r4,#0]` BusFault BFAR=0). Silicon banking: frame on PSP,
-   handler on MSP bank. Reverting the hunk fails the pin; restoring
-   passes (anti-vacuous both ways).
-**ArduPilot now boots through USB enumeration + SET_LINE_CODING** and
-produces EP1 CDC data ("Unable to init RAMTRON storage" — harness-side
-missing FRAM peer, guest handles gracefully).
-**Leftover cleanup**: dead PX4 agent had left `false &&` disabling
-tail-chaining in `exception_return` (PX4-DIAG) — restored by main
-session; `tail_chain_reuses_frame` green again. Cargo 695/695.
-Vendor v140; `__doomVer` 163. PX4 mkfatfs HardFault re-probe queued
-on v140 (defects 1/3 match its NOCP-at-PendSV-restore variant).
-
-## 62. FE NRF24 adoption PASS (2026-12-14, FE tree)
-
-Item #8 closed in-app (`tests/e2e/stm32f4-nrf24.spec.js` PASS):
-engine spi-regfile NRF24 works (STATUS 0x0E, CONFIG/RF_CH/TX_FULL
-register surface proven node-side + in-app). FE root cause was the
-runner mirroring net voltage into model `input_state` for ALL pins —
-NRF24 CSN idles HIGH on its net, latching input_state=1 at boot, so
-engine CS selection (`input_state | output_state`) never saw the
-guest's CSN LOW. Runner fix: regfile CS pins skip input mirroring +
-input cleared; guest-output pins (MODER!=00) keep input_state cleared.
-Engine-side candidate (not done): `spi.rs` sel_state could peek
-output_state for output-mode pins. RX air/pair behavior not covered
-(runner doesn't pump RadioEnvironment; engine payload push lands on
-first regfile on the bus — node-proven gap, documented in-spec).
-FE mirror verified byte-matching engine v140 across all locations.
-
-## 63. Durable REPL regressions in npm test (2026-12-14)
-
-`site/test_cpy_repl.mjs` (CircuitPython 11.0.0: enumeration + EP2 CDC
-`print(1+2)`→`3`, 90,369 steps) and `site/test_openmv_repl.mjs`
-(OpenMV4: H743 map, vector_table 0x08040000, line-coding before
-line-state, 3× Ctrl-C out of `_boot.py` sleep, EP2 `print(40+2)`→`42`,
-EP2 IN drained every step, 2000-inst steps) are wired into the
-`npm test` chain after `test_pyb_usb.mjs`. Assets staged:
-`firmware/circuitpython_pyboard/pyboard_v11-11.0.0.bin` (641,448 B),
-`firmware/openmv4/{firmware.bin (1,701,408 B), romfs0.img}`.
-All three USB REPL regressions (PYB/CPY/OpenMV) green in ~7 s total.
-Note: the 20k-step OpenMV scratch probe now misses IN packets (single
-IN blob overwrites within one step) — the durable test polls per step.
-
-## 64. Docs truth-pass for the v134–v141 wave (2026-12-14)
-
-`docs/peripherals.md` USB + SDIO rows refreshed (Loc recount:
-USB 1229→2531, SDIO 566→1155) and synced x3 via
-`tools/sync-docs.mjs` + `tools/sync-website-docs.mjs`: USB now names
-GHWCFG2 NUM_IN_EPS, PKTSTS=4/3 complete words, deferred STUP/XFRC,
-IN-completion deferral, OTG2 @0x40080000 IRQ101, live TXFE, GSNPSID;
-SDIO now names slot-empty semantics, the DTEN DMA deferral gate, and
-the PC8 DAT0 busy mirror. FEATURES.md matrix already ✅ everywhere
-(no stale limitation text there). TIM row + #9/#13 limitation text
-left to the TIM-pin and TB/ART audit lanes (in flight). FEATURES.md
-updated same pass: limitations #3 (DHT22 RESOLVED), #5 (combined bus
-F401/F411 PASS, F429 Wire/SD residuals noted), #8 (NRF24 DONE), #9
-(TB/fused ART charging stated; flat/ACR residuals kept), USB section
-(GHWCFG2/PKTSTS words/OTG2/deferrals), SD card section (slot-empty,
-DTEN gate, DAT0 mirror), DEV_ID line corrected (F407 0x431/F429 0x419).
-
-## 65. Full v141 battery green (2026-12-14)
-
-Detached chain `.pw-scratch/battery_v141.sh` → verdict EXIT=0:
-cargo **698/698** (LTO=off, single-threaded), mock 370, versions
-(v141/__doomVer 164), USB PASS, PYB PASS, TB=1 board matrix
-**191/191**, `test:wasm` PASS (DOOM save/load, peak 0.508, 0% clip),
-full `npm test` PASS incl. browser suite **44/44** and the new
-CPY/OPENMV REPL tests. First full verification since the v133 tree.
-
-## 66. FEATURES matrix completion (2026-12-14)
-
-Audit of FEATURES.md support matrix vs modeled peripherals found:
-two orphan row fragments (lines 74–75, truncated in commit 9a020ac —
-removed) and nine modeled silicon peripherals with NO matrix row and
-NO peripherals.md row: OPAMP, CORDIC, FMAC, DFSDM, FIREWALL, DMAMUX,
-SWPMI, UCPD, VREFBUF (all claimed in from_svd with native pins —
-cordic 3, opamp 4, dfsdm 4, fmac 2, firewall 1, dmamux 4, swpmi 2,
-ucpd 1, vrefbuf 1). Added matrix rows with SVD-verified presence
-(OPAMP: G474/L476/F303/H743/H745; CORDIC+FMAC: G474; DFSDM:
-L476/H743/H745; FIREWALL: L476; DMAMUX: WB55/G474/H743/H745;
-UCPD: G474; SWPMI: L476/H743/H745; VREFBUF: WB55/G474/L476/H743/H745)
-and peripherals.md rows (Loc recount, synced x3). Chips-section
-lines for G474/L476/F303/H743 rewritten (stale "(unmodelled ✗)"
-claims for now-modeled blocks removed; DEV_IDs corrected to
-F401 0x413/F411 0x423/F407 0x431/F429 0x419). All matrix rows
-re-validated at 14 chip cells.
-
-## 60. OpenMV4 EP2 OUT wall closed: PKTSTS=3 complete word (2026-12-14)
-
-Re-probe of §59's queued item. Three stacked causes, each proven by
-trace (probes `.pw-scratch/probe_openmv_{alloc,ep2trace,cdcdstate}.mjs`):
-
-- **Wrong EP assumption (probe bug, not model)**: OpenMV CDC data
-  endpoints are EP2 in BOTH directions; EP1 IN is the notification
-  endpoint (interrupt, MPSIZ 8, `DIEPCTL1=0x104c8008`). `DOEPCTL1`
-  legitimately stays 0 — `DOEPCTL2=0x94088040` was armed all along.
-  A SET_CONFIGURATION trace shows all 5 `dcd_edpt_open` calls succeed
-  (3 TX + 2 OUT incl. EP0).
-- **Model bug (fixed)**: FIFO-mode completing OUT queued only the
-  PKTSTS=2 data word. DWC2 silicon queues a second
-  OUT_TRANSFER_COMPLETE word (PKTSTS=3, BCNT=0), and OpenMV's TinyUSB
-  dwc2 fork dispatches the BULK_RX event from the PKTSTS=3 TBB case
-  (read DOEPINT.XFRC -> clear -> `dcd_event_handler`). Without it the
-  payload was copied into the guest FIFO (step-traced) and dropped:
-  no event, no REPL reaction. `usb.rs::inject_out` now appends the
-  complete word on FIFO-mode completion (data-word pop still raises
-  XFRC — the §57 Betaflight deferral is preserved); pin extended in
-  `out_xfrc_defers_until_grxstsp_pop` (peek/pop PKTSTS=3 word).
-  The §59 GHWCFG2 fix covers the same class for EP>=1 loop bounds.
-- **Probe protocol errors**: CDC class requests used wIndex=2 (the MSC
-  interface — guest correctly stalls); CDC comm is interface 0. And
-  the guest boots into frozen `_boot.py` (LED blink loop,
-  `time.sleep_ms`), NOT the REPL: bytes accumulate in the stdin ring
-  (put_idx advances, get_idx stays 0) until Ctrl-C (0x03, the
-  breakchar) schedules a keyboard interrupt out of the sleep.
-  Verified end-to-end on the v137 tree: enum -> SET_LINE_CODING(115200,
-  coding-before-line-state order; the IDE-protocol flag keys off baud
-  at DTR time, 921600 would disable stdio) -> Ctrl-C ->
-  `; OPENMV4 with STM32H743\r\nType "help()"...\r\n>>> ` on EP2 IN ->
-  `print(40+2)` -> `42` + `>>> `. Gates: test_usb PASS, test_pyb_usb
-  PASS (`print(1+2)=3`), VERSIONS v137 PASS, cargo usb:: 30/30.
-  (Harness note: the model's single IN blob overwrites between polls
-  at 20k-step granularity — poll EP2 IN every step to catch every
-  packet; the REPL itself is complete.)
-- Vendor v137 (shared with §59); `__doomVer` 160. Nothing committed.
-
-## 67. TB/ART audit: flat ART charging + in-run ACR refresh + F429 census (2026-12-14)
-
-Closes FEATURES limitations #9 (residuals) and #13 (honest reduction).
-Stale text found: #9's "TB-translated execution pays no fetch stalls,
-fused paths charge only their entry fetch" was superseded by §57's
-TB-fetch lane but FEATURES still carried the flat/ACR residuals as
-open; #13's "needs higher TB share" remedy was wrong (see census).
-
-- **Flat ART charging** (`tb_xlate.rs`): `emit_art_fetch`/`_maybe`
-  parameterized over global indices (`_ex` variants); flat modules
-  gain globals 23–26 (`tbArtStall` i64 + line/next/acr, same export
-  names as loop TB). `emit_flat_block` emits the entry fetch (prev
-  unknown at function entry), line-crossing checks within the block,
-  and the terminator fetch — a miss exit before an item leaves the
-  fetch charged and the interpreter's re-execution hits the buffered
-  line, so totals stay exactly one miss. Driver (`site/emulator.js`
-  `flatTry`): same `tbArtSeed`/`tbArtTake` contract as direct loop
-  TB, stall-aware remainder ticking, `tbActiveEx` for in-run flushes.
-  Flat stays opt-in/off-by-default for SPEED (§50 A/B), no longer
-  for accounting. Pins: native `flat_module_exports_art_globals`;
-  `site/test_tb_fetch.mjs` flat arm (pre-fix 30000 vs 50000 cycles →
-  post-fix identical 50000, artStalls=20000). eth_http flat smoke:
-  2 HTTP rounds, 8544 hits, no errors.
-- **ACR-in-run refresh** (`site/emulator.js` `tbDevice`): after any
-  device WRITE, if the FLASH_ACR mirror changed, the active run's
-  `tbArtAcr` global is updated — a guest ACR store inside a
-  translated run applies to the rest of the run, matching the
-  interpreter's per-fetch mirror read (map-independent compare).
-  Audit: NO in-repo firmware writes FLASH_ACR (flash_test defines
-  the macro, never writes it; Arduino SystemInit writes once in
-  straight-line boot before any translated loop) — no measured case
-  depended on it; closed by construction because the hole was real
-  (pin pre-fix: artStalls=0 over a run whose guest stores ACR every
-  iteration, cycles 30000 vs 50000). Pin: `test_tb_fetch.mjs`
-  ACR-in-run arm (step(2) prologue forces the submit at loop top
-  before the first store; dev=4000, artStalls=20000 post-fix).
-  `test_tb_fetch.mjs` wired into `npm test` + `test:unit` chains.
-- **F429 blinky census (#13)** (Node TB_DIAG via `emu.tbStats()`,
-  blinky.bin on Keil F429 map 2M/256K, 20M insts ×2 reps interleaved,
-  load ~16): TB share **99.79%** (19,957,567/20,000,000 translated,
-  1189 hits); tb-off (interpreter fused_memcntdn) did identical work
-  (9 ticks both arms) at 247–271 vs tb-on 118–232 Node-diag MIPS —
-  fused ≥ translated on this shape, both reps. So #13's gap is NOT
-  coverage: F429@2x (360 MIPS) exceeds the best observed loop-stopped
-  page peak for the shape (~276–301, §49) by ~20% — raw throughput;
-  F401/F411@2x sit inside peak but are live duty/governor-bound
-  (Dec-12 live numbers were under concurrent load, HANDOVER §15).
-  Page-side probe not re-run (census is Node-side by design here;
-  cdp_mips harness no longer in scratch). Bigger batches NOT chased
-  (§41 rounds collapse).
-- Gates: cargo 704 passed/1 ignored single-threaded RC=0 (one
-  mid-edit TIM-lane snapshot flake on the first run, green on rerun —
-  unrelated; tb_xlate has no TIM interaction), TB-FETCH 17/17,
-  TB-XLATE 240/240, VERSIONS PASS. Versions: VENDOR_V 145,
-  emulator.js v38, app.js v107, emu-worker v51, doom.js v124 /
-  `__doomVer` 168, doom-worker v145. Nothing committed.
-
-## 68. TIM OCx/OCxN pin levels in GPIO IDR (2026-12-14)
-
-Limitation #11 residual closed engine-side: complementary (and
-general) timer outputs are observable at the pins.
-
-- **Publisher** (`tim.rs::publish_pins`): on every advance() end,
-  register write, encoder step, break input and sw_event, the Timer
-  packs one word per timer number into process-global atomics
-  (`system.rs` TIM_PIN_WORDS: OC levels bits 0-3, OCn 4-7, driven
-  flags 8-11/12-15). Levels are post-dead-time, post-polarity;
-  MOE=0 on advanced timers drives the OSSI/OSSR idle levels
-  (pre-polarity); input-capture channels and CCxE/CCxNE-clear
-  outputs are not driven. OCxREF for stateful modes (frozen/
-  active/inactive/toggle) is tracked in a new `oc_ref[4]` field,
-  flipped by the advance() match arm.
-- **Dead time at the pin**: for PWM1/PWM2 the post-DT levels are
-  computed from the distance the counter has travelled since each
-  segment's rise (up: OCx rise at wrap, OCxN at CCR; down mirrored),
-  giving both-off DT gaps at both transitions — the same law the
-  pulse probes report, now on the wire. Non-PWM modes pass through
-  unshaped (documented). DT is in counter ticks (tDTS/(PSC+1)).
-- **Resolver** (`gpio.rs` read_port_inner + `system::tim_pin_pad_level`):
-  atomics only (reentrancy rule). MODER/AFRL/AFRH per port are
-  published by the Peripherals write dispatcher for F4 GPIO bases
-  (like the MCO mux publication). When a pin is AF-muxed to a TIM
-  channel and the output is driven, the IDR bit is REPLACED (not
-  ORed — a driven LOW must beat stale ODR/pull residue), after the
-  OR callbacks so TIM AF wins on shared pins (PB11, PC8). AF table
-  (RM0090 Table 9, F4): TIM1 AF1 PA8-11/PB13-15, TIM2 AF1, TIM3/4/5
-  AF2, TIM8 AF3 PC6-9/PA7/PB0/PB1 — in `TIM_AF_PINS` (system.rs).
-  F1-layout GPIO remap is not mirrored.
-- **Found en route**: the no-SVD `new_wasm` minimal map had NO TIM1
-  slot at all (benign-0; TIM1 firmware on that path silently did
-  nothing) — added `(0x40010000, "TIM1")` (CAN1/CAN2 precedent).
-- **Pins**: native `tim1_ocxn_pin_levels_in_idr` (DT gaps both ends,
-  DTG=0 complement, MOE=0 idle low, OSSI/OSSR idle high, CC1NP
-  polarity, CC1E=0/MODER-input fallbacks) + `tim2_oc_pin_level_in_idr`
-  (PWM1/PWM2 segments, no BDTR); mock `t_tim_pins` (tick-sampled:
-  never both-on with DT, both-off gap exists, DTG=0 always
-  complementary, MOE/idle phases); guest `tim_deadtime_test/`
-  (matrix ALL3, markers `DT GAP/MAIN/NGAP/N OK`, `DT0 MAIN/N OK`,
-  `MOE OFF/OFF2 OK`, `IDLE HI OK`, `TIM DT all PASS`) — CNT-
-  positioned with CEN=0 so step boundaries cannot perturb samples.
-- **JS half**: `components.js` Pwm.duty is now pad-level (OCxM
-  PWM2 inversion, DTG-decoded narrowing when advanced+CCxNE+MOE,
-  CCxP polarity, MOE=0 → 0) and gains dutyN (complementary, same
-  shaping); stm32f4.js facade comment updated. test_component_pwm
-  /servo/components_subs still PASS unchanged.
-- **Gates**: cargo 704/704 single-threaded (LTO=off, flock);
-  mock TIM pins 7/7 (one pre-existing `spi slave: MOSI` FAIL from
-  the concurrent SPI lane's uncommitted spi.rs — reproduced with
-  t_tim_pins disabled and standalone; not this lane); test_usb
-  PASS; matrix tim_deadtime 3/3 + tim_capture/pwm/buzzer 9/9 +
-  eth_pins 1/1; test:wasm PASS. Versions: VENDOR_V 145→146,
-  app.js v107→108, emu-worker v51→52, doom.js v124→125 /
-  `__doomVer` 168→169, doom-worker v145→146 (emulator.js v38
-  unchanged — no driver edit). Both wasm targets rebuilt, SVDs
-  intact (13), vendor/.gitignore absent. Nothing committed.
-
-## 69. ArduPilot RAMTRON peer + SPI DMA beats/RX FIFO (2026-12-14)
-
-- **RAMTRON framing** (`ext_devices/spi_regfile.rs`, FRAMING_RAMTRON=2):
-  FM25V10-profile RDID 0x9F (entry 8: 128KB, buf[7]=0x24 — matched
-  from the guest's own `ramtron_ids` table in stable.elf), READ/WRITE
-  24-bit addressing over a flat image (1MiB clamp for this framing),
-  WREN no-op, RDSR/WRSR round-trip. Guest attach from its device
-  table: SPI2, CS PD10. Storage init now succeeds (16KB backup CRC
-  validate runs; both failure strings gone).
-- **`dma_periph_write` PSIZE beats** (`lib.rs`): was fixed 4-byte
-  chunks, so DMA-driven SPI/USART transfers clocked only the low byte
-  per chunk (3/4 of DMA SPI silently lost). Beats now follow guest
-  PSIZE (PINC=0 repeats the FIFO address; helper + pin updated).
-- **SPI RX FIFO** (`peripherals/spi.rs` + `system::dma_write_active`):
-  DMA-serviced DR writes queue RX bytes, DR reads drain oldest-first;
-  `slave_clock` clears the FIFO when landing MOSI (the mock failure
-  `spi slave: MOSI lands in rx_buffer` was this lane's shadow bug —
-  fixed + pin extended). JS driver services mem→peri DMA before
-  peri→mem streams so TX+RX pairs clock in order.
-- Gates: cargo 705, mock **377 PASS**, TB=1 matrix **194/194**.
-- **Next wall**: main thread idle-blocked on a ChibiOS sync object
-  (poster never fires; periodic threads alive; no SPI traffic) —
-  continuation lane briefed with thread-state archaeology.
-
-## 70. PX4 mkfatfs fault discriminated: faithful INVPC, pend quantization (2026-12-14)
-
-PX4 mkfatfs HardFaults deterministically at block 0x15f (identical on
-v140/v141/v146/v148) — discrimination complete (diag exports
-`get_invpc_diag`/`get_tail_diag`/`get_exc_log` + event ring):
-CFSR 0x40000 is **INVPC** (bit 18, not NOCP), path 2 (nested thread
-return), depth-after-pop 1, outer = SysTick. Per ARM pseudocode (and
-QEMU's rettobase with NONBASETHRDENA=0) the fault is architecturally
-required: SDIO IRQ49 (priority 0 — guest never programs IPR49)
-legitimately preempts SysTick inside the guest dispatcher's
-6-instruction prologue window; the dispatcher returns a switched
-context (LR=F9) from the nested entry. On silicon the async clocks
-never phase-align into that window; our step-end-quantized DMA/
-SysTick pend latching phase-locks it at block 351 every run.
-Corruption ruled out (card image correct, stacks sane, DMA dests
-exact, deferred queue drains once, CMD24 commit clamped).
-Cadence-sensitive like the new/deep_periph class (step-5000 passes
-351, dies later at the same race; step-5 clean in-window).
-Two genuine defects fixed en route (pinned):
-1. **Tail-chain frame stack** (`cpu/mod.rs`): chained handler's
-   EXC_RETURN follows the frame actually returned through.
-2. **NONBASETHRDENA polarity**: pseudocode gate restored (fault only
-   when bit0=0; fabricated boosted-return fault deleted; trio pins).
-Remaining option (in flight, gated experiment): dequantize SDIO DMA
-completion pend latching to instruction-stamp time in the run-loop
-delivery path — keep only if full matrix stays green.
-
-## 71. PX4 dequantization experiment reverted (2026-12-14)
-
-Instruction-stamp SDIO DMA pend latching (per-instance due queue,
-drained at the run-loop 16-inst publish + tick fallback; pin
-`sdio_dma_completion_deferred_to_stamp`) FAILED its primary gate:
-PX4 HardFaulted EARLIER (20.5M inst, INVPC path 4) — dequantizing one
-pend source just re-phases the same guest common-handler race.
-Experiment reverted cleanly (grep-verified zero remnants, cargo 705,
-mock 377, versions v150 PASS, baseline INVPC at 0x15f reproduced).
-Verdict: PX4 mkfatfs completion is step-cadence phase-locked
-(step-2000 → block 0x15f INVPC; step-5000 → passes 351, dies at
-0x1e4; step-5 → clean in-window; stamp-dequantized → path 4 at
-20.5M). Any deterministic virtual-time scheme phase-aligns somewhere;
-silicon's async clocks never align into the ~6-instruction window.
-Accepted as a documented cadence-dependence (new/deep_periph class);
-do not tune DAT0/DMA timing to dodge — it only relocates the collision.
-
-## 72. FE re-verify sweep + HID/MSC firmware fixes (2026-12-14)
-
-FE lane (wt-stm32f4 @ test/stm32f4-components, mirror v141→v150):
-#1 USB CDC in-app PASS (enum + 2× echo, PKTSTS=3/4 words tolerated);
-#2 ETH gateway F429ZI+F407VE PASS on the REAL gateway (DHCP SUCCESS
-×2 rounds each; no netsim fallback in runner); #4 multi-I2C PASS
-(new specs: OLED+LCD2004 shared bus, F429 I2C3-default seating);
-#7 RAM budgets PASS (facade table = budgets; top-of-RAM probe;
-120 s heap session < 512 MB, flat). F429 SPI seating fixed in runner
-(DISCO_F429ZI default SPI = SPI5 PF7-9, Wire = I2C3 PA8/PC9 — runner
-now seats taps/model devices per-chip; SD_R0:1/RTC correct,
-VB_DONE). Residuals: MAX7219 telemetry spiRxBytes=0 race (pre-existing,
-all chips), worker performance.memory unavailable in Chrome (CDP
-renderer heap used as covering number).
-**Engine-side HID/MSC guest defects fixed by main session**:
-usb_hid_test/usb_msc_test decoded PKTSTS at [24:21] (silicon/model:
-[20:17]) and masked BCNT with 0x7FFF instead of 0x7FF — PKTSTS bits
-inflated the count so the drain loop ate the NEXT packet's FIFO
-bytes (INQUIRY CBW consumed as garbage after TUR). Fixes: >>17,
-0x7FF masks, ep0_out_recv complete-word skip (CDC §55 pattern).
-Rebuilt + bundle regen (firmware.js?v=42) + bins copied to FE
-public/firmware/f4/. Node probes: USB HID PASS, USB MSC PASS (full
-BOT sequence). FE in-app HID/MSC spec re-run queued on the new bins.
-**ArduPilot sync-block verdict** (§69 follow-up): NOT blocked —
-main actively runs param-init until a core loud-halt at 12,683,243
-inst (chunk 200): TIM5 (prio byte 0x00, guest never programs IPR50)
-preempts BASEPRI-locked scheduler windows at step phase alignment,
-ready list loses idle, thread-exit switch pops PC=0x10008 from the
-sentinel. Same cadence class as PX4 §70 (decisive experiment:
-IPR50=0x40 poke → clean to 44M). No source change (no small repro;
-speculative core fix risk rejected). Secondary chunk-2000 wall:
-monitor-thread starvation at 307M inst — noted, unisolated.
-
-## 73. FE HID/MSC in-app PASS — limitation #1 closed (2026-12-14)
-
-FE specs on mirror v150 (sha-verified): `stm32f4-usb-hid.spec.js`
-PASS (enum → SET/GET_PROTOCOL/IDLE → reports 1-3 → STALL round-trip
-→ done), `stm32f4-usb-msc.spec.js` PASS (GET_MAX_LUN → TUR/INQUIRY/
-REQUEST_SENSE/READ_CAPACITY/READ(10) BOT → done), CDC spot re-run
-PASS (no regression). The blocker was the runner's takeCfg validation
-hardcoding the CDC config shape (67B/2 IF); main session landed the
-kind-aware expectation (hid [34,1], msc [32,1], cdc [67,2]) at
-stm32f4-runner.ts:2111. takeLang's fixed [4,3,9,4] check passed
-unchanged for both guests. FEATURES #1 rewritten RESOLVED.
-
-## 74. Drone loop A complete: BF/iNav targets (2026-12-14)
-
-All targets PASS with zero model defects (harness-only findings):
-BF STM32F405 unified 2026.12.2 CLI banner (F407 map); BF STM32F411
-2026.12.2 CLI banner (F411 map); iNav 9.1.0 OMNIBUSF4 + KAKUTEF4V2 +
-SPEEDYBEEF405V3 banners over USB VCP. BF SPEEDYBEEF4/KAKUTEF4V2 have
-no release assets (unified-only since 4.2 — generic F405 image boot
-proven; Configurator preset application is follow-up work). iNav
-OMNIBUSF4 needed an HMC5883L mag peer (I2C2 @0x1E ID regs) — guest
-detect-retry loops forever without it (harness peer config, not a
-model bug). Harness lessons: paced byte sends for CDC RX; 400-inst
-poll steps so the single IN blob isn't overwritten between polls.
-
-## 75. Loop C: MicroPython/CircuitPython/OpenMV variants (2026-12-14)
-
-Official assets booted; REPL-eval proof per target (assets in
-`.pw-scratch/loopc/`, durable copies under `firmware/`):
-
-- **OpenMV4P PASS on v150** (`site/test_openmv4p_repl.mjs`, wired into
-  npm test): H743 + QSPI romfs at image offset 0x1800000 (`ext_devices.
-  qspi`), SDRAM extra_ram 0xC0000000, EP2 eval `print(40+2)=42`,
-  43552 steps. Asset: openmv/openmv development release
-  `firmware_OPENMV4P.zip` (staged in wt-fw-openmv scratch).
-- **PYBV10 PASS** (`site/test_pybv10_usb.mjs`, wired): MicroPython
-  1.29.0 DFU from micropython.org/download/PYBV10 — identical
-  descriptors/EP3 REPL to PYBV11, harness reused unchanged.
-- **NUCLEO_F746ZG PASS** (`site/test_f746_usb.mjs`, wired): 1.29.0 DFU
-  from micropython.org/download/NUCLEO_F746ZG on the F746 map; EP3 CDC
-  REPL eval. iSerialNumber (str3) request omitted: after str2 the
-  guest enters a long HAL-style poll (PC loop 0x08078cd2) and does not
-  answer index 3 within harness timeouts — open question, not chased.
-- **WB55 (NUCLEO_WB55 1.29.0 DFU) BLOCKED**: two model defects fixed
-  en route (below), guest then waits in SHCI/IPCC-class sync with the
-  absent CM0+ wireless stack (the DFU is a CM4-only image; no core2
-  image ships in it). GINTMSK never programmed.
-- **CircuitPython pyboard_v10 does not exist** (circuitpython.org/board/
-  pyboard_v10 = 404; no S3 asset at any probed version). Fallback
-  pyboard_v11 9.2.9 BLOCKED: enumeration answers devdesc correctly
-  then cfg9 returns nine zero bytes (TSIZ correct) and stalls —
-  dwc2-generation FIFO nuance vs the 11.0.0 build (durable PASS).
-- **OpenMV AE3 arch-blocked**: Cortex-M55 (armv8.1-m.main ELF) — out of
-  scope for this core. **OpenMVPT blocked**: same early pop-pc fault
-  as the OpenMV4P regression below (PT probe ran on the broken build;
-  re-probe once that clears).
-
-Defects fixed (this lane):
-- **HSEM RLR read-lock identity** (`hsem.rs`): stamps accessing core
-  (CM4: COREID 4/PROCID 0 → 0x80000400) instead of (0,0) — WB55 guest
-  polls `RLR3 == 0x80000400` at boot. Pin updated in
-  `rlr_read_locks_silently`.
-- **RCC WB CFGR SWS precedence** (`rcc.rs`): `(c >> 2) & 0x3 << 2`
-  masked HPRE bits (shift binds tighter than `&`), SWS read 0 forever.
-  Independently fixed by the Flipper lane with the same pin — kept
-  theirs.
-
-**REGRESSION WARNING (concurrent lanes, not loop C):** on the current
-shared tree both OpenMV4 and OpenMV4P fault at step ~14 in
-`HAL_NVIC_SetPriority` (`ldr.w pc,[sp],#4` pop-pc, fault pc
-0x080531a2): stack return corrupted, consistent with an IRQ taken
-mid-function returning wrongly. A/B proven: passes on v150 vendor,
-fails identically with loop-C fixes stashed and rebuilt — suspect
-the in-flight `cpu/mod.rs` exception_return/tail-chain hunks (PX4
-lane, AGENTS §70-71). OpenMV durable tests will fail `npm test` until
-that lands fixed. Gates on final tree: cargo 712/712, versions
-(v153), usb/pyb/pybv10/cpy11/f746/mock-consumer PASS.
-
-## 76. Flipper Zero loop: core1 boots to FuriHal init (2026-12-14)
-
-Joint loop-B + flipper-lane work (`.pw-scratch/flipperloop/REPORT.md`):
-official 1.5.1 core1 (510,052 B DFU payload @0x08000000) and Unleashed
-unlshd-097 core1 (877,704 B, needs 1MB flash window) both boot on the
-WB55 map to scrolling LPUART1 logs (`[I][FuriHal*] Init OK` ×7,
-FreeRTOS idle, CFSR=0, 600M inst fault-free) — past the old
-strlen(0x34)/VTOR walls. Core2 verified FUS-encrypted in every asset
-(radio.bin == BLE_Stack_light_fw.bin, entropy 7.98, no vector table;
-manifest radio @0x080D7000, FUS @0x080EC000) → core1-only ceiling.
-RogueMaster has no GitHub release assets (404/mirror source-only) —
-hard-blocked. Official GitHub release carries no assets at all.
-
-Defects (loop B: boot flash alias [0,len) for VTOR=0, WB FLASH
-@0x58004000 claim+wb_layout, ICSR VECTPENDING/RETTOBASE; this lane):
-**MPU RASR SIZE mask** (`mpu.rs`): SIZE masked 0x1F over bits[4:1] —
-Flipper region0 RASR 0xF0027 (SIZE=3 + reserved bit5) decoded as a
-phantom 1MB AP=0 deny over [0,1MB), faulting every VTOR=0 vector
-fetch (MMFAR 0x38/0x3C) into a crash→SystemReset loop at ~533k inst.
-Mask 0xF + pins `rasr_reserved_bit5_does_not_inflate_region`,
-`rasr_size_field_is_four_bits`. Cargo 713 + 1 pre-existing tail-chain
-failure (stash-proven, §75 WIP). Vendor v155/__doomVer 177.
-
-Remaining wall: `[E][Gauge] ID: Device is not responding` retry
-(~4s guest cadence). Tap shows I2C1 START+0x55 then stall (no
-ADDR/TXIS progression with a BQ27220 regfile peer); WB I2C
-regfile-ACK path is the open question. Display ST7789 peer does not
-exist in engine (init not reached).
-
-## 77. Loop B: Flipper/Zephyr/misc — alias, WB FLASH, RCC SWS, WB I2C TXIS (2026-12-14)
-
-Loop-B (Flipper/Zephyr/misc) defects, each pinned + probe-verified.
-Vendor v157/__doomVer 178. Joint Flipper record with §76 (the deep
-lane owns the MPU RASR fix + asset sweep; coordination via
-`.pw-scratch/flipperloop/loopb-note.md`).
-
-- **Boot flash alias** (`cpu/mem.rs`): main flash mapped a second
-  time at [0, flash.len()) (SYSCFG MEM_MODE reset state). Flipper
-  SystemInit writes VTOR=0 (`str r1,[r3,#8]`, r1=0) — silicon
-  vectors through the alias; without it every VTOR=0 fetch and the
-  `prvPortStartFirstTask` [VTOR] chain BusFaulted at 0. All index
-  sites via flash_off/flash_range; TB region table deliberately
-  excludes the alias (miss-exit). Pins `boot_alias_mirrors_main_flash`,
-  `svc_via_zero_vtor_alias`; `busfault_unmapped_data_access`
-  retargeted 0x0→0x30000000 (null deref reads vector[0] on silicon).
-- **WB55 FLASH @0x58004000 claimed** (`flash.rs wb_layout` +
-  mod.rs claim/flip): was a benign hole — reads 0, writes vanish.
-  `furi_hal_clock_init` writes FLASH_ACR.LATENCY=3 and polls it
-  back forever against a hole. WB seats: ACR@0x00 storage,
-  KEYR@0x08/OPTKEYR@0x0C (canonical unlock seqs), SR@0x10 w1c,
-  CR@0x14 LOCK-live (START latches EOP only — WB erase queues
-  unmodeled), tail verbatim. Pin `wb_seats_acr_keyr_sr_cr`; also
-  enabled the dead `h7_seats_keyr_cr1_sr1_ccr1` (missing #[test]).
-- **RCC WB CFGR SWS precedence** (`rcc.rs wb_read_cfgr`):
-  `(c >> 2) & 0x3 << 2` == `(c>>2) & (0x3<<2)` — shift binds
-  tighter than `&`, so SWS read 0 forever and the guest's
-  post-SW=PLL SWS poll spun. Parens fix; pins extended in
-  `wb_layout_enr_cr_cfgr_csr` (SWS mirrors SW=1/SW=3). Loop C hit
-  the same bug independently (§75) — one fix kept.
-- **WB I2C master TXIS without ADDRCF** (`i2c.rs` dr_write):
-  RM0433/34 master flowcharts have NO ADDRCF step — TXIS asserts
-  on address ACK, RXNE on first byte (ADDRCF clears the
-  slave-mode ADDR bit only). Our WB flow gated TXE/RXNE behind
-  ADDRCF activation, so Flipper's polling gauge driver (waits
-  TXIS directly; disasm-verified: only STOPCF ICR writes exist)
-  stalled at ADDR forever ("Device is not responding" retry).
-  Fix: wb_layout match goes straight to Active with TXE/RXNE
-  posted (tap-deferred RXNE still gated on rx_pending; ADDRCF
-  afterwards is a harmless no-op). Pin
-  `wb_master_tx_txis_without_addrcf`. Direct-register proof
-  (blinky_wb55 + regfile peer): TXIS→ptr→TCR→repeated-START read
-  ID 0x22 0x00→TC→STOPF PASS.
-- **Zephyr 4.3.0 shells boot** (west workspace ~/fwzeph, gnuarmemb
-  + Arduino xpack gcc): nucleo_f429zi (USART3) and nucleo_f411re
-  (USART2) both reach `uart:~$`, `help` lists commands,
-  `version`→4.3.0. Prior "empty UART" probe used the wrong USART.
-- **Zephyr cdc_acm (nucleo_f746zg)**: boots ("USB device support
-  enabled / Wait for DTR"); host enumeration against guest
-  descriptors works (device VID 2fe3/PID 1, config 75B multi-packet,
-  strings "Zephyr Project"/"USBD CDC ACM sample") — but a spurious
-  IRQ79 (CRYP on F746) fatal halts the guest during serial-string
-  fetch. Pend source not isolated (cryp.rs:490 literal 79 is gated
-  on imscr/out_buf, both idle; excLog returned zeros on this path).
-  Open; shells are the Zephyr proof of record.
-- CubeF4 prebuilts: no GitHub releases (404) — st.com login-gated
-  distribution only; skipped per brief (no CubeMX install).
-  FreeRTOS ST demos: in-tree freertos_test covers the engine;
-  ST demo binaries need the same login-gated package — skipped.
-- Gates: cargo i2c group 24/24 incl. new pin; full cargo 709
-  passed / 8 failed — all 8 in concurrent-lane WIP files
-  (cpu/mod.rs FP-return §75, tim pin levels, spi RX FIFO, sdio
-  DMA deferral), none I2C/RCC/mem; isolation by file ownership.
-  test_versions PASS v157, test_usb PASS, test_rtc PASS.
-  Full Flipper guest re-verification of the gauge fix is blocked
-  by that same cpu WIP (step-1 wild-return fault on WB55/FPU
-  path; F407 boot unaffected) — re-probe when it lands.
-
-## 78. OpenMV regression root-caused: boot-alias data split + RASR SIZE is 5 bits (2026-12-14)
-
-The §75 OpenMV4/OpenMV4P step-9 fault (`ldr.w pc,[sp],#4` pop-pc,
-SP=0xFF88 ITCM) is root-caused and fixed. Two stacked defects, both in
-the post-v150 wave:
-
-- **Boot-flash alias data window** (`cpu/mem.rs`): the alias at
-  [0, flash.len()) routed DATA accesses below 0x10000 into the flash
-  array, so OpenMV's ITCM stack stores vanished (pop-pc read 0; the
-  PUSH itself stored nothing — stackwatch-proven). A concurrent lane
-  generalized this into `alias_data_low` (default true; JS clears it
-  for h743/h745 hints in `site/emulator.js`), but direct
-  `createEmulator` callers passing no hint kept the broken default.
-  Fix: the JS hint derivation falls back to the SVD `<name>` device
-  match when no explicit hint is given. FETCHES alias at any low
-  address (`flash_range_fetch` + new `fetch32` for vector-table
-  reads in `cpu/mod.rs` take_exception — vector fetch is
-  fetch-class, not data-class; this is what actually cures
-  VTOR=0 entry). Pins: `boot_alias_mirrors_main_flash` (split
-  asserted) + `svc_via_zero_vtor_alias` (failed on data read32,
-  passes on fetch32).
-- **MPU RASR SIZE is 5 bits [5:1]**, not 4: CMSIS
-  `MPU_RASR_SIZE_Msk (0x1F<<1)`, HAL sizes to 0x1F, F103 SVD field
-  width 5. The §76 Flipper-lane 0xF mask was WRONG — it broke every
-  region >64KB (OpenMV4P's 32MB SDRAM region decoded as 512B →
-  MemManage DACCVIOL at base+0x200 in sdram_test → __fatal_error
-  blink). Restored 0x1F; pins `rasr_size_field_is_five_bits` +
-  `rasr_flipper_pattern_decodes_by_srd` (0xF0027 = SIZE19/SRD0/AP0
-  covering [0,1MB)). Flipper re-probed on the restored mask: boots
-  to FuriHal Init OK ×8, CFSR=0 (its §76 crash-loop was the
-  vector-fetch class, cured by fetch32 — the mask was never the
-  mechanism). Bisect exonerations on the way: tail-chain args,
-  PSP/MSP banking, ret_lazy, NONBASETHRDENA polarity, MSR CONTROL
-  FPCA (restored correct `(control & 4) | v`), TIM pin resolver,
-  SDIO deferral, SPI RX FIFO — all experiment gates removed.
-
-Gates: OpenMV4 REPL PASS + OpenMV4P REPL PASS (both durable in
-`npm test`), USB PASS, PYB PASS, Flipper boot PASS, cargo mpu pins
-green. Vendor v163 / __doomVer 183. Loop D also landed in this
-window: Klipper F407/F429 identify PASS, Marlin BTT_E3_RRF
-banner+M115 PASS, PX4 FMUv6x deep boot (nsh panic open), IWDG
-LSI-rate fix, H7 OTP2/USB33/SPI-SUSP pins (§75-77 lanes + loop D
-report in `.pw-scratch/loopd/`). Nothing committed.
-
-## 79. BF board presets verified + SPI tap starvation fix (2026-12-14)
-
-Loop A follow-up complete: actual BF board presets applied over
-USB-CDC CLI on the generic F405 image (F407 map + CCM), saved,
-rebooted — **SPEEDYBEEF4: ICM42688P enabled** (~516K SPI1 tap
-bytes), **KAKUTEF4V2: MPU6000 enabled** (~527K tap bytes), both
-`CONFIGURED` + `DEVICES DETECTED: SPI=1`. Key preset ingredient:
-SPI bus pin resources (`resource SPI_SCK/SDI/SDO`) must exist
-before any bus clocks. Logs in `.pw-scratch/droneloop/` (p43/p44/p46).
-
-Defect fixed en route: **SPI taps starved on shared buses** —
-`Spi::sel_state` returned only the selected peer (MISO source), so
-taps (last in device list) got zero bytes whenever a regfile/flash
-peer was CS-selected. Taps are now passive observers broadcast
-(`tap_observe`, CS-aware, no double-delivery when itself selected)
-at all three transfer sites. Pin
-`tap_observes_bytes_while_cs_peer_selected`; cargo 722 green at
-lane close, re-verified on v163.
-
-Follow-ups spawned: BMI270 SPI turnaround-byte framing
-(SpiRegFile variant; reads land one byte early today) and the
-MAX7456 OSD gate (settings persist yet zero SPI clocking —
-bf_max7456.c csTag/spiDevice/IOIsFreeOrPreinit gates, guest-RAM
-discrimination queued). Nothing committed.
-
-## 80. Zephyr IRQ79 + PX4 nsh panic discriminated: F7 OTP, ICSR RO fields, H7 BKPSRAM (2026-12-14)
-
-Both walls from §77/loop D closed with model fixes + pins (cargo
-743 green, vendor v164):
-
-- **Zephyr cdc_acm "spurious IRQ79" was two stacked defects.**
-  (1) Missing F7 OTP/UID window: Zephyr hwinfo reads UID at
-  0x1FF0F420 for the USB serial string; our OTP windows covered
-  F4/H7 but not F7 (0x1FF0F000..0x1FF0F800 now mapped read-0).
-  (2) **ICSR VECTACTIVE corruption** (scb.rs): `write_icsr` stored
-  the RO low fields and OR-accumulated them, so an RMW
-  `ICSR |= PENDSVSET` in handler context poisoned VECTACTIVE
-  (83→15→95) and Zephyr's fault handler reported "IRQ 79". RO
-  fields are never stored now; reads mask stored [22:0] before
-  composing live state. Pin `icsr_vectactive_ignores_rmw_writeback`
-  replays the exact sequence. Post-fix Zephyr enumerates fully
-  incl. serial string; remaining wall = SET_LINE_CODING EP0
-  stall (`udc_stm32: ep 0x00 queue is empty`) — follow-up hunt
-  spawned (dwc2 UDC control-write data stage).
-- **PX4 FMUv6x nsh panic**: `ldrh [r4,#6]` r4=0x38800000 is the
-  H7 **BKPSRAM** base (4KB) — silicon RAM we didn't map. Now an
-  intrinsic FlatMemory region (pin
-  `bkpsram_h7_window_stores_and_reads_back`). Fresh re-probe on
-  the original recipe: 35767 UART bytes, Fault Log Armed, zero
-  PANIC. MTD spam = absent SPI-flash harness peer (config, not
-  model); mkfatfs INVPC cadence wall unchanged (§70/71).
-
-Gates: pins green locally (otp/bkpsram/icsr), test_usb + PYB PASS,
-test:wasm EXIT 0 at lane close. Probes in
-`.pw-scratch/zephyr_px4_hunt/`. Nothing committed.
-
-## 81. TIM DT shaping exact for all OC modes + WWDG PCLK rate (2026-12-14)
-
-- **TIM dead-time**: the §68 analytic distance law covered PWM1/PWM2
-  only; modes 0-5 (frozen/active/inactive/toggle/force) passed
-  through unshaped. Now exact edge-stamp shaping in a `tick_total`
-  elapsed-ticks domain (runs on tDTS even with CEN=0): rising edges
-  delayed DT, falling immediate, sub-DT pulses swallowed, per
-  RM0090 for every mode. OCREF combining itself remains unmodeled
-  (pre-existing, DT-independent; shaping keys off ref edges).
-  Pins: `tim1_toggle_force_dt_pin_levels` (fails pre-fix:
-  passthrough shows both-on at draw3) + mock `t_tim_pins` toggle
-  phase. Combined-channel combining stays a documented store.
-- **WWDG rate**: was flat `256×prescaler` (~64× too fast); now
-  `4096 × prescaler × SYSCLK/PCLK1` cycles/tick with PCLK1
-  published by RCC (`pclk1_hz()`, reset fallback SYSCLK) — mirror
-  of loop D's IWDG LSI law. Pin `wwdg_expires_at_pclk_rate`;
-  window semantics untouched; `test_wwdg`/`test_wwdg_window`
-  PASS within existing budgets (bins byte-identical).
-
-Gates: cargo 743, mock 381, tim_deadtime matrix 18/18, versions
-v166 PASS (both targets rebuilt byte-identical). Nothing committed.
-
-## 82. Flipper gauge CLEARED (WB I2C RELOAD rearm) + PX4 re-probes (2026-12-14)
-
-- **Flipper gauge timeout cleared**: WB I2C RELOAD continuation —
-  guest rewrites CR2 with fresh NBYTES + AUTOEND but RELOAD cleared
-  and no START; our model re-armed the byte counter only when the
-  rewrite itself had RELOAD=1, so TCR stuck and STOPF never came.
-  Rearm now fires on any START-less CR2 rewrite while TCR pending.
-  Pin `wb_tcr_reload_rearm_without_reload_bit`. Guest now:
-  `[E][Gauge] Resetting device` → quiet (stateful tap peer;
-  dumb regfile next rejects device-number per TI subcommand
-  semantics — peer fidelity, continuation agent spawned with
-  BQ27220 stateful peer + ST7789 assessment).
-- **PX4 FMUv3**: supported recipe (v115 bin) identical to §55/§70
-  records (Fault Log Armed → mkfatfs trigger @19.4M, fault-free).
-  Loopd default-bin loud halt @11.2M is build-specific
-  (cadence-independent, faithful-guest verdict — no pin).
-- **PX4 FMUv6x**: deepest prior record reproduced fault-free
-  (35,624 UART bytes / 656 MTD lines / 140M inst); wall = MTD
-  SPI-flash peer config (continuation agent spawned).
-
-## 83. HRTIM capture live + MDMA SSIZE/DSIZE packing (2026-12-14)
-
-- **HRTIM capture**: SWCPT/UDPCPT/EXEV1..10CPT via new
-  `hrtim_inject_event` export (no EEFx pin layer); CPTxR latches
-  CNT/PER, CPTxIF pends via DIER; CPTxR read-only, DIR reads 0.
-  Pins: 4 native + `site/test_hrtim_capture.mjs` (13 checks, wired
-  into npm test). Still documented stores with exact reasons:
-  cross-timer triggers (no attribution source in-repo), chopper
-  (RM-only carrier table), burst (external-pin BMCLK), ADC
-  trigger (no trigger fabric).
-- **MDMA packing**: PKE pack/unpack + PAM pad modes (00 zero /
-  01 sign-extend / 10 left-align, PAM=11 raw) in both drains
-  (Rust sync + JS mirror); DAR advances by packed length.
-  Declined: SINCOS/DINCOS≠0 → raw copy; endian/burst stores.
-  Pins: 3 native + `site/test_mdma_pack.mjs` (12 checks, wired
-  into npm test).
-
-Gates: cargo 743, mock 381, versions v167 PASS.
-
-## 84. F1 AFIO remap live (TIM pads) + Cortex-M3 strict mode (2026-12-14)
-
-- **AFIO**: MAPR store masks corrected (RW [20:0] + SWJ_CFG;
-  MAPR2 0x07E0), CAN_REMAP pinned at [14:13] (probe's bit22 was
-  wrong), USART3 added. TIM1-4 pin remaps now move pads through
-  the real IDR path (atomics-only resolver after the F4 one):
-  pin `f1_tim_remap_moves_oc_pad` (PA0→PA15 via MAPR=2). SPI1/
-  I2C1/USART/CAN remap fields store+readback only — those F1
-  models have no pin routing (documented non-consumers).
-- **M3 strict**: `set_m3_strict` export + memcm3 board/chat wiring
-  mirroring CM0 (strict_cm3 in boards.js/stm32f4.js, emulator opt,
-  TB declines). Gates whole VFP space/TBB-TBH/FB-DSP/SMLALD →
-  UsageFault/HardFault via usage_target; M3-legal set (MOVW,
-  SDIV, SMMLA, barriers...) runs. 7 pins, all fail pre-fix class.
-
-Gates: 10 filtered pins green locally post-merge, F103 pilot +
-strict transcript PASS (lane), versions v167. Docs synced x3.
-
-## 85. Bare-metal matrix families: F446RE / F412CE / F417IG (2026-12-14)
-
-Full portable demo set built + matrix-run for the three newest
-boards: filtered 135 entries (123 PASS + 12 honest expectFail,
-0 ALERT), **full matrix 329 pass / 0 fail**, cargo 743. F446
-expectFails = absent CRYP/HASH/RNG + no I2S3ext owner conflict +
-no LTDC; F412 = + no DAC/DCMI/SAI; F417 = no SAI/LTDC.
-Defect fixed: ST F446 SVD omits I2S2ext @0x40003400 → guarded
-explicit slot in from_svd (QSPI pattern), pin
-`f446_map_claims_i2s_ext_slots`. Firmware fix: gpio_k startup
-STACK_TOP macro (F429 bin byte-identical). Bundle 240 → 346
-firmwares (+106 presets), boards/app/console wiring done,
-3 new browser cases PASS in-page. `i2s_sai_test_f446` kept
-matrix-only (expectFail), not a preset. Nothing committed.
-
-## 86. Zephyr SET_LINE_CODING stall = harness bug; durable CDC test (2026-12-14)
-
-The §80 follow-up hunt verdict: **faithful guest, harness packet
-bug**. The probe sent SET_LINE_CODING with the `7` in wIndex
-(wLength=0); Zephyr's UDC classifies by wLength → NO_DATA →
-CDC ctrl handler rejects wLength(0)!=7 → EP0 stall. Register/PC
-evidence in `.pw-scratch/zephyr_px4_hunt/REPORT_slc.md` (guest
-Setup bytes byte-identical to sent; `udc_ctrl_update_stage`
-loads wLength=0; stall edge at +3320 inst). Model PKTSTS/EP0
-semantics exonerated — our own usb_cdc_test "worked" with the
-same wrong packet only because it never reads wLength. With
-spec-correct packets: full enum → line coding → DTR →
-GET_LINE_CODING → bulk echo byte-exact. Folded into
-`site/test_zephyr_cdc.mjs` (asset `firmware/zephyr_cdc_f746/
-zephyr.bin`, 64KB west build) wired into `npm test` after
-test_f746_usb — PASS standalone. No model change. Nothing committed.
-
-## 87. Crazyflie/ODrive loop: six model defects + two protocol proofs (2026-12-14)
-
-- **Crazyflie cf2** (bitcraze @7adfec6): boots FreeRTOS, USB
-  enumeration (0483:5740) + vendor link-switch (bmRequestType
-  0x41; 0x40 reads as GET_STATUS) → CRTP console fragments +
-  TOC queries answered. Harness peers required: PA4 TXEN driven
-  low (undriven = "buffer full", syslink DMA stalls), MPU9250
-  imu peer on I2C3 @0x69 (passes WHO check). Self-test banner
-  blocked by storage peer (see open item).
-- **ODrive v3.6-56V** (@3a2e4dd): enumeration (1209:0D32) +
-  ASCII protocol `r vbus_voltage` → `12.000000` on EP1. PASS.
-- **DroneCAN**: documented skip (CANtact is F042/M0 SLCAN;
-  Zubax unreachable) — no cheap F4 asset exists.
-
-Defects fixed (each pinned, verified locally 5/5):
-1. NVIC IPR implemented-bits mask 0xF0 (FreeRTOS bit-probe read
-   0xFF → ucMaxSysCallPriority wrong → assert recursion).
-2. DMA reserved-offset panic (stream ≥8 reads past Stream7 →
-   wasm panic + RefCell poison): bounds-guarded read-0/ignore.
-3. Boot-alias data window family split (`alias_data_low` flag —
-   the mechanism behind §78's JS hint gate).
-4. FA extend rotation decode: rotation nibble is 8+rot, arms
-   accepted only 8 → loud halt on `uxtb.w …,ror #24`.
-5. OTP erased state reads 0xFF (was 0x00; ODrive branches on it).
-6. TIM IRQ map: dead seats (TIM9/13/14/8) corrected to silicon
-   shared vectors + per-event pend routing TIM1/TIM8.
-
-Open item spawned: Crazyflie + EEPROM peer cadence-dependent
-HardFault in logInit CRC walk (len=-1 @entry 300, step≥20k only)
-— IRQ/DMA-window discrimination queued. Gates: cargo pins green,
-test_usb PASS, versions v170. Nothing committed.
-
-## 88. Loop A follow-ups closed: BMI270 framing + DMA TCIE-at-EN defect; MAX7456 = HD-default gate (2026-12-14)
-
-Both §79 follow-ups resolved (logs `.pw-scratch/droneloop/p47`-p58,
-q1-q9 chains). Cargo 750/750 single-threaded; vendor v171;
-`test_inav_cli` + mock-consumer + `test_usb` PASS. Nothing committed.
-
-- **BMI270 SPI framing** (`spi_regfile.rs FRAMING_BMI270=3`):
-  MFRC shape plus one dummy turnaround byte before read data
-  (writes have no dummy; BF bmi270RegisterRead discards data[0],
-  acc/gyro reads index from byte2 — wire-verified in the driver
-  source). `ext_devices.imu` kind `bmi270` selects it (emulator.js
-  framing map accepts `'bmi270'`/3). Pin
-  `bmi270_dummy_turnaround_byte_before_read_data` (byte-exact wire
-  replies; pre-fix landed one byte early [0,36,171] vs [0,0,36]).
-- **DMA TCIE-at-EN defect** (`dma.rs`): the EN-write arm pended the
-  stream IRQ immediately when TCIE was set (both F4 and F1 arms) —
-  silicon pends only at terminal count. Detection needed the
-  framing fix first: after BMI270 config completed, the first gyro
-  DMA read faulted in BF's `spiIrqHandler` on its SECOND invocation
-  (EN-time pend advanced/freed the segment list; completion pend
-  then dereferenced `curSegment==BUS_SPI_FREE` through the boot
-  alias into the vector table — faultwatch step(1) ring + SEG396
-  dump proof). Fix: no pend at EN (DBM TEIF error pend kept);
-  pin `en_write_with_tcie_does_not_pend_until_completion`
-  (fail-pre: EN pends). Two older tests encoded the EN-time pend
-  (`f1_dma2_five_channels` assertion rewritten to completion-time;
-  `f1_completion_fanout` polluted by the pin's process-global latch
-  — pin now consumes it).
-- **BMI270 end-to-end**: SPEEDYBEEF4 preset (SPI1 A5/A6/A7, CS PA4)
-  → `GYRO: (1) BMI270 enabled`, `ACC: BMI270`, GYRO rate 3205
-  (p53). Pre-fix state was `GYRO: None` at 8092 tap bytes of retries.
-- **MAX7456 gate identified — not a model defect**: with every
-  resource/setting correct and persisted (OSD_CS, bus pins,
-  `max7456_spi_bus`, `osd_displayport_device=MAX7456` — all proven
-  by post-reboot CLI reads), zero SPI clocked on SPI2 and SPI3,
-  CS-pin and pin-set variants alike. Root cause: the unified
-  F405 build defaults `vcd_video_system=HD` (USE_OSD_HD), and
-  BF init forces the MSP displayport when HD — `max7456Init` is
-  never reached. Preset completion = `set vcd_video_system = PAL`.
-  Two peer-image fidelity fixes then surfaced in sequence:
-  OSDM (0x0C) must read 0x1B (seeded block had 0x18 → NOT_FOUND),
-  and VM0 seed 0x12→0x10 (VP bit only: BF polls reset bit1==0
-  after its 0x02 write; iNav polls VP bit4 — 0x10 satisfies both;
-  iNav CLI regression PASS).
-- **MAX7456 end-to-end**: KakuteF4V2 preset + PAL →
-  `OSD: MAX7456 (30 x 16)`, 8642 SPI3 tap bytes (END_STRING →
-  OSDM read → CMAL type-detect → VM0 reset+poll → brightness →
-  periodic heartbeat redraw) (p58).
-- Versions: VENDOR_V 170→171 (bumped after re-checking current;
-  concurrent lanes had moved 167→170 mid-session), emulator.js
-  v44, app.js v121, emu-worker v64, doom.js v138 / `__doomVer` 191,
-  doom-worker v160. Both wasm targets rebuilt (LTO=off), 16 SVDs
-  restored, `test_versions` PASS (22 refs). Nothing committed.
-
-## 89. Robot-firmware loop: Pybricks hubs enumerate, BT init is the wall (2026-12-14)
-
-Official assets booted in `.pw-scratch/robotloop/` (probe scripts +
-logs kept; REPORT.md there has the per-target table).
-
-- **Pybricks SPIKE Prime (v4.1.3 prime_hub_f4, STM32F413 @0x08010000)
-  enumerates fully** on the F407 map: devdesc VID0694:PID0009,
-  75B CDC config (EP1 bulk + EP2 int), strings, SET_ADDRESS,
-  SET_CONFIGURATION. REPL eval blocked downstream (below).
-  Link base correction: FLASH_FIRMWARE origin 0x08010000 (platform.ld),
-  NOT the Makefile TEXT0_ADDR 0x08008000 (DFU bootloader slot).
-  Essential hub same story @0x08008000 (enumerates identical).
-  Technic (L431 @0x08008000, L476 map): fault-free into driver-init
-  await, no USB/UART output in 60M inst.
-- **Blocker (precise)**: pbdrv_init busy-wait never drains — the
-  CC2564C BT init (USART2 + DMA1 S6TX/S7RX) awaits HCI responses
-  forever without the chip; pbsys_init (system_poll IWDG pets,
-  serial thread) never starts → IWDG reboot loop every ~3.2M inst.
-  Harness HCI responder: synthesized Command Completes land
-  correctly in the guest RX DMA ring buffer (verified bytes) but
-  btstack's H4/power-on path still never accepts HCI_Reset
-  (retries ×5/120M inst) — narrowed to btstack run-loop/RxCplt
-  delivery vs model DMA-completion latching; unresolved in timebox.
-  Two harness prerequisites proven: VBUS=PA9 driven high before
-  boot, and CPACR=0xF00000 poked (LEGO DFU bootloader enables the
-  FPU before jumping; direct-booted images otherwise NOCP-fault
-  at the first pbio float math — CFSR UFSR.NOCP).
-- **SimpleFOC PASS**: Arduino-FOC 2.4.0 (git clone 15MB, no
-  PlatformIO needed/installed) + focsmoke.ino compiled via
-  arduino-cli GenF4 GENERIC_F407VGTX (41.7KB); UART banner
-  `SimpleFOC STM32F4 smoke boot` in-emulator (then blocks in
-  sensor/FOC calib as expected without peers).
-- **ROSbot 2.0 BLOCKED at sensor init**: rosbot-stm32-firmware
-  0.16.2 firmware_diff.bin (mbed) boots fault-free on F407 and
-  parks in an init retry loop (mbed wait_us(5) poll @0x800317c
-  from init @0x80005f4), no UART/USB output in 80M inst.
-- **Pololu Tic SKIP (documented)**: device firmware is
-  closed-source; the official .fmi (v1.09, file 0J2067) blocks are
-  scrambled (high entropy under hex/XOR/word transforms; the open
-  host stack sends blocks raw — descrambling lives in the closed
-  bootloader). No buildable source exists publicly.
-
-Defects fixed (each pinned):
-- **SPI master BSY clears at byte-time end** (was: latch until DR
-  read — HAL's BSY poll hung Pybricks in DMA1_S4 IRQ, SysTick
-  starved). `master_bsy_clears_at_byte_time_without_dr_read`.
-- **I2C regfile clear-on-read masks** (`i2c_register_regfile_ex` +
-  emulator.js `clearOnRead`): LSM6DS3TR-C CTRL3 SW_RESET shape.
-  `clear_on_read_bits_self_clear_after_read`. (Prime/Essential IMU
-  peers ride this: `ext_devices.imu {kind:'lsm6ds3tr_c', i2c}`.)
-- **F4 I2C STOPF sets on STOP** (was: never set on the F4 path —
-  only the WB latch existed; HAL EV completion paths wait on it).
-  `stopf_sets_on_stop_and_clears_by_sr1_cr1_sequence`.
-- **UART RX DMA completion gated on queued bytes** (JS driver
-  phantom-completed peri→mem UART DMA with zeros on an empty RX
-  queue, desyncing byte-stream parsers): `dma_peek_pending` +
-  `uart_rx_available` exports; wProcessDma leaves gated transfers
-  staged. Pin `rx_available_counts_queue`.
-- Pre-existing tree bug en route: cpu/mem.rs OTP read_range used a
-  let-chain (illegal on edition 2021) — nested-if rewrite.
-
-Gates: cargo 756/756 single-threaded, mock-consumer 381 PASS,
-test_usb PASS, versions PASS (v173 at close; concurrent lanes
-rebuilt over this loop's changes). Nothing committed.
-
-## 90. Crazyflie EEPROM cadence fault = GE flags dropped on exception return (2026-12-14)
-
-Core defect, one line (`cpu/mod.rs:975`): `exception_return`
-restored xPSR with mask 0xF8000000 (NZCVQ only), dropping
-GE[19:16]. Entry stacking already wrote full xPSR; MRS APSR
-already returned NZCVQ+GE (§22); only the restore was wrong.
-Trace-proven faulting window: logInit's word-wise strlen runs
-`uadd8` (sets GE) → USB IRQ taken → 6 tail-chains → return →
-`sel` consumes stale GE → false zero-byte → strlen returns -6
-→ len=0xFFFFFFFF → CRC marches to RAM-top (BFAR 0x20030000).
-Per-step pend latching phase-aligns the take into the
-uadd8→sel window only at coarse cadences (PX4 §70 class); the
-EEPROM peer times the walk into it. Fix mask → 0xF80F0000;
-pin `exception_return_restores_ge_flags` (fails pre-fix).
-Post-fix: CRC walk completes, DECK_DISCOVERY + MPU9250 [OK]
-reached. Cargo 756/756, versions v173.
-
-Exposed follow-up (spawned): sensorsInit `pop {r3,r4,r5,pc}`
-@0x08018c14 BFAR=0xffff1fe5, EEPROM-gated, step(1)-clean —
-same quantization family suspected, own trace hunt queued.
-Nothing committed.
-
-## 91. PX4 FMUv6x MTD solved: FM25V02A FRAM profile + WB I2C flag/deferral defects (2026-12-14)
-
-Board config re-derived (PX4 v1.18 fmu-v6x): MTD is **FM25V02A
-FRAM** (32KB) on SPI5 CS=PG7 + 24LC64T EEPROMs (I2C3 @0x51,
-I2C4 @0x50) — not NOR flash; loopd's JEDEC bind could never
-attach. Fixes (each pinned, verified locally 4/4):
-1. `SpiRegFile` ramtron configurable addrLen+RDID
-   (`set_ramtron_profile`, `add_spi_ramtron` export; default
-   FM25V10 unchanged). Pin `ramtron_fm25v02a_profile_rdid_and_2byte_addr`.
-2. WB I2C TXE/TXIS + RXNE now clear at TC (latched forever
-   before; NuttX else-if ISR took BAD_STATE → -EIO every
-   transfer). Pin `wb_txis_rxne_clear_at_tc`; AUTOEND ends
-   STOPF-only per silicon (older tests corrected).
-3. TC/TCR clear on STOP generation (latched TC re-pended EV
-   forever). Pin `wb_eeprom_write_read_roundtrip`.
-4. WB IRQ bus-time deferral: EV/ER pends land ~2048 inst later
-   (drained at run-loop 16-inst publish; flags instant for
-   polling) — synchronous completion raced the guest thread's
-   semaphore registration (missed post). Pin
-   `wb_irq_pend_deferred_by_bus_time`.
-
-Result: all MTD attach, 0 failure lines (was 656), Fault Log
-Armed, fault-free 2B inst. Next wall (spawned): silent loop in
-a later init phase (SPI-config/ioctl helper PCs, no traffic) —
-sensor-autodetect/param phase beyond MTD. FMUv3 supported
-recipe PASS on v175 (regression guard). Cargo 756, versions
-v175/__doomVer 195. Nothing committed.
-
-## 92. Flipper gauge peer + ST756x display device + WB RCC SPI2 bit14 (2026-12-14)
-
-Continuation of §82. Full record `.pw-scratch/flipperloop/REPORT2.md`;
-probe `probe_bq27220.mjs` (re-downloaded f18 1.5.1 core1 510,052 B
-after a .pw-scratch wipe mid-session).
-
-- **Stateful BQ27220 tap peer** (probe-side JS): CONTROL subcommands
-  (0x0001 DEVICE_NUMBER→0x0220 at MACData 0x40, 0x0041 RESET, 0x0030
-  SEAL, 0x0091 EXIT_CFG, unseal keys 0x0414/0x3672, full-access
-  0xFFFFx2), OperationStatus INITCOMP/CFGUPDATE/SEC state machine,
-  DF select via 0x3E/0x3F, provisioning writes committed on checksum
-  (0xFF-sum16 @0x60) — 26/26 commits, 0 mismatches. Guest completes
-  reset + profile load + seal; power thread then polls the gauge.
-  Plus BQ25896 regfile @0x6A and WB RNG host-entropy seeding (the
-  guest's RM0434 loop treats model SECS=pool-empty as fatal).
-- **Display is ST756x-page, not ST7789** (wire capture): init
-  E2 A2 A0 C8 40 25 81 20 2F A4 AF, then B0+page/10/00 + 128 data
-  bytes x8 pages/frame. Implemented `processSt756x` +
-  `ext_devices.st756x` + `emu.st756x` in site/emulator.js (framing-
-  free: guest leaves CS PC3 in AF mode, no CS edges reach the tap).
-  Probe proof: 18 frames, 616/1024 fb bytes lit.
-- **Model defect (pinned)**: WB RCC APB1ENR1/APB1RSTR1 dropped bit14
-  (SPI2EN/RST) in both arms — `furi_hal_bus_enable(26)` crashed
-  GuiSrv at first display acquire (RSTR check). Canon bit14 added;
-  pin extended in `wb_layout_enr_cr_cfgr_csr`. Cargo 756/756.
-- Furthest marker: `[AnimationManager] Select 'L1_Tv_128x47'` +
-  continuous GUI frames. Nothing committed.
-
-## 93. Pybricks BT HCI: responder bug + F4 NDTR-live-until-TC defect (2026-12-14)
-
-The §89 wall discriminated: **model delivery was correct**; the
-stall was a malformed harness HCI responder — Command Complete
-replies missed `num_hci_command_packets` (`04 0E 03 00 lo hi`
-vs correct `04 0E 04 01 lo hi 00`); btstack never retires a
-pending command on num_cmd=0. Trail-proven: DMA TC IRQ47 →
-HAL callback → run-loop trigger → H4 process, buffers
-byte-exact. IDLE-line hypothesis refuted (IDLEIE=0).
-
-One real model defect fixed en route: F4 DMA NDTR/EN settled
-to 0/clear at EN-write instead of living until TC (F1/silicon
-semantics) — garbage arm sizes for btstack's sz1→sz2→szN
-receive chain. Pin `f4_ndtr_and_en_live_until_tc`.
-
-Post-fix: HCI_Reset accepted, full CC2564C init sequence runs
-(patch load 0xFF05×26, BD_ADDR, LE params through 0x2017 #2);
-next failure is responder event-type fidelity (Command Status
-vs Complete) — CC2564C-faithful responder agent spawned.
-pbdrv_init not yet drained; REPL not reached. Cargo DMA subset
-67/67 at lane close; versions v176+ at close. Nothing committed.
-
-## 94. PX4 FMUv6x post-MTD spin: SDIO CMDR gate + bind targeting defects (2026-12-14)
-
-Spin identity: NuttX `stm32_waitresponse` polling SDMMC2 STAR
-for CMDREND — the model dropped every command. Two defects:
-1. **CMDR trigger gate** (sdio.rs): issue required
-   CMDTRANS|WAITINT; NuttX H7 issues non-data commands with
-   CPSMEN(bit12)|WAITRESP[9:8] only. Trigger now includes
-   CPSMEN (bit11 F4/F7, bit12 H7); WAITRESP decoded per-write
-   by CPSMEN position (H7 [9:8]); bound NO_RESPONSE latches
-   CMDSENT. Pins `h7_sdmmc2_cpsmen_trigger_bound_cmdrend`,
-   `h7_sdmmc2_cpsmen_trigger_unbound_ctimeout`,
-   `h7_bound_cmd0_latches_cmdsent`.
-2. **Bind targeting** (mod.rs): `sdio_bind_card` bound only the
-   first Sdio slot; FMUv6x defconfig uses SDMMC2 only. Now binds
-   every slot; probes prefer first bound. Pin
-   `sdio_bind_card_reaches_sdmmc1_and_sdmmc2`.
-
-Result: banner → SDMMC2 identify → mount-fail ×3 (erased
-image) → mkfs formatting runs, then cadence-dependent
-HardFault family (§70/71 phase-lock: 200k PRECISERR post-svc,
-50k INVPC, 2k PRECISERR waitresponse). nsh not reached at
-tested cadences; fine-cadence probe spawned (markers only,
-no timing tweaks per §71). Cargo sdio 15/15, mock 386,
-versions v177. Nothing committed.
-
-## 95. Tier-2 variants: F469I / F769II / H742II / H750VB / G491RE (2026-12-14)
-
-All five wired (boards/CHIPS/docs/bundle 404 firmwares; 29 SVDs):
-F469 full family 54 matrix PASS (comprehensive honest expectFail
-— firmware DEV_ID allowlist predates 0x434); F769 eth trio +
-blinky PASS (no Arduino FQBN in core 2.12); H742 blinky + Arduino
-PASS (peripheral-identical to H743); G491 blinky PASS. DEV_IDs
-sourced from LL headers except G491 0x479 ASSUMPTION.
-
-Defect fixed: H750's merged `ETH` SVD block was a benign-0 hole
-(`EthernetMac::new` didn't match the single-block name) —
-`"ETH"` → Mac alias + slot clamped to MAC window so DMA
-fallback claims +0x1000. Pin
-`h750_eth_merged_block_claims_mac_and_dma` (verified locally).
-
-Honest FAILs → hunt spawned: WeAct H750 Arduino spins in
-ExitRun0Mode (HSE-ready not composed on that clock path) and
-generic G491RE Arduino never reaches Serial (G4 clock wait,
-same class as Tier-1 nucleo_g431kb). Versions v178. Nothing committed.
-
-## 96. M33 port S0+S1: v8-M NS subset transcribed from rsemu-cpu-arm (2026-12-14)
-
-rsemu audit (`.pw-scratch/rsemu_audit/REPORT.md`): rsemu-cpu-arm
-0.4.5 (MIT) v8-M is essentially complete for Mainline (TT family,
-SG, BXNS, AcqRel, PMSAv8, SAU/IDAU, three security tiers;
-absent: LDRAA/LDRAB, PACBTI, Helium). S0+S1 landed here:
-- S0 plumbing: `v8m`/`tz` flags (m3_strict pattern), msplim/
-  psplim regs, local exclusive monitor, V8M_ACTIVE atomic (CCR
-  RES1 0x201); TB/fused decline under v8m (emulator.js gates +
-  run()-central fusion stand-down).
-- S1 NS insns (rsemu attribution in code): SG=NOP, BXNS/BLXNS
-  UNDEFINED, TT/TTT in STREX shape (TTA/TTAT UNDEFINED; TT
-  bridged to PMSAv7 until S2), LDA/STL/LDAEX/STLEX B/H/W with
-  mandatory alignment, MSPLIM/PSPLIM + STKOF on PUSH/SUB-SP/
-  STMDB + entry clamp, v8 EXC_RETURN decode (illegal → INVPC;
-  FNC_RETURN -> S4), UNDEFINSTR→UsageFault ladder under v8m.
-- 16 native pins (encodings transcribed from rsemu v8mtests;
-  fail-pre = compile failure, fields absent). Verified locally
-  16/16. rsemu oracle: v8mtests 69/69 on their side.
-
-S2 PMSAv8 + S3 SecureOnly spawned next; S4 full TrustZone after.
-Helium unchanged (no MIT/Rust source; Renode/QEMU oracle only;
-m33mu AGPL = black-box oracle only). Versions v179. Nothing committed.
-
-## 97. PX4 FMUv6x fine-cadence nsh probe: NOT reachable (§70 family holds) (2026-12-14)
-
-Whole-run cadence sweep on the §94 recipe (fram02ee peers):
-2000 → boot-alias spin, 0 UART @2.19B; 500 → PRECISERR
-BFAR=0x24 @2.76M inst (bit-exact across v177/v178);
-100 → pre-banner spin @945M; 200k→500 switch at formatting
-→ panic @276M. No arm reached nsh>. Finer quantization
-relocates the §70/71 phase-lock strike *earlier*, it does not
-dodge it. Verdict: accepted documented limitation (same class
-as FMUv3 mkfatfs); no timing tweaks per §71. Probe records in
-`.pw-scratch/px4mtd2/nshprobe/`. Nothing committed.
-
-## 98. Crazyflie sensorsInit: DMA duplicate-staging defect fixed; residual = cadence race (2026-12-14)
-
-Defect: DMA CR-write arms staged on *any* EN=1 write — Crazyflie's
-I2C EV ISR re-enables the live I2C1 RX stream ("Renode workaround"
-DMA_Cmd(ENABLE)), staging the identical transfer twice (proven
-in service log + in-core watch). Fix: stage only on EN 0→1 edge
-(F4+F1), but re-arm the intr-info snapshot on every EN=1 write
-(guest arms TCIE after DMA_Cmd — TIE bits are live-configurable
-on silicon; gating both broke boot at PendSV). Pin
-`en_rewrite_while_enabled_does_not_restage` (verified locally).
-
-Residual fault (documented race, §70 family, not tuned): the
-single deferred JS DMA service lands after the caller's frame
-died, overwriting sensorsInit's saved-r5 slot top half with
-stale EEPROM bytes (FF FF → pop r5=0xffff1fe5 → strb BFAR).
-Threshold measured: step≤5000 clean (sensorsInit completes:
-MPU9250 [OK], EEPROM [OK], `About to run tests`); step≥10000
-faults; step(1) clean. On silicon the beats land during wire
-time while the guest is blocked in i2cdrvRead. xPSR audit clean
-(GE mask verified, no further mask defect). Versions v179.
-Nothing committed.
-
-## 99. Arduino clock-ready walls closed: H750 PWR prefix + G4 HSI48RDY/VOSF (2026-12-14)
-
-- **WeAct H750VB ExitRun0Mode spin**: polls PWR_CSR1.ACTvOSRDY
-  (bit13) forever. Not RCC — PWR: the H750 SVD spells registers
-  `PWR_CPUCR`; H7-layout detection required exact `CPUCR`, so the
-  slot ran F4 layout (CR3 writes vanished, CSR1 lacked bit13).
-  Detection now accepts the prefixed name. Pin
-  `h750_pwr_h7_layout_flips_on_prefixed_svd`.
-- **Generic G491RE (+ Tier1 nucleo_g431kb)**: HAL polls
-  RCC_CRRCR.HSI48RDY (bit1) → error 3 → SystemClock error-spin.
-  Two G4 gaps: HSI48RDY never composed (verbatim CRRCR store) —
-  now SVD-content-flagged composition (G4/L432 only; WB/L476 keep
-  verbatim law); and `g4_sr2` VOSF polarity inverted (silicon:
-  1=in-progress, HAL waits 0) + CR1 VOS-write settle re-arm.
-  Pins `wb_hsi48_rdy_composes_on_crrcr`, `g4_vosf_settles_to_zero`
-  (verified locally 3/3).
-
-Post-fix: H750VB + G491RE + G431KB Arduino boot to ticks.
-Versions v180/__doomVer 200. Nothing committed.
-
-## 100. M33 S2 PMSAv8 + S3 SecureOnly (2026-12-14)
-
-S2 (PMSAv8, `peripherals/mpu.rs` behind the `v8m_active()` latch;
-v7 path byte-identical flag-off): RBAR/RLAR base+limit regions
-(AP/XN in RBAR[2:0], XN=bit0), A1-A3 aliases via `(RNR&!3)+n`,
-RLAR.PXN (bit4) RES0-masked, MAIR0/1 storage, TYPE=8<<8, overlap =
-deny (MemManage), `permits_v8` transcribed from rsemu
-`mpu_permits_v8` (default-map fetch XN, system-space fetch deny,
-negative-priority bypass = `ipsr!=0` here; the `check_range` hfnmi
-param is not consulted under v8). `tt_response`'s v8 branch replaces
-the S1 bridge (`mpu_permits_v8` R/RW + One()-only MREGION); TTA*
-stays UNDEFINED (no-SE and SecureOnly tiers alike, per rsemu).
-MPU slot window claimed to +0x58 in `from_svd` (FPU_CPACR precedent;
-python scan: no SVD base inside (ED90,EDE8) across all 29 SVDs).
-
-S3 (SecureOnly tier, rsemu `Security::SecureOnly` transcribed, not
-invented): SAU storage in the Mpu slot (+0x40..0x50, gated
-`v8m && secure_only` latches; 8 regions; RES0 masks), STM32U5 IDAU
-combine in `security_attribution`, TT security half
-(SREGION/SRVALID/IREGION/IRVALID/S/NSR/NSRW), EXC_RETURN S/ES tier
-(encode/decode gain `secure`; SecureOnly values are the F1/F9/FD
-numerics from the v8 bases, mixed S/ES illegal both tiers).
-`set_secure_only` export + `SECURE_ONLY_ACTIVE` atomic (cleared in
-`Cpu::new`/`reset_globals`); `secureOnly` emulator opt plumbed
-(TB/flat gates include it). NOTHING is enforced — rsemu SecureOnly
-has no SecureFault (that is the S4 TrustZone tier); the brief's
-"SecureFault on attribution deny" is pinned as the negative
-(`v8m_secure_only_enforces_nothing`: NS-attributed load succeeds,
-SFSR reads 0). NSACR left read-0 (no coprocessor mask concept).
-
-Pins (10 new + S1 TT pin reprogrammed to PMSAv8, expectations
-unchanged): `pmsav8_registers_aliases_and_mair`,
-`pmsav8_permission_matrix`, `pmsav8_fetch_corners`,
-`sau_registers_storage_and_res0`, `v8m_tt_against_pmsav8_regions`,
-`v8m_overlap_is_memmanage` (MMFSR 0x82 = DACCVIOL|MMARVALID),
-`secure_only_sau_window_mmio`, `secure_only_tt_security_half`,
-`secure_only_exc_return_tier`, `v8m_secure_only_enforces_nothing`.
-Fail-pre (`.pw-scratch/m33s2/failpre2.log`, fields-only tree):
-9 red incl. the reprogrammed S1 pin; exc-tier green post-Phase-A
-(param landed first), enforces-nothing green by design.
-Gates: cargo **806 pass** / 2 fail (`dbgmcu_freeze`,
-`reset_registers_and_store` — concurrent lanes' files, fail
-standalone, isolated by file) / 1 ignored; v8m family 26/26;
-test_usb PASS; `set_secure_only` callable via pkg. Both wasm
-targets rebuilt (flock, LTO=off), 29 SVDs restored,
-vendor/.gitignore absent. Versions: vendor **v182**, emulator.js
-**v51**, app.js v128, emu-worker v70, doom.js v145 / worker v166,
-`__doomVer` 202; test_versions PASS. Nothing committed.
-
-S4 readiness: attribution + TT halves exist for reuse. Remaining
-(full TrustZone): banking swaps (core + SCB/NVIC/SysTick/FPU),
-`CURRENT_SECURE` + mem.rs fetch/data attribution + SecureFault
-channel (exc 7, SFSR/SFAR), SG veneer check, BXNS/BLXNS/FNC_RETURN,
-callee-saved frame + integrity signature, `tt_response_tz` (TTA*),
-ITNS/NS views. The `tz` flag remains stored-only; `secure_only`
-is the S3 tier selector, orthogonal to it.
-
-## 101. Tier-3 M0+ variants: F042 CANtact / F072 / G071 / F030 (2026-12-14)
-
-All four boot real firmware under `strict_cm0` (Arduino 20/20 rows
-incl. 4 new; `site/test_m0_can.mjs` bxCAN loopback PASS, wired
-into npm test). Two decoder defects that would have broken
-*every* real M0 firmware, both pinned:
-1. CM0 strict gate faulted the whole 32-bit space except
-   MRS/MSR — but BL is defined on ARMv6-M. Every M0 firmware
-   HardFaulted at its first `bl`. Carve-out mirrors exec32 BL arm.
-2. Same for DSB/DMB/ISB (NOPs on v6-M silicon; ST HAL emits them
-   in HAL_NVIC_*). Carve-out for F3BF 8F4x/5x/6x only.
-Pins `m0_strict_bl_runs`, `m0_strict_barriers_nop` (verified
-locally in the 13-pin m0 filter).
-
-Model fixes: GPIO BRR@0x28 arm (F0/G0), HSI48RDY composition,
-G0 RCC flip + DMA F1-flip via DMA_CCR1 names, LPUART claim
-(G071 Nucleo Serial), USART IRQ overrides (F0: 27/29), DBGMCU
-seat 0x40015800 (with scan-past fix — the self-inflicted
-dbgmcu_freeze failure §100 misattributed to other lanes).
-DEV_IDs: F042/F072 0x448, F030 0x440 (RM0091), G071 0x460
-ASSUMPTION. Honest gaps documented per chip: DMA IRQ seats
-(F4 stream seats vs F0/G0 9/10/11 — polling works, IRQ-driven
-won't fire), CAN IRQ seats unverified, EXTI SYSCFG layouts,
-F0 USB enumeration unproven. Console presets not yet bundled
-(records ready; make_firmware regen is the follow-up).
-Versions v184→185 by concurrent lanes. Nothing committed.
-
-## 102. Pybricks SPIKE Prime REPL PASS: CC2564C-faithful HCI responder (2026-12-14)
-
-Full boot → HCI init (TI patch download ×26, BD_ADDR, LE params,
-LE_Encrypt AES primitive answered byte-exact) → advertising →
-USB enum → COBS serial SUBSCRIBE/START_REPL → `print(1+2)` → `3`.
-Responder table (opcode→event) in
-`.pw-scratch/robotloop/bthunt2/`; Command Complete almost
-everywhere (num_cmd=1), Command Status only for the unexercised
-connection-class opcodes. LE_Encrypt (0x2017) is the subtle one:
-CC with AES-128-ECB(key=param[0..16], pt=param[16..32]) — short
-replies were the original defect class.
-
-Harness prerequisites (bootloader-faithful, probe-side): VBUS
-PA9 high, CPACR poke, ADC1 ch0-15=4000 (button ladder idle),
-busy-counter poke @0x200016e0 after LE_Encrypt#2 (guest leaks
-busy_count when TLC5955 light-matrix get_dev fails peerless;
-poke forces pbsys_main init branch → system_poll pets IWDG).
-Durable: `site/test_pybricks_repl.mjs` + asset
-`firmware/pybricks_prime/firmware-base-prime_hub_f4.bin`
-(315,052 B official v4.1.3) — PASS standalone locally, wired
-into npm test after test_openmv4p_repl.
-
-Anomalies noted (hunt spawned): IWDG fired ~165× early during
-WFI polling (suspect sleep-ff tick_n inflation vs executed
-inst); boot2+ btstack deaf to Reset CC after watchdog reset
-(UART RX/DMA pending survival suspected). Nothing committed.
-
-## 103. IWDG/WWDG tick remainder-discard defect; watchdog reset keeps peripheral state (2026-12-14)
-
-Two-part verdict on the §102 anomaly:
-- **Real bug fixed**: `tick_counter` in iwdg.rs + wwdg.rs set
-  `last_tick = now` after granting whole ticks, discarding the
-  sub-tick remainder per call — coarse tick_n chunks lost
-  (chunk mod tick) each call (expiry 25% late in virtual time:
-  60.0M vs 48.0M), violating tick_n's delta-partition contract.
-  One-line fix both files (`last_tick += ticks * tick_instructions()`).
-  Pins `iwdg_coarse_chunks_expire_at_same_virtual_total`,
-  `wwdg_coarse_chunks_expire_at_same_virtual_total` (verified
-  locally 2/2; fail-pre at exactly 60,006,500 / 5,160,559).
-- **Pybricks 165× itself is by-design**: expiry was order-correct
-  in virtual time (~144-180M); 868K was *executed* inst during
-  WFI (executed≈0 while LSI runs). No double-count anywhere
-  (per-step virtual delta exactly 120,013 = ff chunk + executed).
-  §51 first-chunk floor left unchanged (eth_feat depends on it).
-- **Loose end proven (fix spawned)**: watchdog reboot path calls
-  only cpu.reset_cpu() — UART RX byte queued pre-expiry reads
-  back post-reboot; NVIC/DMA/SysTick state likewise survives by
-  inspection. Silicon watchdog reset resets peripherals.
-  Fix agent spawned (discriminate harmful survivors first).
-
-Gates: watchdog trio PASS at lane close, versions v186.
-Nothing committed.
-
-## 104. Tier-1 variants: F767ZI / F413ZH / L432KC / G431KB / F405RG (2026-12-14)
-
-All five wired end-to-end (bundle 488 firmwares, 29 SVDs, matrix
-487 pass / 0 fail, browser no-FAIL). F413 (SPIKE Prime native map)
-+ F405: full family + ETH trio. F767: Arduino PASS, bare demos
-honest expectFail (F769-class new USART layout vs F4-layout demo
-polls — faithful on silicon). L432/G431: Arduino-only proofs
-(bare demos are F4-seat); L432 browser needs TB-off routing
-(translated tick-poll hang in SystemClock_Config, documented).
-
-Census defects fixed (pins verified locally 7/7):
-- init_svd_chip DEV_ID loop broke on SAI1 alias seat before
-  reaching DBGMCU (F746/F767/F413 silently read F407 IDCODE);
-  mock t_dbgmcu_idcode +5 checks (386 total).
-- SVD name claims: Flash, LTCD, SDMMC, DFSDM/DFSDM2 (SVD-driven
-  filter IRQs), ADC123_Common.
-- RCC flip discriminators: RCC_ prefix tolerance, G0 exclusion
-  via RCC_APB1ENR1 (G4 CRRCR collision), L4 widened (PLLSAI1 +
-  SMPSCR exclusion).
-- WB CR reset MSI range6 + CSR MSISRANGE mirror (L432
-  SystemCoreClock was 100kHz → HAL tick polls 40× shrunk →
-  OscConfig timeout). Pin wb_cr_reset_msi_range_and_csr_mirror.
-- FSMC reg_off zero-base (F413) → 0xA0000000 window; GPIO
-  BRR@0x28 on WB-flip maps (SVD omission).
-
-DEV_IDs: F767 0x451, F413 0x463, F405 0x413 sourced; L432 0x435
-+ G431 0x468 ASSUMPTION (OpenOCD tables). Versions v187.
-Nothing committed.
-
-## 105. S4 full TrustZone: banking, attribution, SecureFault, SG/BXNS, ITNS (2026-12-14)
-
-Dual-state tier (`tz` flag, distinct from S3 `secure_only`), transcribed
-from rsemu-cpu-arm tz.rs/exec/tz.rs (MIT): swap-banked core regs
-(MSP/PSP/limits/CONTROL/PRIMASK/BASEPRI/FAULTMASK) + SCB VTOR + MPU set
-+ SysTick regs/fire state; SAU/IDAU attribution enforced in mem.rs
-(AUVIOL deferred channel, SFSR/SFAR at SCB 0xEDE4/8, SecureFault exc 7
-with SHCSR escalation) and at fetch (INVEP/INVTRAN); SG veneer check,
-BXNS/BLXNS + FNC_RETURN pair, callee-saved frame with 0xFEFA125B
-integrity signature (INVIS), INVER validation; TTA via banked MPU;
-NVIC ITNS (slot 0x280) with NS-view hiding, BFHFNMINS routing, PRIS
-boost. 14 new pins (tz_*; family 40/40 locally verified, cargo 824
-single-threaded at lane close).
-Residuals: no SecCache, no 0xE002E000 NS alias, single-bank priorities
-+ pendings (cross-state tail-chains declined), CPACR/FP banking deferred,
-LDRA/PACBTI/Helium still absent (rsemu lacks them too). Vendor v187,
-emulator.js v53, __doomVer 206. Nothing committed.
-
-## 106. Watchdog reset = full chip reset (2026-12-14)
-
-Closes the §103 loose end. Discrimination (.pw-scratch/iwdghunt/
-probe3.mjs matrix, same pokes × {watchdog expiry, emu.reset()}):
-UART RX byte, NVIC ISPR, SysTick LOAD and a staged DMA transfer all
-SURVIVED the old cpu.reset_cpu-only watchdog path (proven); fullReset
-clears all four but provably destroys host-driven GPIO inputs and the
-RTC backup domain (TR/BKPR) — both real silicon carve-outs (external
-pins / backup domain are not reset by IWDG-class resets). Also proven:
-the TB device service CONSUMED the watchdog event (swap) and kind-4
-never re-asserted it — a translated run latching expiry mid-run lost
-the reset entirely (probe_tb.mjs: deviceReset=1, 60M virt, never
-fired); and the WFI sleep branch's early return never checked the
-event (WFI guest with no pending IRQ sleeps forever past expiry).
-
-Fix (JS-only, site/emulator.js): `watchdogReboot()` = fullReset
-(model reinit, no firmware reload) with GPIO-input snapshot (11 ports
-× 16 pins) + RTC TR/DR/BKPR0-19 snapshot (F2/F4 layout gate) restored
-around it, instCount kept cumulative, pokeVtor re-applied; step-end
-check routes through it; tbDevice re-latches via `tbWatchdogPending`;
-sleep ff-loop checks the event per chunk (reset wins over wake).
-Reset-cause bits need no carve-out (process-global atomics init_svd
-never clears; RMVF clears). Residual by-inspection leaks shared with
-fullReset (unchanged): CAN_STAGED + ETH poll/desc atomics (driver
-stale-poll drop mitigates ETH; CAN window narrow) — a surgical Rust
-clear export + pin is the follow-up vehicle, not done here.
-
-Post-fix: probe3 W arm matches F on all harmful survivors with
-GPIO/RTC preserved; probe_tb fires under TB (5 steps); probe2 CLEARED.
-Gates: watchdog trio PASS, lowpower/standby PASS, facade API PASS,
-test_pybricks_repl PASS (GPIO snapshot guard), test_versions PASS
-(emulator.js v54, vendor v187, __doomVer 206). Boot2 btstack deafness
-§102 stands unproven-causal (not chased per brief). Nothing committed.
-
-## 107. S5b census: LDRA/PACBTI zero usage — closed without code (2026-12-14)
-
-Census-gated slice executed census-first (`.pw-scratch/s5b/REPORT.md` +
-`census_*.tsv`): 727 ELFs (667 repo firmware, 10 Zephyr builds, 43
-arduino15 bootloaders, 6 TF-M sysbuild images built this session for
-b_u585i_iot02a/stm32u585xx/ns — `tfm_s.elf`/`zephyr.elf`/`bl2.elf`,
-BUILD_RC=0 — and 1 Arduino STM32-core sketch ELF for Nucleo
-U575ZI-Q) double-disassembled (GNU objdump 2.43 + llvm-objdump 21,
-mnemonic patterns for ldraa/ldrab/pac*/aut*/bti) plus a raw
-F3AF-hint encoding scan over SHF_EXECINSTR sections: **zero hits
-everywhere**; F3AF space holds only NOP.W (low byte 0x00). Source
-corroboration: TF-M defaults `BRANCH_PROTECTION_DISABLED`
-(`config_base.cmake:97`), PACBTI is a FATAL_ERROR under LLVM
-(`toolchain_ns_CLANG.cmake:90`), zero `ldraa|ldrab` in the TF-M +
-cmsis_6 trees; rsemu lacks LDRA/PACBTI (audit REPORT §1). Toolchain
-capability is structural: GCC emits bti/pacbti/aut only under
-`-mbranch-protection` and its bundled GNU as 2.43 rejects the pacbti
-extension outright; clang assembles only the F3AF SP forms and has
-no LDRA/PAC-reg assembler path; no local disassembler (GNU/LLVM/
-Capstone) decodes LDRA-reg forms (F3B0–F3BF/F800–F9FF sweeps zero) —
-a hand-encoded LDRA blob would fault loudly, which is the reopen
-trigger. Decoder status quo verified by code path (no edit): F3AF
-pacbti/bti/aut claim only exact NOP.W (`thumb.rs:3402`), fall
-through to Bcc.W cond=NV `fault()` (`thumb.rs:3660`) → v8m
-UNDEFINSTR ladder (`thumb.rs:1330`); grep proves no LDRA/PAC arm
-exists. **Decision per gate: implement nothing; no rebuild, no
-`?v=` bump, versions untouched.** Docs: plan-doc S5b verdict +
-this section. Nothing committed.
-
-## 108. Docs re-audit: Loc drift zeroed (71 rows), DEV_ID engine gap found (2026-12-14)
-
-Scripted sweep: 27 Loc cells fixed across peripherals.md, final
-**71 rows / 0 drift** (GTZC row added; cpu/*.rs carry no Loc
-cells). Matrix spot-checks (OPAMP/VREFBUF/FIREWALL/DFSDM/FD-CAN/
-JPEG/PKA): all ✅ substantiated by in-tree pins, zero downgrades.
-All 18 FEATURES DEV_IDs match lib.rs arms; 12 stale board-page
-DBGMCU rows corrected (F469 0x434, F769 0x451, G491 0x479,
-H742/H750 0x450, F407/VE word fix, 5 REV-half fixes).
-
-Engine gap found (fix spawned): G474 (0x466), L476 (0x461),
-F103 (0x410) have board records but NO init_svd_chip arm — those
-maps read the F407 default IDCODE 0x10016413. FEATURES Chips
-rows 31→37 (M33 rows), docs/boards 22→30 files (8 stubs added);
-boards.md index still lacks 8 stub rows + M33 (reported, fix
-spawned with the DEV_ID arms). Sync verified: both scripts,
-41 docs each, containment 0 failures. Nothing committed.
-
-## 109. Helium spike: AE3 needs no vector insns for REPL; loader gap found first (2026-12-14)
-
-Census (OpenMV AE3 STM32N6 M55, HP+HE+bootloader ELFs): pure-vector
-insns are 0.96%/0.34%/0% static — but predication (VPST/VCTP/VPR)
-is load-bearing and MicroPython core/ulab need none (imlib debayer
-68% of HP vector sites; CMSIS-DSP/NN most of rest). Full MVE stays
-4–8wk-gated. Two blockers before any of it:
-1. **Loader**: FlatMemory.flash_base hardcoded 0x08000000 — AE3
-   XSPI @0x80020000 falls in the is_periph FSMC window, load()
-   drops every byte, fetch reads benign-0 silently. Blocks all
-   0x80000000-window SoCs. Parameterization spawned (S7a).
-2. **Scalar loop insns**: DLS/LE (in 717 HP symbols incl. memset —
-   the first missing class, ~step 127) + DLSTP/WLSTP/LETP (110,
-   need VPR tail state). S7a scope: loader + DLS/LE (+DLSTP
-   decision), acceptance = AE3 loads and faults loudly at first
-   q-reg insn (MicroPython REPL idle = stretch goal).
-LDRA/PACBTI: 0 occurrences in AE3 (consistent with §107).
-Nothing committed.
-
-## 110. S6 rsemu differential oracle: bit-exact core, 2 our-bug candidates (2026-12-14)
-
-Scratch-binary harness (`.pw-scratch/s6oracle/`, rsemu-cpu-arm as
-path dep — main-tree touch only `crate-type += "rlib"`, byte-neutral
-for wasm). Corpus: 40 curated vectors transcribed from our v8m/tz
-pins + 200 seeded random streams (TT, AcqRel, SG/BXNS, MSPLIM,
-CONTROL, SVC/UDF). 240 vectors: **25 PASS bit-exact (18 curated)** —
-everything matched exactly where no fault channel is involved
-(TT/PMSAv8/SAU-IDAU, AcqRel+exclusive, MSPLIM/STKOF, bank swaps,
-SG/BXNS/FNC pairs, callee-signature, PRIS, SysTick banks, ITNS).
-
-215 diffs decomposed into 7 ledger classes: (1) stacked-PC Thumb-bit
-convention (ours odd vs rsemu even — ours documented); (2) deferred
-fault-channel frame imprecision (vector/flags exact, frames
-imprecise — documented system.rs design); (3) OUR-BUG: NS writes to
-banked MPU regs denied AUVIOL (t10 repro; folded into S5c lane);
-(4) OUR-BUG: unmapped NS access → ours BusFault vs rsemu AUVIOL
-(attribution-before-decode ordering; folded into S5c); (5) TT from
-unprivileged = spec-ambiguous (needs DDI0553 C2.8.2 read);
-(6) harness-layout address-0 alias (isolated probes agree);
-(7) S5c mid-edit snapshot noise (t02 passed bit-exact at green
-build). Re-run oracle after S5c lands. Nothing committed.
-
-## 111. DEV_ID arms for G474/L476/F103 + boards index completed (2026-12-14)
-
-Closes the §108 engine gap: `init_svd_chip` gains g474→0x466 and
-l476→0x461 (ASSUMPTION, mask-only local headers) and f103→0x410
-(sourced: stm32f1xx_ll_system.h medium-density value). Mock
-`t_dbgmcu_idcode` +3 checks (389 total, verified locally PASS);
-those maps no longer read the F407 default IDCODE. boards.md
-index +15 rows (8 stubs + H745ZI + M33 ×6 with NS-blinky proof
-status from site/test_m33.mjs, TF-M e2e still open); truth
-updates synced x3. Versions v189. Nothing committed.
-
-## 112. S5a M33 chip wiring: six records, GTZC model, veneer fixture (2026-12-14)
-
-STM32U575/U585, STM32H563/H573, STM32L552/L562 wired end-to-end
-(ST STM32_SVD 1.20.0 from the Arduino core 2.12.0 cache; all 29
-pre-existing vendor SVDs backed up before wasm-pack, restored +
-cmp-verified, 35 total). Board records in boards.js + stm32f4.js
-CHIPS carry `v8m:true` + `tz:true` (plumbed app.js/emu-worker/
-facade mirroring strict_cm3); sizes from boards.txt NUCLEO_*
-entries (U575ZI-Q 2M/768K, H563ZI 2M/640K, L552ZE-Q 512K/192K;
-siblings share); DEV_IDs 0x483/0x485/0x4B2 ASSUMPTION (no in-tree
-numeric source). Console presets: 6× m33_blinky_* + m33_tz_fixture
-(bundle 499 firmwares).
-
-- **GTZC** (`peripherals/gtzc.rs`, additive): TZSC/TZIC/MPCBBx
-  exact-name claims (GTZC_/GTZC1_/GTZC2_ spellings) + ICACHE/DCACHE
-  as verbatim storage; MPCBB CR.GLOCK (bit0, CMSIS-header-backed)
-  freezes SECCFGR/PRIVCFGR writes. Watermark/privilege enforcement
-  is a documented store (core SAU/IDAU already attributes; no
-  in-tree RM text pins GTZC's gate law). SEC_* aliases unclaimed
-  benign-0. Census pins: storage/GLOCK + per-map claims (U575
-  TZSC/MPCBB, H563 MPCBB3/ICACHE/DCACHE, L552 single-GTZC).
-- **Three census defects fixed** (each pinned in the gtzc census
-  test, each SVD-content-detected, never chip name):
-  1. **Bitband hijack**: M33 GPIO sits at 0x42020000, inside the
-     F4 peripheral-bitband alias window — every M33 GPIO write was
-     remapped to 0x40000000. `bitband` flag clears when any SVD
-     base lands in 0x42000000..0x44000000 (verified: exactly the
-     six M33 maps; zero other-map surface).
-  2. **SYSCFG window hijack**: H563/H573 SVDs omit SYSCFG, so the
-     dispatch window stayed at the F4 default 0x40013800 = USART1
-     on H5 (ISR read 0 forever). Window now disables (u32::MAX +
-     gate) when no SYSCFG/AFIO block was seen (verified: H5 pair
-     only).
-  3. **USART wb-flip miss**: H5 SVD spells registers
-     USART_ISR_enabled/USART_TDR; detector now accepts the
-     prefixed spellings (TXE/TEACK reads live).
-- **Boot proofs**: NS-only `m33_blinky` ×6 PASS (`site/test_m33.mjs`:
-  banner, ticks, PA5 toggles per chip — U5 F4-map USART, H5/L5
-  new-style ISR/TDR); hand S+NS fixture PASS (`site/test_m33_tz.mjs`
-  + CDP): S configures SAU (NS flash+SRAM), MSP_NS, BXNS entry;
-  NS prints, BLXNS→SG veneer→S print→BXNS return→"NS resumed".
-  TF-M clone not needed; Zephyr NS build not attempted.
-- **WB0 documented blocker**: STM32WB0x is Cortex-M0+ (strict_cm0
-  lane), not M33. SVDs exist in the 1.20.0 cache (28 peripherals,
-  RNG/PKA at 0x48xxxxxx) but no record wired here.
-- Gates: cargo 831 pass / 10 fail — all 10 in cpu::tests (S5c lane
-  mid-edit, §110 classes 3/4/7; none peripheral/mod claim paths;
-  gtzc+usart pins green in the same run); facade API PASS;
-  test_m33/test_m33_tz PASS (node + CDP presets); versions PASS.
-  Vendor **v190**, `__doomVer` **207** (app.js v133, boards.js
-  v16, emu-worker v72, firmware.js v46). Nothing committed.
-
-## 113. Reset-globals leak closed: reinit clears runtime state (2026-12-14)
-
-The §106 residual was narrower than feared: `reset_globals`
-(turnover) already cleared most globals, but NO init path called
-any clear — the JS guest-reset path (fullReset/watchdogReboot →
-init_svd_chip without reset_state) leaked every process-global
-queue into the rebooted guest. New `reset_runtime_state()` runs
-on init/init_svd/init_svd_chip: CAN/FDCAN staged queues, DMA2D
-job, ETH polls/busy mirrors, AUDIO_CAPTURE, tap queues+stale
-flags, SDIO mirrors, TIM pin words, AFIO mirrors, DAC levels,
-cache mirrors, DMA slots, fault channels (incl. SECURE),
-context atomics. Turnover-only preserved by design: device
-registrations, QSPI images, RNG pool, host WAV, reset-cause
-flags (silicon carve-out), UART_OUTPUT (host drain-after-step
-contract — clearing it ate the triggering step's undrained text
-and deterministically failed test_wwdg_window; pinned as
-preserved). Not-cleared-anywhere defects also fixed: FDCAN_STAGED,
-DMA2D_JOB, DAC levels, cache mirrors, ANY_PENDING, DMA_STREAM_IRQ
-sentinel −1. Pins: 3 reinit_hygiene_tests (verified locally
-3/3). Versions v190. Nothing committed.
-
-## 114. Firmware refill: OpenMVPT + CPY 9.2.9 + Zephyr H743 shell + FMUv5 (2026-12-14)
-
-All four targets PASS (three durable tests wired into npm test):
-- **OpenMVPT**: full REPL PASS (print(40+2)=42). §75 pop-pc fault
-  does not reproduce (fixed §78/§100); actual gate was harness
-  map: PT SDRAM is 64MB not 4P's 32MB.
-- **CircuitPython pyboard_v11 9.2.9**: full PASS after USB defect
-  fix — **TXFE must gate on EPENA** (usb.rs): 9.2.9's dwc2 ISR
-  pushed 20 stale zero bytes into EP0 FIFO while disarmed
-  because TXFE stayed level-asserted with EPENA=0; cfg9 arming
-  then transmitted zeros. Pin `txfe_requires_epena` (verified
-  locally + CPY929-REPL PASS). §75's cfg9 stall closed.
-- **Zephyr nucleo_h743zi shell**: uart:~$ PASS (USART3; DTCM is
-  128K not 64K — harness map fix only).
-- **PX4 FMU-v5** (v1.18): boot PASS fault-free 2B inst on correct
-  F765 SVD (F767-map fault @14M was wrong-map artifact); mkfs
-  still running at cap, nsh not reached. F765 record + FRAM-seat
-  nsh attempt spawned.
-
-Versions v191. Nothing committed.
-
-## 115. S7a: flash_base parameterization + DLS/LE loops; AE3 stops at MHU (2026-12-14)
-
-Loader: `set_flash_base` setup-time setter (default 0x08000000
-byte-identical), `periph_routed` carve-out gates all 7 mem.rs
-arms on `is_periph && !in_flash` — only the configured window
-escapes MMIO routing, past-window FSMC stays modeled. Adjacent
-generalization: boot-alias DATA bound parameterized
-(`alias_data_top`, default 0x10000; N6 ITCM is 256KB @0).
-Pins: flash_base_xspi_window_loads_reads_and_fetches,
-flash_base_default_routing_unchanged,
-flash_alias_data_top_excludes_itcm_stack_window.
-
-DLS/LE/WLS + DLSTP/WLSTP/LETP LR/PC-half implemented per DDI0553
-(clang-verified encodings; VPR predication remains S7b — real
-vector bodies fault loudly at first q-reg insn by design).
-11 pins incl. memset shapes, count corners, LETP-without-DLSTP
-UsageFault, encoding gates, off-path loud fault (verified
-locally in the 11-test filter).
-AE3 probe: image loads exact @0x80020000, SystemInit + .data/.bss
-+ memset + DLS/LE loops execute in situ (~600k inst), then spins
-in MHU_send_message — HP↔HE handshake, no M55 cpu2 profile.
-Dual-core wall is next; REPL not reached. Versions v191.
-Nothing committed.
-
-
-## 116. S5c residuals closed + S6 oracle candidates fixed (2026-12-14)
-
-- **NS SCS alias routed** (0xE002E000 → banked views −0x20000,
-  RAZ/WI from NS); latent S4 defect found+fixed: tz_swap_banks
-  swapped only the shadowed SCB slot — VTOR/CPACR banking never
-  reached guest reads (pin fails pre-fix).
-- **Banked pendings/active/priorities**: ns_pending/ns_active/
-  ns_priority + sys_active; instance-aware selection (group/sub/
-  exc-number, Secure-first, BFHFNMINS gates); SHPR_NS/SHCSR
-  per-instance views; other-state SysTick ticking; STIR_NS gate.
-- **CPACR/FPCCR banking + VLSTM**: 168-byte extended frame
-  (S16–S31 @+104, FPSCR @+96), eager+lazy, TS sizing.
-- **S6 candidates fixed**: NS writes to banked MPU regs reach
-  NS bank (arch-exempt skip in mpu_deny; oracle t10 bit-exact);
-  attribution precedes decode (unmapped NS → AUVIOL exact
-  SFSR/SFAR, not BusFault). S6 re-run: 28 PASS (was 25);
-  remaining diffs = documented classes 1/2/5/6 only.
-- Cross-state tail-chaining deferred (perf-only; unstack+fresh
-  take exact). Pins verified locally in filtered run; cargo
-  856/0 at lane close. Versions v193. Nothing committed.
-
-## 117. STM32F765II wired; FMU-v5 nsh = §70 family confirmed (2026-12-14)
-
-F765 record complete (36 SVDs, DEV_ID 0x451 sourced, census pin
-`f765_map_claims_flash_ltdc_dbg_sdmmc` verified locally; only
-diffs vs F767 are spellings + absent JPEG/DSI). Arduino
-GENERIC_F765IITX proof + console preset (bundle 500).
-
-PX4 FMU-v5 with FRAM seat proven (SPI2/PF5 FM25V02A; MTD -5
-lines gone): banner → mount-fail → formatting → HardFault
-panic-loops in mkfs at EVERY cadence (200k PRECISERR BFAR
-garbage, 2000 INVPC §70 signature, 500 alternating) — §70/§71
-family confirmed on a third airframe; no timing tuning per §71.
-PX4 images stay probe-only (not bundle material).
-Versions v193. Nothing committed.
-
-## 120. Full battery verdict: matrix/wasm/versions green, 2 failures (2026-12-14)
-
-First full battery since §65 (v141): **TB=1 board matrix 487/487
-PASS, test:wasm PASS (DOOM save/load), versions PASS (v195)**.
-Cargo 874 pass / 1 fail; mock-consumer 370 ok / 1 fail (kills the
-npm test chain at the mock step — ~45 later suites not run).
-Tree-motion caveat: lanes never quiesced during the run; counts
-provisional. Failures:
-1. `qspi_mmap_live is not a function` — **proven regression**:
-   `#[wasm_bindgen]` lost from qspi_mmap_live() in lib.rs during
-   uncommitted edits (HEAD has it). One-line restore routed to
-   the WB0 lane (owns lib.rs now).
-2. `m0_tests::f0x2_map_claims` RefCell double-borrow @ mod.rs:1002
-   (the §119 concurrent-lane failure) — routed to WB0 lane.
-Re-run full battery after both fixes, on a quiet tree.
-Verdict record: `.pw-scratch/battery_final.verdict`.
-Nothing committed (this section precedes the commit push).
-
-## 118. H745 dual-core console presets wired (2026-12-14)
-
-`h745_dual_test` preset + `h745_cm4` auxiliary bundle entry
-(bundle 502): CM4 image passed as core2 on both worker and
-legacy boot paths (dualCore/m4f). Blocking defect found+fixed:
-H745ZI record mapped only DTCM+AXI — CM4 stack at 0x20030000
-(SRAM1) unmapped, cpu2 loud-halted on first push; records now
-carry SRAM1+SRAM2 extra_ram in both boards.js and CHIPS.
-Browser CDP PASS on both paths (`H745 HANDSHAKE OK` CM7+CM4
-HSEM mailbox). Versions v194. Nothing committed.
-
-## 119. AE3 dual-core: MHU model + HE cpu2 (M55) — handshake unblocked (2026-12-14)
-
-STM32N6 HP↔HE↔SE interconnect modeled; both M55 cores boot past the
-§115 MHU spin. Full record `.pw-scratch/ae3dual/REPORT.md`.
-
-- **MHU** (`peripherals/mhu.rs`): pair0 recv@0x40040000/send@0x40050000
-  (core↔SECPU), pair1 recv@0x40080000/send@0x40090000 (HP↔HE), per-core
-  views via current_core, 0x20-stride channels. CRITICAL: status bits
-  are LOW bits (driver tests via lsls#31/#30/#29 → orig bits 0/1/2):
-  sender STAT+0xF8C bit0=ready, INT_STAT+0xF90 bit2=tx-complete,
-  INT_CLR+0xF94 bit n clears stat n, CH_STAT+0xFA0 bits0/1 (cleared by
-  ch+0x14=1), ch+0x18 bit0=tx-pending (HW-set, bic-writeback clears,
-  write-1 arm is no-op), receiver STAT+0xFA0 bits0/1, clear at ch+0x08.
-  IRQs RX37/TX38 (pair0), RX41/TX42 (pair1), level-evaluated (IPCC
-  pattern, nvic2 for cpu2). SECPU peer is a model stub: consume +
-  echo payload into the sender's receiver page (the SERVICES
-  heartbeat reply, byte-identical contract). Claimed in from_svd
-  ONLY when the SVD describes MHU (span-free guard before USB
-  fallbacks); minimal map keeps its USB_HS seat (an explicit claim
-  there broke 3 HS pins — reverted). Probe injects an MHU entry
-  into the H743 SVD text (no in-tree N6 SVD yet).
-- **HE cpu2**: `set_v8m2` + `core2Kind:'m55'`; `cpu2PrivateMem`
-  (mem2 deep clone via `FlatMemory::clone_memory`) — HP/HE TCMs alias
-  the same guest addresses as private banks. Pins:
-  `dualcore_cpu2_m55_v8m_private_mem` (DLS/LE loop, v8m2 gate,
-  private-only stores).
-- **PMSAv8 16 regions** (mpu.rs): HE programs RNR=8+ (DMA table);
-  8-region model aliased 8→0 (TYPE=16<<8 under v8m; v7 untouched).
-  Pins `pmsav8_sixteen_regions_no_alias`,
-  `pmsav8_ae3_table_background_priv`.
-- **Boot evidence** (probe `.pw-scratch/ae3dual/boot_ae3.mjs`):
-  mhu_stats=[5,0,5,0,5,5] — both cores completed
-  SERVICES_synchronize_with_se. HP furthest: UTIMER tick loop
-  (system_tick_get_u64 @0x801388e0 over 0x48000000 hole → tick
-  frozen) — NEXT WALL: UTIMER model. HE furthest: mp_init →
-  mp_obj_list_append grow-memset faults (fresh list alloc=0 in our
-  run → m_realloc(NULL,0)=NULL → memset dst=4 len=0xFFFFFFFC →
-  precise BusFault BFAR=0x600000) — NEXT WALL: HE GC/list_new
-  divergence (discriminated: HE-alone identical, CFSR=0x8200 BFSR,
-  CONTROL=4 privileged; not MHU/MPU).
-- Gates: cargo 872/1/1 (the 1 = concurrent lane's f0x2 usb_wb
-  double-borrow, fails standalone, untouched here; HS pins green),
-  test_versions PASS (vendor v194/__doomVer 210), test_mpu +
-  test:wasm PASS. Both wasm targets rebuilt, 36 SVDs restored.
-  Nothing committed.
-
-## 121. ArduPilot secondary wall isolated: ITSTATE-restore defect fixed; ready-walk spin = cadence race (2026-12-14)
-
-Hunt on fmuv3 stable (asset re-downloaded to ~/arduhunt/; APJ origin
-0x08004000 + CCM extra_ram required or malloc_init BusFaults at 114k).
-Full record `.pw-scratch/arduhunt2/REPORT.md`.
-
-- **Model defect (fixed+pinned)**: exception return restored ITSTATE
-  from a shadow it_stack instead of the stacked xPSR. ChibiOS epilogue
-  returns through a CRAFTED frame (xPSR=0x01000000, ITSTATE=0 by
-  design); silicon restores ITSTATE=0 there so the exit-from-isr
-  `svc 0` executes unpredicated, then the SVC handler discards the
-  crafted frame and returns through the real frame. Ours restored the
-  interrupted thread's mid-IT state (idx=1, slot2=HI) against the
-  crafted zeroed flags → svc predicated OFF → spin at trampoline `b .`
-  with BASEPRI=0x30 locked (SysTick masked) = total starvation
-  (guest snapshot: n=3 idx=1 cond=9 flags=0 taken=0; onset 91.17M
-  chunk2000 no-host). Fix: ITSTATE encoded in live EPSR bits
-  [15:10]/[26:25] synced on IT-arm/it_ok, cleared in handler after
-  stacking writes, decoded from stacked xPSR at unstack (post
-  security-switch; early read latches AUVIOL — tz_callee caught it).
-  Pins svc_exit_from_isr_mid_it_block{,_basepri,_fp_psp} +
-  _crafted_epilogue_frame (fail-pre counter=0). Permanent diag
-  exports get_it_state/get_svc_tramp_diag.
-- **Downstream ready-list spin = cadence race (§70 family)**: post-fix
-  guest reaches __sch_ready_behind looping rcout→rcin→storage(self)
-  on __sch_wakeup(storage) from VT tick (poster chain SPI2-DMA IRQ →
-  ResumeI intact; storage progresses between spins). Formation traced:
-  ready_ahead insertion stores (idx 602180) self-link storage.next via
-  its stale node; no mis-executed instruction identified. Thresholds:
-  chunk2000 onset 91.6M no-host (≤20M my USB pacing; §72's 307M with
-  theirs), chunk20000 CLEAN to 400M with EP1 console to runtime
-  (Free RAM/EEPROM erase/IOMCU CRC handled), chunk500 pop-pc halt
-  13.5M (§72 class, not re-litigated). Do not tune timing (§71).
-- Gates: cargo 874/1 (f0x2 concurrent, untouched), test_usb PASS,
-  versions PASS. Both wasm targets rebuilt with fix. Nothing committed.
-
-## 122. STM32WB0 wired (WB09KE + WB05KZ) + §120 battery fixes (2026-12-14)
-
-Closes the §112 WB0 blocker. No NUCLEO_WB05/WB06 FQBN exists in
-core 2.12.0 boards.txt; the Nucleo WB0 board is NUCLEO_WB09KE
-(512K/64K, LED PB1) — primary record `stm32wb09ke`, plus generic
-`stm32wb05kz` (192K/24K, no LED_BUILTIN). Both Cortex-M0+
-`strict_cm0`, app flash @0x10040000 via `flash_base` +
-`vector_table` plumbing (boards.js `flash_base` → app.js cfg →
-emu-worker → createEmulator; stm32f4.js CHIPS `flashBase`).
-SVDs STM32WB09/WB05 (ST 1.20.0) in site/vendor (38 total, backup
-+ cmp-verified restore across both wasm rebuilds).
-
-Boot blockers found by probe, each pinned:
-- **PWRC unclaimed** (benign-0 hole): SystemInit polls SR2
-  SMPSRDY@2 forever. `pwr.rs` gains wb0_layout (PWRC claim,
-  CR1-SR2 seats, SMPSRDY composed, ENGTRIM tail store).
-- **RCC CR seats**: F4-layout compose puts HSIRDY@1; WB0 HAL
-  reads bit10 → ClockConfig HAL_ERROR. RCC takes the WB flip via
-  RFSWHSECR discriminator (only WB05/09 SVDs carry it) + wb0
-  refinement: HSIPLLON@13 → HSIPLLRDY@14 compose (RC64MPLL ready
-  poll timed out at HAL_TIMEOUT=3 pre-fix).
-- **FLASH_CTRL unclaimed**: ClockConfig wait-state RMW readback
-  at CONFIG[5:4] failed. New `flash_ctrl.rs` verbatim stores
-  (programming not executed, documented).
-- **ROM window**: SystemInit reads validity tag @0x10001EF8 —
-  BusFault against the hole. `mem.rs` WB0 ROM data window
-  [0x10000000,0x10040000) erased-0xFF, gated on
-  flash_base==0x10040000 (F407 CCM at same address untouched).
-- Census claims added: plain "DMA" (F1 flip, 8ch), plain
-  "USART" IRQ8 + wb layout, "TRNG" (WB09), SYSTEM_CTRL identity
-  (DIE_ID 0x120 SVD reset all parts; JTAG_ID reseat WB06/07 via
-  SPI1 presence), I2C flip tolerates I2C_-prefixed regs.
-
-§120 battery fixes (routed to this lane):
-1. **`qspi_mmap_live` export restored**: `#[wasm_bindgen]` +
-   doc line restored exactly as introduced in 07318da (attribute
-   lost in a later commit; HEAD also lacked it). Verified in
-   both rebuilt glues (pkg 3 refs incl. d.ts, vendor 2+2).
-2. **f0x2_map_claims double-borrow**: discriminated — the test's
-   USART4 probe `borrow_mut` guard has no enclosing block and
-   lives to fn end; with_usb_wb's full-map scan visited that
-   slot (0x40004C00) before USB (0x40005C00) and panicked at
-   mod.rs:1002. Fix restructures ALL unkeyed harness scanners
-   (with_dac/ltdc/qspi/mhu/sdio/rtc/fsmc/flash/tim/usb_wb) to a
-   two-phase scan: `slot_index_where` (try_borrow_mut position
-   scan, borrowed slots skipped) → borrow_mut only the found
-   slot (true re-entry still loud). Test untouched; new pin
-   `usbwb_scan_skips_borrowed_slots`.
-
-Gates: cargo **884/0** single-threaded (LTO=off), mock-consumer
-**390 PASS** (gap10 qspi green), test_usb PASS, facade API PASS,
-versions PASS (v196/__doomVer 212), test_arduino_boards PASS
-(wb09ke toggles=5, wb05kz ok), browser CDP PASS both WB0 presets
-(worker path, flashBase plumbing, 0 page errors). Both wasm
-targets rebuilt; 38 SVDs cmp-verified. Docs: stm32wb09ke board
-page + FEATURES rows + boards.md table/index + sync x3 (49 docs
-each). Honest residuals in the board doc: RCC ENR seats
-storage-only, FLASH_CTRL programming unexecuted, ADC F4-map
-storage, family-default IRQ seats (WB0 SVDs carry none), BLE
-radio windows unmodeled. Nothing committed (by this lane).
-
-## 123. AE3 walls cleared: UTIMER modeled, HE GC was routing shadowing (2026-12-14)
-
-- **UTIMER** (new utimer.rs): N6 timer @0x48000000 census-modelled
-  (global + 12 channel pages, live delta-partitioned counting at
-  1 tick/inst = AE3's 400 MHz; IRQ numbers >160 range-guarded
-  no-ops, SR exact). HP boots through MHU + tick init into
-  ospi_flash_init.
-- **HE GC divergence root-caused**: two stacked map defects, not
-  guest code — (1) periph_routed() covered the whole FSMC window
-  and was checked before extra_idx(), so GC heap @0x63200000
-  routed to the FSMC model (alloc read 0); (2) load() dropped
-  bytes at peripheral addresses without creating regions, so
-  extra_ram in the FSMC window never existed. Fixes:
-  periph_routed excludes extra-covered addrs (untapped banks
-  inert-0 kept), load honors existing extra regions, new
-  map_extra_ram export. Pin
-  `extra_ram_in_fsmc_window_wins_over_mmio_routing` (verified
-  locally in filtered run). HE: mp_init completes, reaches
-  uma_init.
-- Both cores now stop at first Helium insns (vstrw.32 in
-  ospi_flash_init, vdup.32 in UMA) — loud by design. S7b phase 1
-  (predication + data movement + integer core, trace-driven)
-  spawned. Cargo 884/0 at lane close. Nothing committed.
-
-## 124. F0 USB census closed: PMA window, IRQ31, harness routing (2026-12-14)
-
-F0 USB FS is the F1-style CNTR/ISTR/BTABLE/PMA core (same family
-as WB55/G474 UsbWb), not DWC2 — from_svd claimed it correctly as
-UsbWb but with three silicon mismatches, all fixed+pinned
-(verified locally): PMA is a separate 512B block @0x40006000
-(pma_off field, span 0x600); single IRQ31 (override extended to
-plain "USB" names); usbwb_* harness exports now type-based (any
-UsbWb slot, was hardcoded 0x40006800 → silent no-ops on F0).
-Live proof: PMA@0x40006000 round-trips, RESET lapses ISTR,
-EP0 SETUP toggles EPR0 correctly.
-
-Enumeration unproven for want of a bootable asset: NUCLEO_F072RB
-DFU is 404 upstream; F091RC substitute is UART-only (zero USB
-code) and loops SysReset pre-USB (SysTick vector installed late
-in RAM; WFI fast-forward fires it first — hunt spawned, §51
-ff-sequencing); Zephyr f072rb build parks in elapsed timer poll
-under ff (VAL phase-locked). Nothing committed.
-## 125. TF-M e2e probe: BL2 deep, S fault-free, NS not entered; 6 defects (2026-12-14)
-
-Real TF-M sysbuild (U585, BL2+S+NS) on our U585 record: Arm A
-(BL2 boot) reaches OSPI external-flash init failure @75.6M →
-Error_Handler; Arm S (direct) runs ≥300M inst fault-free in
-platform/SPM init, NS never sampled (prime suspect:
-gtzc_config_sram polling an uncomposed GTZC status). NS entry
-not reached either arm; continuation spawned (GTZC poll
-single-step + OCTOSPI minimal model).
-
-Six model defects fixed+pinned en route (cargo 885/885 at lane
-close; two spot-verified locally): SEC_* window mirror in
-dispatch; U5 PWR VOSRDY/BOOSTRDY settle; U5 RCC CFGR1@0x1C +
-BDCR/CSR seats; ICache claim case + CACHEINV lifecycle; SysTick
-pend gated on TICKINT (banked mirror); U5 FLASH OPTR/SECWM
-storage + KEYR LOCK. Loader divergences documented (VTOR poke,
-OB presets — both silicon-bootloader-faithful). Lane rebuilt
-wasm without bump; parent bumped vendor v196→v197 +
-__doomVer 213→214 at integration (verified PASS).
-Nothing committed.
-
-## 126. WFI hunt: F091RC faithful; Zephyr NVIC period latch defect fixed (2026-12-14)
-
-F091RC reset loop is faithful guest behavior, ff innocent:
-SysTick vector points to RAM handler at 0x20000118 that the DFU
-image never installs (copy range excludes it; bytes absent from
-image) — silicon sleeps to the same fire and takes the same
-zeros vector. Zephyr f072rb park was a real defect: NVIC period
-latched only at CSR writes, so tickless LOAD+VAL rewrites (no
-CTRL rewrite) left NVIC firing at the stale period while VAL
-composed against new LOAD — phase-locked elapsed(). Fix: RVR
-write while ENABLE=1 updates systick_period + re-bases stamp
-preserving live VAL. Pin
-`rvr_write_while_enabled_updates_period_and_preserves_val`.
-Parent addendum: pin was full-suite-order-dependent (global
-clock >75); val_at + rebase switched saturating→wrapping_sub
-(identical for monotonic time, correct at process start) —
-systick filter 10/10 standalone verified. F091RC loop unchanged
-by design; eth_feat regression green at lane close.
-Nothing committed.
-
-## 127. Helium phase 1: predication + movement + integer core (2026-12-14)
-
-MVE phase 1 landed (v8m-gated, exact-shape claims ahead of FPU):
-VPR state (P0/MASK01/MASK23 + P1–P7), VPST/VCTP/VPNOT/VPSEL,
-VMRS/VMSR P0+VPR, VCMP vector+scalar; VLDR/VSTR non-widening +
-widening/narrowing, VDUP, VMOV imm/two-lane; integer core (logic,
-VADD/VSUB/VMUL, VMAX/MIN/ABD, halving, saturating incl. FPSCR.QC,
-shifts, scalar arith incl. QDMLAH family, Misc1). 14 pins (verified
-locally 14/14), encodings clang-verified, DDI0553 cited.
-Deferred loud-fault surface ≈40% of HP vector sites (imm/narrowing
-shifts incl. vqshrunb×264, VMOV reg/lane, FP-vector, long arith,
-gather/scatter/reductions) — none reached in 100M inst of boot.
-
-AE3: both cores pass ospi_flash_init + UMA init into the
-MicroPython main loop, 100M inst fault-free. Next wall is
-harness (SPI sensor peer + USB host), not MVE — REPL agent
-spawned. Cargo 917/0 at lane close; versions v200. Nothing committed.
-
-## 128. Battery2: steps 1–5 green; U5 blinky USART map was wrong (parent fix) (2026-12-14)
-
-Battery re-run: cargo 917/0, mock 390, versions, TB=1 matrix
-487/487, test:wasm all PASS; both §120 failures closed in-situ
-(qspi export, f0x2 borrow). Step 06 halted at test_m33: U575/
-U585 silent (toggles=0), H5/L5 pass. Root cause (parent probe):
-guest spins polling USART1 ISR TXE at F4-layout offset 0x00 —
-the §125 TF-M lane correctly flipped U575 USART1 to WB layout
-(ISR@0x1C per RM0456), exposing that m33_blinky's U5 build
-wrongly assumed the F4 SR/DR map ("U5 keeps F4 map" — false).
-Model was right; firmware was wrong. Fix: U5 builds now define
-USART_NEW (build script also copied into firmware/m33_blinky/
-as build.sh for reproducibility); bundle regenerated (504),
-firmware.js v50. test_m33 6/6 PASS verified locally. Remaining
-battery steps after test_m33 (browser/REPL suites) covered by
-the commit agent's quiet-tree check + next battery re-run.
-Nothing committed by this fix (commit agent sweeps).
-
+| blinky/f401 | PASS | **FAIL wrong-result** | 19 blocks, hits 3539, transl 59,880,910 |
+| blinky/f429 | PASS | PASS | 19, hits 302, transl 4,886,286 (≈TB) |
+| adc_demo/f429 | PASS | PASS | 19, hits 13, transl 32 (weak) |
+| pwm_demo/f429 | PASS | PASS | 19, hits 7, transl 18 (weak) |
+| fpu_test/f429 | PASS | PASS | 16, hits 1, transl 2 (barely entered) |
+| usb_cdc_test/f401 | PASS | **FAIL hang** | 19, hits 326, transl 15,341,778, devCalls 3,009,168 |
+| eth_http_f429/f429 | PASS | PASS | 75, hits 8262, transl 774,958 (strong) |
+| comprehensive_test/f429 | PASS | **FAIL wrong-result→hang** | 24, hits 123, transl 2,998,075 |
+
+F1 (proven/minimized): flat CBZ/CBNZ **always taken**. blinky/f401 flat
+uart drops all 4 banner lines (first missing marker `=== Blinky ===`),
+tick loop (outside flat module, blocks ≤0x11a) correct. PC trace: flat
+`ldrb r1,[r0]` at uart_puts 0x800005c loads 0x3d correctly (regs at puts
+entry identical to TB, r0=0x800022c), then `cbz r1,0x72` taken → bx lr,
+block 0x60 never runs (r2 stale 0x8a). Synthetic 4-case matrix
+(`probe_cbz2.mjs`, CBZ/CBNZ × r0{0,1}, SRAM-slot markers): interp 4/4,
+flat takes branch in **all 4** (2 vacuously-correct). Source audit
+inconclusive: flat_decode (tb_xlate.rs:5275), emit_cond RTEST (634),
+BrCond emission (5917), global layout (5997) all read correct and
+tb_xlate.rs is HEAD-clean vs today's v269 build ⇒ emitted bytes diverge
+from intent in the RTEST chain (candidate tb_emit.rs Code encoding);
+only classify-level CBZ tests exist (4705) — fix lane: dump emitted
+module for synthetic CBZ image + add flat execution pin. Loop-TB RTEST
+not proven either way (synthetic declined under loop-TB, hits=0).
+F2 usb_cdc_test/f401: flat uart stops after `USB init done` (first
+missing `ENUMDNE`), no fault, guest polling (devCalls 3.0M) — hang,
+root unisolated (CBZ hypothesis unproven; its puts path printed fine).
+F3 comprehensive_test/f429: correct through SAI PASS, at DCMI prints
+garbage `0000002B00000000` then silence, DONE never reached, no fault —
+wrong-result→hang, root unisolated. Secondary S1 (source-proven): flat
+run() sets tb_exit from local 0 (pc) not local 1 (budget)
+(tb_xlate.rs:6043) ⇒ budget check never fires, `emu.step(1)`
+over-executes under flat (probe_pc: pc 0x51→0xeb in one step) — debug
+single-step broken under flat. S2 observed: 1-inst-step flat emits NUL
+uart_u32 digits (100k steps correct), unisolated. Flat stays
+opt-in-diagnostic — findings, not blockers. Nothing committed (ban).
+
+## 231. Firmware hunt 4: PX4 FMUv6X banner, BF F405 + iNav F722 CLI, Zephyr H743 shell (2026-12-15)
+
+Real downloaded firmware on vendor v269 (`test_versions` PASS at start
+and close; no Rust touched, no rebuild/?v= bump, no model defects
+found). Assets in `~/fwhunt4_assets/`; full record
+`.pw-scratch/fwhunt4/REPORT.md` (+ probes/results).
+(1) PX4 FMUv6X v1.18.0 (px4_fmu-v6x_default.px4, board_id 53, app
+@0x08020000) on the stm32h743 own map (DTCM/AXI/SRAM1-3 windows per
+PX4 script.ld, SDIO bound, FM25V02A FRAM peer SPI5/PG7, console
+USART3): banner + board detect PASS — `[boot] Rev 0x0 : Ver 0x0
+V6X000`, `Fault Log is Armed` @59M inst, `HW arch: PX4_FMU_V6X`,
+Release 1.18.0 — then `mount failed` + `formatting /dev/mmcsd0`
+@180M and a fault-free silent stall through 500M inst: nsh is a §70
+cadence faithful-wall (2000-inst cadence never reaches banner; 200k
+reaches formatting, same family as FMUv2 §176/FMUv5 F765). Pre-banner
+discrimination: SRAM1-3 window must cover the full 288K (128K envelope
+BusFaulted BFAR=0x30047ff8 in heap-init → panic on the USART2 debug
+tap); without the FRAM peer the guest blocks silently pre-banner
+(idle+SysTick alive, USART3 enabled, no TDR writes).
+(2) Betaflight 2026.12.2 unified STM32F405 (own stm32f405 map, flash
+1M/RAM 128K+CCM): PASS — enumeration (0483:5740, "Betaflight
+(STM32F405)") @28M, CLI banner `# Betaflight / STM32F405 (F405)
+2026.12.2 Dec 10 2026 / 19:57:35 (f2dcc029b) MSP API: 1.49` +
+`config reset: EMPTY`, fault-free. First BF unified proof on its own
+map (§176/§201 fixes carry).
+(3) iNav 9.1.0 MATEKF722: PASS with harness peers — enumeration
+("iNav"/Virtual ComPort) @22M, CLI `# INAV/MATEKF722 9.1.0 Jul 8
+2026 / 02:14:12 (15317503)`. Bare/mpu6500-only runs never answer `#`
+through 1.6B inst: late stack histogram isolated a bounded autodetect
+retry (`delay(10ms)` ×200 expecting ID byte 0x48='H', HMC5883L at
+0x800c06a/0x803b0bc; `USE_MAG_ALL` + BMP280 baro on I2C1 per target.h).
+Fitted peers: MPU6500 SPI1/PC2 (detect lands PWR_MGMT_1 0→1), MAX7456
+SPI2/PB10 (no diag effect), generic I2C regfiles HMC5883L@0x1E
+('H','4','3') + BMP280@0x77 (ID 0x58) — CLI then answers (~650M inst
+to first answer at STEP=400 polling). CYCCNT/SysTick/micros verified
+advancing throughout — no model defect.
+(4) Zephyr 4.3.0 nucleo_h743zi shell_module (prebuilt west build
+reused from ~/fwzeph/build_shell_h743zi; 4.3.0 board name has no
+/stable/ qualifier) on the stm32h743 own map, USART3 console: PASS —
+`uart:~$` + help + `Zephyr version 4.3.0`, fault-free, 4/4 checks.
+Nothing committed (ban).
+
+## 232. Full board matrix TB=0 vs TB=1: both 639/0, zero divergences (2026-12-15)
+
+Verification-only (no code changes, no rebuild; scratch
+`.pw-scratch/tb0matrix/REPORT.md` + logs/probe). Vendor v269 PASS.
+Gate found harness-side: `site/test_board_matrix.mjs:381`
+`tb: process.env.TB === '1'` (emulator.js default `tb=false`), so the
+npm-chain (§228) 639/0 run with no TB env is by code the **TB=0** arm —
+both arms were run full here to remove the premise ambiguity, same
+entry set/step budgets as `npm test`:
+
+| Arm | Command | Verdict |
+|---|---|---|
+| TB=0 interpreter | `env -u TB node site/test_board_matrix.mjs` | pass=639 fail=0 (4:49.18) |
+| TB=1 translated | `env TB=1 node site/test_board_matrix.mjs` | pass=639 fail=0 (3:00.11) |
+
+Pass-TB1/fail-TB0: none. Pass-TB0/fail-TB1: none. Fail-both: none.
+Log diff identical apart from the `/usr/bin/time` block; zero
+FAIL/MISSING/UNEXPECTED lines either arm. Translator divergence list
+for a follow-up lane: **empty on the matrix entry set** (flat
+whole-program mode is §230's separate path, out of scope here).
+Engagement probe (`probe_engagement.mjs`, full-budget no-break runs):
+UART char counts identical TB0/TB1 on all 5 cases; TB hits blinky
+3529, eth_http 21316, freertos 62, fpu_test 0 (shape declined to
+interpreter by TB_MIN_RUN design — coverage limit disclosed: a TB=1
+pass proves the translated shapes exercised, not every instruction).
+TB=0 fast smokes all exit 0: test_versions, test_blinky_f407g,
+test_tb_xlate (240 checks), test_tb_fetch (17), test_fpu, test_mpu,
+test_blinky. Nothing committed (ban).
+
+## 233. rand071 NEW-class candidate resolved: harness self-mod artefact, no TT→Q law (2026-12-15)
+
+Full record `.pw-scratch/rand071/REPORT.md` (+ rsprobe logs,
+probe071.rs). ARM ARM DDI 0553 C2.4.211 TT Operation is only
+`R[d] = TTResp(...)` — no flag update; APSR.Q is set solely by
+saturating arithmetic/certain multiplies (sticky). rsemu census:
+`test_target` (exec/tz.rs:760) + non-TZ TT arm (exec.rs:5946) set
+no flags; lift.rs has no TT arm (interpreter-only); rsemu's only
+Q setters are DSP saturating ops (exec.rs:5109/5123/5139/5155).
+Our TT arm (thumb.rs:7899) likewise writes only Rd — already
+silicon-true, no model change. Minimal rsemu probes (Interp,
+s6oracle-faithful setup): TTA alone (unmatched 0x5c7d / RAM /
+flash), TT unmatched, TTA+MOVS, MOVS+TTA, TTA+NOP+MOVS,
+TTA+MOVS×2 all → resp correct, r6=0x17, Q=0. Root cause of the
+§229 signature: harness seeds r1=0x08000100, so the stream's
+`STR r2,[r1]` self-modifies rsemu's RAM-backed flash alias
+(TTA hw1 at 0x102 → 0x0000); execution then decodes at 0x104
+`F780 2617` = USAT r6,#23,r0,LSL#8 (dp-plain-imm sat arm) →
+saturation 0x007fffff + Q, and r7 stays initial 0 because the
+TTA never retires. Exact-shape probe reproduces the harness
+rsemu final state step-for-step (pc102/cyc4 → pc104/cyc5 →
+pc108 xpsr 0x09000000 → handler 0x09000006); raw-F7802617 probe
+confirms the USAT decode in one step; no-STLEX variant keeps
+all three sub-diffs (STLEX innocent — and with r1=0 the TTA
+response survives the faulting STLEX, disproving the §229
+fault-dest-zeroing guess). Ours drops the STR (mem.rs:393 NOR
+law: guest flash stores ignored absent FLASH_CR programming) —
+silicon-correct; matching rsemu here would require silicon-false
+writable flash. Pins (test-only, cpu/tests.rs):
+tz_tta_movs_leave_apsr_q_unchanged_rand071 (Q seeded 0/1 ×
+unmatched TTA+MOVS + exact selfmod shape: flash word unchanged,
+resp written, r6=0x17, Q untouched) +
+tz_tta_match_leaves_apsr_q_unchanged_rand071 (MPU-matched
+alt-domain TTA: resp + Q untouched both seeds); fail-pre by
+TT-sets-Q mutation (both red, reverted grep-clean). Gates
+(flock, LTO=off, single-threaded): rand071 2/2, tz_ 38/38,
+precise_ 3/3. S6: old-seed (0x5eed1234) positional rand071 PASS;
+new-seed (0xC0FFEE01) rand071 DIFF byte-identical to §229 —
+classified self-modifying-store-to-flash-alias policy
+(harness memory-model class; fix belongs in s6oracle's flash
+mapping, not the emulator). Rust touched (test-only) →
+discipline applied: test_versions PASS @v269 first; both wasm
+targets rebuilt (flock, LTO=off, wasm-opt -O4; manual 41-SVD
+backup/restore, sha-identical; bytes 4a51c4a6… both);
+?v=269→270 + emulator ?v=68→69 + __doomVer 255→256 (re-checked
+at bump); test_versions PASS @v270/256; test_blinky_f407g PASS.
+Nothing committed (ban).
+
+## 234. FEATURES #13 final pace re-measure: §52 contract confirmed, verdict stands (2026-12-15)
+
+Measurement + docs only (scratch `.pw-scratch/pacefinal/REPORT.md`
++ raw JSONL `page_full2.log`/`census.log`). Precondition honoured:
+battery2 was still in its npm chain at lane start (15:36); waited
+(poll log) until npm exit 0 at 15:43:54 (all gates PASS: cargo
+1317/0/1, mock 394, versions v269, matrix 639/0 — §228) before
+measuring on v269 bytes (`b034dc70…`). Conditions FLAGGED storm
+throughout: powersave governor, loadavg 25.6→42.5 rising across the
+page run (runnable 2–19; cgroup cpu.max ≈8 cores shared with all
+sibling agents: esp32sim rustc, picoemu, FE vite/vitest/playwright
+lanes, sibling board-matrix, in-repo rustc test build; a sibling
+rebuild swapped wasm at 16:09:34 / emu-worker+app 16:10:43, after
+all F407/F401/eth/NOTB visits). Harness note: Playwright's bundled
+headless_shell renderer froze on console.html (2× goto timeout,
+diag: commit <0.5s then evaluate blocked ~143s → target closed;
+system Chrome 154 loads the same page in <0.5s, cf. test_browser's
+CDP path) — scratch probe copy switched to system Chrome +
+180s timeouts (product code untouched; pace2x original untouched).
+
+TB census (node, diagnostic): replicated to the digit a third
+time — 19,957,567/20,000,000 = **99.79%** translated, 1189 hits,
+23 entries, 9 UART ticks TB on/off, identical on F401/F411/F407/
+F429 maps. NOT TB-bound stands.
+
+Page-side (loop-stopped best-of-5 ceilings; live pace ratios =
+achieved ÷ pace×clock, 5s windows, 2 interleaved rounds):
+
+| Chip | Ceiling r0/r1 (MIPS) | pace=1 r0/r1 | pace=2 r0/r1 |
+|---|---|---|---|
+| F407 blinky 168M | 877.2/862.1, 431.0/387.6 | **1.002** (168.3 MIPS), 1.707† | slope-invalid‡, 0.847 (284.7) |
+| F401 blinky 84M | 41.8/41.2, 43.3/40.8 | 0.501 (42.1), 0.477 (40.1) | 0.241 (40.5), 0.132 (22.1) |
+| F411 blinky 100M | 41.7/41.2, 24.0/23.5 | 0.402 (40.2), 0.219 (21.9) | 0.203 (40.5), 0.119 (23.8) |
+| F429 blinky 180M | 41.8/41.4, 40.7/36.4 | 0.225 (40.5), 0.184 (33.2) | 0.091 (32.7), 0.112 (40.4) |
+| F407 eth_http (r0) | 757.6/500.0 | 0.414 (69.6, rAF 13.5) | 0.235 (78.8) |
+| F429 eth_http (r0) | 450.5/409.8 | 0.573 (103.2, rAF 16.6) | 0.347 (124.8) |
+
+† F407 r1 pace1 = transition-overshoot artifact class (pace2x saw
+1.41× the same way; jump-median burst = 22.4M = 4×5.6M pace-1
+allowance exactly). ‡ F407 r0 max/pace2 slopes negative = u32
+inst-counter wrap inside the window at ~800 MIPS rates (positive-
+diff jump analysis unaffected: unpaced 12.8M inst/burst
+BURST_STEPS-bound signature intact, cycles 16.3ms r0 / 38.5ms r1;
+small-chip crawl windows exec-bound ~41ms cycles, duty 94–101%).
+
+Verdict: the §52 pace=1 contract is now **confirmed** (F407 pace1
+1.002× in the 877-MIPS-ceiling fast window, band 0.98–1.02) where
+pace2x could neither confirm nor refute it; best observed page
+ceiling updated 602→877 MIPS (F429-eth 450). Sustained verdict
+**unchanged**: F401/F411/F429 blinky live crawl stays pace-
+invariant ~22–42 MIPS under contention (F429 pace1 0.18–0.23× vs
+pace2x 0.08× — level moved, conclusion didn't); sustained 2x still
+needs a quiet performance-governor host. FEATURES #13 got a
+minimal dated addition (contract confirmation + updated peaks/
+crawl, structure and verdict preserved); Speed-section Dec-12
+ratios untouched (consistent). NOTB ceilings this run (F407 200,
+load rising) do not support the older TB-off≥TB-on same-window
+clause either way — census counts are the load-independent part.
+Nothing committed (ban).
+
+## 234. Flat-module F1+S1 fixed: forward BrCond unconditional-call arm (§230 closure) (2026-12-15)
+
+Root cause (dump-proven, `.pw-scratch/flatfix/`): `emit_flat_block`'s
+forward-edge match arm read `FlatTerm::Br(t) | FlatTerm::BrCond {
+target: t, .. } if in-module && t > b.pc` and emitted a bare
+`call $target` — pre-empting the BrCond arm below it (`emit_cond` +
+if/else edges), so EVERY forward conditional branch in a flat module
+(CBZ/CBNZ and B.cond alike) was unconditional. Backward edges were
+unaffected (kind-3 resume), which is why eth_http passed pre-fix.
+Dump via `bindings.tb_flat_build` + wasm-tools disasm of the synthetic
+CBZ image: pre-fix func[4] (block 0x08001000) ended `call 6` with no
+`global.get`/`i32.eqz`/`if`; post-fix it reads `global.get 0;
+i32.eqz; if; call 6; return; end; call 5` (fall). `tb_emit.rs` Code
+encoding was innocent (§230's candidate cleared). Fix: BrCond removed
+from the unconditional arm (Br only), with the reason commented.
+S1: flat `run(pc,budget)` stored local 0 (pc) into tb_exit — now
+local 1 (budget), one token; dump func[1] pre-fix stored local.get 0
+twice, post-fix local.get 1 then local.get 0. Loop-TB audit: the
+translator's Skip/Exit/Call body ops all emit `emit_cond`+`if`
+(tb_xlate.rs ~3069-3101) — no same-root bug there.
+Pins (fail-pre verified): native `flat_cbz_cbnz_emit_rtest_before_
+forward_edge` + `flat_run_stores_budget_local_into_tb_exit`
+(flat_tests; byte subsequences [23 rn 45 (45) 04 40] and the run-body
+[42 00 24 16 20 01 24 09 20 00 10] absent pre-fix, both red pre-fix);
+node `site/test_tb_flat.mjs` (28 checks, wired into package.json
+test+test:unit after test_tb_fetch): CBZ/CBNZ x r0{0,1} + BEQ/BNE x
+Z{0,1} (interp reference + flat + engagement each) and the step(1)
+budget pin (pc resumes at the CBZ terminator 0x08001002, only the
+movs retired, slot untouched, then completes via FALL). Pre-fix node:
+8/28 FAIL (the 4 forward-not-taken cases + all 4 step checks).
+Gates (flock, LTO=off, single-threaded): flat_ 9/9, tb_+flat_ 30/30,
+tb_emit 2/2, full lib 1321 pass / 0 fail / 1 ign; test_tb_fetch PASS
+17 (flat arm cycles exact incl. its ART stalls), test_tb_xlate PASS
+240. Flat subset (TB=1 FLAT=1, §230 matrix_flat.mjs recipe): 8/8 PASS
+(was 5/8) — blinky/f401 banner restored (translated 4,886,273 ≈ its
+TB count; was 59.9M budget-exhaust with the banner dropped),
+usb_cdc_test/f401 completes enumeration+echo (F2 = same root),
+comprehensive_test/f429 reaches DONE with no DCMI garbage (F3 = same
+root); no separate F2/F3 isolation needed. Builds: both wasm targets
+(flock, LTO=off, wasm-opt -O4), 41 SVDs backup/restore byte-identical
+(aggregate 355e0f13…), vendor ?v=269->270 by this lane; the concurrent
+§233 lane then rebuilt the merged tree (its cpu pins are test-only) —
+shipped bytes 4a51c4a6… both targets, vendor v270/__doomVer 256,
+test_versions PASS re-verified post-merge in-lane (dump of shipped
+bytes shows local.get 1 + eqz/if; TB-FLAT 28/28 and the flat subset
+re-run 8/8 on the merged bytes). Residuals: §230 S2 (NUL digits at
+1-inst steps) not re-probed — the budget mechanism it was attributed
+to is now pinned; budget enforcement is per-block by design (resume
+at the terminator, whose tick re-executes next submit — pc-exact,
+instCount may include that terminator tick). Flat stays
+opt-in-diagnostic. Nothing committed (ban).
+
+## 234b. Duplicate §234 numbering note (append-order artifact)
+
+The FEATURES #13 pace re-measure record above and the flat-module
+fix record share the 234 slot by concurrent completion (both
+re-read a §233 tail and appended in sequence; clerical only,
+§165b/§220b precedent). Both records stand. Nothing committed (ban).
+
+## 235. FE mirror refreshed to vendor v270 (2026-12-15)
+
+FE tree (wt-stm32f4) only; engine untouched except this record + scratch
+`.pw-scratch/femirror3/`; nothing committed either tree. test_versions
+PASS guard at stage/copy/close (vendor v270 throughout, no concurrent
+bump). Site-vs-pkg at v270: wasm + bg.d.ts identical (`4a51c4a6…` /
+`0b90a76d…`), glue + main d.ts still differ by target (site web
+`de3dca5d…`/`583c24d7…` vs pkg bundler `76039bb3…`/`7ddbf83a…`) —
+site set copied per §216 ownerBuild law. Census before 13/18 MATCH ->
+after **18/18 MATCH**: 5 FE files changed (wasm ×3 `4970baca…` ->
+`4a51c4a652add808304baf1d9c77f05c38d70526f27cf846e6cf89908fa531d3`
+incl. public/wasm; emulator.js ×2 `990457b6…` ->
+`0c4ff6aaa3e809465f2d4d5f9df10d634b43eeed74bf5dead3c23255fe6de92e`);
+glue/d.ts/bg.d.ts/package.json/stm32f4.js/loaders already matched.
+SVDs 41/41 per FE vendor dir, 0 mismatched/extra/missing (no copy);
+loose stm32f407.svd matches. Backup of the 5 overwritten FE files in
+`.pw-scratch/femirror3/backup-before/` (manifest inside). Verification:
+FE check:engine-bytes stm32f4-emu all 5 rows SAME (wasm-pair=SAME,
+facades=SAME), overall exit 1 solely from pre-existing pico-emu
+MIRROR DRIFT (c7a1d866 vs 7a439cfc, unchanged since §216); FE-bytes
+smoke PASS (usb_cdc_test -> "USB init done" through FE L1
+glue+wasm+emulator+SVD). Both mirror README md5 tables refreshed to
+v270 (wasm `a148ef47af25f92a2d58d1208b966cac`, emulator
+`0a342bc4015acdc834b117bb6c268cec`; glue/stm32f4/loaders unchanged).
+Stale beyond lane scope (READMEs only per brief): FE docs/engine-bytes.md,
+matrix.md, docs/speed-loop.md still carry v264 wasm/emulator md5s —
+FE-lane follow-up. Full record .pw-scratch/femirror3/REPORT.md.
+Nothing committed (ban).
+
+## 236. FE stm32f4 test suite: surface clean, e2e env-blocked (2026-12-15)
+
+FE-tree verification lane (no code changes/commits either tree; logs
+.pw-scratch/fetests/REPORT.md). Unit: stm32f4 board-optin 4/4,
+nrf24-air 2/2, runner-chip 2/2, registry-coverage 3/3 PASS; adjacent
+protocol-compliance/autowiring/multi-board PASS. Full worker suite
+136/145 (9 fails all pre-existing non-stm32f4 classes: pico drift,
+esp32 conformance/hal-river, OneWire DHT22, GP15 injection, engine-
+bytes pico-caused). check:engine-bytes post-§235: stm32f4-emu 5/5
+SAME (exit 1 solely pico-emu drift, unchanged). E2E (nrf24 x2 + usb
+control): all die at generic page-boot under storm load via bundled
+headless_shell (same freeze class as engine §234; system-Chrome
+workaround noted) — zero stm32f4 logic reached; backend :5001 +
+gateway :5030 services down for backend-class specs. Prior in-app
+PASSes (§186 nrf24, §216/§228 usb/eth) not re-proven here (env).
+Nothing committed (ban).
+
+## 237. Full acceptance battery (post-§233/§234 tree, v270): all gates PASS (2026-12-15)
+
+Verification-only lane (no code changes, no rebuild; logs in
+`.pw-scratch/battery3/1_versions.log`, `2_cargo.log`, `3_mock.log`,
+`4_npm.log` + `4_npm.exit`, `5_matrix.log`/`5b_block_identity.log`/
+`5c_matrix_recheck.log`/`5c_versions_recheck.log`, matrix extracts
+`matrix_inner_*.txt`/`matrix_recheck_*.txt`), run on the v270 tree
+(§234 flat CBZ/tb_exit fix + §233 rand071 test-only pins; cargo via
+`--manifest-path stm32-periph-wasm/Cargo.toml` under flock
+`.build.lock` — a first root-manifest attempt failed to parse and is
+kept as `2_cargo_wrongdir_root.log`):
+
+| Gate | Verdict | Evidence |
+|---|---|---|
+| 1. `test_versions` | PASS | `VERSIONS PASS (22 references, 11 groups, vendor v270, __doomVer 256)` (emulator.js v69) |
+| 2. Cargo full lib, single-threaded (`flock`, LTO=off `--release --lib --test-threads=1`) | PASS | `1321 passed; 0 failed; 1 ignored` in 41.14s; `rcc::wb_layout_enr_cr_cfgr_csr ... ok` |
+| 3. Mock consumer (standalone) | PASS | `MOCK-PERIPH PASS (394 checks)`, exit 0 |
+| 4. `npm test` full chain (background shell) | PASS | exit 0 (`4_npm.exit`=0); all 101 `node site/` invocations completed (exit 0 on an `&&` chain proves every token; package.json count 101, +`test_tb_flat` vs §228's 100); `TB-FLAT PASS 28 checks` (log line 228); board matrix inside the chain `MATRIX pass=639 fail=0` |
+| 5. Matrix census (`matrixall/verify.py`) + block identity | PASS | `data rows: 50 \| bad rows: 0`; **zero WARN and zero ✗ on all 44 chips** (44× WARN=0/X=0 lines); FEATURES chip-matrix inner block (57 lines) byte-identical to AGENTS block, sha256 `981c33e8…` both — identical to the §228 extract |
+
+Gate-4 key tails: `TB-FLAT PASS 28 checks`, `WB0 FLASH PASS`,
+`MDMA-MODES PASS (33 checks)`, `GPDMAEXEC TEST PASS`,
+`M33FPU PASS`, `FPUG4L4 PASS`, final token
+`FDCAN-H7-GUEST PASS` with both markers (`FDCAN PROG PASS` tc=1
+id=0x321 data=PING + `FDCAN RXBUF PASS` ndata=0x20 drx=1).
+FAIL-token census of the npm log: 7 `FAIL` lines, the identical
+benign set to §228 — two guest counters `FAIL: 00000000`
+(flash_test `PASS: 0000000B`, spi_flash `PASS: 00000009` — zero
+failures counted), negated ok-lines (`DCRCFAIL`/`DTIMEOUT` not
+pre-set), and `PASS no guest FAIL lines` — no real FAIL token.
+Delta vs §228 (v269): vendor v269->v270, __doomVer 255->256,
+emulator v68->v69; cargo 1317->1321 (+4, consistent with the §234
+flat pins x2 + §233 rand071 pins x2 landed since; rcc wb_layout
+green both batteries); mock 394 unchanged; board matrix 639/0
+unchanged; npm tokens 100->101 (+`test_tb_flat`, no other token
+change); matrix 50 rows/0 bad, zero WARN, block sha `981c33e8…`
+unchanged. Run conditions: loadavg ~26 at start (storm class);
+concurrent §235/§236 appends landed in AGENTS.md mid-battery, so
+versions + matrix were re-run after the npm chain
+(`5c_*_recheck.log`: still v270 PASS, 50/0, block identical) —
+verdicts cover the current tail; FEATURES.md sha256 unchanged
+throughout, `git status --porcelain` count 626 at start and end.
+Nothing committed (ban).
+
+## 238. Real-firmware master list created (docs/real-firmware-list.md) (2026-12-15)
+
+List-custodian lane (docs-only, no model/code change, no rebuild;
+scratch `.pw-scratch/fwhunt5list/`). Created `docs/real-firmware-list.md`
+at vendor v270: **26 main rows** (one per project x board externally
+produced firmware actually booted — PX4 FMUv2/FMUv5/FMUv6X, Betaflight
+F722/H743/F405 unified, iNav MATEKF722/MATEKF405, Zephyr L496ZG/H743ZI
+shells + F746ZG/F072RB cdc_acm, MicroPython PYBV11/PYBV10/NUCLEO_F746ZG,
+CircuitPython 9.2.9/11.0.0, OpenMV4/4P/PT, OpenMV AE3 on its Alif
+stand-in, Pybricks Prime Hub v4.1.3, TF-M+Zephyr NS on U585AI, Flipper
+1.5.1 core1, ArduPilot fmuv3, Crazyflie 2.x cf2) + Appendix B (3
+in-tree real-stack guests: FreeRTOS test app, LwIP 2.2.1 demo, DOOM
+F407 port — explicitly not counted in the 26). Accepted-wall family
+rows marked faithful-wall: PX4 x3 + ArduPilot (§70 cadence) and
+Crazyflie (DMA/scheduler race, logs-only — no REPORT verdict survives,
+flagged in-list). Every harness/asset path ls-verified at compile
+time; ambiguous cells marked "see REPORT/test header" (Crazyflie
+release, ArduPilot/OpenMV/TF-M exact versions, F746ZG SVD quirk).
+Not-yet-tried section lists Klipper, Marlin, ODrive, RotorHazard,
+PX4 FMUv6C and BF board presets with NO rows invented — hunt-5
+sibling lanes hold assets (`~/fwhunt5_assets/{a,c,d,laneB}/`,
+`.pw-scratch/fwhunt5d/*.json`); parent merges their slices. One
+pointer bullet added to FEATURES.md Build and mirror section (matrix
+block untouched). Nothing committed (ban).
+
+## 239. Firmware hunt 5 lane A: PX4 FMUv6C banner, ArduPilot Pixhawk6X banner (H7 SPI IFCR defect fixed) (2026-12-15)
+
+Slice `.pw-scratch/fwhunt5/a.md`; probes `.pw-scratch/fwhunt5a/`;
+assets `~/fwhunt5_assets/a/`. Vendor v270 at start, v272 at close
+(concurrent lane 270->271 mid-hunt; re-checked at bump).
+
+(1) PX4 FMUv6C v1.18.0 (board_id 56, `px4_fmu-v6c_default.px4` ->
+raw 1,920,208 B @0x08020000; FRAM FM25V02A SPI2/PD4, console
+USART3, H743 own map + script.ld RAM law): banner + HW detect PASS
+-- `[boot] Rev 0x0 : Ver 0x0 V6C000000`, Fault Log Armed @55M,
+`HW arch: PX4_FMU_V6C`, Release 1.18.0 / NuttX 12.12.0 -- then
+mount-failed + `formatting /dev/mmcsd0` @73M (812 B total). nsh NOT
+reached: cad1M fault-free silent stall to 500M; cad50k/200k
+deterministic loud halt @83M/99.4M at PC 0x24001204 (deadbeef
+stack-fill; 1-inst trace shows normal SysTick/context-switch
+execution, cadence change avoids it in-window); cad20k stalls
+pre-banner. §70 cadence faithful-wall, same family as FMUv6X
+(§231) -- documented verdict, no model defect proven.
+(2) ArduPilot Copter V4.7.3 Pixhawk6X (official stable, commit
+d9c5097c; apj board_id 53 @0x08020000, H743 own map, FRAM SPI5/PG7,
+USB OTG2 console): pre-fix every cadence died at
+`Unable to init RAMTRON storage / Unknown RAMTRON device` (AP_HAL
+panic). Discrimination (JS DMA-hook wrap): DMA2S2/S5 staged and
+drained correctly ([9f 00...] TX to SPI5 TXDR) but RX returned all
+zeros and zero SPI tap events fired; CFG2 sampled at drain was
+0x23000000 (MASTER=0), CR1 0x100. Root cause is a MODEL DEFECT:
+`write_h7` IFCR arm cleared CFG2.MASTER + CR1.SPE on bit11 (SUSPC)
+writes. ChibiOS spi_lld_start sequence is CFG2=(cfg2|MASTER|SSOE)
+-> IFCR=0xFFFFFFFF -> CR1|=SPE: SPE survives via RMW, MASTER never
+restored, so all H7 master TXDR writes took the slave-preload
+branch. RM0433/SVD law: MODFC=bit9 (flag clear only), SUSPC=bit11
+(SUSP clear only). Fix: bit9 clears modf_latched only, bit11
+h7_susp only, MASTER/SPE clearing removed. Pin
+`h7_ifcr_all_ones_after_cfg2_keeps_master_and_clocks` (fail-pre:
+CFG2 readback 0x23000000 -> PASS post-fix incl. JEDEC clocking +
+MODFC-only-clears-MODF). Post-fix guest: USB enum 1209:5740
+Pixhawk6X + `Initialised Storage type=1` + `Init ArduCopter
+V4.7.3` + Free RAM 900288 + EEPROM erase done (cad2000 @210M /
+cad20000 @260M), then CrashCatcher lockup: CFSR 0x8200
+PRECISERR|BFARVALID, BFAR=SP=0x23ffffa8 (below AXI base) --
+thread-stack/context corruption escalating through dead-stack
+HardFault entry. Cadence map: 200k/1M idle wedge pre-console,
+500 blocked pre-FRAM, 1-inst steps avoid the fault in-window:
+§121 ready-list race family (ardauhunt2 Verdict-2 precedent) --
+documented, not speculatively fixed. fmuv3 stable asset downloaded
+concurrently is byte-identical (apj + bin sha256) to the existing
+~/arduhunt asset (pins its exact version V4.7.3 for the master
+list); Pixhawk6X is the new row.
+Gates: pin PASS; spi filter 74/74; full lib 1323/0/1
+single-threaded under flock; node test_versions (v272) +
+test_spi_flash + test_sdio_guest_roundtrip + test_usb +
+test_blinky_f407g + test_qspi PASS; PX4 v6c re-run on v272
+byte-identical markers/fault-PC to v270. Both wasm targets rebuilt
+(flock, LTO=off, wasm-opt -O4), 41 SVDs byte-identical after
+restore (355e0f13...), vendor v271->v272 re-checked at bump,
+test_versions PASS @v272. Nothing committed (ban).
+
+## 240. Firmware hunt 5 lane B: BF F411 CLI PASS, iNav MATEKF405 CLI PASS (classic I2C ACK buf-flag defect fixed), RotorHazard node serial PASS (2026-12-15)
+
+Slice `.pw-scratch/fwhunt5/b.md`; probes `.pw-scratch/fwhunt5b/`
+(probe_bf_f411_cli / probe_inav_f405_cli{,_peers,_peers2} /
+probe_rotor + diag_* spin/breakpoint censuses); assets
+`~/fwhunt5_assets/laneB/`. Vendor v270 at start; this lane
+270->271 (re-checked at bump), concurrent lane A (§239) then
+rebuilt the merged tree ->v272 — this fix is in the v272 bytes
+(iNav banner reproduced on them; BF re-run on v272 identical).
+
+(1) Betaflight 2026.12.2 unified STM32F411 (own stm32f411.svd
+map, 512K/128K, no peers): enumeration (0483:5740) @20M inst ->
+`# Betaflight / STM32F411 (F411) 2026.12.2 Dec 10 2026 /
+19:57:40 (f2dcc029b) MSP API: 1.49` + `config reset: EMPTY`
+@81M, fault-free. First BF CLI proof on the F411's own map.
+(2) iNav 9.1.0 MATEKF405 (own stm32f405.svd map): bare run
+enumerates but `#` never answers through 1.6B inst. MODEL
+DEFECT FIXED: classic I2C posted TxE/RxNE only at the SR2-read
+`activate_addr()` — the read that clears ADDR — while silicon
+sets the buf flag with ADDR at ACK (shift register empty).
+iNav's SPL-style combined `(SR1|SR2<<16)` event check (mask
+0x70082, state5 at 0x8003c5a) was therefore unsatisfiable:
+every transaction stalled at TxE-only, hit the 10000us timeout,
+and mag/baro autodetect retried forever (single-step trace at
+the HMC5883L read 0x8048c62: SB->ADDR->TxE, never BTF/RxNE).
+The WB arm already posted at ACK (why the F746-stand-in F722
+run passed). Fix posts TxE/RxNE (read: unless rx_pending
+stretch) with ADDR in the classic ACK arm. Pin
+`addr_and_buf_flags_coexist_at_ack_for_combined_event_check`
+(fail-pre TxE=0 at ACK verified; i2c filter 41/41; node
+test_component_i2cregfile + test_arduino_wire PASS; full lib
+1323/0/1 merged at §239 close). Peer-fitting by census only:
+MPU6500 SPI1/PC2 (150-try WHO loop 0x8045206) -> HMC5883L
+regfile @0x1E + BMP280 @0x77 (200-try reg0x0A='H' loop
+0x8048c30; flash descriptor id0x15 addr0x1E) -> MAX7456
+SPI2/PB10 (dev858/descriptor id0x2b chain under the 0x804ee24
+check) -> `# INAV/MATEKF405 9.1.0 Jul 8 2026 / 02:12:07
+(15317503...` @770M inst, fault-free.
+(3) RotorHazard v4.5.2 node fw 1.2.0 (in-tag
+RH_S32_BPill_node_STM32F4.bin; releases carry no assets) on
+the stm32f411 own map: fault-free boot (Arduino SysTick
+millis loop; micros/delayMicroseconds RX5808 bit-bang;
+analogRead RSSI PB1/PA0-6 — harness ADC peers at 4000),
+binary Serial (USART1, 921600) answers READ_FW_VERSION
+`1.2.0` + READ_FW_PROCTYPE `STM32F4` @43M inst.
+Both wasm targets rebuilt by this lane (flock, LTO=off,
+wasm-opt -O4), 41 SVDs byte-identical after restore
+(355e0f13...), test_versions PASS @v271/@v272.
+Nothing committed (ban).
+
+## 241. FE canvas shells for 37 new boards (2026-12-15)
+
+FE tree only (record .pw-scratch/feshells/REPORT.md); nothing committed
+either tree. Census: existing boards' canvas shells (manifest/svg/ui)
+live in the sibling @openhw/emulator package, so new shells register
+FE-locally via the create-starter pattern (real manifests + generic
+labelled UI; package types always win). Shells added for 37 boards
+(f446re..f756zg list in report) with pins derived per board from
+Arduino core 2.12.0 variant files (cited per board in shells.json);
+n657x0 registry-only (no Arduino variant exists — no invented pins);
+f469i/f769i shells without FQBN (no pnum); f405vg/f415og flagged
+sibling FQBNs. Files: board-profiles.ts shell table, new
+stm32BoardShells.jsx, emulatorLoader.js, component-registry pins,
+hardwareUtils cascade, simulatorConstants FQBN/display, telemetry,
+new durable test stm32f4-shells.test.mjs. Verified: vitest
+shells+optin+runner-chip+registry+protocol 17/17 PASS (33 FQBN pnums
+checked vs local boards.txt), representative f446re boot through FE
+facade to "Arduino done", tsc clean, npm build exit 0. Discrepancies
+flagged not changed: F746ZG/F756ZG Serial PD8/PD9 vs registry USART1;
+U575ZI/L552ZE LED PC7 vs engine PA5. Limit: no browser e2e of placed
+shell (headless-shell freeze class).
+
+## 242. Klipper STEP=2000 identify wedge: SysTick LOAD=0 period-kill fixed (2026-12-15)
+
+Lane-D flag resolved (scratch `.pw-scratch/klippace/REPORT.md` + probes
+probe.mjs..probe4.mjs, trace*.log, raw_post.bin). Vendor v272 at start,
+v273 at close (test_versions PASS @v273).
+Discrimination: STEP=2000 wedges at chunk 3 (seq-reuse host law;
+first off=80 response only after the 6M-inst resend) while STEP=100
+completes. BP at the console_sendf drop site (0x08008360) + entry:
+**zero drops in 30M inst** — task hypothesis (a) refuted: model TXE is
+instantaneous (write_dr sets TXE|TC + repends per DR write; no byte-time
+tick exists), TX drains ~1 B/IRQ-entry (~3.1k inst/chunk cycle) vs wire
+law 250000 baud 8N1 = 40 us/B = 6720 cycles @168 MHz (brief's 4 us was
+one bit time). RX bytes all land (rpos=10, handler sets
+tasks_status=TS_REQUESTED=0 sampled) but guest never dispatches: PC
+frozen at run_tasks' WFI site 0x08009712, sleep branch
+fast-forwarding 120000 inst/slice. Root cause is a MODEL DEFECT in
+SysTick, not USART: Klipper timer_set_diff programs
+`LOAD=diff; VAL=0; LOAD=0`; silicon treats LOAD as reload-only (counter
+continues from VAL to 0, fires, reloads 0 -> fires every cycle), but
+the RVR-write arm set systick_period=None on LOAD=0 (CSR-enable arm
+likewise left LOAD=0 unarmed), so SysTick could never fire again. The
+guest WFI lost-wake window (RX IRQ between cpsie and wfi sets REQUESTED,
+then WFI sleeps with nothing pending) is silicon-bounded by the next
+SysTick fire (<=100 ms periodic); with SysTick dead it became permanent
+and host resends desynced seq -> nak loop. STEP=100 delivery phase
+never hits the window (104/104); STEP=2000 hits it at chunk 3-4.
+Fix (systick.rs): RVR=0 while enabled arms period=Some(0) with the
+stamp pushed val_live into the future (first fire at preserved-countdown
+expiry, then every cycle; systick_next_delta follows for the JS WFI
+fast-forward); CSR enable with LOAD=0 arms period 0. Pins fail-pre
+verified (both red `period=None`): load_zero_continues_countdown_then_
+fires_every_cycle + enable_with_load_zero_fires_every_cycle. Gates
+(flock, LTO=off, single-threaded): systick 12/12; full lib 1325/0/1.
+Both wasm targets rebuilt (wasm-opt -O4), 41 SVDs byte-identical after
+restore, vendor 272->273, test_versions PASS; node test_blinky_f407g +
+test_m33 PASS. Post-fix STEP=2000 completes end-to-end (104/104 chunks,
+4127 B dict inflates, no fault) in reuse mode (24.4M inst) and incr
+mode (357k inst, resend 30M).
+Secondary wedge (probe-side, not model): with the lane-D parser the
+exchange still wedges ~chunk 51. Guest dispatched off=2120, TX drained
+(tpos 47->5), response byte-exact in the raw dump (raw_post.bin offset
+2880) — the lane-D parser consumes a packet's trailer sync then
+sync-hunts for a next sync Klipper packets don't have (trailer IS the
+next sync); normally the ack absorbs the error, but a periodic 16 B
+guest output packet intervening makes the parser eat the following
+identify response -> seq desync. probe4.mjs (advance TO trailer sync,
+parse len-5 acks, klippy ack-seq resync) completes at both STEPs; use
+it for future Klipper probes. Residuals: VAL reads 0 during the LOAD=0
+transient (pre-existing; Klipper uses CYCCNT); lost-wake delay remains
+silicon-faithful (<=1 timer period); USART TX stays instantaneous by
+design (never the constraint: 0 drops, host ack flow-control absorbs
+the ~100x wire speed). Nothing committed (ban).
+
+## 243. ADC injected/watchdog guest cell landed (2 model defects fixed); TIM combined-PWM census closed as store (2026-12-15)
+
+Record .pw-scratch/adccell/REPORT.md (+ cargo_failpre/post{,2,3}.log,
+build.log, probe_irq.mjs/probe_trace.mjs, rm0090_adc.html).
+
+(1) ADC guest cell CLOSED. Guest-design census against RM0090 found
+two model defects in the injected path (adc.rs):
+- D1 JSQR field selection: conversions start at JSQ4-JL (JL=0 -> only
+  JSQ4, JL=1 -> JSQ3/JSQ4, JL=2 -> JSQ2..4, JL=3 -> JSQ1..4 into
+  JDR1..; §13.13.12 note) — the model always started at JSQ1, so
+  HAL-style JL=0 guests (JSQ4-programmed) converted the wrong channel.
+- D2 JOFR arithmetic: the offset is SUBTRACTED (§13.4/§13.13.6) and
+  the result stored as signed-12 sign-extended (SEXT[15:12]
+  right-aligned; bit15+[14:3] left-aligned) — the model added and
+  clamped to 0..0xFFF. F4 has no saturation bit; 12-bit truncation
+  per the D11..D0 figure law. New-layout OFR width/channel-select
+  (OFFSET_CH/POS) stays the pre-existing 12-bit store (documented in
+  code); AWD comparison still keys the raw sample (guest phases use
+  JOFR=0 there, so gate proofs are offset-independent).
+Pins: new injected_jsqr_jl_selects_fields_from_jsq4 +
+injected_jofr_subtracts_and_sign_extends (fail-pre verified: JL=0
+left=291 poison-CH8 vs want 500; JOFR left=3515 vs want 984);
+legacy pins updated to silicon law (injected_group_runs_jsqr_
+sequence now JSQ3/JSQ4 expect 0xFAAC; flags/watchdog pins JSQ4-
+programmed) and mock t_gap9 in test_periph_mock_consumer.mjs
+(same programming + 0xFAAC expectation). Gates (flock, LTO=off,
+single-threaded): injected_ 8/8, full lib 1334/0/1.
+Guest proof: firmware/adc_injected_test (adc_demo corpus pattern,
+USART1, IRQ18 vector) + site/test_adc_injected.mjs PASS on
+disco_f407vg and f429zi — REG500/EOC-clear, JL1 (JSQ3/JSQ4,
+JOFR1=16 -> 984), JEOC/JSTRT drain discipline, JL0 JSQ4-only,
+JL2 order (291/0xFBB8/1000), JOFR-neg SEXT (0xFE0C) + ALIGN
+(0x3E80/0xE0C0), AWD regular/in-window/AWDSGL skip+hit, JAWDEN-only
+hits injected, AWDEN-only ignores injected, JAWDEN-only ignores
+regular, JAUTO, JEOC IRQ18. Harness law found: overrides must be
+set after createEmulator (reset_globals clears them) and the IRQ
+phase needs enable_irqs:true (emulator.js deliverIrqs gate; probe
+showed ISER18=ISPR18=1 pending-but-undelivered without it — not a
+model defect). Bundled via tools/make_firmware.mjs
+(adc_injected_test + _f429; firmware.js regenerated, 589 entries);
+npm test chain token appended (test_adc_injected after
+test_fdcan_h7). FEATURES ADC text updated (sweep-pending ->
+guest cell landed). Builds: both wasm targets (flock, LTO=off,
+wasm-opt -O4 web), 41 SVDs cmp-identical after restore, vendor
+v273->v274 re-checked at bump (9 refs), test_versions PASS @v274;
+mock consumer 394 PASS, test_component_adc PASS on v274 bytes.
+
+(2) TIM combined/asymmetric OCREF (#11 residual) CLOSED as a
+documented store. Census: RM0090 OCxM is 3-bit (no Combined/
+Asymmetric section; AN4013 §2.7/§2.8 "not available in the original
+series") — the residual never applied to F4 silicon. The 4-bit
+OCxM[3:0] forms (1100 Combined1=OR(pair OCxREFs), 1101 Combined2=
+AND, 1110/1111 Asymmetric direction-mux, 1000/1001 retriggerable;
+RM0432 §37.3.13/14, RM0410 §26.3.10/11) exist on newer families
+whose SVDs carry OCxM_3 (in-tree census: f303/g071/g431/g474/g491/
+h563/h573/h742/h743/h745/h750/l432/l476/l552/l562/n657/u575/u585/
+wb05/wb09/wb55). Model: tim.rs oc_mode() reads 3 bits, CCMR stores
+bit16/24 verbatim but ignored (1100/1101 decode force-inactive/
+active at pads on 4-bit maps); DT shaping keys off oc_ref_level
+edges and composes unchanged if combining lands. Zero demand:
+no in-tree firmware use (grep .c/.cpp/.ino), Arduino-core 2.12.0
+HardwareTimer exposes no combined/asymmetric mode; only the H7
+HAL header defines the constants. Family-variant law (pairings,
+OC5/6 forms, true center-aligned DIR vs advance()'s upcount
+simplification for asymmetric) + zero demand = store close;
+FEATURES #11 + docs/peripherals.md TIM row rewritten with
+citations, reopen trigger recorded (guest programming OCxM[3]=1).
+tim.rs comment left byte-identical (still accurate; no extra
+rebuild churn).
+
+Discrepancy (parent battery): board matrix on v274 bytes =
+617 pass / 22 fail, failures confined to i2s_sai_test (f429/f469/
+f413), spi_tft_test (11 boards), edge_test (8 boards) — no ADC
+entry affected, standalone test_audio_play + test_spi_sd PASS.
+Shared-tree hazard at build time: a concurrent SPI/DSI lane edited
+spi.rs (17:19) + mod.rs (17:27) and an s6fix lane was editing
+cpu/mod.rs+thumb.rs (17:46) during/after the v274 build window, so
+v274 is a shared-tree snapshot; full-lib cargo on the settled tree
+is 1334/0/1. Rebuild-from-settled-tree + matrix re-run belongs to
+the parent battery (precedent passim). Nothing committed (ban).
+
+## 244. SPI4/5/6 explicit slots (F405/F415) + F767 DSI/MDIOS skeletons + WB0 GPIO port-IRQ pend (2026-12-15)
+
+Census .pw-scratch/spi456dsi/CENSUS.md. Three FEATURES gaps closed:
+
+(1) F405/F415 SPI4/5/6: ST SVDs AND CMSIS F405/F415 headers omit
+them (same reduced generation as UART7/8, §176). RM0090 Table 1 +
+vector table: SPI4 0x40013400/84, SPI5 0x40015000/85, SPI6
+0x40015400/86 (F429 CMSIS/SVD agree; F401 has SPI4-only silicon).
+Guarded explicit slots mirror UART7/8 (F405/F415 device gate,
+overlap-guarded), Spi instances carry set_irq(84/85/86) overriding
+the F4 name map's Keil-derived trap seats (35/36/51). Load-bearing
+find: F405/F415 SVD census tops at IRQ81 (FPU) so the §166
+per-map NVIC count gated out 82-86 — UART7/8 pends were silently
+gated too (PX4 polls TC, never showed). Census floor 87 for
+STM32F405*/STM32F415* device names. Pins (fail-pre 4 reds):
+f405_f415_map_claims_spi456_slots (slot+CR1+TXE pend at 84/85/86,
+not trap seats), f405_spi5_regfile_transfer (MFRC peer exact
+bytes), f401_map_does_not_claim_spi5_spi6 (negative).
+variants5 f405vg pin updated: its "no SPI4 slot" expectation is
+superseded by the RM0090 claim (documented in-pin).
+
+(2) F767 DSIHOST+MDIOS: new dsi.rs claim-store skeletons
+(DSI/DSIHOST @0x40016C00 IRQ98, MDIOS @0x40017800 IRQ109; F469
+DSIHOST spelling + F769 same bases claim identically). Verbatim
+word store, SVD resets seeded (DSI_VR@0x00 + DSI_WPCR4@0x424 =
+0x3133302A, VR write-ignored; all else 0), NO datapath. Span arm
+0x800 (SVD addressBlock; generic 0x400 cap would cut WPCR4) —
+LTCD @0x40016800 ends exactly at the DSI base, pin asserts Ltdc
+seat + SSCR store untouched. Pins f767_map_claims_dsi_mdios_
+skeletons + dsi unit.
+
+(3) WB0 GPIO port-IRQ (§219 residual): NO EXTI block and no
+interrupt regs inside GPIO — RM0505 §8 puts the config in
+SYSTEM_CTRL (SYSCFG) @0x40000000: IO_DTR@0x0C (edge/level),
+IO_IBER@0x10 (single/both), IO_IEVR@0x14 (falling/rising),
+IO_IER@0x18, IO_ISCR@0x1C (before-mask, rc_w1); PA=[15:0],
+PB=[31:16], defined pins 0-3/8-11. system_ctrl.rs now live:
+tick()+access scan (EXTI precedent) latches ISCR, pends
+IRQ15/16 on (ISCR&IER) per half, defined-pin masked stores.
+Documented simplification: MODER input-mode gate (§7.3.8) not
+enforced. Pin wb0_gpio_port_irq_pends_through_system_ctrl
+(PA rising->15 + rc_w1, PB falling->16, level mode; WB09+WB05).
+
+Gates (flock, LTO=off, single-threaded): pins 5/5 + dsi unit;
+area filters 156/156; full lib 1334/0/1. Both wasm targets
+rebuilt (wasm-opt -O4), 41 SVDs backup/restore cmp-clean,
+vendor bumped 275->276 RE-CHECKED at bump (concurrent lanes had
+moved 272->275 during this lane; bytes 9eb4a45b… both targets =
+merged tree at build), test_versions PASS @v276. Node:
+test_blinky_f407g + test_spi_flash + test_wb0flash +
+test_stm32f4_api + test_m33 PASS; standalone test_tft +
+test_edge_cases PASS. Board matrix on v276 = 617/22, failure
+set identical to §243's v274 parent battery (i2s_sai x3,
+spi_tft x11, edge x8) — shared-tree/storm class owned by §243's
+parent-battery rebuild lane; no failure touches this lane's
+paths (spi_tft fails equally on untouched F401/F429 maps).
+FEATURES prose updated (F405RG/F767ZI notes, WB0 residual);
+matrix block untouched. Nothing committed (ban).
+
+## 245. Classic SPI SR TXE/RXNE independence fixed (Flipper lane-D CC1101 stall root cause) (2026-12-15)
+
+Slice `.pw-scratch/fwhunt5/d2.md`; probes `.pw-scratch/fwhunt5d2/`
+(probe_cc1101 / probe_cc1101_fine / probe_cc1101_task / probe_dual);
+assets `~/fwhunt5_assets/d/update151/` (official update bundle).
+Vendor v272 at fix start; this lane rebuilt both targets (flock,
+LTO=off, wasm-opt -O4, 41 SVDs backup/restore cmp-clean), vendor
+v274->v275 re-checked at bump (bytes `9eb4a45b…` both targets =
+merged tree; §244 lane then shipped the same bytes at v276).
+
+Root cause (fine-census proven): the classic-layout SR read composed
+TXE|RXNE from a per-read `ready_toggle` (both flags alternate
+together). Flipper's `furi_hal_spi_bus_trx` reads SR exactly twice
+per iteration (TXE test, then RXNE test) and writes DR only when the
+TXE read passes — the paired reads phase-lock against the toggle,
+so after the first byte the DR-write path is never taken again and
+the guest spins at 0x800e9a8..0xe9ca forever (40k single-step census,
+LR in cc1101_spi_trx, no fault; the lane-D "absent CC1101 peer"
+stall was this, not the peer). The H7 arm already carried the fix
+for the identical shape with the law spelled out ("the H7 HAL reads
+SR twice per loop iteration… an alternating TXP is sampled clear
+forever"); classic layout (F4/WB55) was left behind. Mini-guest
+polls passed because inner poll loops re-read SR until parity hit.
+
+Fix (spi.rs classic): SR composes TXE=1 always (TX buffer empty in
+the instant-completion model; SR reset value included) and
+RXNE=rx_pending (set on master DR-write completion, CRCNEXT word,
+and slave preload; cleared on DR read when the unread backlog
+drains, queue-aware). fire_interrupts classic gate now levels on
+TXE / (RXNEIE && rx_pending) instead of ready_toggle. I2S SR arm
+untouched (toggle value kept, audio path proven). Pin
+`classic_sr_txe_rxne_independent_paired_reads` (fail-pre: idle SR
+read 0x3 — RXNE spuriously set with no transfer; post-fix idle
+0b10 stable + Flipper loop shape completes). Gates (flock,
+single-threaded): pin PASS; spi:: 30/30; full lib 1332 pass /
+2 fail — both concurrent-lane census subjects
+(`f405_f415_map_claims_spi456_slots` solo-green flake class,
+`f405vg_shares_f405_map` superseded by the §244 SPI4 explicit-slot
+claim, pin updated there), zero in spi.rs. Node on v275 bytes:
+Flipper boot to `Startup complete` (below).
+
+Flipper CM4 with harness peers (BQ27220@0x55 stateful + BQ25896@0x6A
+reused from flipperloop, WB RNG entropy, CC1101 SpiRegFile SPI1
+size64 CS=PD0 status=0 — the %64 mapping lands CC1101's BURST-bit
+status reads on regs 0x30+, GDO0=PA1 driven low then high on the
+IOCFG0=0x6F write pair via gpio_set_input): `FuriHalSubGhz Init OK`
++ `Startup complete`, GuiSrv alive (canvas_clear redraw loop
+census), exactly 1 ST756x frame flushed in 1.6B inst — present-path
+stall census recorded in the slice (not CC1101, not scheduler
+death; old flipperloop core1 run reached 18 frames pre-fix where
+the HAL thread never finished, full-bin/different-cadence class).
+Both-core: full bin is CM4-only (ELF flash ends 0xBC4D4, .free_flash
+reserved); the CM0+ radio stack is the separate encrypted
+`radio.bin` in the official update bundle (Radio address
+0x080D7000 from update.fuf; entropy 8.0, zero vector-like words —
+ST FUS-encrypted format, as are ALL CubeWB copro binaries incl.
+FUS itself). Dual run (dualCore + radio.bin @0x080D7000): engine
+creates CPU2, steps it, and it faults precisely into the shared
+VTOR HardFault (parked at CM4 handler 0x08007e6d, EXC_RETURN
+stacked); CM4 unaffected to Startup complete; no IPCC/HSEM traffic
+(registers zero). Precise both-core blocker: no plain CPU2 image
+exists to host-load and no WB55 boot-ROM FUS/decrypt model — image
+format wall, not a CM4 model defect. Nothing committed (ban).
+
+## 246. Firmware hunt 6 lane C2: Zephyr U585 shell PASS, iNav MATEKH743 CLI PASS, ODrive v3.6 PASS (parseElf LMA defect fixed) (2026-12-15)
+
+Slice `.pw-scratch/fwhunt6/c.md`; probes `.pw-scratch/fwhunt6c/`
+(probe_zephyr_u585 / probe_inav_h743_cli{,_peers} + spin/i2c diags /
+probe_odrive + diag_odrive_spin); assets `~/fwhunt6_assets/c/`.
+Vendor v272 at start, v279 at close (concurrent lanes; re-verified
+PASS at close on current bytes). JS-only fix — no Rust touched, no
+rebuild/?v= bump.
+
+(1) Zephyr nucleo_u585ai shell PASS on own stm32u585 map. No
+`nucleo_u585ai` board exists in Zephyr 4.3.0; used `nucleo_u575zi_q`
+(same 2M/768K U5 silicon), plain NS build (no TF-M sysbuild — the
+board DTS's own TZEN=0 partition law, linked at 0x08000000).
+`uart:~$` + help + `Zephyr version 4.3.0` on USART1 @0x40013800,
+fault-free, deterministic.
+(2) iNav 9.1.0 MATEKH743 PASS on own stm32h743 map: enumeration
+(0483:5740, OTG2) + `# INAV/MATEKH743 9.1.0 Jul 8 2026 / 02:10:56
+(15317503)` CLI banner at ~1.83B inst, fault-free. Peer-fitting by
+census (target.h): MPU6000 SPI1/PC15, ICM42688 SPI4/PC13 + MPU6500
+SPI4/PE11 (dual gyro), MAX7456 SPI2/PB12, HMC5883L I2C1@0x1E,
+BMP280 I2C2@0x77. Two long poles discriminated: (a) probe-side bug —
+peerCfg returned `regfile` top-level instead of `ext_devices.regfile`,
+so I2C peers silently never registered (all-STOP tap events, mag
+200-try 'H' loop at 1.6B); fixed probe-side. (b) iNav's bounded
+autodetect retries at the modelled 480 MHz clock (~1B inst/phase;
+F405's 770M @168 MHz scales here). No model defect.
+(3) ODrive fw-v0.5.6 (latest release; ELF-only v3.5/v3.6 F405 assets
+— no S1/Pro H723 assets exist in that repo) `ODriveFirmware_v3.6-56V.elf`
+PASS on own stm32f405 map: enumeration (1209:1232 "ODrive Robotics")
++ ASCII `i` → `Hardware version: 3.6-56V` / `Firmware version: 0.5.6`.
+DEFECT FIXED (`site/loaders.js` parseElf): guest hung in
+`system_init()` OTP hw-version gate — crt0 copies .data from flash
+LMA 0x0804e188, but parseElf placed the RAM segment only at its VMA,
+leaving LMA zeros (fake_otp zeroed post-boot, verified PRE/POST
+readback). Fix: PT_LOAD segments also land at paddr in the flash
+image when paddr is in flash (ELF load semantics). Pin
+`site/test_elf_lma.mjs` (fail-pre LMA assert FAIL → PASS; wired into
+package.json test + test:unit). Regression: test_edge_cases PASS,
+test_stm32f4_api PASS, test_versions PASS @v279; Zephyr + ODrive
+probes re-PASS on v279 bytes. Nothing committed (ban).
+
+## 247. Flipper present-path census: healthy path, §70 kernel race (2026-12-15)
+
+Probe-only lane (no fix, no Rust/JS touched; slice
+.pw-scratch/fwhunt5/d3.md, scratch .pw-scratch/flipperpresent/).
+Present path source-censused (flipper-src): GuiSrv thread flags ->
+canvas_commit -> u8g2_SendBuffer -> furi_hal_spi_bus_tx (SPI2):
+TXE-only poll + end_txrx drain, no DMA/IRQ/readback (ST756x
+write-only) — §245 TXE=1-always immaterial, NOT a regression (old
+18-frame run flushed via the same single-flag poll).
+Actual stall: FreeRTOS event-list corruption under coarse cadence
+(vListInsert scan frozen, PRIMASK=1, item pxNext self-loop =
+double-insert) — §70 cadence family. Discrimination: step>=100
+from boot corrupts 3/3; step(1) through the post-boot window
+(400k inst) → clean, then any cadence flows (18 frames @step1000,
+12 @200k, L1_Tv_128x47 animation = run28 marker). Master list
+Flipper peer-fitted row updated. Nothing committed (ban).
+
+## 248. S6 residue classes F/C/B/C9 discriminated: 2 ours defects fixed (default-map fetch MemManage + IACCVIOL latch; thread-mode EXC_RETURN), rest re-rooted (2026-12-15)
+
+Full record `.pw-scratch/s6fix/REPORT.md` (+ fresh traces/, run240/
+run1000 logs, diffs_after.txt). Scope: §227/§229 target classes only;
+documented policy classes (A benign-0, E addr-0, D fetch-attribution,
+G ram/frame) untouched.
+
+(1) CLASS F FIXED (rand019/062 PASS): BX to wild odd targets in
+default-XN space (0xEDF9808C/0xE8D76808) with MPU off took BusFault
+IBUSERR (ours) vs MemManage IACCVIOL (rsemu). Law: default map is XN
+for Peripheral 0x40000000-0x5FFFFFFF + >=0xA0000000 even MPU-off, and
+the refusal is MemManage (DDI0553 MPUCheck/DefaultPermissions;
+PM0214 Table 19 + §4.4.13; rsemu fetch/default_xn). Region-with-XN=0
+permits (bus owns refusal); System space >=0xE0000000 never permitted.
+Also: fetch IACCVIOL never writes MMFAR / sets MMARVALID (PM0214
+§4.4.13 "has not written a fault address to the MMAR"; rsemu
+far=None) — ours latched 0x81+MMFAR via raise_memmanage(exec).
+Fix (cpu/mod.rs): exec latch = IACCVIOL only; new
+fetch_denied_memmanage consulted at the loop-top unmapped-pc site
+(TZ attribution INVEP/INVTRAN first, fetch_tz order) and the deferred
+exec bus-fault channel. In-tree mpu_test XNEXEC expectation corrected
+0x81+MMFAR=PC -> 0x01 + MMFAR=0x20002000 (fault #1's, untouched);
+guest rebuilt via tools/build_family.mjs mpu_test (per-family
+STACK_TOP/EXPECT_SP — a hand build without them puts SP 0x20020000
+over the f401's 64K RAM and faults the matrix entry; caught + fixed
+in-lane) + make_firmware rebundle (589 entries, shared-tree sweep
+per §243 precedent). Pins fail-pre (ipsr 5 vs 4; latch 129 vs 1):
+fetch_default_xn_space_memmanage_not_busfault_s6f1,
+fetch_xn_region_iaccviol_leaves_mmfar_untouched_s6f1,
+fetch_default_executable_wild_stays_busfault_s6f1 (control).
+
+(2) CLASS C FIXED (seed2 rand927 routing): thread-mode BX to
+0xFFFFFFxx routed to exception_return regardless of mode (INVPC /
+frame-pop) vs rsemu Handler-mode-only recognition (bx_write_pc
+in_handler gate; DDI0403 B1.5.8). Fix (thumb.rs branch_k): route
+requires ipsr!=0; FNC_RETURN (thread-legitimate) unchanged first.
+Pin thread_bx_to_exc_return_value_branches_not_returns_s6f1
+(fail-pre ipsr 6 vs 4): thread BX odd 0xFFFFFFFD -> fetch fault at
+target (MM per fix 1), thread BX even -> INVSTATE, no INVPC latch.
+rand927 post-fix: routing split closed, residual r4-only diff =
+documented E/class-9 addr-0 residue.
+
+(3) RE-ROOTED, NO TOUCH: rand378/692 (STLB wild hole-store = class A
+root, downstream UNALIGNED never reached by rsemu — UNALIGNED shape
+itself pinned by curated a08); rand137 "MRS-sysm" dissolved (root =
+STLB@0x110 hole store class A; MRS primask/MSR MSPLIM execute
+identically, curated a09/a10 PASS); rand489 (LDR hole-load class A
+root, BX-even downstream law-correct); rand451/111/531/649/588/853
+(STR-to-flash-alias self-mod on rsemu's writable RamStore flash —
+§233 rand071 harness mechanism; ours NOR-drop is silicon-true;
+align-before-attribution order verified identical both sides);
+rand398 (same self-mod root; SVC-return routing IDENTICAL both
+sides HF, residue = class-9/11 dest-zero/frame).
+
+Gates (flock, LTO=off, single-threaded): s6f1 4/4; precise_+tz_
+41/41; mpu 13/13; full lib 1338/0/1 at lane measurement. S6 recount
+(oracle rebuilt): window 226->228/240, full 974->976/1040, fixed set
+exactly {rand019,rand062}, zero new diffs. Both wasm targets rebuilt
+here (flock, wasm-opt -O4; this lane bumped vendor v276->v277
+re-checked at bump; concurrent lanes' merged-tree rebuilds carried
+the fixes to v280 by close — test_versions PASS @v280, matrix below
+on those bytes), 41 SVDs backup/restore sha-identical. Node:
+test_mpu PASS (XNEXEC PASS new guest+bytes), test_blinky_f407g PASS.
+Board matrix (shared tree, storm): 617 pass / 22 fail = the §243/
+§244 pre-existing set verbatim (i2s_sai x3, spi_tft x11, edge x8),
+zero mpu_test failures, zero failures in this lane's paths.
+Nothing committed (ban).
+
+## 249. FE mirror refreshed to vendor v280 (2026-12-15)
+
+FE tree (wt-stm32f4) only; engine untouched except this record + scratch
+`.pw-scratch/femirror4/`; nothing committed either tree (parent squash
+pending separately). Engine moved mid-lane: a concurrent lane rebuilt
+`site/vendor` at 19:05 (site wasm `bca643ab…` -> `038374b1b4c7…`, glue
+-> `bb30e30beff0…`; vendor literal stayed v280, pkg untouched at the
+18:27 bytes — site set synced per §216 ownerBuild law). The app crashed
+while this lane waited for build quiescence; on resume FE census showed
+no torn copy (lane had copied nothing), builds were gone, and the 19:05
+bytes validated coherent (`test_blinky_f407g` PASS engine-side) before
+staging. Census before **4/18 MATCH** (pkgjson×2, stm32f4.js×2) ->
+after **18/18 MATCH**: 14 FE files changed (wasm ×3 `4a51c4a6…` ->
+`038374b1…`, glue ×3 `de3dca5d…` -> `bb30e30b…`, `.d.ts` ×2 -> `336e64e4…`,
+bg `.d.ts` ×2 -> `d96c8134…`, emulator.js ×2 `0c4ff6aa…` -> `ada90cea…`,
+loaders.js ×2 `2c4b7559…` -> `e32d4274…` — the §246 parseElf LMA fix,
+first loaders change since the pin). Guards: test_versions PASS at
+stage/copy/close (v280, __doomVer 256 throughout; copy assert
+engine sha == staged sha). SVDs 41/41 per FE vendor dir, 0 mismatched/
+extra/missing (no copy); loose stm32f407.svd matches. Backup of the 14
+overwritten FE files in `.pw-scratch/femirror4/backup-before/`.
+Verification: FE check:engine-bytes stm32f4-emu all 5 rows SAME
+(glue `1c7eb799`, wasm `ad3aa715`, emulator `d295dc75`, stm32f4
+`caaf405b`, loaders `06f67370`; wasm-pair=SAME; facades=SAME), overall
+exit 1 solely from pre-existing pico-emu MIRROR DRIFT (`c7a1d866` vs
+`7a439cfc`, unchanged since §216); FE-bytes smoke PASS (usb_cdc_test ->
+"USB init done" through FE L1 glue+wasm+emulator+SVD). Both mirror
+README md5 tables refreshed to v280 (glue `1c7eb799…`, wasm
+`ad3aa715…`, emulator `d295dc75…`, loaders `06f67370…`; stm32f4
+unchanged) + the three living-docs spots (docs/engine-bytes.md:133,
+matrix.md:135+219, docs/speed-loop.md:136-137; old-hash grep CLEAN).
+Disclosure: synced wasm mtime is the 19:05 wasm-pack write (the
+concurrent wasm-opt lane died in the app crash before writing) — bytes
+are coherent (blinky + FE smoke PASS) but unoptimized; a later
+optimized rebuild needs a resync. Full record
+.pw-scratch/femirror4/REPORT.md. Nothing committed (ban).

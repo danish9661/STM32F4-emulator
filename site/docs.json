@@ -110,6 +110,21 @@
   "blurb": "Generic Betaflight chip, F407 minus LTDC/SAI"
  },
  {
+  "file": "boards/stm32f405vg.md",
+  "title": "Board: STM32F405VG",
+  "blurb": "Betaflight LQFP100 sibling, shared F405 map"
+ },
+ {
+  "file": "boards/stm32f415og.md",
+  "title": "Board: STM32F415OG",
+  "blurb": "F405-census-identical generic, Ethernet"
+ },
+ {
+  "file": "boards/stm32f756zg.md",
+  "title": "Board: STM32F756ZG",
+  "blurb": "Nucleo-144 M7, F746 census-twin, Ethernet/LTDC"
+ },
+ {
   "file": "boards/stm32f413zh.md",
   "title": "Board: STM32F413ZH",
   "blurb": "Nucleo-144, DFSDM1/2, no Ethernet"
@@ -203,6 +218,11 @@
   "file": "boards/stm32l562.md",
   "title": "Board: STM32L562",
   "blurb": "L552 sibling, CM33 TZ"
+ },
+ {
+  "file": "boards/stm32n657x0.md",
+  "title": "Board: STM32N657X0",
+  "blurb": "Cortex-M55, XSPI/AXISRAM, census pin"
  },
  {
   "file": "networking.md",

@@ -158,6 +158,26 @@ pub struct Adc {
     /// from G4 only in DIFSEL/CALFACT seats (0xC0/0xC4 vs 0xB0/0xB4)
     /// and PCSEL — verbatim-by-offset covers both. Off = F4 map.
     new_layout: bool,
+    /// STM32WB0 layout (SVD-content detection in `from_svd`: a block
+    /// defining VERSION_ID + DS_DATAOUT). The WB0 ADC is a different
+    /// peripheral from every F4/G4 ADC (stm32wb09.svd / stm32wb09.h
+    /// ADC_TypeDef): VERSION_ID@0 (reset 0x30) CONF@4 (reset 0x20002)
+    /// CTRL@8 (ADC_ON_OFF@0 START_CONV@1 STOP_OP_MODE@2 TEST_MODE@4
+    /// ADC_LDO_ENA@5) SWITCH@0x14 DS_CONF@0x1C SEQ_1/2@0x20 COMP_x@0x28
+    /// (reset 0x555) COMP_SEL@0x38 WD_TH@0x3C (reset 0xFFF0000)
+    /// WD_CONF@0x40 DS_DATAOUT@0x44 IRQ_STATUS@0x4C IRQ_ENABLE@0x50
+    /// TIMER_CONF@0x54. Resets are the SVD resetValues; conversion
+    /// completes on tick after START_CONV (EOC@IRQ_STATUS.0, EOS@3 for
+    /// multi-rank sequences per CONF.SEQ_LEN, IRQ12 pend when
+    /// IRQ_ENABLE.EOC set — HAL_ADC_Start/PollForConversion law in
+    /// stm32wb0x_hal_adc.c). No analog source: DS_DATAOUT is a
+    /// deterministic pseudo-value (same contract as the F4 channel
+    /// values). Reserved words (0x0C/0x10/0x18/0x48) read 0.
+    wb0_layout: bool,
+    wb0_store: [u32; 22],
+    wb0_status: u32,
+    wb0_data: u32,
+    wb0_pending_at: Option<u64>,
     /// SVD IRQ override (from_svd, LPTIM/TIM pattern): 0 = name
     /// default (ADC3 = 47 everywhere except H7 = 127).
     irq_override: i32,
@@ -165,6 +185,21 @@ pub struct Adc {
     new_cr_extra: u32,
     new_ier_extra: u32,
     new_cfgr_extra: u32,
+    /// Full-width CFGR trigger fields (new layout): the canonical CR2
+    /// seats carry only EXTSEL[8:5] (4 bits), dropping EXTSEL bit 9 —
+    /// which is exactly where the HRTIM trigger selections live
+    /// (RM0440 Table 67: EXTSEL 19..28). Stored verbatim at the CFGR
+    /// write arm and used by `hrtim_adc_trigger` + the CFGR read
+    /// compose. JEXTSEL/JEXTEN had no canonical home at all.
+    extsel5: u32,
+    exten2: u32,
+    jextsel5: u32,
+    jexten2: u32,
+    /// ADCAL (new-layout CR bit31) completion deadline on the
+    /// instruction clock: hardware auto-clears ADCAL ~82 ADC cycles
+    /// after the guest sets it (RM0435 calibration law); None while
+    /// bit31 is clear.
+    adcal_deadline: Option<u64>,
 }
 
 impl Default for Adc {
@@ -192,11 +227,21 @@ impl Default for Adc {
             last_inj_start: 0,
             jsw_was_set: false,
             new_layout: false,
+            wb0_layout: false,
+            wb0_store: [0; 22],
+            wb0_status: 0,
+            wb0_data: 0,
+            wb0_pending_at: None,
             irq_override: 0,
             new_store: std::collections::HashMap::new(),
             new_cr_extra: 0,
             new_ier_extra: 0,
             new_cfgr_extra: 0,
+            extsel5: 0,
+            exten2: 0,
+            jextsel5: 0,
+            jexten2: 0,
+            adcal_deadline: None,
         }
     }
 }
@@ -231,6 +276,47 @@ impl Adc {
         }
     }
     pub fn new_layout(&self) -> bool { self.new_layout }
+
+    /// STM32WB0 flip (SVD-content detection in `from_svd`). Seeds the
+    /// SVD reset values (VERSION_ID/CONF/COMP_1-4/WD_TH).
+    pub fn set_wb0_layout(&mut self, v: bool) {
+        self.wb0_layout = v;
+        if v {
+            self.wb0_store[0] = 0x30; // VERSION_ID
+            self.wb0_store[1] = 0x0002_0002; // CONF
+            for i in 0..4 { self.wb0_store[10 + i] = 0x555; } // COMP_1..4
+            self.wb0_store[15] = 0x0FFF_0000; // WD_TH
+        }
+    }
+    pub fn wb0_layout(&self) -> bool { self.wb0_layout }
+
+    fn wb0_read(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x00 => 0x30, // VERSION_ID (read-only)
+            0x44 => self.wb0_data & 0xFFFF, // DS_DATAOUT
+            0x4C => self.wb0_status, // IRQ_STATUS
+            0x0C | 0x10 | 0x18 | 0x48 => 0, // RESERVED words
+            o if o < 0x58 && o % 4 == 0 => self.wb0_store[(o / 4) as usize],
+            _ => 0,
+        }
+    }
+
+    fn wb0_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            0x00 | 0x44 => {} // VERSION_ID / DS_DATAOUT read-only
+            0x4C => { self.wb0_status &= !value; } // IRQ_STATUS w1c (LL_ADC_ClearActiveFlags)
+            0x0C | 0x10 | 0x18 | 0x48 => {}
+            0x08 => { // CTRL: START_CONV rising with ADC_ON_OFF starts a conversion
+                let was = self.wb0_store[2];
+                self.wb0_store[2] = value;
+                if was & 0x2 == 0 && value & 0x2 != 0 && value & 0x1 != 0 {
+                    self.wb0_pending_at = Some(crate::system::instruction_count() + 2000);
+                }
+            }
+            o if o < 0x58 && o % 4 == 0 => { self.wb0_store[(o / 4) as usize] = value; }
+            _ => {}
+        }
+    }
 
     /// SVD IRQ override (mod.rs from_svd, LPTIM/TIM pattern).
     pub(crate) fn set_irq(&mut self, irq: i32) { self.irq_override = irq; }
@@ -360,6 +446,70 @@ impl Adc {
         self.clk_div = presc * ppre2;
     }
 
+    /// ADCAL auto-clear (new layout): arm the ~82-ADC-cycle calibration
+    /// window on first observation of CR bit31 set, clear the bit when
+    /// the window elapses (RM0435 calibration law).
+    fn adcal_check(&mut self) {
+        if self.new_cr_extra & (1 << 31) == 0 {
+            self.adcal_deadline = None;
+            return;
+        }
+        let now = instruction_count();
+        match self.adcal_deadline {
+            None => self.adcal_deadline = Some(now + 82 * self.clk_div.max(1)),
+            Some(t) if now >= t => {
+                self.new_cr_extra &= !(1 << 31);
+                self.adcal_deadline = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// HRTIM ADC trigger edge (RM0440 §28.3.20 + Table 67): HRTIM
+    /// fires trigger `trg` (1..=10) on its hrtim_adc_trgx output; this
+    /// instance converts iff its CFGR selection names that trigger
+    /// (regular: EXTSEL/EXTEN, injected: JEXTSEL/JEXTEN) and the
+    /// enable is rising-edge or both-edge. Falling-edge (EXTEN=10)
+    /// never fires: HRTIM trigger outputs are pulses modeled at
+    /// batch granularity, so a falling edge has no distinct time.
+    /// Selection map (Table 67): ADC1/2 regular 21/22/23/24/25/26/27/28
+    /// = trg1/3/5/6/7/8/9/10; ADC3/4/5 regular adds 19=trg2, 20=trg4;
+    /// injected ADC1/2: 19/20/21..26 = trg2/4/5/6/7/8/9/10 (19,20
+    /// first); injected ADC3/4/5: 19=trg2, 20=trg4, 21..26 =
+    /// trg5..10, 27=trg1, 28=trg3. Arms the same anchors as the
+    /// SWSTART/JSWSTART edges (completion runs in tick()).
+    pub fn hrtim_adc_trigger(&mut self, trg: u32, injected: bool) {
+        if !self.new_layout || self.wb0_layout || self.cr2 & 1 == 0 {
+            return; // ADEN off: a trigger edge is dropped, like silicon
+        }
+        let group_b = matches!(self.name.as_str(), "ADC3" | "ADC4" | "ADC5");
+        let (sel, en) = if injected {
+            (self.jextsel5, self.jexten2)
+        } else {
+            (self.extsel5, self.exten2)
+        };
+        if en == 0 || en == 2 {
+            return;
+        }
+        let want = match (injected, group_b) {
+            (false, false) => match sel { 21 => 1, 22 => 3, 23 => 5, 24 => 6, 25 => 7, 26 => 8, 27 => 9, 28 => 10, _ => 0 },
+            (false, true) => match sel { 19 => 2, 20 => 4, 21 => 1, 22 => 3, 23 => 5, 24 => 6, 25 => 7, 26 => 8, 27 => 9, 28 => 10, _ => 0 },
+            (true, false) => match sel { 19 => 2, 20 => 4, 21 => 5, 22 => 6, 23 => 7, 24 => 8, 25 => 9, 26 => 10, _ => 0 },
+            (true, true) => match sel { 19 => 2, 20 => 4, 21 => 5, 22 => 6, 23 => 7, 24 => 8, 27 => 1, 28 => 3, _ => 0 },
+        };
+        if want != trg || trg == 0 {
+            return;
+        }
+        let now = instruction_count();
+        if injected {
+            self.last_inj_start = now;
+            self.jsw_was_set = true;
+        } else {
+            self.last_conv_start = now;
+            self.conv_consumed = false;
+        }
+    }
+
     fn start_conversion(&mut self, sys: &System) {
         let n = instruction_count();
         let elapsed = n.saturating_sub(self.last_conv_start);
@@ -428,24 +578,40 @@ impl Adc {
             let jelapsed = n.saturating_sub(self.last_inj_start);
             if jelapsed > 12 {
                 // JL (JSQR bits 21:20): sequence length 1..4 injected
-                // channels, JSQ4..JSQ1 fields, converted JSQ1-first.
+                // channels. Silicon converts starting at JSQ4-JL
+                // (RM0090 §13.13.12 note): JL=0 -> JSQ4 only, JL=1 ->
+                // JSQ3,JSQ4, JL=2 -> JSQ2.., JL=3 -> JSQ1.. Conversions
+                // land in JDR1.. in that order (JOFRi keys the i-th
+                // converted channel, not the JSQi field).
                 let jl = ((self.jsqr >> 20) & 3) + 1;
                 let fields = [self.jsqr & 0x1F, (self.jsqr >> 5) & 0x1F,
                               (self.jsqr >> 10) & 0x1F, (self.jsqr >> 15) & 0x1F];
+                let first_field = (4 - jl) as usize;
                 let conv_cycles = 15 + 12; // default sample time + 12
                 if jelapsed >= conv_cycles as u64 * self.adc_clk_div(sys) {
                     for i in 0..jl as usize {
-                        let ch = fields[i] & 0x1F;
+                        let ch = fields[first_field + i] & 0x1F;
                         let v = adc_get_override(&self.name, ch).unwrap_or_else(|| match ch {
                             16 | 17 => 1200 + (adc_rand() % 50),
                             18 => 1500,
                             _ => adc_rand() % 4096,
                         }) & 0xFFF;
-                        // JDR holds sample + JOFRx offset (signed add,
-                        // clamped to 12-bit range — RM0090 §11.5.3).
+                        // JOFRx is SUBTRACTED from the raw conversion
+                        // (RM0090 §13.4/§13.13.6); the result may go
+                        // negative and is stored as signed 12-bit data,
+                        // sign-extended into JDR (SEXT bits [15:12]
+                        // right-aligned; bit15 + [14:3] left-aligned —
+                        // exactly sext16(result12) shifted by ALIGN).
+                        // 12-bit truncation is the RM0090 figure law
+                        // (D11..D0 are the subtractor output bits; the
+                        // F4 has no saturation bit). New-layout OFR
+                        // field width/channel-select (OFFSET_CH/POS)
+                        // stays the pre-existing 12-bit store above.
                         let off = (self.jofr[i] & 0xFFF) as i32;
-                        let jv = ((v as i32 + off).clamp(0, 0xFFF)) as u32;
-                        self.jdr[i] = if self.cr2 & (1 << 11) != 0 { (jv & 0xFFF) << 4 } else { jv };
+                        let sub = (v as i32 - off) & 0xFFF;
+                        let res12 = if sub & 0x800 != 0 { sub - 0x1000 } else { sub };
+                        let sext = (res12 as i16) as u16 as u32;
+                        self.jdr[i] = if self.cr2 & (1 << 11) != 0 { (sext << 4) & 0xFFFF } else { sext };
                         // Injected watchdog: JAWDEN-gated, same window.
                         // (Fires through fire_interrupts below so AWDIE
                         // pends the IRQ — the direct sr|= path skipped
@@ -541,6 +707,7 @@ impl Adc {
                 if self.cr2 & 1 != 0 {
                     self.start_conversion(sys);
                 }
+                self.adcal_check();
                 let mut v = self.new_cr_extra;
                 if self.cr2 & 1 != 0 { v |= 1 << 0; }             // ADEN
                 if self.cr2 & (1 << 30) != 0 { v |= 1 << 2; }     // ADSTART level
@@ -553,7 +720,9 @@ impl Adc {
                 if self.cr2 & (1 << 1) != 0 { v |= 1 << 13; }      // CONT
                 if self.cr2 & (1 << 8) != 0 { v |= 1 << 0; }       // DMNGT=01 (DMA)
                 v |= ((self.cr2 >> 16) & 0x3) << 10;               // EXTEN
-                v |= ((self.cr2 >> 12) & 0xF) << 5;                // EXTSEL
+                v |= (self.extsel5 & 0x1F) << 5;                   // EXTSEL (full 5 bits)
+                v |= (self.jextsel5 & 0x1F) << 14;                 // JEXTSEL
+                v |= (self.jexten2 & 0x3) << 19;                   // JEXTEN
                 if self.cr1 & (1 << 9) != 0 { v |= 1 << 22; }      // AWD1SGL
                 if self.cr1 & (1 << 23) != 0 { v |= 1 << 23; }     // AWD1EN
                 if self.cr1 & (1 << 22) != 0 { v |= 1 << 24; }     // JAWD1EN
@@ -624,6 +793,12 @@ impl Adc {
                 self.write_cr2_canon(canon);
             }
             0x0C => { // CFGR -> canonical CR1/CR2 fields
+                // Full-width trigger fields (canonical seats drop
+                // EXTSEL bit 9 + JEXTSEL/JEXTEN entirely — see field doc).
+                self.extsel5 = (value >> 5) & 0x1F;
+                self.exten2 = (value >> 10) & 0x3;
+                self.jextsel5 = (value >> 14) & 0x1F;
+                self.jexten2 = (value >> 19) & 0x3;
                 self.new_cfgr_extra = value
                     & ((0x7 << 2) | (1 << 12) | (1 << 16) | (0x7 << 17) | (1 << 20) | (1 << 21) | (1 << 31));
                 let mut c1 = self.cr1 & !((1 << 9) | (1 << 23) | (1 << 22) | (1 << 10) | 0x1F);
@@ -665,9 +840,10 @@ mod tests {
     use crate::system::{adc_set_override, adc_clear_override, INSTRUCTION_COUNT};
     use std::sync::atomic::Ordering;
 
-    // Injected group: JSWSTART edge runs the JL-length sequence from
-    // JSQ1-first, JDR holds sample+JOFR offset, JSTRT+JEOC latch; JDR
-    // reads clear JSTRT (first) / JEOC (last); ALIGN shifts JDR too.
+    // Injected group: JSWSTART edge runs the JL-length sequence
+    // (JL=1 converts JSQ3 then JSQ4 — RM0090 §13.13.12), JDR holds
+    // sample-JOFR offset sign-extended, JSTRT+JEOC latch; JDR reads
+    // clear JSTRT (first) / JEOC (last); ALIGN shifts JDR too.
     #[test]
     fn injected_group_runs_jsqr_sequence() {
         let sys = crate::system::test_dummy_system();
@@ -675,12 +851,12 @@ mod tests {
         let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
         adc_set_override("ADC1", 7, 0xABC);
         adc_set_override("ADC1", 8, 0x123);
-        adc.write(&sys, 0x38, (1 << 20) | (8 << 5) | 7); // JL=1: JSQ2=8, JSQ1=7
-        adc.write(&sys, 0x14, 16); // JOFR1 = +16
+        adc.write(&sys, 0x38, (1 << 20) | (8 << 15) | (7 << 10)); // JL=1: JSQ3=7, JSQ4=8
+        adc.write(&sys, 0x14, 16); // JOFR1 = 16 (subtracted)
         adc.write(&sys, 0x08, (1 << 22) | 1); // JSWSTART edge
         INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
         adc.read(&sys, 0x08);
-        assert_eq!(adc.read(&sys, 0x3C), 0xACC, "JDR1 = sample + offset");
+        assert_eq!(adc.read(&sys, 0x3C), 0xFAAC, "JDR1 = sext12(sample - JOFR) = sext(0xABC-16)");
         assert_eq!(adc.read(&sys, 0x40), 0x123, "JDR2 = second channel");
         adc_clear_override("ADC1", 7);
         adc_clear_override("ADC1", 8);
@@ -694,7 +870,7 @@ mod tests {
         let mut boxed = Adc::new("ADC1").unwrap();
         let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
         adc_set_override("ADC1", 7, 0x100);
-        adc.write(&sys, 0x38, 7); // JL=0: single channel JSQ1=7
+        adc.write(&sys, 0x38, 7 << 15); // JL=0: single channel JSQ4=7
         adc.write(&sys, 0x04, 1 << 7); // JEOCIE
         adc.write(&sys, 0x08, (1 << 22) | 1);
         INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
@@ -720,7 +896,7 @@ mod tests {
         let mut boxed = Adc::new("ADC1").unwrap();
         let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
         adc_set_override("ADC1", 7, 3000);
-        adc.write(&sys, 0x38, 7);
+        adc.write(&sys, 0x38, 7 << 15); // JL=0: JSQ4=CH7
         adc.write(&sys, 0x24, 2000); // HTR
         adc.write(&sys, 0x28, 100);  // LTR
         adc.write(&sys, 0x04, (1 << 22) | (1 << 6)); // JAWDEN+AWDIE (no AWDEN)
@@ -739,7 +915,7 @@ mod tests {
         adc_set_override("ADC1", 0, 500);
         let mut boxed2 = Adc::new("ADC1").unwrap();
         let adc2 = boxed2.as_any_mut().downcast_mut::<Adc>().unwrap();
-        adc2.write(&sys, 0x38, 7);
+        adc2.write(&sys, 0x38, 7 << 15); // JL=0: JSQ4=CH7
         adc2.write(&sys, 0x24, 2000);
         adc2.write(&sys, 0x28, 100);
         adc2.write(&sys, 0x04, (1 << 23) | (1 << 6)); // AWDEN+AWDIE (no JAWDEN)
@@ -749,6 +925,70 @@ mod tests {
         assert_eq!(adc2.sr & 1, 0, "AWDEN-only ignores injected");
         adc_clear_override("ADC1", 0);
         adc_clear_override("ADC1", 7);
+    }
+
+    // JSQR field selection (RM0090 §13.13.12 note): conversions start
+    // at JSQ4-JL — JL=0 converts ONLY JSQ4, JL=2 converts JSQ2,JSQ3,JSQ4
+    // (into JDR1..3 in that order). Programming JSQ1 with a different
+    // channel must not leak into short sequences.
+    #[test]
+    fn injected_jsqr_jl_selects_fields_from_jsq4() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Adc::new("ADC1").unwrap();
+        let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
+        adc_set_override("ADC1", 5, 500);
+        adc_set_override("ADC1", 7, 3000);
+        adc_set_override("ADC1", 8, 0x123);
+        // JL=0: JSQ4=5 only; JSQ1=8 is poison that silicon never runs.
+        adc.write(&sys, 0x38, 8 | (5 << 15));
+        adc.write(&sys, 0x08, (1 << 22) | 1);
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_eq!(adc.read(&sys, 0x3C), 500, "JL=0 converts JSQ4 (CH5), not JSQ1 (CH8)");
+        // JL=2: JSQ2=8, JSQ3=7, JSQ4=5 -> JDR1/2/3 in that order.
+        adc.write(&sys, 0x08, 1); // drop JSWSTART level for a fresh edge
+        adc.write(&sys, 0x38, (2 << 20) | (5 << 15) | (7 << 10) | (8 << 5) | 5);
+        adc.write(&sys, 0x08, (1 << 22) | 1);
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_eq!(adc.read(&sys, 0x3C), 0x123, "JL=2 first conversion is JSQ2 (CH8)");
+        assert_eq!(adc.read(&sys, 0x40), 0xFBB8, "JL=2 second is JSQ3 (CH7=3000, sext12 = -1096)");
+        assert_eq!(adc.read(&sys, 0x44), 500, "JL=2 third conversion is JSQ4 (CH5)");
+        adc_clear_override("ADC1", 5);
+        adc_clear_override("ADC1", 7);
+        adc_clear_override("ADC1", 8);
+    }
+
+    // JOFR law (RM0090 §13.4 + §13.13.6): the offset is SUBTRACTED from
+    // the raw conversion; the result is a signed 12-bit value stored
+    // sign-extended (SEXT bits 15:12 right-aligned, bit15 left-aligned).
+    // raw=1000, JOFR=16 -> 984; JOFR=1500 -> -500 = 0xFE0C (0xE0C0 left).
+    #[test]
+    fn injected_jofr_subtracts_and_sign_extends() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Adc::new("ADC1").unwrap();
+        let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
+        adc_set_override("ADC1", 5, 1000);
+        adc.write(&sys, 0x38, 5 << 15); // JL=0: JSQ4=CH5
+        adc.write(&sys, 0x14, 16); // JOFR1
+        adc.write(&sys, 0x08, (1 << 22) | 1);
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_eq!(adc.read(&sys, 0x3C), 984, "JDR = raw - JOFR (1000-16)");
+        // Negative result: sign-extended in JDR.
+        adc.write(&sys, 0x08, 1);
+        adc.write(&sys, 0x14, 1500);
+        adc.write(&sys, 0x08, (1 << 22) | 1);
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_eq!(adc.read(&sys, 0x3C), 0xFE0C, "-500 sign-extended right-aligned");
+        // Left-aligned: SEXT at bit15, data at [14:3], zeros [2:0].
+        adc.write(&sys, 0x08, (1 << 11) | 1); // ALIGN, drop JSWSTART
+        adc.write(&sys, 0x08, (1 << 22) | (1 << 11) | 1);
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_eq!(adc.read(&sys, 0x3C), 0xE0C0, "-500 sign-extended left-aligned");
+        adc_clear_override("ADC1", 5);
     }
 
     // ALIGN (CR2 bit 11) left-shifts DR by 4; CONT (bit 1) re-anchors so
@@ -1085,11 +1325,62 @@ mod tests {
         drop(p);
         drop(sys);
     }
+
+    // H7 ADC3 ADCAL: writing CR ADCAL (bit31) starts calibration;
+    // hardware auto-clears ADCAL after ~82 ADC cycles (RM0435 law —
+    // Betaflight adcInit polls CR.ADCAL until clear). Pre-fix the bit
+    // was stored verbatim in new_cr_extra and never cleared, so the
+    // guest poll spun forever (BF H743 unified wall, .pw-scratch/bfh743).
+    #[test]
+    fn h7_adc3_adcal_auto_clears_after_calibration() {
+        use std::sync::atomic::Ordering;
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let sys = crate::system::test_system_with_peripherals(p);
+        let b = 0x5802_6000u32; // ADC3 (H7 SVD)
+        let tick = |sys: &crate::system::System| {
+            let slot = sys.p.peripherals.iter().find(|s| s.start == b).unwrap();
+            slot.peripheral.borrow_mut().tick(sys);
+        };
+        sys.p.write(&sys, b + 0x08, 4, 1); // CR ADEN
+        tick(&sys); // refresh clk_div
+        sys.p.write(&sys, b + 0x08, 4, 1 | (1 << 31)); // CR ADEN|ADCAL
+        let cr_kick = sys.p.read(&sys, b + 0x08, 4);
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(100_000, Ordering::Relaxed);
+        for _ in 0..3 { tick(&sys); }
+        let cr_done = sys.p.read(&sys, b + 0x08, 4);
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+        assert_ne!(cr_kick & (1 << 31), 0, "ADCAL reads set right after kick");
+        assert_eq!(cr_done & (1 << 31), 0, "ADCAL auto-clears after calibration window");
+        assert_ne!(cr_done & 1, 0, "ADEN still set after calibration");
+    }
 }
 
 impl Peripheral for Adc {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn tick(&mut self, sys: &System) {
+        if self.wb0_layout {
+            if let Some(at) = self.wb0_pending_at {
+                let now = crate::system::instruction_count();
+                if now >= at {
+                    self.wb0_pending_at = None;
+                    self.wb0_store[2] &= !(1 << 1); // START_CONV self-clears
+                    self.wb0_data = ((now ^ (now >> 13)) & 0xFFFF) as u32;
+                    self.wb0_status |= 1; // EOC
+                    if (self.wb0_store[1] >> 2) & 0xF != 0 {
+                        self.wb0_status |= 1 << 3; // EOS (multi-rank sequence)
+                    }
+                    if self.wb0_store[20] & 1 != 0 { // IRQ_ENABLE.EOC
+                        sys.p.nvic.borrow_mut().set_intr_pending(12); // ADC_IRQn (stm32wb09.h)
+                    }
+                }
+            }
+            return;
+        }
         // Time-driven conversion completion (silicon converts whether
         // or not the guest reads CR2 — DMA-mode drivers never do).
         // ADON-gated; single-shot guests still complete on schedule.
@@ -1097,8 +1388,12 @@ impl Peripheral for Adc {
             self.refresh_clk_div(sys);
             self.start_conversion(sys);
         }
+        if self.new_layout {
+            self.adcal_check();
+        }
     }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        if self.wb0_layout { return self.wb0_read(offset); }
         if self.new_layout { return self.new_read(sys, offset); }
         match offset {
             0x00 => {
@@ -1160,6 +1455,7 @@ impl Peripheral for Adc {
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.wb0_layout { self.wb0_write(offset, value); return; }
         if self.new_layout { self.new_write(sys, offset, value); return; }
         match offset {
             0x00 => {
@@ -1202,6 +1498,14 @@ impl AdcCommon {
             // "ADC123_Common" = STM32L432 ST-tool SVD spelling (single
             // common block, new-family CSR/CCR/CDR seats).
             "ADC1_2" | "ADC12_Common" | "ADC123_Common" => (true, false),
+            // "ADC12" = U5/N6 SVD spelling of the pair common (SVD
+            // peripheral base = ADC1+0x300; register offsets in those
+            // SVDs are ADC1-relative (+0x300 CSR), so slot-relative
+            // CSR@0/CCR@8/CDR@0xC matches the CMSIS guest addresses
+            // (ADC12_COMMON_BASE = ADC1+0x300, CCR at +0x308)).
+            // "ADCC" = H5 spelling (same base/seats, SVD offsets
+            // already slot-relative).
+            "ADC12" | "ADCC" => (true, false),
             "ADC3_4" | "ADC3_Common" | "ADC345_Common" => (true, true),
             _ => return None,
         };

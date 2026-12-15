@@ -43,6 +43,44 @@ export class WasmCpu {
      * CPU2-memory write (see `cpu2_read32`).
      */
     cpu2_write32(addr: number, v: number): void;
+    /**
+     * Breakpoints or watchpoints armed (translated-block stand-down
+     * predicate for the JS driver; halted is checked separately).
+     */
+    debug_armed(): boolean;
+    debug_clear_breakpoint(slot: number): boolean;
+    debug_clear_watchpoint(slot: number): boolean;
+    /**
+     * Halt the core at the next instruction boundary (the run loop
+     * stops before executing the instruction at the live PC; guest
+     * registers stay readable). Also drives the DBGMCU halt flag, so
+     * freeze-bit clocks actually hold while halted.
+     */
+    debug_halt(): void;
+    debug_halted(): boolean;
+    /**
+     * Resume execution, stepping over a breakpoint at the resume PC.
+     */
+    debug_run(): void;
+    /**
+     * Host breakpoint at `addr` (halfword-exact). Returns the slot id.
+     */
+    debug_set_breakpoint(addr: number): number;
+    /**
+     * Watchpoint over `[addr, addr+len)`; kind mask 1=read, 2=write,
+     * 3=both (0 maps to both). Returns the slot id.
+     */
+    debug_set_watchpoint(kind: number, addr: number, len: number): number;
+    /**
+     * Execute exactly one instruction (fusions stand down), stepping
+     * over a breakpoint at the current PC. Returns instructions run.
+     */
+    debug_step(): number;
+    /**
+     * Drain the trip log: flat `[code, addr, pc]` triples (codes in
+     * debug_fabric.rs: 1 host-BP, 2 FPB-BP, 3 watch-R, 4 watch-W).
+     */
+    debug_take_trips(): Uint32Array;
     fault_len(): number;
     /**
      * Packed fault detail: op1 | op2<<16 | len<<... (see fault_op2/fault_len).
@@ -59,6 +97,11 @@ export class WasmCpu {
      * with `flash_erase_applied`). Debugger/firmware images use `load_firmware`.
      */
     flash_fill_erase(start: number, len: number): void;
+    /**
+     * Program one word into mapped flash with NOR semantics (applied by
+     * the JS flash driver after `flash_take_program`; clamped).
+     */
+    flash_program_word(addr: number, word: number): void;
     /**
      * ART-lite buffered/prefetched flash line ids (pc>>4;
      * 0xFFFF_FFFF = none). The TB driver seeds translated modules
@@ -343,6 +386,14 @@ export class WasmCpu {
      */
     set_tz(v: boolean): void;
     /**
+     * GTZC TZEN option-bit state (RM0456 §5.4.6): true (default) is
+     * the TF-M target — MPCBB SEC/PRIV reset to all-set and the
+     * security half of the §5.4.2 judge live; false clears the
+     * MPCBB reset fill (direct-NS demo lane: privilege half only).
+     * Re-seeds the MPCBB fills when called after init_svd.
+     */
+    set_tzen(v: boolean): void;
+    /**
      * Cortex-M33 (ARMv8-M Mainline, NS subset) mode: SG/TT/TTT,
      * LDAx/STLx (+exclusive forms), MSPLIM/PSPLIM + STKOF, v8-M
      * EXC_RETURN format. Default false (ARMv7-M profile). Survives
@@ -366,6 +417,37 @@ export class WasmCpu {
      */
     sleeping(): boolean;
     step(budget: number): number;
+    /**
+     * AP read for the selected AP (DP SELECT APSEL). Only AP0 exists:
+     * bank 0 CSW(0x00)/TAR(0x04)/DRW(0x08)/BASE(0xF8)/IDR(0xFC); DRW
+     * reads guest memory at TAR (32-bit, CSW AddrInc single steps
+     * TAR by 4) and mirrors into DP RDBUFF like every AP read. Other
+     * APs/banks read 0 (no AP fabric — documented subset).
+     */
+    swd_ap_read(bank: number, reg: number): number;
+    /**
+     * AP write (subset mirror of `swd_ap_read`; DRW writes guest
+     * memory at TAR with the same AddrInc rule).
+     */
+    swd_ap_write(bank: number, reg: number, v: number): void;
+    /**
+     * DP register read (byte offset: 0x00 DPIDR (= live DBGMCU
+     * IDCODE), 0x04 ABORT, 0x08 CTRL/STAT, 0x0C RDBUFF, 0x10 SELECT
+     * readback — see debug_fabric::dp_read).
+     */
+    swd_dp_read(addr: number): number;
+    swd_dp_write(addr: number, v: number): void;
+    /**
+     * DCRSR-style core register write (0-12, 13 SP, 14 LR, 15 PC,
+     * 16 xPSR). Like silicon, writes land only while the core is
+     * halted; returns true when applied.
+     */
+    swd_reg_write(idx: number, v: number): boolean;
+    /**
+     * Stored DP SELECT word (host convenience; silicon reads RDBUFF
+     * at the SELECT address instead).
+     */
+    swd_select(): number;
     take_trace(): Uint32Array;
     /**
      * Leaf-inline translation (driver methods): peek every BL target
@@ -555,6 +637,18 @@ export function cec_feed_frame(bytes: Uint8Array): number;
 export function clear_watchdog_reset_flags(): void;
 
 export function clock_ppm(): number;
+
+/**
+ * Forget any fed CSI frame (model falls back to its gradient).
+ */
+export function csi_clear(): void;
+
+/**
+ * Provide frame bytes to the Alif CSI capture model (raw pixel bytes,
+ * tiled/truncated to the programmed frame size at each CR start).
+ * AE3 stand-in maps only (peripherals/alif_csi.rs).
+ */
+export function csi_feed_frame(pixels: Uint8Array): void;
 
 /**
  * Harness = a trigger arrival on DAC channel `ch` from source `src`
@@ -953,6 +1047,12 @@ export function flash_erase_applied(): void;
 export function flash_is_programming(): boolean;
 
 /**
+ * Called by the JS driver after it applied the queued program words to
+ * guest memory; completes the WB0 command (CMDDONE) for the poller.
+ */
+export function flash_program_applied(): void;
+
+/**
  * FLASH readout-protection level from OPTCR RDP (0/1/2).
  */
 export function flash_rdp_level(): number;
@@ -968,6 +1068,13 @@ export function flash_set_rdp(level_byte: number): void;
  * to guest memory (all bytes 0xFF). Empty vec = nothing pending.
  */
 export function flash_take_erase(): Uint32Array;
+
+/**
+ * Consume a queued WB0 FLASH_CTRL program request the JS driver must apply
+ * to guest memory with NOR semantics: [addr, count, w0, w1, w2, w3].
+ * Empty vec = nothing pending.
+ */
+export function flash_take_program(): Uint32Array;
 
 /**
  * Harness = the NAND flash array: bind an erased (0xFF) backing array of
@@ -1019,6 +1126,15 @@ export function gpio_read_input(port: number, pin: number): boolean;
 export function gpio_read_output(port: number, pin: number): boolean;
 
 export function gpio_set_input(port: number, pin: number, value: boolean): void;
+
+/**
+ * DMA-master GTZC judge for one transfer side (JS drain mirror of
+ * the Rust sync drain in cpu/mem.rs `service_sync_dma`): judges with
+ * the stage-time snapshot attrs and raises the TZIC flag on denial.
+ * Returns 0 = pass, 1 = silent (RAZ/WI), 2 = denied (flag raised).
+ * Fast-paths to 0 when enforcement is off.
+ */
+export function gtzc_judge_dma(addr: number, len: number, write: boolean, secure: boolean, privileged: boolean): number;
 
 /**
  * Check if any interrupt is pending (non-consuming).
@@ -1095,9 +1211,11 @@ export function i2c_register_regfile(peripheral: string, address: number, size: 
 
 /**
  * Like `i2c_register_regfile`, plus per-register clear-on-read masks
- * (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01).
+ * (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01)
+ * and the register-pointer width (`ptr_bytes`: 1 = DS3231 style,
+ * 2 = SCCB camera sensors with 16-bit BE register addresses).
  */
-export function i2c_register_regfile_ex(peripheral: string, address: number, size: number, init: Uint8Array, clear_on_read: Uint8Array): void;
+export function i2c_register_regfile_ex(peripheral: string, address: number, size: number, init: Uint8Array, clear_on_read: Uint8Array, ptr_bytes: number): void;
 
 /**
  * Register a protocol-agnostic I2C slave on a peripheral. Must be called
@@ -1436,6 +1554,17 @@ export function spi_flash_debug(peripheral: string): Uint32Array;
 export function spi_push_miso(peripheral: string, bytes: Uint8Array): void;
 
 /**
+ * Attempt over-air transmission of queued NRF24 TX payloads on the
+ * regfile registered on `peripheral` (optionally narrowed by `cs`,
+ * for two NRF24s sharing one SPI bus): the modeled CE pulse. The
+ * commit-time attempt already runs at W_TX_PAYLOAD CS-deassert;
+ * this re-attempts a MAX_RT-retained head after the peer joined
+ * the channel. Returns true if any payload left the TX FIFO.
+ * Works before or after init() — mutates the registered device.
+ */
+export function spi_regfile_air_flush(peripheral: string, cs?: string | null): boolean;
+
+/**
  * Read one register of an SPI regfile on `peripheral` (harness probe;
  * 0xFF when no regfile is registered there).
  */
@@ -1701,6 +1830,14 @@ export function uart_muted(base: number): boolean;
 export function uart_rx_available(base: number): number;
 
 /**
+ * Queued RX bytes iff `addr` is a USART RX data seat on this map
+ * (DR+0x04 F4-layout, RDR+0x24 wb-layout), else -1. The JS DMA
+ * drain's UART RX gate keys on this so wb-layout RX DMA cannot
+ * phantom-complete (see Peripherals::uart_rx_available_at).
+ */
+export function uart_rx_available_at(addr: number): number;
+
+/**
  * Inject a received byte into the UART at the given peripheral base address.
  * Returns true if a peripheral was found at that address.
  */
@@ -1950,6 +2087,7 @@ export interface InitOutput {
     readonly can_note_error: (a: number, b: number, c: number) => void;
     readonly cec_feed_frame: (a: number, b: number) => number;
     readonly clock_ppm: () => number;
+    readonly csi_feed_frame: (a: number, b: number) => void;
     readonly dac_hw_trigger: (a: number, b: number, c: number) => void;
     readonly dac_underrun: (a: number) => number;
     readonly dcmi_feed_frame: (a: number, b: number, c: number, d: number) => void;
@@ -2012,6 +2150,7 @@ export interface InitOutput {
     readonly flash_rdp_level: () => number;
     readonly flash_set_rdp: (a: number) => void;
     readonly flash_take_erase: (a: number) => void;
+    readonly flash_take_program: (a: number) => void;
     readonly fsmc_push_data: (a: number, b: number, c: number) => void;
     readonly fsmc_take_events: (a: number, b: number) => void;
     readonly fsmc_tap: (a: number) => void;
@@ -2020,6 +2159,7 @@ export interface InitOutput {
     readonly gpio_read_input: (a: number, b: number) => number;
     readonly gpio_read_output: (a: number, b: number) => number;
     readonly gpio_set_input: (a: number, b: number, c: number) => void;
+    readonly gtzc_judge_dma: (a: number, b: number, c: number, d: number, e: number) => number;
     readonly has_pending_interrupt: () => number;
     readonly hrtim_fault_input: (a: number, b: number) => void;
     readonly hrtim_inject_event: (a: number, b: number) => number;
@@ -2031,7 +2171,7 @@ export interface InitOutput {
     readonly i2c_regfile_get: (a: number, b: number, c: number) => number;
     readonly i2c_regfile_set: (a: number, b: number, c: number, d: number) => void;
     readonly i2c_register_regfile: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
-    readonly i2c_register_regfile_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+    readonly i2c_register_regfile_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly i2c_register_slave: (a: number, b: number, c: number) => void;
     readonly i2c_slave_address: (a: number, b: number, c: number) => number;
     readonly i2c_slave_read: (a: number) => number;
@@ -2073,6 +2213,7 @@ export interface InitOutput {
     readonly spi_fault_crc: (a: number) => void;
     readonly spi_flash_debug: (a: number, b: number, c: number) => void;
     readonly spi_push_miso: (a: number, b: number, c: number, d: number) => void;
+    readonly spi_regfile_air_flush: (a: number, b: number, c: number, d: number) => number;
     readonly spi_regfile_get: (a: number, b: number, c: number) => number;
     readonly spi_regfile_push_payload: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly spi_sd_load_image: (a: number, b: number, c: number, d: number) => void;
@@ -2116,6 +2257,7 @@ export interface InitOutput {
     readonly uart_lin_break: (a: number) => void;
     readonly uart_muted: (a: number) => number;
     readonly uart_rx_available: (a: number) => number;
+    readonly uart_rx_available_at: (a: number) => number;
     readonly uart_rx_byte: (a: number, b: number) => number;
     readonly uart_sc_retries: (a: number) => number;
     readonly uart_set_cts: (a: number, b: number) => void;
@@ -2151,11 +2293,22 @@ export interface InitOutput {
     readonly wasmcpu_cpu2_set_pc_sp: (a: number, b: number, c: number) => void;
     readonly wasmcpu_cpu2_step: (a: number, b: number) => number;
     readonly wasmcpu_cpu2_write32: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_debug_armed: (a: number) => number;
+    readonly wasmcpu_debug_clear_breakpoint: (a: number, b: number) => number;
+    readonly wasmcpu_debug_clear_watchpoint: (a: number, b: number) => number;
+    readonly wasmcpu_debug_halt: (a: number) => void;
+    readonly wasmcpu_debug_halted: (a: number) => number;
+    readonly wasmcpu_debug_run: (a: number) => void;
+    readonly wasmcpu_debug_set_breakpoint: (a: number, b: number) => number;
+    readonly wasmcpu_debug_set_watchpoint: (a: number, b: number, c: number, d: number) => number;
+    readonly wasmcpu_debug_step: (a: number) => number;
+    readonly wasmcpu_debug_take_trips: (a: number, b: number) => void;
     readonly wasmcpu_fault_len: (a: number) => number;
     readonly wasmcpu_fault_op1: (a: number) => number;
     readonly wasmcpu_fault_op2: (a: number) => number;
     readonly wasmcpu_fault_pc: (a: number) => number;
     readonly wasmcpu_flash_fill_erase: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_flash_program_word: (a: number, b: number, c: number) => void;
     readonly wasmcpu_get_art_state: (a: number, b: number) => void;
     readonly wasmcpu_get_basepri: (a: number) => number;
     readonly wasmcpu_get_control: (a: number) => number;
@@ -2219,11 +2372,18 @@ export interface InitOutput {
     readonly wasmcpu_set_sreg: (a: number, b: number, c: number) => void;
     readonly wasmcpu_set_tb_active: (a: number, b: number) => void;
     readonly wasmcpu_set_tz: (a: number, b: number) => void;
+    readonly wasmcpu_set_tzen: (a: number, b: number) => void;
     readonly wasmcpu_set_v8m: (a: number, b: number) => void;
     readonly wasmcpu_set_v8m2: (a: number, b: number) => void;
     readonly wasmcpu_set_xpsr: (a: number, b: number) => void;
     readonly wasmcpu_sleeping: (a: number) => number;
     readonly wasmcpu_step: (a: number, b: number) => number;
+    readonly wasmcpu_swd_ap_read: (a: number, b: number, c: number) => number;
+    readonly wasmcpu_swd_ap_write: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmcpu_swd_dp_read: (a: number, b: number) => number;
+    readonly wasmcpu_swd_dp_write: (a: number, b: number, c: number) => void;
+    readonly wasmcpu_swd_reg_write: (a: number, b: number, c: number) => number;
+    readonly wasmcpu_swd_select: (a: number) => number;
     readonly wasmcpu_take_trace: (a: number, b: number) => void;
     readonly wasmcpu_tb_translate_leaf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly wasmcpu_tb_translate_leaf_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
@@ -2233,19 +2393,32 @@ export interface InitOutput {
     readonly wasmcpu_write32: (a: number, b: number, c: number) => void;
     readonly wasmcpu_write8: (a: number, b: number, c: number) => void;
     readonly wwdg_reset_flag: () => number;
-    readonly fsmc_bind_nand: (a: number, b: number) => void;
+    readonly qspi_mmap_read: (a: number) => number;
+    readonly sdio_bind_card: (a: number) => void;
+    readonly i2c_arm_arb_loss: (a: number) => void;
+    readonly spi_fault_modf: (a: number) => void;
+    readonly uart_break_tx: (a: number) => void;
+    readonly uart_sc_nack: (a: number) => void;
+    readonly pwr_enter_standby: () => void;
     readonly tick_n: (a: number) => void;
     readonly eth_clear_rx_poll: () => void;
     readonly eth_clear_tx_poll: () => void;
     readonly set_clock_ppm: (a: number) => void;
+    readonly eth_get_maccr: () => number;
     readonly tick: () => void;
     readonly audio_source_remaining: () => number;
-    readonly eth_get_maccr: () => number;
-    readonly eth_arm_collision: () => void;
+    readonly set_intr_pending: (a: number) => void;
+    readonly i2c_slave_stop: (a: number) => void;
+    readonly spdifrx_feed_bits: (a: bigint, b: number) => void;
+    readonly fsmc_nand_erase: (a: number, b: number, c: number) => void;
     readonly wasmcpu_get_ipsr_val: (a: number) => number;
-    readonly qspi_mmap_read: (a: number) => number;
-    readonly sdio_bind_card: (a: number) => void;
+    readonly periph_write: (a: number, b: number, c: number) => void;
+    readonly dcmi_clear: () => void;
+    readonly clear_watchdog_reset_flags: () => void;
+    readonly periph_read: (a: number, b: number) => number;
+    readonly fsmc_bind_nand: (a: number, b: number) => void;
     readonly dma2d_job_done: () => void;
+    readonly flash_erase_applied: () => void;
     readonly sdio_fault_data_crc: () => void;
     readonly usb_enumerated: () => void;
     readonly usb_hs_enumerated: () => void;
@@ -2253,27 +2426,16 @@ export interface InitOutput {
     readonly usb_reset: () => void;
     readonly usbwb_enumerated: () => void;
     readonly usbwb_reset: () => void;
-    readonly dcmi_clear: () => void;
-    readonly clear_watchdog_reset_flags: () => void;
-    readonly i2c_slave_stop: (a: number) => void;
-    readonly set_intr_pending: (a: number) => void;
-    readonly pwr_enter_standby: () => void;
-    readonly spdifrx_feed_bits: (a: bigint, b: number) => void;
-    readonly periph_read: (a: number, b: number) => number;
-    readonly periph_write: (a: number, b: number, c: number) => void;
-    readonly i2c_arm_arb_loss: (a: number) => void;
-    readonly spi_fault_modf: (a: number) => void;
-    readonly uart_break_tx: (a: number) => void;
-    readonly uart_sc_nack: (a: number) => void;
+    readonly csi_clear: () => void;
     readonly cec_abort_tx: () => void;
-    readonly flash_erase_applied: () => void;
+    readonly flash_program_applied: () => void;
     readonly tick_peripherals: () => void;
     readonly eth_rx_wire_busy: (a: number) => void;
     readonly eth_tx_wire_busy: (a: number) => void;
-    readonly init: () => void;
-    readonly fsmc_nand_erase: (a: number, b: number, c: number) => void;
     readonly rtc_tamper: () => void;
     readonly rtc_timestamp: () => void;
+    readonly eth_arm_collision: () => void;
+    readonly init: () => void;
     readonly eth_signal_rx_poll: (a: number) => void;
     readonly eth_signal_tx_poll: (a: number) => void;
     readonly __wbindgen_export: (a: number, b: number, c: number) => void;

@@ -148,12 +148,15 @@ pub struct Pka {
     cr: u32, // stored bits (START never stored: self-clearing)
     sr_flags: u32, // PROCENDF/RAMERRF/ADDRERRF only (BUSY never set)
     ram: Vec<u32>,
+    /// IRQ vector (default PKA_IRQ=29, the WB55 seat; mod.rs
+    /// re-seats from the SVD census — WB0 PKA=13).
+    irq: i32,
 }
 
 impl Default for Pka {
     fn default() -> Self {
         // RM: on reset release the PKA RAM is cleared automatically.
-        Self { cr: 0, sr_flags: 0, ram: vec![0; RAM_WORDS] }
+        Self { cr: 0, sr_flags: 0, ram: vec![0; RAM_WORDS], irq: PKA_IRQ }
     }
 }
 
@@ -162,12 +165,16 @@ impl Pka {
         if name == "PKA" { Some(Box::new(Self::default())) } else { None }
     }
 
+    /// SVD-vector override (mod.rs from_svd, CEC pattern).
+    pub fn set_irq(&mut self, irq: i32) { self.irq = irq; }
+    pub fn irq(&self) -> i32 { self.irq }
+
     fn maybe_pend(&self, sys: &System) {
         let pend = (self.cr & CR_PROCENDIE != 0 && self.sr_flags & SR_PROCENDF != 0)
             || (self.cr & CR_RAMERRIE != 0 && self.sr_flags & SR_RAMERRF != 0)
             || (self.cr & CR_ADDRERRIE != 0 && self.sr_flags & SR_ADDRERRF != 0);
         if pend {
-            sys.p.nvic.borrow_mut().set_intr_pending(PKA_IRQ);
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
         }
     }
 

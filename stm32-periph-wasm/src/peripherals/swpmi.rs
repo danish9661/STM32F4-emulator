@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 // once the byte is queued for take_tx. RX FIFO depth 4 (RXBFF).
 pub struct Swpmi {
     name: String,
+    /// This instance's IRQ line (SWPMI1=76 L476; SWPMI=115 H7 SVD).
+    irq_num: i32,
     cr: u32,
     brr: u32,
     ier: u32,
@@ -32,7 +34,7 @@ pub const SWPMI_IRQ: i32 = 76; // L476 SVD SWPMI1 interrupt
 impl Default for Swpmi {
     fn default() -> Self {
         Self {
-            name: String::new(), cr: 0, brr: 1, ier: 0, or: 0,
+            name: String::new(), irq_num: SWPMI_IRQ, cr: 0, brr: 1, ier: 0, or: 0,
             rx: VecDeque::new(), tx: VecDeque::new(),
             flags: (1 << 1) | (1 << 7), // TXBEF + TCF (ISR reset 0x2C2)
         }
@@ -41,11 +43,14 @@ impl Default for Swpmi {
 
 impl Swpmi {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "SWPMI1" {
-            Some(Box::new(Self { name: name.to_string(), ..Self::default() }))
-        } else {
-            None
-        }
+        // SWPMI1 = L476 spelling (IRQ76); digitless "SWPMI" = H7
+        // spelling @0x40008800 (SVD interrupt 115), identical map.
+        let irq = match name {
+            "SWPMI1" => SWPMI_IRQ,
+            "SWPMI" => 115,
+            _ => return None,
+        };
+        Some(Box::new(Self { name: name.to_string(), irq_num: irq, ..Self::default() }))
     }
 
     fn isr(&self) -> u32 {
@@ -63,7 +68,7 @@ impl Swpmi {
 
     fn evaluate_irq(&mut self, sys: &System) {
         if self.isr() & self.ier & 0x1FF != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(SWPMI_IRQ);
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
         }
     }
 

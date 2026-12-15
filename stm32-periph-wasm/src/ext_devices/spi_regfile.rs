@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use crate::system::System;
 use super::ExtDevice;
 
@@ -7,6 +9,7 @@ pub const FRAMING_MFRC: u8 = 0; // MFRC522/CC1101: addr byte bit7=read
 pub const FRAMING_NRF24: u8 = 1; // nRF24L01+: cmd byte, STATUS-first
 pub const FRAMING_RAMTRON: u8 = 2; // FM25V FRAM: cmd byte + 24-bit addr, RDID 0x9F
 pub const FRAMING_BMI270: u8 = 3; // Bosch BMI270: addr bit7=read + 1 dummy turnaround byte before read data
+pub const FRAMING_LSM6DSM: u8 = 4; // ST LSM6DSM: addr bit7=read, bit6=MS auto-increment, bits5:0 addr; CTRL3 SW_RESET self-clears
 
 /// FM25V10-profile RDID response (9 bytes after cmd 0x9F). Bytes [7..8]
 /// are the match key ArduPilot's AP_RAMTRON checks for its 128KB /
@@ -68,8 +71,21 @@ pub struct SpiRegFile {
     rx_fifo: VecDeque<(u8, Vec<u8>)>,
     /// TX payload staging (W_TX_PAYLOAD bytes collect here per CS
     /// assertion and commit on CS deassert, like the real FIFO push).
-    tx_fifo: VecDeque<Vec<u8>>,
+    /// Each entry records whether its command asked for an ACK
+    /// match (0xA0 W_TX_PAYLOAD) or not (0xB0 W_TX_PAYLOAD_NOACK) — the
+    /// air attempt at commit time needs it long after the CS frame.
+    tx_fifo: VecDeque<(Vec<u8>, bool)>,
     tx_stage: Vec<u8>,
+    /// Live TX_DS (0x20) / MAX_RT (0x10) STATUS IRQ bits: set by the
+    /// air attempt, cleared write-1-to-clear via W_REGISTER STATUS.
+    /// Seeded once from `config.status & 0x30` at construction (the
+    /// old static seed) so W1C works for seeded bits too.
+    tx_irq: u8,
+    /// Linked NRF24 air peers (Weak — the registry in lib.rs owns the
+    /// Rc's; native tests hold their own). Populated at registration
+    /// by `add_spi_regfile*` (every NRF24 regfile on the system pairs
+    /// with every other) or explicitly via `link_air_pair`.
+    air_peers: Vec<Weak<RefCell<SpiRegFile>>>,
     /// Remaining bytes of the front RX payload being clocked out
     /// (R_RX_PAYLOAD pops the whole entry on commit at CS deassert —
     /// silicon pops on CS rise after the read; we pop here at entry
@@ -100,6 +116,10 @@ pub struct SpiRegFile {
     /// byte after the addr|0x80 byte returns `status` (silicon content
     /// undefined, BF discards it) before register data starts.
     bmi_dummy: bool,
+    // ── LSM6DSM mode state ─────────────────────────────────────────────
+    /// Bit6 (MS) of the active address byte: auto-increment enable.
+    /// Unlike MFRC framing the pointer advances only when MS=1.
+    lsm_ms: bool,
 }
 
 impl SpiRegFile {
@@ -112,6 +132,7 @@ impl SpiRegFile {
         let n = config.init.len().min(size);
         regs[..n].copy_from_slice(&config.init[..n]);
         let ro_mask = config.ro_mask.clone();
+        let tx_irq_seed = config.status & 0x30;
         SpiRegFile {
             config,
             name: String::new(),
@@ -126,6 +147,8 @@ impl SpiRegFile {
             rx_fifo: VecDeque::new(),
             tx_fifo: VecDeque::new(),
             tx_stage: Vec::new(),
+            tx_irq: tx_irq_seed,
+            air_peers: Vec::new(),
             rx_pop_pending: false,
             ram_cmd: 0,
             ram_phase: 0,
@@ -136,6 +159,7 @@ impl SpiRegFile {
             ram_addr_len: 3,
             ram_rdid: RAMTRON_RDID,
             bmi_dummy: false,
+            lsm_ms: false,
         }
     }
 
@@ -171,7 +195,17 @@ impl SpiRegFile {
         if self.is_read {
             let b = match self.nrf_cmd {
                 0x00..=0x1F => {
-                    let b = self.regs[self.ptr % self.regs.len()];
+                    let idx = self.ptr % self.regs.len();
+                    // STATUS (0x07) and FIFO_STATUS (0x17) compose
+                    // live on register reads too, not just on the
+                    // command-byte STATUS (drivers read both ways).
+                    let b = if idx == 0x07 {
+                        self.nrf_status()
+                    } else if idx == 0x17 {
+                        self.nrf_fifo_status()
+                    } else {
+                        self.regs[idx]
+                    };
                     self.ptr = self.ptr.wrapping_add(1);
                     b
                 }
@@ -196,7 +230,17 @@ impl SpiRegFile {
             match self.nrf_cmd {
                 0x20..=0x3F => {
                     let idx = self.ptr % self.regs.len();
-                    self.regs[idx] = v;
+                    if idx == 0x07 {
+                        // STATUS: TX_DS/MAX_RT are write-1-to-clear;
+                        // RX_DR/RX_P_PIPE/TX_FULL are read-only here
+                        // (RX_DR derives from the RX FIFO). The flat
+                        // regs[0x07] seed never shows (reads compose).
+                        self.tx_irq &= !(v & 0x30);
+                    } else if idx == 0x17 {
+                        // FIFO_STATUS is read-only on silicon.
+                    } else {
+                        self.regs[idx] = v;
+                    }
                     self.ptr = self.ptr.wrapping_add(1);
                 }
                 // Silicon payload width is 32 bytes; guest clocking more
@@ -298,6 +342,10 @@ impl SpiRegFile {
         self.config.framing == FRAMING_BMI270
     }
 
+    pub fn is_lsm6dsm(&self) -> bool {
+        self.config.framing == FRAMING_LSM6DSM
+    }
+
     /// Queue an RX payload on `pipe` (0-5): the next R_RX_PAYLOAD pops
     /// it (host = the air interface). STATUS RX_DR/RX_P_PIPE derive
     /// from the queue front.
@@ -312,14 +360,21 @@ impl SpiRegFile {
 
     /// Queued TX payloads (W_TX_PAYLOAD commits), oldest first.
     pub fn tx_payloads(&self) -> Vec<&Vec<u8>> {
-        self.tx_fifo.iter().collect()
+        self.tx_fifo.iter().map(|(p, _)| p).collect()
     }
 
-    /// Live NRF24 STATUS byte: config-seeded TX_DS/MAX_RT bits, RX_DR +
-    /// RX_P_PIPE from the RX FIFO front (0b111 = empty), TX_FULL when
-    /// the TX FIFO holds the silicon depth of 3 payloads.
+    /// Register read with the NRF24 index wrap the wire path uses.
+    fn reg(&self, idx: usize) -> u8 {
+        self.regs[idx % self.regs.len()]
+    }
+
+    /// Live NRF24 STATUS byte: TX_DS/MAX_RT from the live IRQ latch
+    /// (seeded from config.status, W1C-cleared), RX_DR + RX_P_PIPE
+    /// from the RX FIFO front (0b111 = empty — RX_DR therefore
+    /// clears when the FIFO drains, the pre-air proven behavior),
+    /// TX_FULL when the TX FIFO holds the silicon depth of 3.
     fn nrf_status(&self) -> u8 {
-        let mut s = self.config.status & 0x30; // TX_DS|MAX_RT seeds
+        let mut s = self.tx_irq & 0x30; // TX_DS|MAX_RT live bits
         if let Some((pipe, _)) = self.rx_fifo.front() {
             s |= 0x40; // RX_DR
             s |= (pipe & 0x07) << 1;
@@ -330,6 +385,120 @@ impl SpiRegFile {
             s |= 0x01; // TX_FULL
         }
         s
+    }
+
+    /// Live FIFO_STATUS byte (0x17): TX_FULL/TX_EMPTY/RX_FULL/RX_EMPTY
+    /// from the FIFO depths (TX_REUSE bit6 is never set — no reuse
+    /// command is modeled).
+    fn nrf_fifo_status(&self) -> u8 {
+        let mut s = 0u8;
+        if self.tx_fifo.len() >= 3 { s |= 0x20; }
+        if self.tx_fifo.is_empty() { s |= 0x10; }
+        if self.rx_fifo.len() >= 3 { s |= 0x02; }
+        if self.rx_fifo.is_empty() { s |= 0x01; }
+        s
+    }
+
+    /// Link another NRF24 regfile as an air peer (deduped by Rc
+    /// identity; dead peers are pruned at attempt time). Linking a
+    /// device to itself is refused by `link_air_pair`'s callers —
+    /// the registry only ever links distinct registrations.
+    pub fn link_air_peer(&mut self, peer: &Rc<RefCell<SpiRegFile>>) {
+        for w in &self.air_peers {
+            if let Some(p) = w.upgrade() {
+                if Rc::ptr_eq(&p, peer) { return; }
+            }
+        }
+        self.air_peers.push(Rc::downgrade(peer));
+    }
+
+    /// Bidirectionally link two NRF24 regfiles as air peers.
+    pub fn link_air_pair(a: &Rc<RefCell<SpiRegFile>>, b: &Rc<RefCell<SpiRegFile>>) {
+        if Rc::ptr_eq(a, b) { return; }
+        a.borrow_mut().link_air_peer(b);
+        b.borrow_mut().link_air_peer(a);
+    }
+
+    /// Attempt over-air transmission of queued TX payloads, head
+    /// first (see `nrf_air_attempt`); returns true if any payload
+    /// left the TX FIFO. This is the host's CE-pulse hook: the
+    /// device model has no CE pin, so CS-deassert commits attempt
+    /// automatically and a runner that observes a guest CE pulse
+    /// can re-attempt explicitly via `spi_regfile_air_flush`.
+    pub fn nrf_air_flush(&mut self) -> bool {
+        let mut any = false;
+        while self.nrf_air_attempt() { any = true; }
+        any
+    }
+
+    /// One air attempt on the TX FIFO head. Returns true when the
+    /// head payload left the FIFO (delivered, or fire-and-forget
+    /// into the void). A lone node (no live peer) never attempts:
+    /// payloads stage exactly as before the air link existed, so
+    /// the §62 single-node surface (TX_FULL at depth 3, no TX_DS)
+    /// is unchanged.
+    /// Air-match rule (Enhanced ShockBurst, pipe 0): the peer
+    /// receives iff its RF_CH equals ours and its RX_ADDR_P0
+    /// prefix equals our TX_ADDR prefix at our SETUP_AW width.
+    /// Deliberately NOT gated (documented simplifications, same
+    /// class as the CE-absence above): CONFIG PWR_UP/PRIM_RX,
+    /// EN_RXADDR, CRC enable/width and RF_SETUP data rate, RX_PW
+    /// payload width (payloads are stored variable-length), and
+    /// pipes 1–5 addressing (pipe 1 shares TX_ADDR's upper bytes
+    /// with its own last byte — only pipe 0 is matched).
+    fn nrf_air_attempt(&mut self) -> bool {
+        let Some((payload, ack_cmd)) = self.tx_fifo.front().cloned() else {
+            return false;
+        };
+        // Prune dead peers; a lone node never attempts (legacy).
+        self.air_peers.retain(|w| w.strong_count() > 0);
+        if self.air_peers.is_empty() {
+            return false;
+        }
+        let peers: Vec<Rc<RefCell<SpiRegFile>>> = self.air_peers.iter()
+            .filter_map(|w| w.upgrade())
+            .collect();
+        if peers.is_empty() {
+            return false;
+        }
+        let ack_expected = ack_cmd && (self.reg(0x01) & 0x01) != 0; // EN_AA pipe0
+        let aw = match self.reg(0x03) & 0x03 { 1 => 3, 2 => 4, _ => 5 }; // SETUP_AW
+        let tx_addr: Vec<u8> = (0..aw).map(|i| self.reg(0x10 + i)).collect();
+        let ch = self.reg(0x05) & 0x7F; // RF_CH
+        let mut delivered = false;
+        for peer in &peers {
+            let mut p = peer.borrow_mut();
+            if p.reg(0x05) & 0x7F != ch {
+                continue;
+            }
+            let rx_addr: Vec<u8> = (0..aw).map(|i| p.reg(0x0A + i)).collect();
+            if rx_addr != tx_addr {
+                continue;
+            }
+            // RX FIFO full (depth 3): packet dropped, no ACK sent.
+            if p.rx_fifo.len() >= 3 {
+                continue;
+            }
+            p.push_rx_payload(0, &payload);
+            delivered = true;
+            break;
+        }
+        if delivered || !ack_expected {
+            // Transmitted (ACK received, or fire-and-forget — the
+            // transmitter cannot know nobody listened): TX_DS, pop.
+            self.tx_fifo.pop_front();
+            self.tx_irq |= 0x20; // TX_DS
+            true
+        } else {
+            // ACK expected but none came: MAX_RT after the SETUP_RETR
+            // retries (OBSERVE_TX ARC_CNT mirrors the retry count),
+            // head payload retained until FLUSH_TX on silicon.
+            self.tx_irq |= 0x10; // MAX_RT
+            let arc = self.reg(0x04) & 0x0F; // SETUP_RETR ARC
+            let idx = 8 % self.regs.len();
+            self.regs[idx] = (self.regs[idx] & 0xE0) | arc;
+            false
+        }
     }
 }
 
@@ -354,7 +523,16 @@ impl ExtDevice<(), u8> for SpiRegFile {
         }
         if self.addr_phase {
             self.is_read = v & 0x80 != 0;
-            self.ptr = (v & 0x7F) as usize % self.regs.len();
+            if self.is_lsm6dsm() {
+                // ST LSM6DSM: bit6 is MS (auto-increment), address is
+                // bits5:0 only. No dummy turnaround byte (unlike BMI270):
+                // data starts at byte1. The address-phase MISO byte is
+                // discarded by the ST driver; push `status` like MFRC.
+                self.lsm_ms = v & 0x40 != 0;
+                self.ptr = (v & 0x3F) as usize % self.regs.len();
+            } else {
+                self.ptr = (v & 0x7F) as usize % self.regs.len();
+            }
             self.addr_phase = false;
             // BMI270 reads insert one dummy turnaround byte between
             // the address byte and the data phase (BF bmi270RegisterRead
@@ -366,14 +544,24 @@ impl ExtDevice<(), u8> for SpiRegFile {
             self.reply.push_back(self.config.status);
         } else if self.is_read {
             let b = self.regs[self.ptr % self.regs.len()];
-            self.ptr = self.ptr.wrapping_add(1);
+            // LSM6DSM advances only under MS=1 (bit6 of the address
+            // byte); MFRC/BMI270 always increment.
+            if !self.is_lsm6dsm() || self.lsm_ms {
+                self.ptr = self.ptr.wrapping_add(1);
+            }
             self.reply.push_back(b);
         } else {
             let idx = self.ptr % self.regs.len();
             if self.ro_mask.get(idx).copied().unwrap_or(0) == 0 {
-                self.regs[idx] = v;
+                // LSM6DSM CTRL3 (0x12) SW_RESET (bit0) self-clears when
+                // the reset completes: the guest's reset_get polls it
+                // to 0 right after reset_set's RMW write. Store with
+                // bit0 dropped (other CTRL3 bits survive).
+                self.regs[idx] = if self.is_lsm6dsm() && idx == 0x12 { v & !1 } else { v };
             }
-            self.ptr = self.ptr.wrapping_add(1);
+            if !self.is_lsm6dsm() || self.lsm_ms {
+                self.ptr = self.ptr.wrapping_add(1);
+            }
             self.reply.push_back(0x00);
         }
     }
@@ -383,13 +571,15 @@ impl ExtDevice<(), u8> for SpiRegFile {
         if !asserted {
             if self.is_nrf24() {
                 // Commit staged TX payload; pop a read RX payload.
+                let mut committed = false;
                 if (self.nrf_cmd == 0xA0 || self.nrf_cmd == 0xB0) && !self.tx_stage.is_empty() {
                     let p = std::mem::take(&mut self.tx_stage);
                     // Silicon TX FIFO depth is 3 (see TX_FULL in
                     // nrf_status): commits beyond that drop, bounding
                     // guest-driven FIFO growth when FLUSH_TX never comes.
                     if self.tx_fifo.len() < 3 {
-                        self.tx_fifo.push_back(p);
+                        self.tx_fifo.push_back((p, self.nrf_cmd == 0xA0));
+                        committed = true;
                     }
                 }
                 if self.rx_pop_pending {
@@ -398,6 +588,14 @@ impl ExtDevice<(), u8> for SpiRegFile {
                 }
                 self.tx_stage.clear();
                 self.nrf_cmd = 0;
+                // Air attempt at commit time (the modeled CE pulse:
+                // this device has no CE pin, so a committed payload
+                // is transmitted immediately, head-of-FIFO first —
+                // a retained MAX_RT head blocks later payloads,
+                // exactly as on silicon without a FLUSH_TX).
+                if committed {
+                    self.nrf_air_flush();
+                }
             }
             if self.is_ramtron() {
                 // Transfer over: next CS assertion starts at the cmd byte.
@@ -579,6 +777,143 @@ mod tests {
         assert_eq!(dev.tx_payloads().len(), 3, "tx fifo capped at silicon depth");
     }
 
+    // ── NRF24 air pair (two regfiles, one radio environment) ──────────
+    fn nrf_air_rc(peripheral: &str, cs: &str) -> Rc<RefCell<SpiRegFile>> {
+        Rc::new(RefCell::new(SpiRegFile::new(SpiRegFileConfig {
+            peripheral: peripheral.into(), cs: Some(cs.into()), size: 32,
+            init: vec![0x08, 0x3F, 0x03, 0x03, 0x03, 0x02, 0x0E, 0x0E],
+            status: 0x00, framing: FRAMING_NRF24, ro_mask: vec![],
+        })))
+    }
+
+    fn xfer_rc(dev: &Rc<RefCell<SpiRegFile>>, sys: &System, bytes: &[u8]) -> Vec<u8> {
+        xfer(&mut dev.borrow_mut(), sys, bytes)
+    }
+
+    /// Configure a TX/RX pair on given channels: SETUP_AW=5B, EN_AA
+    /// pipe0 on, A's TX_ADDR = B's RX_ADDR_P0 = 0xE7E7E7E7E7 (A also
+    /// listens on the same pipe0 address, as Enhanced ShockBurst
+    /// ACK reception requires).
+    fn nrf_air_cfg(tx: &Rc<RefCell<SpiRegFile>>, rx: &Rc<RefCell<SpiRegFile>>,
+                   sys: &System, tx_ch: u8, rx_ch: u8) {
+        for (dev, ch) in [(tx, tx_ch), (rx, rx_ch)] {
+            let _ = xfer_rc(dev, sys, &[0x25, ch]); // RF_CH
+            let _ = xfer_rc(dev, sys, &[0x23, 0x03]); // SETUP_AW = 5 bytes
+            let _ = xfer_rc(dev, sys, &[0x21, 0x01]); // EN_AA pipe0
+        }
+        let addr = [0xE7u8; 5];
+        let mut w = vec![0x30u8]; w.extend(addr.iter()); // TX_ADDR (A)
+        let _ = xfer_rc(tx, sys, &w);
+        let mut w = vec![0x2Au8]; w.extend(addr.iter()); // RX_ADDR_P0 (both)
+        let _ = xfer_rc(rx, sys, &w);
+        let _ = xfer_rc(tx, sys, &w);
+    }
+
+    #[test]
+    fn nrf24_air_pair_delivers_payload_exact_and_tx_ds() {
+        // Fail-pre (attempt stubbed): TX payload stayed staged, peer
+        // RX empty, no TX_DS — all assertions below failed.
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        // W_TX_PAYLOAD "PING!" (ACK requested) commits + transmits.
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'P', b'I', b'N', b'G', b'!']);
+        // A: TX_DS latched in STATUS, visible via NOP and R_REGISTER;
+        // TX FIFO drained (FIFO_STATUS TX_EMPTY, no TX_FULL).
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x2E], "TX_DS|RX_P_PIPE=111");
+        assert_eq!(xfer_rc(&a, &sys, &[0x07, 0x00]), vec![0x2E, 0x2E], "R_REGISTER STATUS composes live");
+        assert_eq!(xfer_rc(&a, &sys, &[0x17, 0x00])[1], 0x11, "FIFO_STATUS TX_EMPTY|RX_EMPTY");
+        assert_eq!(a.borrow().tx_payloads().len(), 0, "transmitted payload popped");
+        // B: RX_DR on pipe 0, width 5, payload exact, pops clean.
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x40], "RX_DR pipe0");
+        assert_eq!(xfer_rc(&b, &sys, &[0x60, 0x00]), vec![0x40, 0x05], "R_RX_PL_WID");
+        assert_eq!(xfer_rc(&b, &sys, &[0x61, 0, 0, 0, 0, 0]), vec![0x40, b'P', b'I', b'N', b'G', b'!']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "RX drained");
+        // A clears TX_DS write-1-to-clear via W_REGISTER STATUS.
+        let _ = xfer_rc(&a, &sys, &[0x27, 0x20]);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x0E], "TX_DS W1C cleared");
+    }
+
+    #[test]
+    fn nrf24_air_wrong_channel_max_rt_then_flush_delivers() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x29); // channel mismatch
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'H', b'E', b'L', b'L', b'O']);
+        // ACK requested, nobody listening on 0x28: MAX_RT, head kept.
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT|RX_P_PIPE=111");
+        assert_eq!(a.borrow().tx_payloads().len(), 1, "MAX_RT payload retained");
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "wrong channel: nothing delivered");
+        assert_eq!(xfer_rc(&b, &sys, &[0x17, 0x00])[1], 0x11, "B FIFO_STATUS RX_EMPTY");
+        // Peer joins the channel; an explicit air flush (the modeled
+        // CE pulse) delivers the retained head. MAX_RT stays latched
+        // until W1C, alongside the new TX_DS.
+        let _ = xfer_rc(&b, &sys, &[0x25, 0x28]);
+        assert!(a.borrow_mut().nrf_air_flush(), "retained head transmitted");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x3E], "TX_DS|MAX_RT latched");
+        assert_eq!(xfer_rc(&b, &sys, &[0x61, 0, 0, 0, 0, 0]), vec![0x40, b'H', b'E', b'L', b'L', b'O']);
+        let _ = xfer_rc(&a, &sys, &[0x27, 0x30]);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x0E], "both IRQ bits W1C cleared");
+    }
+
+    #[test]
+    fn nrf24_air_noack_wrong_channel_fire_and_forget() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x29);
+        // W_TX_PAYLOAD_NOACK: no ACK expected even though EN_AA is on,
+        // so the packet is fired into the void: TX_DS, popped, peer
+        // (wrong channel) stays empty, MAX_RT never sets.
+        let _ = xfer_rc(&a, &sys, &[0xB0, b'V', b'O', b'I', b'D']);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x2E], "TX_DS without MAX_RT");
+        assert_eq!(a.borrow().tx_payloads().len(), 0, "NOACK payload popped");
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E]);
+    }
+
+    #[test]
+    fn nrf24_air_lone_node_keeps_staging_surface() {
+        // §62 regression guard: with no linked peer the air attempt
+        // is inert — three commits latch TX_FULL exactly as the FE
+        // spec (stm32f4-nrf24.spec.js) asserts, no TX_DS appears.
+        let mut dev = nrf_dev(vec![0x08, 0x3F, 0x03, 0x03, 0x03, 0x02, 0x0E, 0x0E]);
+        let sys = test_dummy_system();
+        for i in 0..3u8 {
+            let _ = xfer(&mut dev, &sys, &[0xA0, 0x41 + i]);
+        }
+        assert_eq!(xfer(&mut dev, &sys, &[0xFF]), vec![0x0F], "TX_FULL|RX_P_PIPE=111, no TX_DS");
+        assert_eq!(dev.tx_payloads().len(), 3);
+        assert!(!dev.nrf_air_flush(), "lone node: flush is a no-op");
+        assert_eq!(xfer(&mut dev, &sys, &[0xE1]), vec![0x0F], "FLUSH_TX cmd-byte STATUS is pre-flush");
+        assert_eq!(xfer(&mut dev, &sys, &[0xFF]), vec![0x0E]);
+    }
+
+    #[test]
+    fn nrf24_air_rx_fifo_full_drops_and_max_rts() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        for i in 0..3u8 { b.borrow_mut().push_rx_payload(0, &[0xF0 + i]); }
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'X']);
+        // Receiver FIFO full: packet dropped, no ACK -> MAX_RT, head
+        // retained, receiver queue untouched (front is still 0xF0).
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT on full RX FIFO");
+        assert_eq!(a.borrow().tx_payloads().len(), 1);
+        let r = xfer_rc(&b, &sys, &[0x61, 0x00]);
+        assert_eq!(r, vec![0x40, 0xF0], "oldest queued payload still fronts");
+        // Drain one slot, flush again: now it lands at the tail.
+        assert!(a.borrow_mut().nrf_air_flush());
+        assert_eq!(b.borrow().rx_fifo.len(), 3);
+        assert_eq!(b.borrow().rx_fifo[2].1, vec![b'X']);
+    }
+
     fn ramtron_dev(size: usize) -> SpiRegFile {
         SpiRegFile::new(SpiRegFileConfig {
             peripheral: "SPI2".into(), cs: Some("PD10".into()), size,
@@ -675,6 +1010,39 @@ mod tests {
         assert_eq!(xfer(&mut dev, &sys, &[0x90, 0x00, 0x00]), vec![0x00, 0x00, 0x5A]);
         // CS deassert re-arms: a second single read still skips one dummy.
         assert_eq!(xfer(&mut dev, &sys, &[0x81, 0x00, 0x00]), vec![0x00, 0x00, 0xAB]);
+    }
+
+    #[test]
+    fn lsm6dsm_whoami_ms_and_reset_self_clear() {
+        // ST LSM6DSM SPI framing (FRAMING_LSM6DSM): byte0 bit7=read,
+        // bit6=MS (auto-increment enable), bits5:0 = register address.
+        // No dummy byte: data starts at byte1. CTRL3 (0x12) SW_RESET
+        // bit0 self-clears (silicon clears it when the reset completes;
+        // the OpenMV guest's reset_get polls it to 0). Proven fail-pre
+        // against the MFRC fallback (framing 4 literal: MS=0 read gave
+        // (0x11,0x22) instead of holding (0x11,0x11)).
+        let mut init = vec![0u8; 128];
+        init[0x0F] = 0x6A; // WHO_AM_I
+        init[0x10] = 0x11;
+        init[0x11] = 0x22;
+        let mut dev = SpiRegFile::new(SpiRegFileConfig {
+            peripheral: "LPSPI".into(), cs: None, size: 128,
+            init, status: 0xFF, framing: FRAMING_LSM6DSM, ro_mask: vec![],
+        });
+        let sys = test_dummy_system();
+        // WHO_AM_I read: addr byte, then data immediately (no dummy).
+        let r = xfer(&mut dev, &sys, &[0x8F, 0x00]);
+        assert_eq!(r[1], 0x6A, "WHO_AM_I at byte1 (no turnaround dummy)");
+        // MS=0: consecutive data bytes read the SAME register.
+        let r = xfer(&mut dev, &sys, &[0x90, 0x00, 0x00]);
+        assert_eq!((r[1], r[2]), (0x11, 0x11), "MS=0 holds the pointer");
+        // MS=1: burst auto-increments.
+        let r = xfer(&mut dev, &sys, &[0xD0, 0x00, 0x00]);
+        assert_eq!((r[1], r[2]), (0x11, 0x22), "MS=1 increments per byte");
+        // Write with MS=0 lands once; CTRL3 SW_RESET self-clears.
+        let _ = xfer(&mut dev, &sys, &[0x12, 0x05]);
+        let r = xfer(&mut dev, &sys, &[0x92, 0x00]);
+        assert_eq!(r[1], 0x04, "SW_RESET bit0 self-cleared, IF_INC kept");
     }
 
     #[test]

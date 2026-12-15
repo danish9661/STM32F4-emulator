@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use wasm_bindgen::prelude::*;
 
 mod system;
+pub mod debug_fabric;
 pub mod peripherals;
 pub mod ext_devices;
 pub mod cpu;
@@ -99,7 +100,10 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         c if c.contains("h743") => Some(0x450),
         c if c.contains("h745") => Some(0x450),
         c if c.contains("f429") => Some(0x419),
-        c if c.contains("f746") => Some(0x449),
+        // F746/F756 share DEV_ID 0x449 (ST-LINK chipid table +
+        // CubeProgrammer logs, boards.js f746 note; the F756 SVD is
+        // census-identical to F746 — 88 peripherals, same bases).
+        c if c.contains("f746") || c.contains("f756") => Some(0x449),
         c if c.contains("wb55") => Some(0x495),
         // STM32F2 family (F205/F207/F215/F217): DEV_ID 0x411 (RM0090
         // DBGMCU IDCODE table; ASSUMPTION — the CMSIS header defines
@@ -142,9 +146,10 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         c if c.contains("u575") || c.contains("u585") => Some(0x483),
         c if c.contains("h563") || c.contains("h573") => Some(0x485),
         c if c.contains("l552") || c.contains("l562") => Some(0x4B2),
-        // STM32F405RG shares the F405/F407 DEV_ID 0x413 (RM0090 table;
-        // in-tree dbgmu.rs note, silicon-verified via OpenOCD).
-        c if c.contains("f405") => Some(0x413),
+        // STM32F405RG/VG and F415OG share the F405/F407 DEV_ID 0x413
+        // (RM0090 table; in-tree dbgmcu.rs note lists F405/F415/F407/
+        // F417 = 0x413, silicon-verified via OpenOCD).
+        c if c.contains("f405") || c.contains("f415") => Some(0x413),
         // STM32F767ZI DEV_ID 0x451 sourced (stm32f7xx_ll_system.h:
         // "For STM32F77xxx and STM32F76xxx devices, the device ID is
         // 0x451"); STM32F413ZH DEV_ID 0x463 sourced
@@ -186,12 +191,19 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         // on DEV_ID, so a wrong guess degrades to a mislabelled
         // DBGMCU read only (same caveat class as F446/F412 above).
         c if c.contains("g071") => Some(0x460),
+        // STM32N647/N657 DEV_ID 0x486 — sourced from the official
+        // SVD itself: DBGMCU_IDCODE.DEV_ID enumerated value
+        // "B_0x486" (Keil.STM32N6xx_DFP 1.2.2 STM32N657.svd,
+        // census 2026-12-15). The DBGMCU seat on this map is the
+        // APB block @0x44001000 (pin loop below).
+        c if c.contains("n657") || c.contains("n647") => Some(0x486),
         _ => None,
     };
     if let Some(dev) = dev {
         for slot in &sys.p.peripherals {
             // F4/F7 DBGMCU sits at 0xE0042000; F0/G0 DBGMCU is an
-            // APB peripheral at 0x40015800 (RM0091/RM0444).
+            // APB peripheral at 0x40015800 (RM0091/RM0444);
+            // STM32N6 DBGMCU is the APB block at 0x44001000 (SVD).
             // BREAK ONLY ON A SUCCESSFUL PIN: 0x40015800 is also SAI1's
             // slot start on F4/F7 maps, and the sorted slot vec visits
             // it before 0xE0042000 — breaking on the failed downcast
@@ -199,7 +211,7 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
             // (F746/F767/F413 read the F407 default word). Caught by
             // the variants2 census probe; pinned in
             // test_periph_mock_consumer.mjs t_dbgmcu_idcode.
-            if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 {
+            if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 || slot.start == 0x4400_1000 {
                 if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
                     .downcast_mut::<crate::peripherals::dbgmcu::Dbgmcu>() {
                     d.set_idcode(dev);
@@ -211,7 +223,7 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
     // Per-chip MVFR constants (same hint thread as DEV_ID above):
     // Cortex-M7 DP cores (H743, F746) serve the FPv5-DP MVFR set;
     // everything else keeps the M4F defaults in the Fpu slot.
-    if chip.to_ascii_lowercase().contains("h743") || chip.to_ascii_lowercase().contains("f746") || chip.to_ascii_lowercase().contains("f765") || chip.to_ascii_lowercase().contains("f767") || chip.to_ascii_lowercase().contains("h742") || chip.to_ascii_lowercase().contains("h750") || chip.to_ascii_lowercase().contains("f769") {
+    if chip.to_ascii_lowercase().contains("h743") || chip.to_ascii_lowercase().contains("f746") || chip.to_ascii_lowercase().contains("f756") || chip.to_ascii_lowercase().contains("f765") || chip.to_ascii_lowercase().contains("f767") || chip.to_ascii_lowercase().contains("h742") || chip.to_ascii_lowercase().contains("h750") || chip.to_ascii_lowercase().contains("f769") {
         for slot in &sys.p.peripherals {
             if slot.start == 0xE000_EF34 {
                 if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
@@ -817,9 +829,31 @@ pub fn uart_rx_available(base: u32) -> u32 {
     sys().p.uart_rx_available(base)
 }
 
+/// Queued RX bytes iff `addr` is a USART RX data seat on this map
+/// (DR+0x04 F4-layout, RDR+0x24 wb-layout), else -1. The JS DMA
+/// drain's UART RX gate keys on this so wb-layout RX DMA cannot
+/// phantom-complete (see Peripherals::uart_rx_available_at).
+#[wasm_bindgen]
+pub fn uart_rx_available_at(addr: u32) -> i32 {
+    sys().p.uart_rx_available_at(addr).map(|n| n as i32).unwrap_or(-1)
+}
+
 #[wasm_bindgen]
 pub fn dma_set_completed(stream_idx: u32, success: bool) {
     sys().mark_dma_completed(stream_idx as usize, success);
+}
+
+/// DMA-master GTZC judge for one transfer side (JS drain mirror of
+/// the Rust sync drain in cpu/mem.rs `service_sync_dma`): judges with
+/// the stage-time snapshot attrs and raises the TZIC flag on denial.
+/// Returns 0 = pass, 1 = silent (RAZ/WI), 2 = denied (flag raised).
+/// Fast-paths to 0 when enforcement is off.
+#[wasm_bindgen]
+pub fn gtzc_judge_dma(addr: u32, len: u32, write: bool, secure: bool, privileged: bool) -> u32 {
+    if !crate::system::gtzc_enforcement() {
+        return 0;
+    }
+    sys().p.gtzc_judge_dma_side(addr, len, write, secure, privileged)
 }
 
 /// DMA peripheral-side chunked read: read `size` bytes from peripheral
@@ -1963,6 +1997,24 @@ pub fn flash_erase_applied() {
     sys().flash_erase_applied();
 }
 
+/// Consume a queued WB0 FLASH_CTRL program request the JS driver must apply
+/// to guest memory with NOR semantics: [addr, count, w0, w1, w2, w3].
+/// Empty vec = nothing pending.
+#[wasm_bindgen]
+pub fn flash_take_program() -> Vec<u32> {
+    match system::take_flash_program() {
+        Some((addr, words, n)) => vec![addr, n as u32, words[0], words[1], words[2], words[3]],
+        None => Vec::new(),
+    }
+}
+
+/// Called by the JS driver after it applied the queued program words to
+/// guest memory; completes the WB0 command (CMDDONE) for the poller.
+#[wasm_bindgen]
+pub fn flash_program_applied() {
+    sys().flash_program_applied();
+}
+
 /// Collect UART output since last call.
 #[wasm_bindgen]
 pub fn get_uart_output() -> String {
@@ -2117,9 +2169,27 @@ pub fn add_spi_regfile(peripheral: &str, cs: Option<String>, size: u32, init: &[
         framing,
         ro_mask: Vec::new(),
     };
-    let dev = SpiRegFile::new(config);
-    system::get_ext_devices().lock().unwrap().spi_regfiles
-        .push(std::rc::Rc::new(std::cell::RefCell::new(dev)));
+    let dev = std::rc::Rc::new(std::cell::RefCell::new(SpiRegFile::new(config)));
+    link_spi_regfile_air_peers(&dev);
+    system::get_ext_devices().lock().unwrap().spi_regfiles.push(dev);
+}
+
+/// Link a freshly registered regfile with every already-registered
+/// NRF24 regfile (bidirectional air peers — see spi_regfile.rs
+/// `nrf_air_attempt`). Non-NRF framings pair with nothing. Called
+/// before the push so the lock is never held across the borrow of
+/// the newcomer while the list lock is taken again inside.
+fn link_spi_regfile_air_peers(dev: &std::rc::Rc<std::cell::RefCell<crate::ext_devices::spi_regfile::SpiRegFile>>) {
+    use crate::ext_devices::spi_regfile::FRAMING_NRF24;
+    if !dev.borrow().is_nrf24() { return; }
+    let ext = system::get_ext_devices();
+    let g = ext.lock().unwrap();
+    for existing in g.spi_regfiles.iter() {
+        if existing.borrow().config.framing == FRAMING_NRF24 {
+            existing.borrow_mut().link_air_peer(dev);
+            dev.borrow_mut().link_air_peer(existing);
+        }
+    }
 }
 
 /// Like `add_spi_regfile`, plus a per-register read-only mask
@@ -2138,9 +2208,9 @@ pub fn add_spi_regfile_masked(peripheral: &str, cs: Option<String>, size: u32, i
         framing,
         ro_mask: ro_mask.to_vec(),
     };
-    let dev = SpiRegFile::new(config);
-    system::get_ext_devices().lock().unwrap().spi_regfiles
-        .push(std::rc::Rc::new(std::cell::RefCell::new(dev)));
+    let dev = std::rc::Rc::new(std::cell::RefCell::new(SpiRegFile::new(config)));
+    link_spi_regfile_air_peers(&dev);
+    system::get_ext_devices().lock().unwrap().spi_regfiles.push(dev);
 }
 
 /// Add an FM25V RAMTRON FRAM peer with an explicit part profile:
@@ -2197,6 +2267,30 @@ pub fn spi_regfile_push_payload(peripheral: &str, pipe: u8, data: &[u8]) {
             return;
         }
     }
+}
+
+/// Attempt over-air transmission of queued NRF24 TX payloads on the
+/// regfile registered on `peripheral` (optionally narrowed by `cs`,
+/// for two NRF24s sharing one SPI bus): the modeled CE pulse. The
+/// commit-time attempt already runs at W_TX_PAYLOAD CS-deassert;
+/// this re-attempts a MAX_RT-retained head after the peer joined
+/// the channel. Returns true if any payload left the TX FIFO.
+/// Works before or after init() — mutates the registered device.
+#[wasm_bindgen]
+pub fn spi_regfile_air_flush(peripheral: &str, cs: Option<String>) -> bool {
+    let ext = system::get_ext_devices();
+    let mut g = ext.lock().unwrap();
+    for d in g.spi_regfiles.iter() {
+        let is_match = {
+            let b = d.borrow();
+            b.is_nrf24() && b.config.peripheral == peripheral
+                && (cs.is_none() || b.config.cs == cs)
+        };
+        if is_match {
+            return d.borrow_mut().nrf_air_flush();
+        }
+    }
+    false
 }
 
 /// Overwrite the SPI SD card image on `peripheral` with raw bytes
@@ -2273,13 +2367,15 @@ pub fn i2c_push_rx_addr(peripheral: &str, address: u8, bytes: &[u8]) {
 /// reads return `regs[ptr++]` (pointer persists across address matches).
 #[wasm_bindgen]
 pub fn i2c_register_regfile(peripheral: &str, address: u8, size: usize, init: &[u8]) {
-    i2c_register_regfile_ex(peripheral, address, size, init, &[]);
+    i2c_register_regfile_ex(peripheral, address, size, init, &[], 1);
 }
 
 /// Like `i2c_register_regfile`, plus per-register clear-on-read masks
-/// (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01).
+/// (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01)
+/// and the register-pointer width (`ptr_bytes`: 1 = DS3231 style,
+/// 2 = SCCB camera sensors with 16-bit BE register addresses).
 #[wasm_bindgen]
-pub fn i2c_register_regfile_ex(peripheral: &str, address: u8, size: usize, init: &[u8], clear_on_read: &[u8]) {
+pub fn i2c_register_regfile_ex(peripheral: &str, address: u8, size: usize, init: &[u8], clear_on_read: &[u8], ptr_bytes: u8) {
     use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
     let config = I2cRegFileConfig {
         peripheral: peripheral.to_string(),
@@ -2287,6 +2383,7 @@ pub fn i2c_register_regfile_ex(peripheral: &str, address: u8, size: usize, init:
         size,
         init: init.to_vec(),
         clear_on_read: clear_on_read.to_vec(),
+        ptr_bytes,
     };
     system::get_ext_devices().lock().unwrap().i2c_regfiles
         .push(std::rc::Rc::new(std::cell::RefCell::new(I2cRegFile::new(config))));
@@ -2440,6 +2537,20 @@ pub fn dcmi_clear() {
     system::dcmi_clear();
 }
 
+/// Provide frame bytes to the Alif CSI capture model (raw pixel bytes,
+/// tiled/truncated to the programmed frame size at each CR start).
+/// AE3 stand-in maps only (peripherals/alif_csi.rs).
+#[wasm_bindgen]
+pub fn csi_feed_frame(pixels: &[u8]) {
+    system::csi_feed_frame(pixels);
+}
+
+/// Forget any fed CSI frame (model falls back to its gradient).
+#[wasm_bindgen]
+pub fn csi_clear() {
+    system::csi_clear();
+}
+
 /// Harness = the camera sync lines: drive VSYNC/HSYNC levels and the PCLK
 /// divider. A rising VSYNC edge loads an armed capture (CAPTURE set, frame
 /// fed); HSYNC low holds pixels (horizontal blanking); PCLK div scales
@@ -2576,10 +2687,15 @@ impl WasmCpu {
     /// a region buffer can move, i.e. load()/map_extra() growth).
     pub fn layout_version(&self) -> u32 { self.mem.layout_version as u32 }
     pub fn mem_read(&self, addr: u32, len: u32) -> Vec<u8> {
+        // Host probe crossing: never trip a debug watchpoint.
+        let prev = debug_fabric::watch_suppress_set(true);
         let mut out = vec![0; len as usize];
         if !self.mem.read_range(addr, &mut out) {
-            return (0..len).map(|i| self.mem.read8(addr.wrapping_add(i))).collect();
+            let bytewise: Vec<u8> = (0..len).map(|i| self.mem.read8(addr.wrapping_add(i))).collect();
+            debug_fabric::watch_suppress_set(prev);
+            return bytewise;
         }
+        debug_fabric::watch_suppress_set(prev);
         out
     }
     /// Store sequence counter (see FlatMemory::write_seq): sampled around
@@ -2588,10 +2704,14 @@ impl WasmCpu {
         self.mem.write_seq
     }
     pub fn mem_write(&mut self, addr: u32, data: &[u8]) {
+        // Host probe crossing: never trip a debug watchpoint.
+        let prev = debug_fabric::watch_suppress_set(true);
         if self.mem.write_range(addr, data) {
+            debug_fabric::watch_suppress_set(prev);
             return;
         }
         for (i, &b) in data.iter().enumerate() { self.mem.write8(addr.wrapping_add(i as u32), b); }
+        debug_fabric::watch_suppress_set(prev);
     }
     /// Batched scatter-write: flat [addr, len] pairs applied in order from
     /// one concatenated blob. IDENTICAL semantics to N mem_write calls
@@ -2629,6 +2749,9 @@ impl WasmCpu {
     /// after `flash_take_erase`; clamped to mapped flash, then completed
     /// with `flash_erase_applied`). Debugger/firmware images use `load_firmware`.
     pub fn flash_fill_erase(&mut self, start: u32, len: u32) { self.mem.fill_flash_erase(start, len); }
+    /// Program one word into mapped flash with NOR semantics (applied by
+    /// the JS flash driver after `flash_take_program`; clamped).
+    pub fn flash_program_word(&mut self, addr: u32, word: u32) { self.mem.flash_program_word(addr, word); }
     pub fn reset_cpu(&mut self, sp: u32, pc: u32) { self.cpu.reset(sp, pc); }
     /// Enable/disable inline guest exception delivery (NVIC SysTick, ETH,
     /// USART RX, SVC, PendSV...). Off by default (polling-only: pending
@@ -2662,6 +2785,15 @@ impl WasmCpu {
     pub fn set_tz(&mut self, v: bool) {
         self.cpu.tz = v;
         crate::system::set_tz_active(v);
+    }
+    /// GTZC TZEN option-bit state (RM0456 §5.4.6): true (default) is
+    /// the TF-M target — MPCBB SEC/PRIV reset to all-set and the
+    /// security half of the §5.4.2 judge live; false clears the
+    /// MPCBB reset fill (direct-NS demo lane: privilege half only).
+    /// Re-seeds the MPCBB fills when called after init_svd.
+    pub fn set_tzen(&mut self, v: bool) {
+        crate::system::set_gtzc_tzen(v);
+        crate::sys().p.gtzc_reseed_mpcbb();
     }
     /// SecureOnly tier (S3): the Security Extension is present and the
     /// PE stays Secure — SAU storage feeds `TT`'s security half and
@@ -2838,6 +2970,17 @@ impl WasmCpu {
             }
             None => {
                 let mut c2 = Box::new(Cpu::new(sp, pc | 1));
+                // Cpu::new clears the process-global mode latches as
+                // fresh-instance hygiene — but creating CPU2 is not a
+                // fresh instance: CPU1's live profile (its set_v8m /
+                // set_tz / set_secure_only globals, which every model
+                // path reads) must survive. Re-latch CPU1's triple
+                // (§157: the AE3 dual-M55 boot lost v8m here and decoded
+                // the guest's PMSAv8 program as v7 Device, faulting
+                // legal unaligned accesses in REPL eval).
+                crate::system::set_v8m_active(self.cpu.v8m);
+                crate::system::set_tz_active(self.cpu.tz);
+                crate::system::set_secure_only_active(self.cpu.secure_only);
                 c2.m0_strict = self.cpu2_m0_strict;
                 c2.fp_dp = self.cpu2_fp_dp;
                 c2.v8m = self.cpu2_v8m;
@@ -3028,4 +3171,137 @@ impl WasmCpu {
     pub fn trace_start(&mut self) { cpu::trace_start(); }
     pub fn trace_stop(&mut self) { cpu::trace_stop(); }
     pub fn take_trace(&mut self) -> Vec<u32> { cpu::take_trace() }
+
+    // ── Debug fabric (host-facing SWD DP + halt/step/breakpoints) ──
+    // See src/debug_fabric.rs for the full contract. The DP is not
+    // memory-mapped anywhere; these exports are the probe-facing
+    // register set the facade's `debug` object and `swd*` methods wrap.
+
+    /// Halt the core at the next instruction boundary (the run loop
+    /// stops before executing the instruction at the live PC; guest
+    /// registers stay readable). Also drives the DBGMCU halt flag, so
+    /// freeze-bit clocks actually hold while halted.
+    pub fn debug_halt(&mut self) { debug_fabric::set_halted(true); }
+    /// Resume execution, stepping over a breakpoint at the resume PC.
+    pub fn debug_run(&mut self) {
+        let pc = self.cpu.regs.r[15];
+        debug_fabric::resume_at(pc);
+    }
+    /// Execute exactly one instruction (fusions stand down), stepping
+    /// over a breakpoint at the current PC. Returns instructions run.
+    pub fn debug_step(&mut self) -> u32 {
+        let pc = self.cpu.regs.r[15];
+        debug_fabric::resume_at(pc);
+        debug_fabric::set_step_one(true);
+        let n = self.step(1);
+        debug_fabric::set_step_one(false);
+        n
+    }
+    pub fn debug_halted(&self) -> bool { debug_fabric::halted() }
+    /// Breakpoints or watchpoints armed (translated-block stand-down
+    /// predicate for the JS driver; halted is checked separately).
+    pub fn debug_armed(&self) -> bool { debug_fabric::armed() }
+    /// Host breakpoint at `addr` (halfword-exact). Returns the slot id.
+    pub fn debug_set_breakpoint(&mut self, addr: u32) -> u32 {
+        debug_fabric::add_breakpoint(addr)
+    }
+    pub fn debug_clear_breakpoint(&mut self, slot: u32) -> bool {
+        debug_fabric::remove_breakpoint(slot)
+    }
+    /// Watchpoint over `[addr, addr+len)`; kind mask 1=read, 2=write,
+    /// 3=both (0 maps to both). Returns the slot id.
+    pub fn debug_set_watchpoint(&mut self, kind: u32, addr: u32, len: u32) -> u32 {
+        debug_fabric::add_watchpoint(kind, addr, len)
+    }
+    pub fn debug_clear_watchpoint(&mut self, slot: u32) -> bool {
+        debug_fabric::remove_watchpoint(slot)
+    }
+    /// Drain the trip log: flat `[code, addr, pc]` triples (codes in
+    /// debug_fabric.rs: 1 host-BP, 2 FPB-BP, 3 watch-R, 4 watch-W).
+    pub fn debug_take_trips(&mut self) -> Vec<u32> { debug_fabric::take_trips() }
+
+    /// DP register read (byte offset: 0x00 DPIDR (= live DBGMCU
+    /// IDCODE), 0x04 ABORT, 0x08 CTRL/STAT, 0x0C RDBUFF, 0x10 SELECT
+    /// readback — see debug_fabric::dp_read).
+    pub fn swd_dp_read(&self, addr: u32) -> u32 {
+        debug_fabric::dp_read(addr, crate::peripherals::dbgmcu::live_idcode(sys()))
+    }
+    pub fn swd_dp_write(&mut self, addr: u32, v: u32) {
+        debug_fabric::dp_write(addr, v);
+    }
+    /// Stored DP SELECT word (host convenience; silicon reads RDBUFF
+    /// at the SELECT address instead).
+    pub fn swd_select(&self) -> u32 { debug_fabric::dp_select() }
+    /// AP read for the selected AP (DP SELECT APSEL). Only AP0 exists:
+    /// bank 0 CSW(0x00)/TAR(0x04)/DRW(0x08)/BASE(0xF8)/IDR(0xFC); DRW
+    /// reads guest memory at TAR (32-bit, CSW AddrInc single steps
+    /// TAR by 4) and mirrors into DP RDBUFF like every AP read. Other
+    /// APs/banks read 0 (no AP fabric — documented subset).
+    pub fn swd_ap_read(&mut self, bank: u32, reg: u32) -> u32 {
+        let v = if debug_fabric::ap_sel() != 0 || bank != 0 {
+            0
+        } else {
+            match reg & !3 {
+                0x00 => debug_fabric::ap_csw(),
+                0x04 => debug_fabric::ap_tar(),
+                0x08 => {
+                    let prev = debug_fabric::watch_suppress_set(true);
+                    let v = self.mem.read32(debug_fabric::ap_tar());
+                    debug_fabric::watch_suppress_set(prev);
+                    if (debug_fabric::ap_csw() >> 4) & 3 == 1 {
+                        let t = debug_fabric::ap_tar();
+                        debug_fabric::ap_tar_set(t.wrapping_add(4));
+                    }
+                    v
+                }
+                // STM32F4-class AHB-AP constants (BASE observed on
+                // silicon parts; IDR 0x04770001 per OpenOCD stm32f4
+                // target scripts — ASSUMPTION class, same caveat as
+                // the DEV_ID pins in init_svd_chip).
+                0xF8 => 0xE00E_1000,
+                0xFC => 0x0477_0001,
+                _ => 0,
+            }
+        };
+        debug_fabric::rdbuff_set(v);
+        v
+    }
+    /// AP write (subset mirror of `swd_ap_read`; DRW writes guest
+    /// memory at TAR with the same AddrInc rule).
+    pub fn swd_ap_write(&mut self, bank: u32, reg: u32, v: u32) {
+        if debug_fabric::ap_sel() != 0 || bank != 0 {
+            return;
+        }
+        match reg & !3 {
+            0x00 => debug_fabric::ap_csw_set(v),
+            0x04 => debug_fabric::ap_tar_set(v),
+            0x08 => {
+                let prev = debug_fabric::watch_suppress_set(true);
+                self.mem.write32(debug_fabric::ap_tar(), v);
+                debug_fabric::watch_suppress_set(prev);
+                if (debug_fabric::ap_csw() >> 4) & 3 == 1 {
+                    let t = debug_fabric::ap_tar();
+                    debug_fabric::ap_tar_set(t.wrapping_add(4));
+                }
+            }
+            _ => {}
+        }
+    }
+    /// DCRSR-style core register write (0-12, 13 SP, 14 LR, 15 PC,
+    /// 16 xPSR). Like silicon, writes land only while the core is
+    /// halted; returns true when applied.
+    pub fn swd_reg_write(&mut self, idx: u32, v: u32) -> bool {
+        if !debug_fabric::halted() {
+            return false;
+        }
+        match idx {
+            0..=12 => self.set_reg(idx, v),
+            13 => self.set_sp(v),
+            14 => self.set_reg(14, v),
+            15 => self.set_pc(v),
+            16 => self.set_xpsr(v),
+            _ => return false,
+        }
+        true
+    }
 }

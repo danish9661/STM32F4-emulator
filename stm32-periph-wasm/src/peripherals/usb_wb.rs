@@ -414,8 +414,12 @@ impl UsbWb {
     }
 
     /// Drain a completed IN blob and complete the wire transfer:
-    /// DTOG_TX flip + CTR_TX (ISTR CTR, DIR=IN). Empty when nothing
-    /// is pending (check `in_status` first to tell a ZLP apart).
+    /// DTOG_TX flip + CTR_TX (ISTR CTR, DIR=IN), and hardware
+    /// auto-disarms STAT_TX to NAK (RM0091 EPnR — software re-arms
+    /// VALID for the next packet; HAL's toggle-delta arm math reads
+    /// the register, so a stale VALID would make the re-arm a no-op).
+    /// Empty when nothing is pending (check `in_status` first to
+    /// tell a ZLP apart).
     pub fn take_in(&mut self, sys: &System, ep: usize) -> Vec<u8> {
         if ep >= N_EPS {
             return Vec::new();
@@ -425,6 +429,7 @@ impl UsbWb {
         };
         self.ep[ep].dtog_tx = !self.ep[ep].dtog_tx;
         self.ep[ep].ctr_tx = true;
+        self.ep[ep].stat_tx = STAT_NAK;
         self.ep_id = ep as u8;
         self.dir_rx = false;
         self.update_irq(sys);
@@ -524,12 +529,16 @@ impl UsbWb {
         // DTOG bits: plain storage (writing the opposite toggles).
         e.dtog_tx = (v >> 6) & 1 != 0;
         e.dtog_rx = (v >> 14) & 1 != 0;
-        // CTR/SETUP: write-0 clears, write-1 keeps.
+        // CTR/SETUP: write-0 clears, write-1 keeps. Clearing CTR_RX
+        // also clears SETUP in hardware (RM0091 EPRnR) — STM32 HAL
+        // relies on the coupling (PCD_CLEAR_RX_EP_CTR preserves the
+        // read-back SETUP bit in its write value).
         if v & (1 << 7) == 0 {
             e.ctr_tx = false;
         }
         if v & (1 << 15) == 0 {
             e.ctr_rx = false;
+            e.setup = false;
         }
         if v & (1 << 11) == 0 {
             e.setup = false;
@@ -700,6 +709,30 @@ mod tests {
     }
 
     #[test]
+    fn setup_clears_with_ctr_rx_clear() {
+        // Silicon (RM0091/RM0450 EPRnR): the SETUP flag is cleared by
+        // hardware together with CTR_RX. STM32 HAL relies on this —
+        // PCD_CLEAR_RX_EP_CTR writes back the read EPR with bit15=0
+        // and bit11 preserved (USB_EPREG_MASK includes SETUP), and no
+        // HAL path ever writes bit11=0 explicitly. Zephyr F072
+        // cdc_acm (HAL PCD) otherwise re-reads every later CTR_RX
+        // (e.g. the control-read status ZLP) as a fresh SETUP.
+        let (sys, mut u) = wb();
+        init_ep0(&mut u, &sys);
+        w16(&mut u, &sys, 0x40, 1 << 15);
+        u.inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]);
+        let e0 = r16(&mut u, &sys, 0x00);
+        assert_ne!(e0 & (1 << 15), 0, "CTR_RX set");
+        assert_ne!(e0 & (1 << 11), 0, "SETUP set");
+        // HAL PCD_CLEAR_RX_EP_CTR shape: bit15=0, bit11 preserved, bit7=1.
+        let cur = r16(&mut u, &sys, 0x00);
+        w16(&mut u, &sys, 0x00, (cur & 0x7FFF) | (1 << 7));
+        let e1 = r16(&mut u, &sys, 0x00);
+        assert_eq!(e1 & (1 << 15), 0, "CTR_RX cleared by write-0");
+        assert_eq!(e1 & (1 << 11), 0, "SETUP cleared with CTR_RX (HW coupling)");
+    }
+
+    #[test]
     fn in_stage_delivers_blob_and_sets_ctr_tx_on_take() {
         let (sys, mut u) = wb();
         init_ep0(&mut u, &sys);
@@ -720,6 +753,30 @@ mod tests {
         assert_eq!((e0 >> 6) & 1, dtog0 ^ 1, "DTOG_TX flipped on take");
         assert_eq!(u.in_status(0), 0, "drained");
         assert_eq!(r16(&mut u, &sys, 0x44) & (1 << 4), 0, "ISTR.DIR=TX(IN)");
+    }
+
+    #[test]
+    fn take_in_disarms_tx_to_nak() {
+        // Silicon auto-NAKs STAT_TX on IN completion; HAL re-arms by
+        // toggling from the register read, so a stale VALID would
+        // turn the re-arm into a delta-0 no-op (Zephyr F072 cdc_acm
+        // cfg-descriptor stage hung exactly there).
+        let (sys, mut u) = wb();
+        init_ep0(&mut u, &sys);
+        w16(&mut u, &sys, 0x40, 1 << 15);
+        w16(&mut u, &sys, PMA_MMIO_OFF + 0x02, 4); // COUNT0_TX
+        let cur = r16(&mut u, &sys, 0x00);
+        w16(&mut u, &sys, 0x00, (cur & !(3 << 4)) | (((cur >> 4) & 3 ^ STAT_VALID as u16) << 4));
+        assert_eq!(u.in_status(0), 1, "IN armed");
+        let blob = u.take_in(&sys, 0);
+        assert_eq!(blob.len(), 4);
+        let e0 = r16(&mut u, &sys, 0x00);
+        assert_eq!((e0 >> 4) & 3, STAT_NAK as u16, "STAT_TX auto-NAK after IN");
+        // HAL-style re-arm from the register read.
+        let cur = r16(&mut u, &sys, 0x00);
+        w16(&mut u, &sys, 0x00, (cur & !(3 << 4)) | (((cur >> 4) & 3 ^ STAT_VALID as u16) << 4));
+        assert_eq!(u.in_status(0), 1, "re-arm captures again");
+        assert_eq!(u.take_in(&sys, 0).len(), 4);
     }
 
     #[test]

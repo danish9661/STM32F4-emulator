@@ -398,6 +398,37 @@ const CHIPS = {
         // the boards.js record (keep the two in sync).
         fpDp: true, extraRam: [{ addr: 0x20020000, size: 0x40000 }, { addr: 0x24000000, size: 0x80000 }],
     },
+    // STM32N657X0 (Nucleo-144 N657X0 class): Cortex-M55 @800MHz
+    // (ARMv8.1-M + Helium + TrustZone; v8m+tz). SVD STM32N657.svd
+    // (Keil.STM32N6xx_DFP 1.2.2 official ST file — absent from the
+    // Arduino-core 2.12.0 STM32_SVD cache; no GenN6 pnum there).
+    // Presence = from_svd claims (census pin n657_map_claims_svd_seats):
+    // USART1 only (LPUART1 claims too but its IRQ seat is the model's
+    // fixed 37 vs the SVD's — polling exact, IRQ mis-seated, so not
+    // listed); FDCAN1, ETH (merged block -> MAC claim), LTDC, DMA2D,
+    // JPEG, SDMMC1, XSPI1 (-> Octospi model; qspi:false because the
+    // QUADSPI-named path is not the N6 XSPI seat), FMC1 (-> Fsmc),
+    // DCMI (F4-era layout model — caveat), OTG1 (HS personality,
+    // IRQ 177 past the 160-line NVIC: polling exact). Unclaimed
+    // benign-0: ADC12 common, ADF/MDF, BSEC, CSI/DCMIPP, DTS, GFXMMU,
+    // GPDMA/HPDMA-class DMA (no GPDMA slot claim — verify before use),
+    // I3C1, LPTIM1-3, MCE1, PSSI, RAMCFG, RISAF/RIFSC, SAES, SPDIFRX,
+    // TAMP, UCPD, VENC, CACHEAXI/ICACHE. App flash = XSPI mmap
+    // @0x70000000 (flashBase; 2M window); AXISRAM @0x34000000 2M via
+    // extraRam; ram_size is the 0x20000000 model floor (unused).
+    // DEV_ID 0x486 sourced from the SVD DBGMCU_IDCODE DEV_ID enum.
+    stm32n657x0: {
+        svd: 'stm32n657.svd', flash_size: 0x200000, ram_size: 0x20000,
+        maxClockMHz: 800, label: 'STM32N657X0 (2M XSPI/2M AXISRAM, CM55)', idcode: 0x486,
+        usarts: [1], timers: [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+        can: [1], dac: false, ltdc: true, gpioBanks: 17, // A-Q (I-M absent on silicon; sparse — pin() gates on count only)
+        spi: [1], i2c: [1], uart78: [], i2s: [], sai: [1],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: false,
+        v8m: true, tz: true, fpDp: true,
+        flashBase: 0x70000000,
+        extraRam: [{ addr: 0x34000000, size: 0x200000 }],
+    },
     // STM32G474RE (Nucleo-64): from_svd-only map (G4 bases differ).
     // Presence below = modelled claims (census 2026-12-13): FDCAN/HRTIM/
     // CORDIC/FMAC/UCPD/DAC1-4 unclaimed -> can/dac false honestly.
@@ -428,13 +459,14 @@ const CHIPS = {
     // STM32F769II (Discovery F769I): Cortex-M7, F746-class record at
     // 2M/384K (boards_entry GENERIC_F769IITX 2097152/393216).
     // DEV_ID 0x451 sourced (stm32f7xx_ll_system.h F76x/F77x).
-    // Modelled lists mirror F746 (CAN3/I2C4/SAI2 silicon present in
-    // the SVD but unmodelled — benign-0 holes; JPEG claimed).
+    // CAN3 claimed (§165: SVD seat 0x40003400 — can3Base below; the
+    // onCanRx/onCanTx poll resolves it per chip). I2C4/SAI2 silicon
+    // present in the SVD but unmodelled — benign-0 holes; JPEG claimed.
     stm32f769i: {
         svd: 'stm32f769.svd', flash_size: 0x200000, ram_size: 0x60000,
         maxClockMHz: 216, label: 'STM32F769I (2M/384K)', idcode: 0x451,
         usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        can: [1, 2, 3], can3Base: 0x40003400, dac: true, ltdc: true, gpioBanks: 11, // A-K
         spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
         sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
         rng: true, fsmc: true, dma2d: true, qspi: true,
@@ -486,11 +518,12 @@ const CHIPS = {
     // off STM32F767.svd (ST tool; "LTCD"/"Flash" spellings claimed).
     // i2c lists modelled [1,2,3] (I2C4 silicon, unmodelled — F746
     // precedent). DEV_ID 0x451 sourced (stm32f7xx_ll_system.h).
+    // CAN3 claimed (§165: SVD seat 0x40003400 — can3Base below).
     stm32f767zi: {
         svd: 'stm32f767.svd', flash_size: 0x200000, ram_size: 0x80000,
         maxClockMHz: 216, label: 'STM32F767ZI (2M/512K)', idcode: 0x451,
         usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        can: [1, 2, 3], can3Base: 0x40003400, dac: true, ltdc: true, gpioBanks: 11, // A-K
         spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
         sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
         rng: true, fsmc: true, dma2d: true, qspi: true,
@@ -504,11 +537,12 @@ const CHIPS = {
     // i2c lists modelled [1,2,3] (I2C4 unmodelled, F767 precedent);
     // sai lists [1] (SAI2 claimed by the model, F767/F429 precedent).
     // DEV_ID 0x451 sourced (stm32f7xx_ll_system.h STM32F76xxx note).
+    // CAN3 claimed (§165: SVD seat 0x40003400 — can3Base below).
     stm32f765ii: {
         svd: 'stm32f765.svd', flash_size: 0x200000, ram_size: 0x80000,
         maxClockMHz: 216, label: 'STM32F765II (2M/512K)', idcode: 0x451,
         usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        can: [1, 2, 3], can3Base: 0x40003400, dac: true, ltdc: true, gpioBanks: 11, // A-K
         spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
         sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
         rng: true, fsmc: true, dma2d: true, qspi: true,
@@ -517,12 +551,13 @@ const CHIPS = {
     // Presence off STM32F413.svd. No ETH/LTDC/DCMI silicon. UART9/10
     // exist in the SVD/model map but have no facade slot (slots are
     // fixed 1-8) — usarts lists 1-8. DEV_ID 0x463 sourced
-    // (stm32f4xx_ll_system.h).
+    // (stm32f4xx_ll_system.h). CAN3 claimed (§165: SVD seat
+    // 0x40006C00 — can3Base below; F4-family seat, unlike the F7 one).
     stm32f413zh: {
         svd: 'stm32f413.svd', flash_size: 0x180000, ram_size: 0x50000,
         maxClockMHz: 100, label: 'STM32F413ZH (1.5M/320K)', idcode: 0x463,
         usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-        can: [1, 2], dac: true, ltdc: false, gpioBanks: 8, // A-H
+        can: [1, 2, 3], can3Base: 0x40006C00, dac: true, ltdc: false, gpioBanks: 8, // A-H
         spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
         sdio: true, dcmi: false, crc: true, cryp: true, hash: false,
         rng: true, fsmc: true, dma2d: false, qspi: true,
@@ -566,6 +601,44 @@ const CHIPS = {
         sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
         rng: true, fsmc: true, dma2d: false, qspi: true,
         extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
+    },
+    // STM32F405VG: package sibling of F405RG (same stm32f405.svd,
+    // same sizes; census pin f405vg_shares_f405_map). Presence
+    // mirrors F405RG verbatim. DEV_ID 0x413 shared (RM0090).
+    stm32f405vg: {
+        svd: 'stm32f405.svd', flash_size: 0x100000, ram_size: 0x20000,
+        maxClockMHz: 168, label: 'STM32F405VG (1M/128K)', idcode: 0x413,
+        usarts: [1, 2, 3, 4, 5, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: false, gpioBanks: 11, // A-K
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: true,
+        extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
+    },
+    // STM32F415OG: census-identical SVD to F405 (76 peripherals).
+    // Presence mirrors F405RG verbatim (same map). DEV_ID 0x413
+    // shared (RM0090; dbgmcu.rs F405/F415/F407/F417 note).
+    stm32f415og: {
+        svd: 'stm32f415.svd', flash_size: 0x100000, ram_size: 0x20000,
+        maxClockMHz: 168, label: 'STM32F415OG (1M/128K)', idcode: 0x413,
+        usarts: [1, 2, 3, 4, 5, 6], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: false, gpioBanks: 11, // A-K
+        spi: [1, 2, 3], i2c: [1, 2, 3], uart78: [], i2s: [2, 3], sai: [],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: false, qspi: true,
+        extraRam: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM
+    },
+    // STM32F756ZG (Nucleo-144): census-identical SVD to F746 (88
+    // peripherals, no JPEG/DSI). Presence mirrors F746 verbatim.
+    // DEV_ID 0x449 shared with F746 (ST-LINK chipid table class).
+    stm32f756zg: {
+        svd: 'stm32f756.svd', flash_size: 0x100000, ram_size: 0x50000,
+        maxClockMHz: 216, label: 'STM32F756ZG (1M/320K)', idcode: 0x449,
+        usarts: [1, 2, 3, 4, 5, 6, 7, 8], timers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        can: [1, 2], dac: true, ltdc: true, gpioBanks: 11, // A-K
+        spi: [1, 2, 3, 4, 5, 6], i2c: [1, 2, 3], uart78: [7, 8], i2s: [2, 3], sai: [1],
+        sdio: true, dcmi: true, crc: true, cryp: true, hash: true,
+        rng: true, fsmc: true, dma2d: true, qspi: true,
     },
 };
 
@@ -845,6 +918,10 @@ export class DMAController {
 // bit13 — the ISR write path stores, so the poll never clears). I2C
 // SR1 @base+0x14 (SMBALERT bit15).
 const EXTI_BASE = 0x40013C00, EXTI_PR = 0x14;
+// CAN1/CAN2 bases are uniform across every CAN map; CAN3's is NOT —
+// its SVD seat is per-chip (F413 @0x40006C00, F765/F767/F769
+// @0x40003400), so node 3 resolves through the chip record's can3Base
+// (see _pollEvents). Chips without CAN3 silicon never list 3 in can[].
 const CAN_BASE = { 1: 0x40006400, 2: 0x40006800 };
 const TIM_BASE = {
     1: 0x40010000, 2: 0x40000000, 3: 0x40000400, 4: 0x40000800,
@@ -1062,7 +1139,7 @@ export class STM32F4 {
         this.onHostTx = null; // never fires (device-only USB — see above)
         this.onHostRx = null; // never fires (device-only USB — see above)
         this._evLast = {
-            extiPr: 0, canTsr: { 1: 0, 2: 0 }, canFmp: { 1: [0, 0], 2: [0, 0] },
+            extiPr: 0, canTsr: { 1: 0, 2: 0, 3: 0 }, canFmp: { 1: [0, 0], 2: [0, 0], 3: [0, 0] },
             timSr: {}, dmaLisr: { 1: 0, 2: 0 },
             wdog: 0, usbIn: {},
             adcSr: { 1: 0, 2: 0, 3: 0 }, dacDor: [null, null], crcDr: null,
@@ -1071,6 +1148,30 @@ export class STM32F4 {
         this.dma = {
             stream: (index) => new DMAStream(this, index),
             controller: (ctl) => new DMAController(this, ctl),
+        };
+        // ── Debug fabric (live SWD DP + halt/step/breakpoints) ──
+        // Delegates to the flat swd* methods below (kept for F1-shape
+        // callers). Halt stops the core at an instruction boundary
+        // (PC/regs frozen and readable); breakpoints halt BEFORE the
+        // instruction at the address; watchpoints halt after the
+        // accessing store/load; trips drain via takeTrip().
+        this.debug = {
+            halt: () => this.swdHalt(),
+            run: () => this.swdResume(),
+            step: () => this.swdStep(),
+            halted: () => this.swdHalted(),
+            setBreakpoint: (addr) => this.swdAddBreakpoint(addr),
+            clearBreakpoint: (slot) => this.swdRemoveBreakpoint(slot),
+            setWatchpoint: (kind, addr, len) => this.swdAddWatch(kind, addr, len),
+            clearWatchpoint: (slot) => this.swdRemoveWatch(slot),
+            takeTrip: () => this.swdTakeTrip(),
+            dpRead: (addr) => this.swdDpRead(addr),
+            dpWrite: (addr, v) => this.swdDpWrite(addr, v),
+            apRead: (bank, reg) => this.swdApRead(bank, reg),
+            apWrite: (bank, reg, v) => this.swdApWrite(bank, reg, v),
+            regRead: (idx) => this.swdRegRead(idx),
+            regWrite: (idx, v) => this.swdRegWrite(idx, v),
+            idcode: () => this.jtagIdcode(),
         };
         // F1 `spi1..3` / `i2c1..3` (+ indexed maps) parity — call-shape
         // compat only (see SPI/I2C classes above for the create-time caveat).
@@ -1100,6 +1201,16 @@ export class STM32F4 {
                 if (this._bindings && this._bindings.spi_regfile_push_payload) {
                     this._bindings.spi_regfile_push_payload(peripheral, pipe & 7, new Uint8Array(bytes));
                 }
+            },
+            // Attempt over-air transmission of queued NRF24 TX
+            // payloads (the modeled CE pulse; W_TX_PAYLOAD commits
+            // already attempt automatically when a linked peer
+            // exists — this re-attempts a MAX_RT-retained head).
+            nrfAirFlush: (peripheral, cs) => {
+                if (this._bindings && this._bindings.spi_regfile_air_flush) {
+                    return !!this._bindings.spi_regfile_air_flush(peripheral, cs ?? null);
+                }
+                return false;
             },
             // Drop stale queued MISO bytes for one peripheral (F1 `clearRx`
             // parity — `clearRx` is the same call). Pair with pushMiso:
@@ -1254,6 +1365,7 @@ export class STM32F4 {
             ...(chip.strictCm3 ? { strictCm3: true } : {}),
             ...(chip.v8m ? { v8m: true } : {}),
             ...(chip.tz ? { tz: true } : {}),
+            ...(typeof chip.tzen === 'boolean' ? { tzen: chip.tzen } : {}),
             ...(chip.strictCm0 ? { strictCm0: true } : {}),
             ...(chip.flashBase ? { flash_base: chip.flashBase, vector_table: chip.flashBase } : {}),
             ...(chipSvdXml ? { svdXml: chipSvdXml } : {}),
@@ -1302,13 +1414,13 @@ export class STM32F4 {
         const r = this._emu.step(cycles);
         this._drainUartToUsart1();
         this._pollEvents();
-        return { instCount: r.instCount, stopped: r.stopped };
+        return { instCount: r.instCount, stopped: r.stopped, halted: !!r.halted };
     }
     step(cycles = 100000) {
         const r = this._emu.step(cycles);
         this._drainUartToUsart1();
         this._pollEvents();
-        return { pc: r.pc, instCount: r.instCount, stopped: r.stopped };
+        return { pc: r.pc, instCount: r.instCount, stopped: r.stopped, halted: !!r.halted };
     }
     _drainUartToUsart1() {
         const out = this._emu.drainUart();
@@ -1344,7 +1456,9 @@ export class STM32F4 {
         // would read benign-0 holes forever).
         if (this.onCanTx) {
             for (const can of this.chip.can) {
-                const tsr = this._evRead(CAN_BASE[can] + 0x08);
+                const base = can === 3 ? this.chip.can3Base : CAN_BASE[can];
+                if (base === undefined) continue; // no SVD seat for this node
+                const tsr = this._evRead(base + 0x08);
                 const newly = (tsr & 0x070707) & ~L.canTsr[can];
                 L.canTsr[can] = tsr & 0x070707;
                 if (newly) {
@@ -1359,15 +1473,17 @@ export class STM32F4 {
         // hold the frame for many polls before RFOM-releasing it).
         if (this.onCanRx) {
             for (const can of this.chip.can) {
+                const canBase = can === 3 ? this.chip.can3Base : CAN_BASE[can];
+                if (canBase === undefined) continue; // no SVD seat for this node
                 for (let fifo = 0; fifo < 2; fifo++) {
-                    const fmp = this._evRead(CAN_BASE[can] + 0x0C + fifo * 4) & 0x3;
+                    const fmp = this._evRead(canBase + 0x0C + fifo * 4) & 0x3;
                     if (fmp === 0) { L.canFmp[can][fifo] = null; continue; }
                     const slot = fifo === 0 ? 0 : 3;
                     const base = 0x1B0 + slot * 0x10;
-                    const rir = this._evRead(CAN_BASE[can] + base);
-                    const rdtr = this._evRead(CAN_BASE[can] + base + 4);
-                    const rdlr = this._evRead(CAN_BASE[can] + base + 8);
-                    const rdhr = this._evRead(CAN_BASE[can] + base + 12);
+                    const rir = this._evRead(canBase + base);
+                    const rdtr = this._evRead(canBase + base + 4);
+                    const rdlr = this._evRead(canBase + base + 8);
+                    const rdhr = this._evRead(canBase + base + 12);
                     const key = `${rir.toString(16)}:${rdtr.toString(16)}:${rdlr.toString(16)}:${rdhr.toString(16)}`;
                     if (L.canFmp[can][fifo] === key) continue; // same frame: already fired
                     L.canFmp[can][fifo] = key;
@@ -2112,23 +2228,74 @@ export class STM32F4 {
         const f = this.faultInfo();
         return f ? [f.pc >>> 0, 0] : null;
     }
-    // ── F1 debug-port parity (honest shim — see header) ──
-    // No SWD/JTAG DP exists on the F4 model (no DHCSR/MEM-AP registers).
-    // These give OpenHW/Velxio-shaped call points with documented behavior:
-    swdHalted() { return false; }
-    swdHalt() { /* no halt path: steps are bounded round-trips */ }
-    swdResume() { /* no-op (never halted) */ }
-    swdStep() { this.step(1); return 1; }
-    swdAddWatch(kind, addr, len) {
-        void kind; void len;
-        return this._ensureWatchpoints().length;
+    // ── F1 debug-port parity (live fabric — see header) ──
+    // Real halt/step/breakpoint/watchpoint control against the live
+    // core (model-side fabric in debug_fabric.rs; the DP itself is
+    // host-facing, never MMIO — silicon SWD pins have no host here).
+    // Halt freezes PC/regs at an instruction boundary; breakpoints
+    // halt BEFORE the instruction at the address (resume steps over);
+    // watchpoints halt after the accessing instruction; guest-
+    // programmed FPB comparators (0xE0002000) feed the same list.
+    // AP fabric beyond AP0 stays empty (documented subset).
+    swdHalted() {
+        return typeof this._emu.debugHalted === 'function' ? this._emu.debugHalted() : false;
     }
-    swdRemoveWatch(slot) { void slot; }
-    swdTakeTrip() { return []; }
-    swdDpRead(addr) { void addr; return 0; }
-    swdDpWrite(addr, value) { void addr; void value; }
-    swdApRead(bank, reg) { void bank; void reg; return 0; }
-    swdApWrite(bank, reg, value) { void bank; void reg; void value; }
+    swdHalt() {
+        if (typeof this._emu.debugHalt === 'function') this._emu.debugHalt();
+    }
+    swdResume() {
+        if (typeof this._emu.debugRun === 'function') this._emu.debugRun();
+    }
+    swdStep() {
+        return typeof this._emu.debugStep === 'function' ? this._emu.debugStep() : 0;
+    }
+    swdAddBreakpoint(addr) {
+        return typeof this._emu.debugSetBreakpoint === 'function' ? this._emu.debugSetBreakpoint(addr) : -1;
+    }
+    swdRemoveBreakpoint(slot) {
+        return typeof this._emu.debugClearBreakpoint === 'function' ? this._emu.debugClearBreakpoint(slot) : false;
+    }
+    swdAddWatch(kind, addr, len) {
+        // kind: 1/'read'/'r', 2/'write'/'w', 3/'both'/'rw' (0 = both).
+        let k = 3;
+        if (typeof kind === 'number') k = kind & 3;
+        else if (typeof kind === 'string') {
+            const s = kind.toLowerCase();
+            if (s === 'read' || s === 'r') k = 1;
+            else if (s === 'write' || s === 'w') k = 2;
+        }
+        return typeof this._emu.debugSetWatchpoint === 'function' ? this._emu.debugSetWatchpoint(k, addr, len) : -1;
+    }
+    swdRemoveWatch(slot) {
+        if (typeof this._emu.debugClearWatchpoint === 'function') this._emu.debugClearWatchpoint(slot);
+    }
+    swdTakeTrip() {
+        const flat = typeof this._emu.debugTakeTrips === 'function' ? this._emu.debugTakeTrips() : [];
+        const out = [];
+        for (let i = 0; i + 2 < flat.length; i += 3) {
+            const code = flat[i] >>> 0;
+            out.push({
+                code,
+                kind: (code === 1 || code === 2) ? 'breakpoint' : 'watchpoint',
+                source: code === 2 ? 'fpb' : (code === 1 ? 'host' : 'watch'),
+                addr: flat[i + 1] >>> 0,
+                pc: flat[i + 2] >>> 0,
+            });
+        }
+        return out;
+    }
+    swdDpRead(addr) {
+        return typeof this._emu.swdDpRead === 'function' ? this._emu.swdDpRead(addr) : 0;
+    }
+    swdDpWrite(addr, value) {
+        if (typeof this._emu.swdDpWrite === 'function') this._emu.swdDpWrite(addr, value);
+    }
+    swdApRead(bank, reg) {
+        return typeof this._emu.swdApRead === 'function' ? this._emu.swdApRead(bank, reg) : 0;
+    }
+    swdApWrite(bank, reg, value) {
+        if (typeof this._emu.swdApWrite === 'function') this._emu.swdApWrite(bank, reg, value);
+    }
     // DCRSR-style core register access (0-12, 13 SP, 14 LR, 15 PC, 16 xPSR).
     swdRegRead(idx) {
         const r = this._emu.getRegisters();
@@ -2139,12 +2306,26 @@ export class STM32F4 {
         if (idx === 16) return r.XPSR >>> 0;
         return 0;
     }
-    swdRegWrite(idx, value) { void idx; void value; /* read-only shim */ }
-    jtagReset() { /* no TAP on the F4 model */ }
+    // DCRSR-style write: lands only while halted (silicon rule),
+    // returns true when applied. idx 0-12, 13 SP, 14 LR, 15 PC, 16 xPSR.
+    swdRegWrite(idx, value) {
+        return typeof this._emu.swdRegWrite === 'function' ? this._emu.swdRegWrite(idx, value) : false;
+    }
+    jtagReset() { /* no TAP state machine on the F4 model (DP is host-facing) */ }
     jtagIr(ir) { void ir; }
     jtagIdcode() { return this._evRead(0xE0042000) >>> 0; }
-    jtagDp(addr, rnw, wdata) { void addr; void rnw; void wdata; return 0; }
-    jtagAp(bank, reg, rnw, wdata) { void bank; void reg; void rnw; void wdata; return 0; }
+    // JTAG DP/AP mapped onto the same host-facing DP register set
+    // (addr = DP byte offset; AP via the AP0 subset).
+    jtagDp(addr, rnw, wdata) {
+        if (rnw) return this.swdDpRead(addr);
+        this.swdDpWrite(addr, wdata);
+        return 0;
+    }
+    jtagAp(bank, reg, rnw, wdata) {
+        if (rnw) return this.swdApRead(bank, reg);
+        this.swdApWrite(bank, reg, wdata);
+        return 0;
+    }
     _ensureWatchpoints() {
         if (!this._watchpoints) this._watchpoints = [];
         return this._watchpoints;

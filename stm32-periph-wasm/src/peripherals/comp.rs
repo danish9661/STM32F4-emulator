@@ -59,8 +59,9 @@
 //! CSR writes until reset (silicon semantics, unchanged).
 //!
 //! STM32G474 COMP1..7 (the `g4_layout` flip, SVD-content detection
-//! in mod.rs: a COMP block carrying COMP_C7CSR — WB/L4 name their
-//! registers COMP1_CSR, G4 names them COMP_C1CSR..COMP_C7CSR):
+//! in mod.rs: a COMP block carrying COMP_C1CSR — WB/L4 name their
+//! registers COMP1_CSR, G4 names them COMP_C1CSR..; G474 has seven
+//! CSRs, G491/G431 only COMP_C1..C4CSR, census-counted in mod.rs):
 //! separate COMP block @0x40010200 (NOT F303's SYSCFG_COMP_OPAMP
 //! seats — the G474 SYSCFG @0x40010000 carries no COMP CSRs), seven
 //! CSRs @+0x0 stride 4, reset 0. CSR fields per stm32g474.svd +
@@ -77,6 +78,19 @@
 //! group IRQs COMP1_2_3=64 / COMP4_5_6=65 / COMP7=66 (SVD values),
 //! delivered by the Exti G4 flip. HYST/BLANKSEL stored, not applied
 //! (same documented limits as WB above).
+//!
+//! STM32G0 COMP1/COMP2 (the `g0_layout` flip, SVD-content detection
+//! in mod.rs: a COMP block whose COMP1_CSR carries a field named
+//! BLANKSEL — G4 blocks are claimed by the COMP_C1CSR arm first;
+//! WB/L4 name the same field BLANKING and carry INMESEL): fields
+//! per stm32g071.svd + stm32g0xx_ll_comp.h: EN[0], INMSEL[7:4]
+//! (4-bit: 0-3 = VREFINT scaler fractions -> fixed assumption,
+//! 4 = DAC1_OUT1, 5 = DAC1_OUT2, 6/7/8 = IO1/IO2/IO3 pins),
+//! INPSEL[9:8] (0/1/2 = IO1/IO2/IO3 — same pin tables as WB),
+//! WINMODE[11] (COMP2), WINOUT[14] (RO), POLARITY[15], HYST[17:16],
+//! PWRMODE[19:18], BLANKSEL[24:20], VALUE[30] (RO), LOCK[31] — no
+//! INMESEL/SCALEN/BRGEN. EXTI lines 17/18 (CMSIS stm32g071xx.h
+//! SYSCFG_ITLINE12_SR_COMP1/2). HYST/BLANKSEL/PWRMODE stored.
 
 use crate::system::System;
 use super::Peripheral;
@@ -95,6 +109,22 @@ const COMP1_MASK: u32 = (1 << 0)      // EN
     | (1 << 31);                      // LOCK
 /// RW bits of COMP2_CSR: COMP1 fields plus WINMODE bit9.
 const COMP2_MASK: u32 = COMP1_MASK | (1 << 9);
+
+/// RW bits of a G0 COMP1_CSR (stm32g071.svd fields; VALUE30/WINOUT14 RO).
+const COMP_G0_MASK: u32 = (1 << 0)      // EN
+    | (0xF << 4)                        // INMSEL (4 bits)
+    | (0x3 << 8)                        // INPSEL
+    | (1 << 15)                         // POLARITY
+    | (0x3 << 16)                       // HYST
+    | (0x3 << 18)                       // PWRMODE
+    | (0x1F << 20)                      // BLANKSEL
+    | (1 << 31);                        // LOCK
+/// RW bits of a G0 COMP2_CSR: COMP1 fields plus WINMODE bit11.
+const COMP2_G0_MASK: u32 = COMP_G0_MASK | (1 << 11);
+
+/// EXTI lines for G0 COMP1/COMP2 outputs (CMSIS ITLINE12 law).
+pub const G0_COMP1_EXTI_LINE: u32 = 17;
+pub const G0_COMP2_EXTI_LINE: u32 = 18;
 
 /// EXTI lines for COMP1/COMP2 outputs (WB HAL, see module doc).
 pub const COMP1_EXTI_LINE: u32 = 20;
@@ -153,8 +183,14 @@ pub struct Comp {
     /// G474 flip (see module doc): seven CSRs + last outputs.
     /// Unused (all-zero) on WB/L4 maps.
     g4_layout: bool,
+    /// G4 CSR census (mod.rs from_svd: number of COMP_CnCSR registers —
+    /// 7 on G474, 4 on G491/G431). 0 = unset (defaults to 7 when the flip
+    /// is set without a census, the G474/unit-test shape).
+    g4_count: usize,
     g4_csr: [u32; 7],
     g4_last: [bool; 7],
+    /// G0 flip (see module doc): WB pin tables at G0 field offsets.
+    g0_layout: bool,
 }
 
 /// GPIO IDR level of one pad as a compare level (the harness input
@@ -214,6 +250,44 @@ fn value_bit(sys: &System, csr1: u32, csr2: u32, comp2: bool) -> u32 {
     if csr & 1 == 0 { 0 } else { (raw_output(sys, csr1, csr2, comp2) as u32) ^ ((csr >> 15) & 1) }
 }
 
+/// G0 minus-side level: single 4-bit INMSEL (no INMESEL/SCALEN on G0).
+/// 4/5 = DAC1_OUT1/2, 6/7/8 = IO1/IO2/IO3 pins (stm32g0xx_ll_comp.h:
+/// COMP1 PB1/PC4/PA0, COMP2 PB3/PB7/PA2); 0-3 VREFINT -> assumption.
+fn g0_minus_level(sys: &System, csr: u32, comp2: bool) -> Option<u32> {
+    match (csr >> 4) & 0xF {
+        4 => crate::peripherals::dac::dac_out1_level(),
+        5 => crate::peripherals::dac::dac_out2_level(),
+        6 => Some(pin_level(sys, 1, if comp2 { 3 } else { 1 })), // PB3/PB1
+        7 => Some(pin_level(sys, if comp2 { 1 } else { 2 }, if comp2 { 7 } else { 4 })), // PB7/PC4
+        8 => Some(pin_level(sys, 0, if comp2 { 2 } else { 0 })), // PA2/PA0
+        _ => None, // VREFINT fractions: no model source (documented)
+    }
+}
+
+/// G0 plus-side level: INPSEL@8 (WB pin tables at the G0 offset);
+/// WINMODE on COMP2 (bit11) reroutes to COMP1's INPSEL.
+fn g0_plus_level(sys: &System, csr1: u32, csr2: u32, comp2: bool) -> Option<u32> {
+    let src = if comp2 && csr2 & (1 << 11) != 0 { csr1 } else if comp2 { csr2 } else { csr1 };
+    match (src >> 8) & 3 {
+        0 => Some(pin_level(sys, if comp2 { 1 } else { 2 }, if comp2 { 4 } else { 5 })), // PB4/PC5
+        1 => Some(pin_level(sys, 1, if comp2 { 6 } else { 2 })),                          // PB6/PB2
+        2 => Some(pin_level(sys, 0, if comp2 { 3 } else { 1 })),                          // PA3/PA1
+        _ => None, // INPSEL=3: no HAL selection (reserved)
+    }
+}
+
+fn g0_value_bit(sys: &System, csr1: u32, csr2: u32, comp2: bool) -> u32 {
+    let csr = if comp2 { csr2 } else { csr1 };
+    if csr & 1 == 0 {
+        return 0;
+    }
+    let raw = match (g0_plus_level(sys, csr1, csr2, comp2), g0_minus_level(sys, csr, comp2)) {
+        (Some(p), Some(m)) => p > m,
+        _ => false, // an assumption-only side reads raw 0
+    };
+    (raw as u32) ^ ((csr >> 15) & 1)
+}
+
 impl Comp {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "COMP" { Some(Box::new(Self::default())) } else { None }
@@ -226,9 +300,36 @@ impl Comp {
         *csr = value & mask;
     }
 
-    /// G474 flip (mod.rs: COMP block with COMP_C7CSR). See doc.
+    /// G474 flip (mod.rs: COMP block carrying COMP_C1CSR — present in
+    /// every G4 SVD; G491/G431 have COMP_C1..C4CSR only). See doc.
     pub fn set_g4_layout(&mut self, v: bool) { self.g4_layout = v; }
     pub fn g4_layout(&self) -> bool { self.g4_layout }
+
+    /// G4 CSR census from the SVD (mod.rs). Only the first `n` CSRs
+    /// exist on the map (G491/G431: 4, G474: 7).
+    pub fn set_g4_count(&mut self, n: usize) { self.g4_count = n; }
+    pub fn g4_count(&self) -> usize {
+        let n = if self.g4_count == 0 { 7 } else { self.g4_count };
+        n.min(7)
+    }
+
+    /// G0 flip (mod.rs: COMP1_CSR carrying a BLANKSEL field).
+    pub fn set_g0_layout(&mut self, v: bool) { self.g0_layout = v; }
+    pub fn g0_layout(&self) -> bool { self.g0_layout }
+
+    /// Recompute both G0 outputs; fire EXTI 17/18 edges.
+    fn evaluate_g0(&mut self, sys: &System) {
+        let v1 = g0_value_bit(sys, self.csr1, self.csr2, false) != 0;
+        let v2 = g0_value_bit(sys, self.csr1, self.csr2, true) != 0;
+        if v1 != self.last1 {
+            self.last1 = v1;
+            fire_exti(sys, G0_COMP1_EXTI_LINE, v1);
+        }
+        if v2 != self.last2 {
+            self.last2 = v2;
+            fire_exti(sys, G0_COMP2_EXTI_LINE, v2);
+        }
+    }
 
     /// Pad level as a compare level. Raw peek (no read callbacks):
     /// evaluate runs under the COMP slot borrow — same rule as the
@@ -260,8 +361,9 @@ impl Comp {
     }
 
     /// Recompute G4 outputs; fire EXTI edges (lines 21,22,29..33).
+    /// Only the census comparators exist (G491/G431: COMP1..4).
     fn g4_evaluate(&mut self, sys: &System) {
-        for i in 0..7 {
+        for i in 0..self.g4_count() {
             let csr = self.g4_csr[i];
             let v = if csr & 1 == 0 {
                 false
@@ -315,7 +417,7 @@ impl Peripheral for Comp {
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
         if self.g4_layout {
             self.g4_evaluate(sys);
-            if offset <= 0x18 && offset % 4 == 0 {
+            if offset % 4 == 0 && (offset / 4) < self.g4_count() as u32 {
                 let i = (offset / 4) as usize;
                 return self.g4_csr[i] | ((self.g4_last[i] as u32) << 30);
             }
@@ -323,7 +425,7 @@ impl Peripheral for Comp {
         }
         // Evaluate first: a DAC change since the last write/tick must
         // edge EXTI and show in VALUE on this very read (live rule).
-        self.evaluate(sys);
+        if self.g0_layout { self.evaluate_g0(sys); } else { self.evaluate(sys); }
         match offset {
             0x0 => self.csr1 | ((self.last1 as u32) << 30),
             0x4 => self.csr2 | ((self.last2 as u32) << 30),
@@ -333,25 +435,32 @@ impl Peripheral for Comp {
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
         if self.g4_layout {
-            if offset <= 0x18 && offset % 4 == 0 {
+            if offset % 4 == 0 && (offset / 4) < self.g4_count() as u32 {
                 let i = (offset / 4) as usize;
                 Self::write_csr(&mut self.g4_csr[i], value, COMP_G4_MASK);
             }
             self.g4_evaluate(sys);
             return;
         }
+        let (m1, m2) = if self.g0_layout {
+            (COMP_G0_MASK, COMP2_G0_MASK)
+        } else {
+            (COMP1_MASK, COMP2_MASK)
+        };
         match offset {
-            0x0 => Self::write_csr(&mut self.csr1, value, COMP1_MASK),
-            0x4 => Self::write_csr(&mut self.csr2, value, COMP2_MASK),
+            0x0 => Self::write_csr(&mut self.csr1, value, m1),
+            0x4 => Self::write_csr(&mut self.csr2, value, m2),
             _ => {}
         }
-        self.evaluate(sys);
+        if self.g0_layout { self.evaluate_g0(sys); } else { self.evaluate(sys); }
     }
 
     fn tick(&mut self, sys: &System) {
         // Catches DAC-level changes (they land between guest steps)
         // even when the guest never polls CSR.
-        if self.g4_layout { self.g4_evaluate(sys); } else { self.evaluate(sys); }
+        if self.g4_layout { self.g4_evaluate(sys); }
+        else if self.g0_layout { self.evaluate_g0(sys); }
+        else { self.evaluate(sys); }
     }
 }
 

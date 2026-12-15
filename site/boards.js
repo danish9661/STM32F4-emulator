@@ -323,7 +323,7 @@ export const BOARDS = {
         maxClockMHz: 160,
         label: 'STM32U575ZI (2M/768K, CM33 TZ)',
         idcode: 0x483,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo lane (no secure boot): MPCBB reset clear; TF-M lane passes tzen:true explicitly
     },
     stm32u585ai: {
         svd: 'stm32u585.svd',
@@ -332,7 +332,7 @@ export const BOARDS = {
         maxClockMHz: 160,
         label: 'STM32U585AI (2M/768K, CM33 TZ)',
         idcode: 0x483,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo lane (no secure boot): MPCBB reset clear; TF-M lane passes tzen:true explicitly
     },
     stm32h563zi: {
         svd: 'stm32h563.svd',
@@ -341,7 +341,7 @@ export const BOARDS = {
         maxClockMHz: 250,
         label: 'STM32H563ZI (2M/640K, CM33 TZ)',
         idcode: 0x485,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo lane (no secure boot): MPCBB reset clear; TF-M lane passes tzen:true explicitly
     },
     stm32h573: {
         svd: 'stm32h573.svd',
@@ -350,7 +350,7 @@ export const BOARDS = {
         maxClockMHz: 250,
         label: 'STM32H573 (2M/640K, CM33 TZ)',
         idcode: 0x485,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo lane (no secure boot): MPCBB reset clear; TF-M lane passes tzen:true explicitly
     },
     stm32l552ze: {
         svd: 'stm32l552.svd',
@@ -359,7 +359,7 @@ export const BOARDS = {
         maxClockMHz: 110,
         label: 'STM32L552ZE (512K/192K, CM33 TZ)',
         idcode: 0x4B2,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo lane (no secure boot): MPCBB reset clear; TF-M lane passes tzen:true explicitly
     },
     stm32l562: {
         svd: 'stm32l562.svd',
@@ -368,7 +368,7 @@ export const BOARDS = {
         maxClockMHz: 110,
         label: 'STM32L562 (512K/192K, CM33 TZ)',
         idcode: 0x4B2,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo lane (no secure boot): MPCBB reset clear; TF-M lane passes tzen:true explicitly
     },
     // STM32L476RG (Nucleo-64): L4 seats (RCC/PWR l4_layout flips by
     // SVD content). FLASH/ADC seats are census-only known gaps.
@@ -563,6 +563,82 @@ export const BOARDS = {
         idcode: 0x413,
         extra_ram: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM (see stm32f407)
     },
+    // STM32F405VG (Betaflight ecosystem, LQFP100 package sibling of
+    // F405RG): same stm32f405.svd file and sizes (variant
+    // boards_entry.txt GENERIC_F405VGTX 1048576/131072; _estack
+    // 0x20020000 on the sibling RGTX Arduino build). No
+    // GENERIC_F405VGTX FQBN exists in core 2.12.0 boards.txt
+    // (verified: invalid-value error) — Arduino proof runs the
+    // sibling GENERIC_F405RGTX bin on this identical map.
+    // DEV_ID 0x413 shared (RM0090; f405 arm in lib.rs).
+    stm32f405vg: {
+        svd: 'stm32f405.svd',
+        flash_size: 0x100000,
+        ram_size: 0x20000,
+        maxClockMHz: 168,
+        label: 'STM32F405VG (1M/128K)',
+        idcode: 0x413,
+        extra_ram: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM (see stm32f407)
+    },
+    // STM32F415OG (generic, F405/F417-class): census-identical SVD
+    // to F405/F417 (76 peripherals, same names+bases; no LTDC/SAI/
+    // QUADSPI). Sizes from variant boards_entry.txt
+    // GENERIC_F415OGYX (1048576/131072) + _estack 0x20020000 on the
+    // sibling GENERIC_F415RGTX Arduino build (the OGYX FQBN itself
+    // is absent from core 2.12.0 boards.txt — verified).
+    // DEV_ID 0x413 shared (RM0090; dbgmcu.rs F405/F415/F407/F417 note).
+    stm32f415og: {
+        svd: 'stm32f415.svd',
+        flash_size: 0x100000,
+        ram_size: 0x20000,
+        maxClockMHz: 168,
+        label: 'STM32F415OG (1M/128K)',
+        idcode: 0x413,
+        extra_ram: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM (see stm32f407)
+    },
+    // STM32F756ZG (Nucleo-144): Cortex-M7 @216 MHz. SVD census-
+    // identical to F746 (88 peripherals, same names+bases — no
+    // JPEG/DSI; the round-5 brief's JPEG claim corrected by census).
+    // Sizes from boards.txt NUCLEO_F756ZG (1048576/327680) +
+    // _estack 0x20050000 on the built Arduino image. DEV_ID 0x449
+    // shared with F746 (ST-LINK chipid table class; lib.rs arm).
+    // LED PB0, Serial = USART3 (variant_NUCLEO_F7x6ZG.h).
+    stm32f756zg: {
+        svd: 'stm32f756.svd',
+        flash_size: 0x100000,
+        ram_size: 0x50000,
+        maxClockMHz: 216,
+        label: 'STM32F756ZG (1M/320K)',
+        idcode: 0x449,
+    },
+    // STM32N657X0 (Nucleo-144 N657X0 class): Cortex-M55 @800 MHz
+    // (ARMv8.1-M + Helium + TrustZone; v8m+tz tiers on). SVD
+    // STM32N657.svd — official ST file (Keil.STM32N6xx_DFP 1.2.2,
+    // Open-CMSIS-Pack mirror; NOT in the Arduino-core 2.12.0
+    // STM32_SVD 1.20.0 cache, which predates the N6 family, and no
+    // GenN6/NUCLEO_N657X0 pnum exists in core 2.12.0 boards.txt —
+    // bare proof only). Census pin n657_map_claims_svd_seats.
+    // App flash is external XSPI, memory-mapped @0x70000000
+    // (flash_base plumbing; 2M window — board XSPI parts vary).
+    // Main RAM (AXISRAM/FLEXRAM) sits @0x34000000 (2M per the
+    // Zephyr stm32n657X0.dtsi chainloaded window) via extra_ram;
+    // ram_size is the model's 0x20000000 region floor, unused by
+    // N6 images. DEV_ID 0x486 sourced from the SVD's own
+    // DBGMCU_IDCODE.DEV_ID enum (B_0x486); DBGMCU seat @0x44001000.
+    // NOT the OpenMV AE3 chip: AE3 is Alif Ensemble (AE302F80F55D5AE)
+    // — its MHU/UTIMER seats are Alif silicon, gated OFF this map
+    // by SVD content (the SVD describes no MHU/UTIMER).
+    stm32n657x0: {
+        svd: 'stm32n657.svd',
+        flash_size: 0x200000,
+        ram_size: 0x20000,
+        maxClockMHz: 800,
+        label: 'STM32N657X0 (2M XSPI/2M AXISRAM, CM55)',
+        idcode: 0x486,
+        v8m: true, tz: true,
+        flash_base: 0x70000000,
+        extra_ram: [{ addr: 0x34000000, size: 0x200000 }],
+    },
 };
 
 // Firmware preset -> board. Anything absent here runs as stm32f407
@@ -616,6 +692,19 @@ export const BOARD_OF_FIRMWARE = {
     arduino_nucleo_l432kc: 'stm32l432kc',
     arduino_nucleo_g431kb: 'stm32g431kb',
     arduino_generic_f405rg: 'stm32f405rg',
+    arduino_generic_f405vg: 'stm32f405vg',
+    arduino_generic_f415og: 'stm32f415og',
+    arduino_nucleo_f756zg: 'stm32f756zg',
+    eth_http_f756: 'stm32f756zg',
+    eth_dhcp_f756: 'stm32f756zg',
+    eth_test_f756: 'stm32f756zg',
+    eth_http_f405vg: 'stm32f405vg',
+    eth_dhcp_f405vg: 'stm32f405vg',
+    eth_test_f405vg: 'stm32f405vg',
+    eth_http_f415og: 'stm32f415og',
+    eth_dhcp_f415og: 'stm32f415og',
+    eth_test_f415og: 'stm32f415og',
+    n657_blinky: 'stm32n657x0',
 };
 
 export function boardFor(fwName) {
@@ -685,6 +774,14 @@ export const BOARD_LED = {
     // No canonical F405RG board LED (generic variant); PA6 follows the
     // F417IG convention above.
     stm32f405rg: { bank: 0, pin: 6, label: 'PA6' },
+    // Generic variants with no LED_BUILTIN: same PA6 convention.
+    stm32f405vg: { bank: 0, pin: 6, label: 'PA6' },
+    stm32f415og: { bank: 0, pin: 6, label: 'PA6' },
+    // Nucleo-F756ZG LED_GREEN = PB0 (variant_NUCLEO_F7x6ZG.h).
+    stm32f756zg: { bank: 1, pin: 0, label: 'PB0' },
+    // Nucleo-144 N657X0 LED_GREEN = PG0 (MicroPython NUCLEO_N657X0
+    // pins.csv: LED_GREEN,PG0; LED_RED PG10, LED_BLUE PG8).
+    stm32n657x0: { bank: 6, pin: 0, label: 'PG0' },
 };
 
 // Nucleo-64 variants on the F401/F411 maps drive Arduino D13 = PA5, not the
@@ -719,6 +816,11 @@ export const BOARDS_OF_FIRMWARE = {
     blinky_f411: ['stm32f411'],
     blinky_nucleo_f411: ['stm32f411'],
     blinky_f429: ['stm32f429'],
+    blinky_f446: ['stm32f446re'],
+    blinky_f412: ['stm32f412ce'],
+    blinky_f417: ['stm32f417ig'],
+    blinky_f413: ['stm32f413zh'],
+    blinky_f405: ['stm32f405rg'],
     blinky_f746: ['stm32f746'],
     blinky_wb55: ['stm32wb55'],
     blinky_f103: ['stm32f103cb'],
@@ -729,6 +831,7 @@ export const BOARDS_OF_FIRMWARE = {
     m33_blinky_l552ze: ['stm32l552ze'],
     m33_blinky_l562: ['stm32l562'],
     m33_tz_fixture: ['stm32u575zi'],
+    n657_blinky: ['stm32n657x0'],
     blinky_g474: ['stm32g474re'],
     blinky_h743: ['stm32h743zi'],
     h745_dual_test: ['stm32h745zi'],
@@ -759,6 +862,18 @@ export const BOARDS_OF_FIRMWARE = {
     arduino_nucleo_l432kc: ['stm32l432kc'],
     arduino_nucleo_g431kb: ['stm32g431kb'],
     arduino_generic_f405rg: ['stm32f405rg'],
+    arduino_generic_f405vg: ['stm32f405vg'],
+    arduino_generic_f415og: ['stm32f415og'],
+    arduino_nucleo_f756zg: ['stm32f756zg'],
+    eth_http_f756: ['stm32f756zg'],
+    eth_dhcp_f756: ['stm32f756zg'],
+    eth_test_f756: ['stm32f756zg'],
+    eth_http_f405vg: ['stm32f405vg'],
+    eth_dhcp_f405vg: ['stm32f405vg'],
+    eth_test_f405vg: ['stm32f405vg'],
+    eth_http_f415og: ['stm32f415og'],
+    eth_dhcp_f415og: ['stm32f415og'],
+    eth_test_f415og: ['stm32f415og'],
     arduino_disco_f407vg: ['stm32f407'],
     arduino_black_f407ve: ['stm32f407ve', 'stm32f407'],
     arduino_black_f407ze: ['stm32f407ve', 'stm32f407'],
@@ -970,6 +1085,7 @@ export const BOARDS_OF_FIRMWARE = {
     mpu_test_f446: ['stm32f446re'],
     mpu_test_f412: ['stm32f412ce'],
     mpu_test_f417: ['stm32f417ig'],
+    freertos_test_f401: ['stm32f401'],
     freertos_test_f411: ['stm32f411'],
     freertos_test_f429: ['stm32f429'],
     freertos_test_f469: ['stm32f469i'],
@@ -1035,6 +1151,7 @@ export const BOARDS_OF_FIRMWARE = {
     i2s_sai_test_f413: ['stm32f413zh'],
     i2s_sai_test_f405: ['stm32f405rg'],
     usb_cdc_test_f401: ['stm32f401'],
+    usb_cdc_test_f411: ['stm32f411'],
     usb_cdc_test_f429: ['stm32f429'],
     usb_cdc_test_f469: ['stm32f469i'],
     usb_cdc_test_f413: ['stm32f413zh'],
@@ -1042,6 +1159,24 @@ export const BOARDS_OF_FIRMWARE = {
     usb_cdc_test_f446: ['stm32f446re'],
     usb_cdc_test_f412: ['stm32f412ce'],
     usb_cdc_test_f417: ['stm32f417ig'],
+    usb_hid_test_f401: ['stm32f401'],
+    usb_hid_test_f411: ['stm32f411'],
+    usb_hid_test_f429: ['stm32f429'],
+    usb_hid_test_f446: ['stm32f446re'],
+    usb_hid_test_f412: ['stm32f412ce'],
+    usb_hid_test_f417: ['stm32f417ig'],
+    usb_hid_test_f469: ['stm32f469i'],
+    usb_hid_test_f413: ['stm32f413zh'],
+    usb_hid_test_f405: ['stm32f405rg'],
+    usb_msc_test_f401: ['stm32f401'],
+    usb_msc_test_f411: ['stm32f411'],
+    usb_msc_test_f429: ['stm32f429'],
+    usb_msc_test_f446: ['stm32f446re'],
+    usb_msc_test_f412: ['stm32f412ce'],
+    usb_msc_test_f417: ['stm32f417ig'],
+    usb_msc_test_f469: ['stm32f469i'],
+    usb_msc_test_f413: ['stm32f413zh'],
+    usb_msc_test_f405: ['stm32f405rg'],
     hal_test_bp_f401cc: ['stm32f401'],
     hal_test_bp_f411ce: ['stm32f411'],
     hal_test_nucleo_f401re: ['stm32f401'],
@@ -1129,6 +1264,50 @@ export const BOARDS_OF_FIRMWARE = {
     gap10_i2c: ['stm32f407', 'stm32f407ve'],
     gap10_dma: ['stm32f407', 'stm32f407ve'],
     gap10_dac: ['stm32f407', 'stm32f407ve'],
+    gap10_sdio_f401: ['stm32f401'],
+    gap10_sdio_f411: ['stm32f411'],
+    gap10_sdio_f429: ['stm32f429'],
+    gap10_sdio_f446: ['stm32f446re'],
+    gap10_sdio_f412: ['stm32f412ce'],
+    gap10_sdio_f417: ['stm32f417ig'],
+    gap10_sdio_f469: ['stm32f469i'],
+    gap10_sdio_f413: ['stm32f413zh'],
+    gap10_sdio_f405: ['stm32f405rg'],
+    gap10_qspi_f401: ['stm32f401'],
+    gap10_qspi_f411: ['stm32f411'],
+    gap10_qspi_f429: ['stm32f429'],
+    gap10_qspi_f446: ['stm32f446re'],
+    gap10_qspi_f412: ['stm32f412ce'],
+    gap10_qspi_f417: ['stm32f417ig'],
+    gap10_qspi_f469: ['stm32f469i'],
+    gap10_qspi_f413: ['stm32f413zh'],
+    gap10_qspi_f405: ['stm32f405rg'],
+    gap10_ltdc_f429: ['stm32f429'],
+    gap10_ltdc_f469: ['stm32f469i'],
+    gap10_i2c_f401: ['stm32f401'],
+    gap10_i2c_f411: ['stm32f411'],
+    gap10_i2c_f429: ['stm32f429'],
+    gap10_i2c_f446: ['stm32f446re'],
+    gap10_i2c_f412: ['stm32f412ce'],
+    gap10_i2c_f417: ['stm32f417ig'],
+    gap10_i2c_f469: ['stm32f469i'],
+    gap10_i2c_f413: ['stm32f413zh'],
+    gap10_i2c_f405: ['stm32f405rg'],
+    gap10_dma_f401: ['stm32f401'],
+    gap10_dma_f411: ['stm32f411'],
+    gap10_dma_f429: ['stm32f429'],
+    gap10_dma_f446: ['stm32f446re'],
+    gap10_dma_f412: ['stm32f412ce'],
+    gap10_dma_f417: ['stm32f417ig'],
+    gap10_dma_f469: ['stm32f469i'],
+    gap10_dma_f413: ['stm32f413zh'],
+    gap10_dma_f405: ['stm32f405rg'],
+    gap10_dac_f429: ['stm32f429'],
+    gap10_dac_f469: ['stm32f469i'],
+    gap10_dac_f446: ['stm32f446re'],
+    gap10_dac_f417: ['stm32f417ig'],
+    gap10_dac_f413: ['stm32f413zh'],
+    gap10_dac_f405: ['stm32f405rg'],
     rtc_test: ['stm32f407', 'stm32f407ve'],
     rx_crypto_test: ['stm32f407', 'stm32f407ve'],
     rx_interrupt_test: ['stm32f407', 'stm32f407ve'],

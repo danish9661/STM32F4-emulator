@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "",
+  "compiler.optimization_flags": "{build.flags.optimize} {build.flags.debug}",
+  "customBuildProperties": "",
+  "fqbn": "STMicroelectronics:stm32:GenF4:pnum=BLACKPILL_F401CC",
+  "hardwareFolders": "/home/danish1075/.arduino15/packages/STMicroelectronics/hardware/stm32/2.12.0,/home/danish1075/.arduino15/packages/STMicroelectronics/hardware/stm32/2.12.0",
+  "otherLibrariesFolders": "/home/danish1075/Arduino/libraries",
+  "sketchLocation": "/home/danish1075/Documents/stm32 F4/firmware/edge_test"
+}

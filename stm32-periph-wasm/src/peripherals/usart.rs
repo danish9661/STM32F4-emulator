@@ -31,6 +31,17 @@ fn usart_irq(name: &str) -> Option<i32> {
         // F4 maps name these UART4/UART5 instead).
         "USART4" => Some(29),
         "USART5" => Some(29),
+        // High-numbered instances (defaults from the SVD that carries
+        // them; the mod.rs USART override re-seats per map where the
+        // SVD declares a matching interrupt): F413 UART9=83/UART10=53
+        // (stm32f413.svd), H563 USART10=86/USART11=87/UART12=101
+        // (stm32h563.svd). N657 seats differ (167/168) and ride the
+        // override.
+        "UART9" => Some(83),
+        "UART10" => Some(53),
+        "USART10" => Some(86),
+        "USART11" => Some(87),
+        "UART12" => Some(101),
         _ => None,
     }
 }

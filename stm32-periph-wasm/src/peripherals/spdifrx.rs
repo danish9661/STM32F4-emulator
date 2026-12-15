@@ -2,7 +2,8 @@
 //! in this family set (absent from the F401/F407/F411/F429 SVDs).
 //!
 //! Registers from the STM32F746 SVD (`site/vendor/stm32f746.svd`,
-//! peripheral `SPDIF_RX` @ 0x40004000, interrupt `SPDIFRX` = 97):
+//! peripheral `SPDIF_RX` @ 0x40004000, interrupt `SPDIFRX` = 97;
+//! per-map seats via the mod.rs SVD override — F446 = 94, N657 = 152):
 //!
 //! | offset | name | reset | writable bits |
 //! |--------|------|-------|---------------|
@@ -64,7 +65,9 @@ use std::collections::VecDeque;
 use crate::system::System;
 use super::Peripheral;
 
-/// SPDIFRX global IRQ (F746 SVD interrupt `SPDIFRX`).
+/// SPDIFRX global IRQ default (F746/F7/H7 SVD seat 97). Per-map
+/// seats come from the SVD census via `set_irq` in mod.rs from_svd:
+/// F446 `SPDIF_Rx` = 94, N657 `SPDIFRX` = 152.
 pub const SPDIFRX_IRQ: i32 = 97;
 
 /// Sample queue cap (drop-newest past this; see module doc).
@@ -103,6 +106,9 @@ const PT_Z: u32 = 2;
 
 #[derive(Default)]
 pub struct SpdifRx {
+    /// This instance's IRQ line (default 97; mod.rs SVD override
+    /// re-seats per map: F446 = 94, N657 = 152).
+    irq_num: i32,
     cr: u32,
     imr: u32,
     sr: u32,
@@ -129,12 +135,26 @@ impl SpdifRx {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         // "SPDIF_RX" is the F4 SVD name; H7 SVDs call it SPDIFRX
         // (same CR/IMR/SR/IFCR seats) — claim both.
-        if name == "SPDIF_RX" || name == "SPDIFRX" { Some(Box::new(Self::default())) } else { None }
+        if name == "SPDIF_RX" || name == "SPDIFRX" {
+            Some(Box::new(Self { irq_num: SPDIFRX_IRQ, ..Self::default() }))
+        } else { None }
+    }
+
+    /// SVD-content IRQ override (mod.rs from_svd, CEC/LPTIM pattern):
+    /// the map's own interrupt value wins over the 97 default.
+    pub(crate) fn set_irq(&mut self, irq: i32) {
+        self.irq_num = irq;
+    }
+
+    /// Current IRQ line (census pin).
+    pub(crate) fn irq_num(&self) -> i32 {
+        self.irq_num
     }
 
     fn fire(&self, sys: &System) {
         if self.sr & self.imr != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(SPDIFRX_IRQ);
+            sys.p.nvic.borrow_mut().set_intr_pending(
+                if self.irq_num != 0 { self.irq_num } else { SPDIFRX_IRQ });
         }
     }
 
@@ -511,6 +531,60 @@ mod tests {
         // IFCR clears PERR.
         s.write(&sys, 0x0C, 1 << 2);
         assert_eq!(s.read(&sys, 0x08) & SR_PERR, 0, "IFCR clears PERR");
+    }
+
+    #[test]
+    fn irq_seat_override_pends_map_line_not_default() {
+        let sys = crate::system::test_dummy_system();
+        // Default instance keeps the census-majority seat 97.
+        let mut s = SpdifRx::new("SPDIF_RX").unwrap();
+        let me = s.as_any_mut().downcast_mut::<SpdifRx>().unwrap();
+        assert_eq!(me.irq_num(), SPDIFRX_IRQ, "default seat 97 (F746/F7/H7 census)");
+        // SVD override (F446 seat 94): a decoded frame pends 94 only.
+        me.set_irq(94);
+        assert_eq!(me.irq_num(), 94, "set_irq reseats the instance");
+        s.write(&sys, 0x00, 3); // SPDIFEN=3
+        s.write(&sys, 0x04, 1); // IMR RXNEIE
+        sys.p.nvic.borrow_mut().clear_pending(94);
+        sys.p.nvic.borrow_mut().clear_pending(SPDIFRX_IRQ);
+        let samples = encode_subframe(0b1110, 0x00BEEF, false, false, false, false);
+        feed_all(&mut *s, &sys, &samples);
+        assert_ne!(s.read(&sys, 0x08) & SR_RXNE, 0, "RXNE after subframe");
+        assert!(sys.p.nvic.borrow().irq_pending(94),
+            "decoded frame pends the overridden IRQ94 seat");
+        assert!(!sys.p.nvic.borrow().irq_pending(SPDIFRX_IRQ),
+            "decoded frame must not pend the default IRQ97 seat");
+    }
+
+    #[test]
+    fn irq_seats_from_svd_maps() {
+        // Census (site/vendor/*.svd interrupt entries): F446
+        // SPDIF_Rx=94; F746/F7/H7 = 97; N657 = 152. The from_svd
+        // override must land each map's own seat on the slot.
+        fn seat_at(svd: &str, base: u32) -> i32 {
+            let p = crate::peripherals::Peripherals::from_svd(
+                svd,
+                crate::system::dummy_gpio(),
+                &crate::ext_devices::ExtDevices::default(),
+            );
+            let slot = p.peripherals.iter().find(|s| s.start == base)
+                .unwrap_or_else(|| panic!("no SPDIFRX slot at {base:#x}"));
+            let mut b = slot.peripheral.borrow_mut();
+            let s = b.as_any_mut().downcast_mut::<SpdifRx>()
+                .unwrap_or_else(|| panic!("slot {base:#x} is not a SpdifRx"));
+            let v = s.irq_num();
+            drop(b);
+            drop(p);
+            v
+        }
+        assert_eq!(seat_at(include_str!("../../../site/vendor/stm32f446.svd"), 0x4000_4000), 94,
+            "F446 SPDIF_RX slot pends SPDIF_Rx=94 (SVD override)");
+        assert_eq!(seat_at(include_str!("../../../site/vendor/stm32f746.svd"), 0x4000_4000), 97,
+            "F746 SPDIF_RX slot pends SPDIFRX=97");
+        assert_eq!(seat_at(include_str!("../../../site/vendor/stm32h743.svd"), 0x4000_4000), 97,
+            "H743 SPDIFRX slot pends SPDIF=97");
+        assert_eq!(seat_at(include_str!("../../../site/vendor/stm32n657.svd"), 0x4000_4000), 152,
+            "N657 SPDIFRX slot pends SPDIFRX=152 (SVD override)");
     }
 
     #[test]

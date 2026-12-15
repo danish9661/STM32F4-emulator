@@ -115,7 +115,7 @@ check(mcu5.onExtiEdge === null && mcu5.onCanTx === null && mcu5.onCanRx === null
 check(mcu5.onTimUpdate === null && mcu5.onTimCapture === null && mcu5.onDmaTc === null, 'callbacks default null (tim/dma)');
 check(mcu5.onWdogReset === null && mcu5.onUsbIn === null && mcu5.onItmByte === null && mcu5.onFsmcAccess === null, 'callbacks default null (wdog/usb/itm/fsmc)');
 // debug-port shim
-check(mcu5.swdHalted() === false, 'swdHalted() false (no halt path)');
+check(mcu5.swdHalted() === false, 'swdHalted() false before any halt');
 check(mcu5.swdTakeTrip().length === 0, 'swdTakeTrip() empty');
 check(mcu5.swdRegRead(15) === mcu5.getPc(), 'swdRegRead(15) == PC');
 check(typeof mcu5.jtagIdcode() === 'number', 'jtagIdcode() returns a number');
@@ -136,6 +136,34 @@ check(mcu5.display.ltdc() === null, 'display ltdc() null when layer off');
 mcu5.memWriteBytes(0x20000000, [0x11, 0x22, 0x33, 0x44]);
 check((mcu5.memRead32(0x20000000) >>> 0) === 0x44332211, 'memWriteBytes() probe write round-trips');
 mcu5.close();
+
+// ── Test 6b: CAN3 facade poll (§165 residual) ──
+// F413 carries a third bxCAN (CAN3 @0x40006C00, SVD seat): the event poll
+// must read its RF0R FMP + mailbox and fire onCanRx(3, ...) like CAN1/CAN2
+// (pre-fix chip.can=[1,2] and CAN_BASE had no node-3 base, so the poll
+// never looked at CAN3).
+{
+    const mcu3 = await STM32F4.create({ chip: 'stm32f413zh', firmware: blinky });
+    check(mcu3.chip.can.includes(3), 'f413: chip.can lists CAN3 (SVD census)');
+    const CAN3 = 0x40006C00;
+    // Pass-all filter bank 0 on CAN3's own aperture (32-bit mask mode).
+    mcu3.write32(CAN3 + 0x200, 1);            // FMR FINIT
+    mcu3.write32(CAN3 + 0x204, 0);            // FM1R mask mode
+    mcu3.write32(CAN3 + 0x20C, 0xFFFFFFFF);   // FS1R 32-bit scale
+    mcu3.write32(CAN3 + 0x214, 0);            // FFA1R FIFO0
+    mcu3.write32(CAN3 + 0x240, 0);            // FR1 id=0
+    mcu3.write32(CAN3 + 0x244, 0);            // FR2 mask=0 (pass all)
+    mcu3.write32(CAN3 + 0x21C, 1);            // FA1R bank0 active
+    mcu3.write32(CAN3 + 0x200, 0);            // leave FINIT
+    const rx = [];
+    mcu3.onCanRx = (can, id, len, data) => rx.push([can, id, len, data]);
+    mcu3.canInject(0x123, 3, new Uint8Array([0xAA, 0xBB, 0xCC]));
+    mcu3.execute(1000);
+    check(rx.length === 1 && rx[0][0] === 3 && rx[0][1] === 0x123 && rx[0][2] === 3
+        && rx[0][3].length === 3 && rx[0][3][0] === 0xAA && rx[0][3][2] === 0xCC,
+        `f413: onCanRx fires for CAN3 frame (got ${JSON.stringify(rx)})`);
+    mcu3.close();
+}
 
 // ── Test 7: chip option — all four F4 chips boot their blinky ──
 // Each case: chip-resolved SVD + sizes, per-chip LED, per-chip IDCODE,
@@ -167,6 +195,8 @@ for (const [chip, fwKey, ledLabel, devId, pwr, ledOn] of CHIP_CASES) {
         check(m.ledStatus().label === 'PD12', `${chip}: ledStatus defaults to PD12 board LED`);
     }
     check((m.jtagIdcode() & 0xFFF) === devId, `${chip}: IDCODE DEV_ID 0x${devId.toString(16)}`);
+    check((m.swdDpRead(0) & 0xFFF) === devId, `${chip}: DPIDR DEV_ID 0x${devId.toString(16)}`);
+    check(m.debug.idcode() === m.jtagIdcode(), `${chip}: debug.idcode() == jtagIdcode()`);
     check((m.usart3 === null) === (chip === 'stm32f401' || chip === 'stm32f411'), `${chip}: usart3 ${m.usart3 === null ? 'null (absent silicon)' : 'live'}`);
     check((m.usart7 === null && m.usart8 === null) === (chip === 'stm32f401' || chip === 'stm32f411'), `${chip}: usart7/8 ${m.usart7 === null ? 'null (absent silicon)' : 'live'}`);
     check(JSON.stringify(m.chip.can) === JSON.stringify((chip === 'stm32f407' || chip === 'stm32f429') ? [1, 2] : []), `${chip}: CAN list matches silicon`);
@@ -369,3 +399,57 @@ console.log('\nALL PASS');
     check(m.ltdcLutPixel(0, 0, 0) === 0xFF000000, 'ltdcLutPixel() opaque-black default');
     m.close();
 }
+
+// ── Test 12: debug fabric (halt/step/breakpoint/DP/FPB) ──
+{
+    const m = await STM32F4.create({ firmware: decodeFirmware('blinky') });
+    for (let i = 0; i < 50; i++) m.execute(20000);
+    check(typeof m.debug === 'object' && m.debug !== null, 'debug object present');
+    // Halt mid-run: PC/regs freeze across execute; step advances one.
+    m.debug.halt();
+    const pcHalt = m.getPc() & ~1;
+    const r0Halt = m.swdRegRead(0);
+    const execRet = m.execute(100000);
+    check(m.debug.halted() === true && execRet.halted === true, 'debug.halt(): halted latched');
+    check((m.getPc() & ~1) === pcHalt, 'halted: PC frozen across execute()');
+    check(m.swdRegRead(0) === r0Halt, 'halted: regs readable/frozen');
+    check(m.swdRegRead(15) === m.getPc(), 'swdRegRead(15) == PC while halted');
+    const nStep = m.debug.step();
+    check(nStep === 1 && (m.getPc() & ~1) !== pcHalt, 'debug.step(): exactly one instruction');
+    // Breakpoint at the current PC: resume steps over it, next arrival trips.
+    const bpAddr = m.getPc() & ~1;
+    const bpSlot = m.debug.setBreakpoint(bpAddr);
+    check(typeof bpSlot === 'number' && bpSlot >= 0, 'setBreakpoint returns slot');
+    m.debug.run();
+    for (let i = 0; i < 400 && !m.debug.halted(); i++) m.execute(20000);
+    check(m.debug.halted() === true, 'breakpoint trips on arrival');
+    check((m.getPc() & ~1) === bpAddr, 'breakpoint: PC == BP address (halt before exec)');
+    const trips = m.debug.takeTrip();
+    check(trips.length >= 1 && trips[trips.length - 1].kind === 'breakpoint' && trips[trips.length - 1].addr === bpAddr, 'takeTrip: breakpoint triple drained');
+    const nOver = m.debug.step();
+    check(nOver === 1, 'step-over executes the BP instruction');
+    m.debug.clearBreakpoint(bpSlot);
+    m.debug.run();
+    m.execute(20000);
+    check(m.debug.halted() === false, 'resumed free after BP clear');
+    // SWD DP register file + AP0 DRW mirror.
+    check((m.swdDpRead(0) & 0xFFF) === 0x413, 'DPIDR == F407 IDCODE');
+    m.swdDpWrite(0x08, 0xC0000000);
+    check((m.swdDpRead(0x08) & 0x30000000) === 0x30000000, 'CTRL/STAT ACKs follow REQs');
+    m.memWriteBytes(0x20000040, [0xEF, 0xBE, 0xAD, 0xDE]);
+    m.swdDpWrite(0x0C, 0x00000000);
+    m.swdApWrite(0, 0x04, 0x20000040); // TAR
+    m.swdApWrite(0, 0x00, 0x10); // CSW AddrInc=single
+    check(m.swdApRead(0, 0x08) === 0xDEADBEEF, 'AP DRW reads guest memory');
+    check(m.swdDpRead(0x0C) === 0xDEADBEEF, 'RDBUFF mirrors AP read');
+    check(m.swdApRead(0, 0x04) === 0x20000044, 'TAR post-incremented');
+    // FPB guest programming readback (keyed enable + COMP storage).
+    m.write32(0xE0002000, 0xA501);
+    m.write32(0xE0002008, 0x08000101);
+    check(m.read32(0xE0002000) === 0x661, 'FP_CTRL keyed enable readback (0x661)');
+    check(m.read32(0xE0002008) === 0x08000101, 'FP_COMP0 storage');
+    m.write32(0xE0002000, 0xA500); // keyed disable
+    m.close();
+}
+
+if (failures) { console.error(`\n${failures} FAILED (test 12)`); process.exit(1); }

@@ -96,7 +96,7 @@ for (const chip of CHIPS) {
             const r1 = emu.read32(RNG_DR) >>> 0;
             check('RNG seeded word 1', r1 === 0xDEADBEEF, `DR=${hex(r1)} want 0xDEADBEEF`);
             const sr1 = emu.read32(RNG_SR) >>> 0;
-            check('SECS clear on entropy', (sr1 & (1 << 5)) === 0, `SR=${hex(sr1)}`);
+            check('SECS clear on entropy', (sr1 & (1 << 2)) === 0, `SR=${hex(sr1)}`);
             emu.step(1000);                           // tick regen consumes word 2
             const r2 = emu.read32(RNG_DR) >>> 0;
             check('RNG seeded word 2 (FIFO)', r2 === 0x12345678, `DR=${hex(r2)} want 0x12345678`);
@@ -106,7 +106,7 @@ for (const chip of CHIPS) {
             const r3 = emu.read32(RNG_DR) >>> 0;
             check('RNG LCG nonzero+new', r3 !== 0 && r3 !== r2, `DR=${hex(r3)}`);
             const sr3 = emu.read32(RNG_SR) >>> 0;
-            check('SECS set on LCG fallback', (sr3 & (1 << 5)) !== 0, `SR=${hex(sr3)}`);
+            check('SECS set on LCG fallback', (sr3 & (1 << 2)) !== 0, `SR=${hex(sr3)}`);
             emu.step(1000);
             const r4 = emu.read32(RNG_DR) >>> 0;
             check('RNG advancing', r4 !== 0 && r4 !== r3, `DR=${hex(r4)} prev=${hex(r3)}`);

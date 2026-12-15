@@ -35,6 +35,9 @@ Timing stays instruction-budget based on every chip.
 | Nucleo-32 STM32L432KC | `stm32l432kc` | 256K/64K | 80 MHz | low-power Nucleo; SDMMC/DFSDM/USB FS/CAN1; LED PB3, `Serial` = USART2; DEV_ID 0x435 assumed |
 | Nucleo-32 STM32G431KB | `stm32g431kb` | 128K/32K | 170 MHz | G4 small die; FDCAN/CORDIC/FMAC/UCPD1 unmodelled; LED PB8, `Serial` = USART1; DEV_ID 0x468 assumed |
 | Generic STM32F405RG | `stm32f405rg` | 1M/128K (+64K CCM) | 168 MHz | Betaflight chip; F407 minus LTDC/SAI/UART7-8; ETH/CAN/DAC/DCMI; `Serial` = UART4; DEV_ID 0x413 (RM0090) |
+| Generic STM32F405VG | `stm32f405vg` | 1M/128K (+64K CCM) | 168 MHz | LQFP100 package sibling of F405RG (same SVD/sizes); Betaflight boards (SpeedyBee/Kakute class); `Serial` = UART4; DEV_ID 0x413; no VGTX FQBN in core 2.12.0 (sibling RGTX proof) |
+| Generic STM32F415OG | `stm32f415og` | 1M/128K (+64K CCM) | 168 MHz | F405-census-identical SVD (76 peripherals); `Serial` = UART4; DEV_ID 0x413; no OGYX FQBN (sibling RGTX proof) |
+| Nucleo-144 STM32F756ZG | `stm32f756zg` | 1M/320K | 216 MHz (M7) | F746 census-twin (88 peripherals, no JPEG/DSI); ETH/LTDC/DMA2D/QSPI; LED PB0, `Serial` = USART3; DEV_ID 0x449 |
 | Blue Pill STM32F103CB | `stm32f103cb` | 128K/20K | 72 MHz (M3) | F1 pilot: Cortex-M3 under `strict_cm3`; LED PC13; DEV_ID 0x410 (`stm32f1xx_ll_system.h` medium-density) |
 | STM32F207VE | `stm32f207` | 512K/128K | 120 MHz (M3) | Cortex-M3, F4-identical peripheral seats; LED PD12; DEV_ID 0x411 (datasheet) |
 | Nucleo STM32F303RE | `stm32f303` | 512K/64K+16K CCM | 72 MHz | mixed-signal: COMP/OPAMP modeled; LED PA5; DEV_ID 0x446 (xE; xC = 0x422) |
@@ -46,6 +49,7 @@ Timing stays instruction-budget based on every chip.
 | Nucleo-64 STM32L476RG | `stm32l476` | 1M/128K | 80 MHz | L4 seats by SVD content; LED PA5; DEV_ID 0x461 assumed |
 | Nucleo-144 STM32H743ZI | `stm32h743zi` | 2M/128K DTCM + 512K AXI | 480 MHz (M7) | DP-FPU on (`fp_dp`); LED PB0, `Serial` = USART3; DEV_ID 0x450 |
 | Nucleo-144 STM32H745ZI | `stm32h745zi` | 2M/128K DTCM + 256K SRAM1/2 + 512K AXI | 480 MHz (M7) | dual-core CM7+CM4: preset `h745_dual_test` (CM7 bank1 + `h745_cm4` bank2 as CPU2 via `core2Firmware`/`m4f`, marker `H745 HANDSHAKE OK`); DEV_ID 0x450 |
+| Nucleo-144 STM32N657X0 | `stm32n657x0` | 2M XSPI @0x70000000 / 2M AXISRAM @0x34000000 | 800 MHz (M55) | Cortex-M55 + Helium + TrustZone (`v8m`+`tz`); official Keil DFP SVD (not in Arduino-core 2.12.0 cache — no GenN6 pnum); preset `n657_blinky`; LED PG0, `Serial` = USART1 (new layout); DEV_ID 0x486 (SVD enum) |
 | Nucleo STM32U575ZI | `stm32u575zi` | 2M/768K | 160 MHz (M33) | Cortex-M33 + TrustZone (`v8m`+`tz`, S0–S4 + S5a wiring); NS blinky proof (`site/test_m33.mjs`); DEV_ID 0x483 assumed |
 | Nucleo STM32U585AI | `stm32u585ai` | 2M/768K | 160 MHz (M33) | Cortex-M33 + TrustZone; shares U575ZI sizes; DEV_ID 0x483 assumed |
 | Nucleo STM32H563ZI | `stm32h563zi` | 2M/640K | 250 MHz (M33) | Cortex-M33 + TrustZone; DEV_ID 0x485 assumed |
@@ -86,6 +90,9 @@ one page per chip:
 - [STM32L432KC](boards/stm32l432kc.md) — Arduino Nucleo proof; L4 seats by SVD content
 - [STM32G431KB](boards/stm32g431kb.md) — Arduino Nucleo proof; FDCAN/CORDIC/FMAC unmodelled
 - [STM32F405RG](boards/stm32f405rg.md) — Arduino generic + full bare family + ETH set; Betaflight chip
+- [STM32F405VG](boards/stm32f405vg.md) — 4 presets bundled (Arduino sibling-bin + ETH trio); full bare family matrix-verified; LQFP100 sibling of F405RG
+- [STM32F415OG](boards/stm32f415og.md) — 4 presets bundled (Arduino sibling-bin + ETH trio); F405-identical census
+- [STM32F756ZG](boards/stm32f756zg.md) — Arduino Nucleo + ETH trio; F746 census-twin, no JPEG/DSI
 - [STM32F103CB](boards/stm32f103cb.md) — Blue Pill F1 pilot, `strict_cm3`
 - [STM32F207](boards/stm32f207.md) — F4 seats on Cortex-M3
 - [STM32F303](boards/stm32f303.md) — Nucleo mixed-signal; COMP/OPAMP modeled
@@ -95,6 +102,7 @@ one page per chip:
 - [STM32G474RE](boards/stm32g474re.md) — Nucleo-64; HRTIM/CORDIC/FMAC (stub)
 - [STM32L476](boards/stm32l476.md) — Nucleo-64 L4 (stub)
 - [STM32H743ZI](boards/stm32h743zi.md) — Nucleo-144 M7, DP-FPU (stub)
+- [STM32N657X0](boards/stm32n657x0.md) — Nucleo-144 M55, XSPI/AXISRAM, census pin (stub)
 
 Counts above are the per-board demo lists (recounted 2026-09-19 against the
 `## Demos on this chip` sections: 37/37/72/73/59; the three 2026-12-14

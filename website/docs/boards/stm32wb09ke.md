@@ -116,9 +116,11 @@ honest scope as G071/L432.
   not gate peripheral clocks on ENR, so nothing observable hangs.
   CSR@0x94 likewise verbatim (reads 0 at reset, which is also
   silicon's power-on value for the SystemInit wakeup gate).
-- **FLASH_CTRL programming not executed**: COMMAND/DATA stores
-  only; no erase/program lands in the guest flash window.
-  SIZE@0x14 reads its store (0) — flash-size readers see 0.
+- **FLASH_CTRL programming executed** (2026-12-15): COMMAND macro
+  engine (ERASE/MASSERASE/WRITE/BURSTWRITE/OTPWRITE + SLEEP/WAKEUP/
+  MASSREAD/KEYWRITE) with IRQRAW/IRQSTAT status, tick-busy + JS
+  apply-confirm completion, PAGEPROT segment gating; guest proof
+  `site/test_wb0flash.mjs` (WB0 FLASH PASS).
 - **ADC register map differs**: claimed by name with the F4-map
   model (storage at F4 offsets); WB0 ADC is
   VERSION_ID/CONF/CTRL/SEQ_* — reads/writes do not match

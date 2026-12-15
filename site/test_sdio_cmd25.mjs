@@ -52,7 +52,7 @@ cmd(16, 512); tick();
 // CMD25: write 2 blocks (1024 B, 256 words) at BLOCK.
 W(ICR, 0xFFFFFFFF); W(0x24, 0xFFFFFFFF); W(0x28, 1024); W(0x2C, (1 | (9 << 4)) >>> 0);
 cmd(25, BLOCK);
-ok(R(0x14) === 0x1D00000, 'sdio25: CMD25 R1 response', `resp0=${(R(0x14) >>> 0).toString(16)}`);
+ok(R(0x14) === 0x900, 'sdio25: CMD25 R1 response', `resp0=${(R(0x14) >>> 0).toString(16)}`);
 ok((R(0x34) & (STA_DATAEND | STA_DBCKEND)) === 0, 'sdio25: no completion flags pre-set at CMD25 arm');
 for (let i = 0; i < 256; i++) W(0x80, pat(i));
 const endSTA = waitDone();
@@ -78,7 +78,7 @@ ok(fifoOk, 'sdio25: CMD18 FIFO readback matches across the block boundary');
 // CMD12: stop transmission answers with R1 (real drivers send it
 // after CMD18/CMD25).
 cmd(12, 0);
-ok(R(0x14) === 0x1D00000, 'sdio25: CMD12 R1 response', `resp0=${(R(0x14) >>> 0).toString(16)}`);
+ok(R(0x14) === 0x900, 'sdio25: CMD12 R1 response', `resp0=${(R(0x14) >>> 0).toString(16)}`);
 
 emu.close();
 const pass = checks.every(([c]) => c);

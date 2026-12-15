@@ -94,16 +94,43 @@
 //! DAR advances by the PACKED destination length (`Chan::dst_bytes`);
 //! SAR advances by the source length, as silicon does.
 //!
+//! Increment offsets + endianness exchange (RM0433 §14.3.6/§14.5.5/
+//! §14.5.6; census in .pw-scratch/mdma2/LAW.md):
+//! - SINC/DINC[1:0]: 00 fixed, 10 increment, 11 decrement (01 reserved,
+//!   model treats as fixed). The per-element step size is
+//!   SINCOS/DINCOS (00 byte, 01 half, 10 word, 11 dword), independent
+//!   of SSIZE/DSIZE. `stage()` carries the signed strides in the
+//!   transfer (`src_stride`/`dst_stride` + `strided_flags` bits) and
+//!   both drains gather/scatter per element; packing composes (it no
+//!   longer declines while an offset is programmed). Pointer advance
+//!   at block end = stride × element count, stored per channel
+//!   (`src_adv`/`dst_adv`). DELIBERATE COMPAT SHIM: the bare reset
+//!   config (mode=00 AND offset=00 — every legacy guest/pin) keeps its
+//!   pre-existing meaning "increment by element size" (flat stream,
+//!   advances = byte counts) instead of silicon's fixed; any explicit
+//!   mode/offset programming follows silicon exactly.
+//! - Endianness exchange (CR BEX[12]/HEX[13]/WEX[14]): per destination
+//!   element of DSIZE bytes, BEX swaps bytes within each halfword,
+//!   HEX swaps halfwords within each word, WEX swaps words within a
+//!   doubleword (byte-position XOR permute; the three compose).
+//!   Applicability per RM0433: BEX needs DSIZE>byte, HEX needs
+//!   DSIZE>=word, WEX needs DSIZE=dword; don't-care cases are masked
+//!   out at stage time. Applied to the packed stream in both drains
+//!   (`endian_block`, mirrored in emulator.js).
+//! - Bursts (SBURST/DBURST): bus-arbitration grouping only
+//!   (2^N beats, non-interruptible at bus level) — no effect on
+//!   landing addresses, element order, or final SAR/DAR in this
+//!   atomic-stage model. Stored (in TCR), not applied; pinned no-op.
+//!
 //! Honest residuals (documented, not silent):
-//! - Endian exchange (BEX/HEX/WEX), bursts and increment offsets
-//!   (SINCOS/DINCOS): stored, not applied. Packing is explicitly
-//!   declined (mode 0, raw copy) while SINCOS/DINCOS != 0, because the
-//!   per-element address generation those modes need is not modeled;
-//!   the flat byte-stream drain cannot express them.
 //! - Fixed-destination peripheral streaming (DINC=fixed into a FIFO):
-//!   the JS `wProcessDma` write path walks addresses, so DMA-to-FIFO
-//!   with a fixed DAR lands sequentially — same contract limit as the
-//!   F4 DMA Write arm (documented there too).
+//!   the JS `wProcessDma` write path walks addresses when the stride
+//!   flag is clear, so DMA-to-FIFO with a fixed DAR lands sequentially
+//!   — same contract limit as the F4 DMA Write arm (documented there
+//!   too). Explicit fixed/strided configs do use stride-0 addressing.
+//! - BRUR SUV/DUV values still ignored at block repeat (the repeat
+//!   advance is the block's own stride advance, §83-era law); only
+//!   BRSUM/BRDUM gate it, as before.
 
 use crate::system::{System, DmaTransfer, DmaDir, set_dma_intr_info};
 use super::Peripheral;
@@ -161,6 +188,11 @@ struct Chan {
     /// Destination byte count of the staged block after packing
     /// (= source bytes when pack_mode == 0). DAR advances by this.
     dst_bytes: u32,
+    /// Signed SAR/DAR advance for the staged block (stride × elements
+    /// for explicitly programmed inc/dec/offset configs; the legacy
+    /// byte counts otherwise — see the module doc's compat shim).
+    src_adv: i32,
+    dst_adv: i32,
 }
 
 #[derive(Default)]
@@ -173,13 +205,13 @@ fn size_of(sel: u32) -> u32 {
 }
 
 /// Packet mode decode from TCR (PKE bit25, PAM bits27:26) — see the
-/// module doc. Returns 0 (raw) when SSIZE == DSIZE, when PAM=11
-/// (unnamed in HAL), or while SINCOS/DINCOS != 0 (offset addressing
-/// is not modeled; packing over it would be silently wrong).
+/// module doc. Returns 0 (raw) when SSIZE == DSIZE or when PAM=11
+/// (unnamed in HAL). Increment offsets no longer decline packing:
+/// the drains compose stride gather/scatter with this transform.
 pub fn pack_mode_of(tcr: u32) -> u8 {
     let ssize = size_of((tcr >> 4) & 3);
     let dsize = size_of((tcr >> 6) & 3);
-    if ssize == dsize || (tcr >> 8) & 0xF != 0 {
+    if ssize == dsize {
         return 0;
     }
     if tcr & (1 << 25) != 0 {
@@ -256,6 +288,68 @@ pub fn pack_block(data: &[u8], ssize: usize, dsize: usize, mode: u8) -> Vec<u8> 
     out
 }
 
+/// Per-element pointer stride from a SINC/DINC mode + SINCOS/DINCOS
+/// offset-select pair (RM0433 §14.5.6): mode 10 = +offset size,
+/// 11 = −offset size, 00 = fixed (offset meaningless), 01 = reserved
+/// (model: fixed). The bare reset config (mode 00 with offset 00)
+/// keeps the legacy "increment by element" meaning (module doc shim);
+/// callers only consult this for explicitly programmed configs.
+pub fn stride_of(mode: u32, offset_sel: u32, elem: u32) -> i32 {
+    let off = size_of(offset_sel) as i32;
+    match mode {
+        2 => off,
+        3 => -off,
+        0 if offset_sel == 0 => elem as i32, // legacy shim (doc above)
+        _ => 0,
+    }
+}
+
+/// Endianness exchange (CR bits 12..14 → mask bits BEX=1, HEX=2,
+/// WEX=4) applied per `width`-byte destination element (RM0433
+/// §14.5.5): BEX swaps bytes within each halfword, HEX swaps
+/// halfwords within each word, WEX swaps words within a doubleword —
+/// a byte-position XOR permute (bit1/bit2/bit3 respectively), each
+/// swap only where `width` (and the tail chunk) spans both positions.
+/// Mask gating by DSIZE applicability happens at stage time.
+pub fn endian_block(data: &[u8], width: usize, mask: u8) -> Vec<u8> {
+    if mask == 0 || width == 0 {
+        return data.to_vec();
+    }
+    let mut out = data.to_vec();
+    for chunk in out.chunks_mut(width) {
+        let n = chunk.len();
+        let perm = |p: usize| -> usize {
+            let mut q = p;
+            if mask & 1 != 0 && (p ^ 1) < n { q ^= 1; }
+            if mask & 2 != 0 && (p ^ 2) < n { q ^= 2; }
+            if mask & 4 != 0 && (p ^ 4) < n { q ^= 4; }
+            q
+        };
+        let orig: Vec<u8> = chunk.to_vec();
+        for p in 0..n {
+            chunk[p] = orig[perm(p)];
+        }
+    }
+    out
+}
+
+/// GPDMA SBX (RM0456 §17.4.10 step 1, pre-PAM): when the source
+/// element is a word, swap the two middle bytes (positions 1 and 2)
+/// of each source word; ignored for narrower source widths. Partial
+/// trailing chunks (< 3 bytes) keep their bytes.
+pub fn sbx_block(data: &[u8], srcw: usize) -> Vec<u8> {
+    if srcw != 4 {
+        return data.to_vec();
+    }
+    let mut out = data.to_vec();
+    for chunk in out.chunks_mut(4) {
+        if chunk.len() >= 3 {
+            chunk.swap(1, 2);
+        }
+    }
+    out
+}
+
 impl Mdma {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "MDMA" {
@@ -292,6 +386,32 @@ impl Mdma {
         let pack_mode = pack_mode_of(ch.tcr);
         let dst_bytes = pack_dst_len(bytes as usize, ssize as usize, dsize as usize, pack_mode) as u32;
         ch.dst_bytes = dst_bytes;
+        // Increment-offset strides + endianness exchange (module doc).
+        // "Explicit" = any inc/dec mode or offset field programmed;
+        // bare configs keep the legacy flat/byte-count behavior.
+        let sinc_mode = ch.tcr & 3;
+        let dinc_mode = (ch.tcr >> 2) & 3;
+        let sincos = (ch.tcr >> 8) & 3;
+        let dincos = (ch.tcr >> 10) & 3;
+        let src_explicit = sinc_mode != 0 || sincos != 0;
+        let dst_explicit = dinc_mode != 0 || dincos != 0;
+        let src_stride = stride_of(sinc_mode, sincos, ssize);
+        let dst_stride = stride_of(dinc_mode, dincos, dsize);
+        let src_elems = (bytes / ssize.max(1)) as i32;
+        let dst_elems = if pack_mode > 0 {
+            (dst_bytes / dsize.max(1)) as i32
+        } else {
+            src_elems
+        };
+        ch.src_adv = if src_explicit { src_stride * src_elems } else { bytes as i32 };
+        ch.dst_adv = if dst_explicit { dst_stride * dst_elems } else { dst_bytes as i32 };
+        let strided_flags = (src_explicit as u8) | ((dst_explicit as u8) << 1);
+        // Endianness mask gated by DSIZE applicability (RM0433):
+        // BEX needs DSIZE>byte, HEX DSIZE>=word, WEX DSIZE=dword.
+        let mut endian_mask = ((ch.cr >> 12) & 7) as u8;
+        if dsize < 2 { endian_mask &= !1; }
+        if dsize < 4 { endian_mask &= !2; }
+        if dsize < 8 { endian_mask &= !4; }
         let sbus = (ch.tbr >> 16) & 1 != 0;
         let dbus = (ch.tbr >> 17) & 1 != 0;
         let (direction, peripheral, pinc) = match (sbus, dbus) {
@@ -300,6 +420,9 @@ impl Mdma {
             (false, false) => (DmaDir::MemCopy, false, true),
         };
         let peri_addr = if direction == DmaDir::Write { ch.dar } else { ch.sar };
+        // Seatless engine (H7 MDMA has no SEC/PRIV registers; its
+        // maps carry no GTZC): inherit the staging CPU context.
+        let (src_secure, dst_secure, privileged) = crate::system::inherit_dma_attrs();
         sys.queue_dma_transfer(DmaTransfer {
             direction,
             stream_idx: slot,
@@ -313,6 +436,11 @@ impl Mdma {
             p_size: ssize as usize,
             d_size: if pack_mode > 0 { dsize as usize } else { 0 },
             pack_mode,
+            src_stride, dst_stride, strided_flags, endian_mask,
+            endian_width: dsize,
+            exch_mode: 0, src_burst: 0, dst_burst: 0, sao: 0, dao: 0, brsao: 0, brdao: 0,
+            block_src: 0, nblocks: 0, sinc: false, dinc: false,
+            src_secure, dst_secure, privileged,
         });
         // Completion IRQ info: bit0 = TCIE|CTCIE, bit1 = TEIE (the
         // system.rs flags word only gates the pend in mark_dma_completed).
@@ -366,25 +494,20 @@ impl Mdma {
                 ch.sts |= BRTIF;
                 ch.bndtr = (ch.bndtr & !(0xFFF << 20)) | ((brc - 1) << 20);
                 if (ch.bndtr >> 18) & 1 == 0 {
-                    ch.sar = ch.sar.wrapping_add(bytes);
+                    ch.sar = ch.sar.wrapping_add(ch.src_adv as u32);
                 }
                 if (ch.bndtr >> 19) & 1 == 0 {
-                    // Packed destination length (raw mode: dst_bytes
-                    // == source bytes by construction in stage()).
-                    let db = if ch.dst_bytes != 0 { ch.dst_bytes } else { bytes };
-                    ch.dar = ch.dar.wrapping_add(db);
+                    ch.dar = ch.dar.wrapping_add(ch.dst_adv as u32);
                 }
                 restage = true;
             } else {
                 // Pointers update at block end either way (a following
                 // descriptor load overwrites them).
-                if (ch.tcr & 3) == 0 {
-                    ch.sar = ch.sar.wrapping_add(bytes);
-                }
-                if ((ch.tcr >> 2) & 3) == 0 {
-                    let db = if ch.dst_bytes != 0 { ch.dst_bytes } else { bytes };
-                    ch.dar = ch.dar.wrapping_add(db);
-                }
+                // Stage-computed signed advances (stride × elems for
+                // explicit configs, legacy byte counts otherwise).
+                ch.sar = ch.sar.wrapping_add(ch.src_adv as u32);
+                ch.dar = ch.dar.wrapping_add(ch.dst_adv as u32);
+                let _ = bytes;
                 if ch.lar != 0 {
                     // Linked-list: queue the descriptor fetch; CTCIF
                     // only latches when a loaded descriptor's LAR
@@ -1056,7 +1179,7 @@ mod tests {
         assert_eq!(t.pack_mode, 1, "PKE decodes to pack mode 1");
         assert_eq!(t.d_size, 4, "destination width carried");
         assert_eq!(t.size, 5, "size stays the source byte count");
-        assert_eq!(t.to_u32_vec().len(), 11, "JS vector grew append-only");
+        assert_eq!(t.to_u32_vec().len(), 25, "JS vector grew append-only (12..14 = mdma2 stride/endian, 15..24 = concurrent GPDMA lane)");
         sys.mark_dma_completed(SLOT, true);
         let _ = m.read(&sys, ch_base(0)); // latch
         assert_eq!(m.read(&sys, ch_base(0) + 0x18), 0x2000_0105, "SAR += source bytes");
@@ -1085,15 +1208,91 @@ mod tests {
         m.write(&sys, ch_base(2) + 0x0C, 1 | (1 << 16));
         let t = sys.take_pending_dma_transfer(0).expect("left staged");
         assert_eq!(t.pack_mode, 4, "PAM=10 decodes to left-align mode");
-        // SINCOS != 0 declines packing entirely (documented residual).
+        // Packing composes with an increment offset (mdma2; the old
+        // decline-while-offset pin is superseded): PKE + SINCOS=1 with
+        // SINC=00 (silicon fixed) stages pack mode 1 with src stride 0.
         m.write(&sys, ch_base(3) + 0x18, 0x2000_0100);
         m.write(&sys, ch_base(3) + 0x1C, 0x2000_0200);
         m.write(&sys, ch_base(3) + 0x10, (2 << 6) | (1 << 25) | (1 << 8)); // PKE + SINCOS=1
         m.write(&sys, ch_base(3) + 0x14, 3);
         m.write(&sys, ch_base(3) + 0x0C, 1 | (1 << 16));
-        let t = sys.take_pending_dma_transfer(0).expect("offset staged raw");
-        assert_eq!(t.pack_mode, 0, "offset mode declines packing");
-        assert_eq!(t.d_size, 0);
+        let t = sys.take_pending_dma_transfer(0).expect("offset+pack staged");
+        assert_eq!(t.pack_mode, 1, "packing composes with offset mode");
+        assert_eq!(t.d_size, 4);
+        assert_eq!(t.strided_flags & 1, 1, "explicit source offset stages strided");
+        assert_eq!(t.src_stride, 0, "SINC=00 fixed: stride 0");
+    }
+
+    #[test]
+    fn stride_decode_table() {
+        // Silicon modes: 10 inc, 11 dec, step = SINCOS size.
+        assert_eq!(stride_of(2, 0, 4), 1, "INC_BYTE");
+        assert_eq!(stride_of(2, 1, 4), 2, "INC_HALFWORD");
+        assert_eq!(stride_of(2, 2, 4), 4, "INC_WORD");
+        assert_eq!(stride_of(2, 3, 1), 8, "INC_DOUBLEWORD independent of elem");
+        assert_eq!(stride_of(3, 2, 4), -4, "DEC_WORD");
+        assert_eq!(stride_of(3, 3, 2), -8, "DEC_DOUBLEWORD");
+        assert_eq!(stride_of(0, 2, 4), 0, "fixed: offset meaningless");
+        assert_eq!(stride_of(1, 2, 4), 0, "reserved 01: fixed (documented)");
+        assert_eq!(stride_of(0, 0, 4), 4, "legacy shim: bare config increments by elem");
+    }
+
+    #[test]
+    fn endian_transform_exact() {
+        // BEX on halfwords: [AA BB CC DD] -> [BB AA DD CC]
+        assert_eq!(endian_block(&[0xAA, 0xBB, 0xCC, 0xDD], 2, 1), vec![0xBB, 0xAA, 0xDD, 0xCC]);
+        // HEX on words: 0x11223344 -> 0x33441122 (bytes 44 33 22 11 -> 22 11 44 33)
+        assert_eq!(endian_block(&[0x44, 0x33, 0x22, 0x11], 4, 2), vec![0x22, 0x11, 0x44, 0x33]);
+        // WEX on dword: swap words
+        assert_eq!(
+            endian_block(&[1, 2, 3, 4, 5, 6, 7, 8], 8, 4),
+            vec![5, 6, 7, 8, 1, 2, 3, 4]
+        );
+        // BEX|HEX|WEX on dword = full reversal
+        assert_eq!(
+            endian_block(&[1, 2, 3, 4, 5, 6, 7, 8], 8, 7),
+            vec![8, 7, 6, 5, 4, 3, 2, 1]
+        );
+        // BEX on word width: swaps within each halfword only
+        assert_eq!(endian_block(&[1, 2, 3, 4], 4, 1), vec![2, 1, 4, 3]);
+        // HEX gated off below word width by stage; helper guards tail:
+        // 2-byte tail with HEX (bit2 >= len) keeps bytes.
+        assert_eq!(endian_block(&[9, 8], 4, 2), vec![9, 8]);
+        // Mask 0 identity.
+        assert_eq!(endian_block(&[1, 2, 3], 4, 0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn stride_and_endian_stage_and_latch_advance() {
+        let (sys, mut m) = mdma();
+        // Ch0: decrementing source by word (SINC=3,SINCOS=2), word data,
+        // HEX set. SAR advance = -4/elem x 4 elems (16 bytes).
+        m.write(&sys, ch_base(0) + 0x18, 0x2000_010C);
+        m.write(&sys, ch_base(0) + 0x1C, 0x2000_0200);
+        m.write(&sys, ch_base(0) + 0x10, 3 | (2 << 2) | (2 << 4) | (2 << 6) | (2 << 8) | (2 << 10));
+        m.write(&sys, ch_base(0) + 0x14, 15);
+        m.write(&sys, ch_base(0) + 0x0C, 1 | (1 << 13) | (1 << 16)); // EN|HEX|SWRQ
+        let t = sys.take_pending_dma_transfer(0).expect("dec staged");
+        assert_eq!((t.src_stride, t.dst_stride), (-4, 4), "dec/inc strides");
+        assert_eq!(t.strided_flags, 3, "both sides explicit");
+        assert_eq!(t.endian_mask, 2, "HEX applies at DSIZE=word");
+        assert_eq!(t.endian_width, 4);
+        sys.mark_dma_completed(SLOT, true);
+        let _ = m.read(&sys, ch_base(0));
+        assert_eq!(m.read(&sys, ch_base(0) + 0x18), 0x2000_010C - 16, "SAR -= 4*4");
+        assert_eq!(m.read(&sys, ch_base(0) + 0x1C), 0x2000_0200 + 16, "DAR += 4*4");
+        // Ch1: BEX with DSIZE=byte is don't-care -> masked out at stage.
+        m.write(&sys, ch_base(1) + 0x18, 0x2000_0100);
+        m.write(&sys, ch_base(1) + 0x1C, 0x2000_0200);
+        m.write(&sys, ch_base(1) + 0x10, 0); // byte/byte, bare config
+        m.write(&sys, ch_base(1) + 0x14, 3);
+        m.write(&sys, ch_base(1) + 0x0C, 1 | (7 << 12) | (1 << 16)); // EN|BEX|HEX|WEX|SWRQ
+        let t = sys.take_pending_dma_transfer(0).expect("byte staged");
+        assert_eq!(t.endian_mask, 0, "all exchanges don't-care at DSIZE=byte");
+        assert_eq!(t.strided_flags, 0, "bare config: legacy flat");
+        sys.mark_dma_completed(SLOT + 1, true);
+        let _ = m.read(&sys, ch_base(1));
+        assert_eq!(m.read(&sys, ch_base(1) + 0x18), 0x2000_0104, "legacy SAR += bytes");
     }
 
     #[test]
@@ -1101,5 +1300,34 @@ mod tests {
         assert!(Mdma::new("MDMA").is_some());
         assert!(Mdma::new("DMA1").is_none());
         assert!(Mdma::new("MDMA1").is_none());
+    }
+
+    // Security snapshot (seatless engine: MDMA silicon has no SEC/PRIV
+    // registers — H7 geom 0 in-tree): stage() inherits the CPU context
+    // of the SWRQ write, so the GTZC-gated drain judges with the
+    // stage-time master attrs, never the drain-time CPU ctx.
+    #[test]
+    fn stage_snapshots_inherited_security() {
+        let (sys, mut m) = mdma();
+        let stage = |m: &mut Box<dyn Peripheral>, c: u32| {
+            m.write(&sys, ch_base(c) + 0x18, 0x2000_0100);
+            m.write(&sys, ch_base(c) + 0x1C, 0x2000_0200);
+            m.write(&sys, ch_base(c) + 0x14, 7);
+            m.write(&sys, ch_base(c) + 0x0C, 1 | (1 << 16));
+        };
+        crate::system::set_current_secure(false);
+        crate::system::set_cpu_context(false, false);
+        stage(&mut m, 0);
+        let t = sys.take_pending_dma_transfer(0).expect("staged NS");
+        assert!(!t.src_secure && !t.dst_secure && !t.privileged,
+            "NS+unpriv stage snapshots NS+unpriv");
+        crate::system::set_current_secure(true);
+        crate::system::set_cpu_context(false, false);
+        stage(&mut m, 1);
+        let t = sys.take_pending_dma_transfer(0).expect("staged S unpriv");
+        assert!(t.src_secure && t.dst_secure && !t.privileged,
+            "S+unpriv stage snapshots S+unpriv");
+        crate::system::set_current_secure(true);
+        crate::system::set_cpu_context(true, false);
     }
 }

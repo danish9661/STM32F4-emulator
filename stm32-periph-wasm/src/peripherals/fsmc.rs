@@ -14,7 +14,13 @@ pub struct Bank {
     /// this array instead of reading 0 — the on-chip NAND model (READY =
     /// always, no bad blocks; bad-block table is firmware's job). A tap
     /// still wins when present (external 8080 display use-case).
+    /// Banks 4/5 are the SDRAM banks (@0xC0000000/0xD0000000 on H5/H7
+    /// silicon): the same array backs them with PLAIN-RAM semantics
+    /// (full overwrite — SDRAM cells are not NOR clear-only); unbound
+    /// they stay inert-0 exactly like an untapped NOR bank.
     nand: Vec<u8>,
+    /// SDRAM bank (plain-RAM backing store when bound; see `nand`).
+    plain: bool,
     bcr: u32,
     btr: u32,
     /// Extended-mode write timing (BWTRx) + BTR: wait-state timing is LIVE,
@@ -57,7 +63,7 @@ impl Bank {
             .map(|d| d.borrow_mut().connect_peripheral(&name))
             .unwrap_or(name);
         Self { name, ext_device, bcr: 0, btr: 0, bwtr: 0x0FFF_FFFF,
-               nand: Vec::new(), busy_until: 0,
+               nand: Vec::new(), plain: bank >= 4, busy_until: 0,
                pcr: 0, sr: 0x40, pmem: 0xFCFC_FCFC, patt: 0xFCFC_FCFC, eccr: 0, ecc_acc: 0 }
     }
 
@@ -168,14 +174,16 @@ impl Bank {
             d.borrow_mut().write(sys, offset, value);
             return;
         }
-        // NAND backing array (no tap): byte-addressed little-endian.
+        // Backing array (no tap): byte-addressed little-endian. NAND
+        // programming clears bits only (1->0); erase restores. SDRAM
+        // banks (plain) store full overwrites. (Out-of-range writes
+        // swallow — no array there.)
         if !self.nand.is_empty() {
             let o = offset as usize;
-            // NAND programming clears bits only (1->0); erase restores.
-            // (Out-of-range writes swallow — no array there.)
             for i in 0..4 {
                 if let Some(b) = self.nand.get_mut(o + i) {
-                    *b &= ((value >> (8 * i)) & 0xFF) as u8;
+                    let byte = ((value >> (8 * i)) & 0xFF) as u8;
+                    if self.plain { *b = byte; } else { *b &= byte; }
                 }
             }
         }
@@ -183,7 +191,10 @@ impl Bank {
 }
 
 pub struct Fsmc {
-    banks: [Bank; 4],
+    // NOR/PSRAM/NAND banks 1-4 (indices 0-3) + SDRAM banks 1-2
+    // (indices 4-5, @0xC0000000/0xD0000000 — H5/H7 silicon; inert-0
+    // until a harness binds backing storage).
+    banks: [Bank; 6],
     /// Register-window offset inside the slot (slot-relative):
     /// F4/F429/G474/L476 controller regs sit at 0xA0000000 (slot
     /// 0x60000000 + 0x4000_0000); the F303 FMC block's SVD base is
@@ -227,18 +238,32 @@ impl Fsmc {
 }
 
 impl Fsmc {
-    pub fn new(name: &str, ext_devices: &ExtDevices) -> Option<Box<dyn Peripheral>> {
+    fn make(name: &str, ext_devices: &ExtDevices) -> Option<Fsmc> {
         // "FMC" = the Keil-SVD name for the same controller (F429,
         // F303) — its register base differs (see reg_off).
-        if name == "FSMC" || name == "FMC" {
+        // "FMC1" = the STM32N657 SVD spelling (census 2026-12-15).
+        if name == "FSMC" || name == "FMC" || name == "FMC1" {
             let banks = [
                 Bank::new(0, ext_devices),
                 Bank::new(1, ext_devices),
                 Bank::new(2, ext_devices),
                 Bank::new(3, ext_devices),
+                Bank::new(4, ext_devices),
+                Bank::new(5, ext_devices),
             ];
-            Some(Box::new(Self { banks, reg_off: 0x4000_0000, regs_at_zero: false }))
+            Some(Self { banks, reg_off: 0x4000_0000, regs_at_zero: false })
         } else { None }
+    }
+
+    pub fn new(name: &str, ext_devices: &ExtDevices) -> Option<Box<dyn Peripheral>> {
+        Self::make(name, ext_devices).map(|f| Box::new(f) as Box<dyn Peripheral>)
+    }
+
+    /// Shared-core handle for the FsmcWin window pair (Fdcan pattern):
+    /// mod.rs claims the register slot and the data-window slot as
+    /// two FsmcWin aliases over this one instance (span law, this lane).
+    pub fn new_rc(name: &str, ext_devices: &ExtDevices) -> Option<Rc<RefCell<Fsmc>>> {
+        Self::make(name, ext_devices).map(|f| Rc::new(RefCell::new(f)))
     }
 
     /// Register-window base flip (mod.rs: FMC SVD base - 0x60000000;
@@ -266,6 +291,14 @@ impl Fsmc {
             0x1000_0000..=0x1FFF_FFFF => Access::Data(1, offset - 0x1000_0000),
             0x2000_0000..=0x2FFF_FFFF => Access::Data(2, offset - 0x2000_0000),
             0x3000_0000..=0x3FFF_FFFF => Access::Data(3, offset - 0x3000_0000),
+            // SDRAM banks 1/2 (F4-style offsets 0x60000000/0x70000000 =
+            // guest 0xC0000000/0xD0000000; RM0481 FMC map, §180 MPCWM
+            // windows). Unreachable on F4 full-span slots (they end at
+            // 0xA0001000); the regs_at_zero data-window slot reaches
+            // them. The 0x40000000..0x5FFFFFFF hole (guest 0xA0000000
+            // reg window on F4 seats / 0xB0000000) stays inert below.
+            0x6000_0000..=0x6FFF_FFFF => Access::Data(4, offset - 0x6000_0000),
+            0x7000_0000..=0x7FFF_FFFF => Access::Data(5, offset - 0x7000_0000),
             _ if offset >= reg_off && offset < reg_off.wrapping_add(0x1_0000) => {
                 match offset - reg_off {
                     0x0000 => Access::Register(0, 0),
@@ -372,6 +405,37 @@ impl Peripheral for Fsmc {
                 }
             }
         }
+    }
+}
+
+/// Shared-core FMC window (FdcanRam pattern): one delegating
+/// peripheral per bus window over a single `Fsmc` instance.
+/// `bias` is added (wrapping) to the slot offset before delegation:
+/// the register-window slot uses bias 0 (regs_at_zero maps translate
+/// +0x40000000 inside `Fsmc::access`); each data-window segment uses
+/// bias = seg_start - 0xA0000000 so guest bank/SDRAM offsets land on
+/// the F4-style decode ranges after that translation (span law, this lane).
+/// NAND binding, JS taps and ECC state live on the shared core —
+/// two independent `Fsmc` instances would split-brain them.
+pub struct FsmcWin {
+    core: Rc<RefCell<Fsmc>>,
+    bias: u32,
+}
+
+impl FsmcWin {
+    pub fn new(core: Rc<RefCell<Fsmc>>, bias: u32) -> Box<dyn Peripheral> {
+        Box::new(Self { core, bias })
+    }
+    pub fn core(&self) -> &Rc<RefCell<Fsmc>> { &self.core }
+}
+
+impl Peripheral for FsmcWin {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        self.core.borrow_mut().read(sys, offset.wrapping_add(self.bias))
+    }
+    fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        self.core.borrow_mut().write(sys, offset.wrapping_add(self.bias), value);
     }
 }
 

@@ -103,10 +103,11 @@ void MemManage_Handler_c(unsigned int *frame) {
     // Sampled: clear the sticky flags so each fault records its own exact
     // bits (model CFSR is plain-write; on silicon this would be w1c).
     *(volatile unsigned int *)0xE000ED28 = 0;
-    // Resume rule (matches the model's deferred-by-one data path): data
-    // faults raise BEFORE the next fetch, so the stacked PC is already past
-    // the faulting access — return untouched. Fetch (XN) faults are precise:
-    // the stacked PC still points at the XN target, and stepping past it
+    // Resume rule (silicon-precise stacking since the S6 class-2 fix):
+    // a precise data fault stacks the FAULTING instruction, so returning
+    // untouched would re-execute the denied access and fault-loop — skip
+    // it by its encoded length (2 or 4 bytes from the top halfword).
+    // Fetch (XN) faults are likewise precise: stepping past the XN target
     // just faults again (still XN ground) — so resume at the stacked LR
     // instead. The probe calls via blx, which always sets LR to the
     // instruction after the branch (fault #2 here). Deliberately no &&label
@@ -118,6 +119,9 @@ void MemManage_Handler_c(unsigned int *frame) {
     // arithmetic is needed (or valid — our own push shifted SP) here.
     if (n == 1) {
         frame[6] = frame[5];
+    } else {
+        unsigned int hw = *(volatile unsigned short *)frame[6];
+        frame[6] += (hw & 0xF800) >= 0xE800 ? 4 : 2;
     }
 }
 
@@ -201,11 +205,14 @@ int main(void) {
     *(volatile unsigned int *)0x20002000 = 0xDEAD;
     check("NOACC", (SCR_COUNT == 1 && SCR_FSRS[0] == 0x82 && SCR_FARS[0] == 0x20002000) ? 1 : 0, 1);
 
-    // XN execute-from-SRAM -> IACCVIOL + MMFAR=PC. Precise: the handler
+    // XN execute-from-SRAM -> IACCVIOL, no MMARVALID and MMFAR NOT
+    // written (a fetch fault never writes MMAR: PM0214 §4.4.13 "The
+    // processor has not written a fault address to the MMAR"), so
+    // MMFAR still holds fault #1's data address. Precise: the handler
     // skips the blx (fault #2).
     mkret(0x20003000);
     ((void (*)(void))0x20003001)();
-    check("XNEXEC", (SCR_COUNT == 2 && SCR_FSRS[1] == 0x81 && SCR_FARS[1] == 0x20003000) ? 1 : 0, 1);
+    check("XNEXEC", (SCR_COUNT == 2 && SCR_FSRS[1] == 0x01 && SCR_FARS[1] == 0x20002000) ? 1 : 0, 1);
 
     // Drop to unprivileged on PSP (stack in the FULL scratch region).
     __asm__ volatile ("mrs %0, msp" : "=r"(saved_msp));

@@ -223,6 +223,7 @@ export async function createEmulator(opts) {
         strictCm3 = false,   // Cortex-M3 strict profile (F103: no VFP/TBB-TBH/DSP-mul; TB off)
         v8m = false,         // Cortex-M33 ARMv8-M NS subset (SG/TT/LDA*/MSPLIM/v8 EXC_RETURN; TB+fusions off)
         tz = false,          // TrustZone (S4: dual-state banking + attribution + SecureFault + SG/BXNS/ITNS; pair with v8m)
+        tzen = null,         // GTZC TZEN option bit (§5.4.6): null=engine default true (TF-M reset fill); false = direct-NS demo lane (MPCBB reset clear, privilege half only)
         secureOnly = false,  // SecureOnly tier (S3: SAU storage + TT security half + EXC_RETURN S/ES; nothing enforced; pair with v8m)
         strictCm0 = false,   // Cortex-M0/M0+ strict profile (F0/G0: 32-bit space undefined except MRS/MSR carve-out; TB/flat off)
         // TB run-length gate: a cached shape must average at least this many
@@ -286,7 +287,7 @@ export async function createEmulator(opts) {
 
     const {
         periph_read, periph_write, tick, tick_n, tick_peripherals, get_uart_output,
-        dma_get_pending_count, dma_get_pending, dma_set_completed, dma_peek_pending, uart_rx_available,
+        dma_get_pending_count, dma_get_pending, dma_set_completed, dma_peek_pending, uart_rx_available, uart_rx_available_at,
         dma_periph_read, dma_periph_write,
         is_watchdog_reset_requested, add_spi_flash, add_i2c_eeprom, qspi_register_flash, octospi_register_flash, sdio_bind_card, init_svd, init_svd_chip,
         eth_is_tx_poll, eth_get_tx_desc_addr, eth_clear_tx_poll,
@@ -304,10 +305,11 @@ export async function createEmulator(opts) {
         eth_signal_rx_poll, eth_signal_tx_poll,
         get_next_pending_interrupt, set_intr_pending, has_pending_interrupt, pwr_wakeup, pwr_enter_standby, pwr_wakeup_standby, uart_rx_byte, systick_next_delta,
         flash_is_programming, flash_take_erase, flash_erase_applied,
-        dma2d_take_job, dma2d_job_done, dma2d_convert, dma2d_blend,
-        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile, add_spi_regfile_masked, add_spi_ramtron, spi_regfile_push_payload,
+        flash_take_program, flash_program_applied,
+        dma2d_take_job, dma2d_job_done, dma2d_convert, dma2d_blend, gtzc_judge_dma,
+        spi_tap, spi_take_events, spi_push_miso, add_spi_sd_card, spi_sd_load_image, add_spi_regfile, add_spi_regfile_masked, add_spi_ramtron, spi_regfile_push_payload, spi_regfile_air_flush,
         fsmc_tap, fsmc_take_events, fsmc_push_data,
-        dcmi_feed_frame, dcmi_clear,
+        dcmi_feed_frame, dcmi_clear, csi_feed_frame, csi_clear,
         i2c_register_slave, i2c_take_events, i2c_push_rx, i2c_push_rx_addr, drain_tap_queues,
         i2c_register_regfile, i2c_register_regfile_ex, i2c_regfile_get, i2c_regfile_set,
          audio_take_capture, can_inject, tim_inject_capture, hrtim_inject_event,
@@ -626,7 +628,10 @@ export async function createEmulator(opts) {
     // structural reason as spi_sd above). Same before-init() rule.
     // `ext_devices.spiRegfiles: [{peripheral, cs, size, init, status,
     // framing, rxPayloads}]` where rxPayloads is
-    // `[[pipe, bytes], ...]` seeding the NRF24 RX FIFO; for ramtron,
+    // `[[pipe, bytes], ...]` seeding the NRF24 RX FIFO. Two or more
+    // nrf24 regfiles on one system pair over the air automatically
+    // (Rust-side: RF_CH + TX_ADDR/RX_ADDR_P0 match at W_TX_PAYLOAD
+    // commit, EN_AA ACK -> TX_DS/MAX_RT; see spi_regfile.rs); for ramtron,
     // `size` is the flat FRAM image size (131072 = FM25V10 default
     // profile; pass `addrLen` + `rdid` (9 bytes) for another part,
     // e.g. FM25V02A: addrLen 2, rdid [.., 0xC2, 0x22, 0x08]).
@@ -637,7 +642,8 @@ export async function createEmulator(opts) {
             if (typeof add_spi_regfile === 'function') {
                 const framing = cfg.framing === 'nrf24' || cfg.framing === 1 ? 1
                     : (cfg.framing === 'ramtron' || cfg.framing === 2 ? 2
-                    : (cfg.framing === 'bmi270' || cfg.framing === 3 ? 3 : 0));
+                    : (cfg.framing === 'bmi270' || cfg.framing === 3 ? 3
+                    : (cfg.framing === 'lsm6dsm' || cfg.framing === 4 ? 4 : 0)));
                 const roMask = cfg.ro ? new Uint8Array(cfg.ro) : null;
                 if ((cfg.addrLen || cfg.rdid) && typeof add_spi_ramtron === 'function') {
                     // Explicit FM25V part profile (addrLen + 9 RDID bytes,
@@ -699,10 +705,10 @@ export async function createEmulator(opts) {
         }] : []),
     ];
     for (const cfg of regfileCfg) {
-        if (cfg.clearOnRead && typeof i2c_register_regfile_ex === 'function') {
+        if ((cfg.clearOnRead || cfg.ptrBytes) && typeof i2c_register_regfile_ex === 'function') {
             i2c_register_regfile_ex(
                 cfg.peripheral || 'I2C1', cfg.address || 0x68, cfg.size || 20,
-                new Uint8Array(cfg.init || []), new Uint8Array(cfg.clearOnRead));
+                new Uint8Array(cfg.init || []), new Uint8Array(cfg.clearOnRead || []), cfg.ptrBytes || 1);
         } else {
             i2c_register_regfile(
                 cfg.peripheral || 'I2C1', cfg.address || 0x68, cfg.size || 20,
@@ -1259,7 +1265,7 @@ export async function createEmulator(opts) {
                 const dev = String(svdXml).match(/<name>\s*(STM32[^\s<]*)\s*<\/name>/i);
                 if (dev) hint = dev[1].toLowerCase();
             }
-            if (typeof cpu.set_alias_data_low === 'function' && (hint.includes('h743') || hint.includes('h745'))) cpu.set_alias_data_low(false);
+            if (typeof cpu.set_alias_data_low === 'function' && (hint.includes('h743') || hint.includes('h745') || hint.includes('stm32f7'))) cpu.set_alias_data_low(false);
         } catch {}
         // S7a loader parameterization: move the flash window / raise the
         // boot-alias data bound BEFORE load_firmware (setup-time only in
@@ -1272,6 +1278,7 @@ export async function createEmulator(opts) {
         if (strictCm3 && typeof cpu.set_m3_strict === 'function') cpu.set_m3_strict(true);
         if (v8m && typeof cpu.set_v8m === 'function') cpu.set_v8m(true);
         if (tz && typeof cpu.set_tz === 'function') cpu.set_tz(true);
+        if (typeof tzen === 'boolean' && typeof cpu.set_tzen === 'function') cpu.set_tzen(tzen);
         if (secureOnly && typeof cpu.set_secure_only === 'function') cpu.set_secure_only(true);
         if (strictCm0 && typeof cpu.set_m0_strict === 'function') cpu.set_m0_strict(true);
         // DFU-style images (vector_table != flash base, e.g. OpenMV at
@@ -1793,6 +1800,59 @@ export async function createEmulator(opts) {
             }
             return Uint8Array.from(out);
         };
+        // MDMA endianness-exchange mirror (mdma.rs endian_block):
+        // per destination element, BEX swaps bytes in each halfword,
+        // HEX halfwords in each word, WEX words in a doubleword.
+        const wEndianBlock = (data, width, mask) => {
+            const src = data instanceof Uint8Array ? data : new Uint8Array(data);
+            if (!mask || !width) return src;
+            const out = new Uint8Array(src);
+            for (let base = 0; base < src.length; base += width) {
+                const n = Math.min(width, src.length - base);
+                for (let p = 0; p < n; p++) {
+                    let q = p;
+                    if ((mask & 1) && (p ^ 1) < n) q ^= 1;
+                    if ((mask & 2) && (p ^ 2) < n) q ^= 2;
+                    if ((mask & 4) && (p ^ 4) < n) q ^= 4;
+                    out[base + p] = src[base + q];
+                }
+            }
+            return out;
+        };
+        // GPDMA SBX mirror (mdma.rs sbx_block): swap the middle
+        // bytes of each 4-byte source element (pre-PAM); ignored
+        // for narrower source widths.
+        const wSbxBlock = (data, ssize) => {
+            const src = data instanceof Uint8Array ? data : new Uint8Array(data);
+            if (ssize !== 4) return src;
+            const out = new Uint8Array(src);
+            for (let i = 0; i + 2 < out.length; i += 4) {
+                const t = out[i + 1]; out[i + 1] = out[i + 2]; out[i + 2] = t;
+            }
+            return out;
+        };
+        // GPDMA burst/block segment walk mirror (gpdma.rs
+        // desc_segments): [addr,len] per programmed burst in stream
+        // order — contiguous advance inside a burst iff inc, signed
+        // burst jump after each completed (non-shortened) burst,
+        // signed block jump after each block.
+        const wDescSegments = (base, total, burst, block, nb, inc, burstOff, blockOff) => {
+            const segs = [];
+            if (!burst || !block || !nb || !total) return segs;
+            let addr = base | 0, remaining = total;
+            for (let b = 0; b < nb && remaining > 0; b++) {
+                let inBlock = Math.min(block, remaining);
+                while (inBlock > 0) {
+                    const len = Math.min(burst, inBlock);
+                    segs.push([addr >>> 0, len]);
+                    addr = (addr + (inc ? len : 0)) | 0;
+                    if (len === burst) addr = (addr + burstOff) | 0;
+                    inBlock -= len; remaining -= len;
+                }
+                addr = (addr + blockOff) | 0;
+            }
+            return segs;
+        };
         // USART DR addresses (base+4): peri->mem DMA completions are
         // gated on actually-queued RX bytes. Silicon DMA advances one
         // beat per received byte; phantom-completing with zeros on an
@@ -1829,11 +1889,23 @@ export async function createEmulator(opts) {
                 const pending = entry.pending;
                 // UART RX gate: leave the transfer staged until at
                 // least `size` bytes are actually queued (silicon
-                // completes the DMA only after NDTR beats).
-                if (!entry.taken && pending[0] === 0 && USART_DR.has(pending[5] || 0)
-                    && typeof uart_rx_available === 'function'
-                    && uart_rx_available((pending[5] || 0) - 4) < Math.min(pending[4] || 0, 64)) {
-                    continue;
+                // completes the DMA only after NDTR beats). Seat
+                // resolution is the model's (uart_rx_available_at:
+                // DR+4 F4-layout, RDR+0x24 wb-layout); the old JS-side
+                // F4-only seat set missed every wb-layout console
+                // (H7/F7/WB/G4/L4/U5/H5/N6), whose CIRC RX DMA then
+                // completed instantly every drain and stormed its
+                // IRQ forever (PX4 FMUv6C §70 lane: DMA2S1/IRQ57
+                // re-taken every ~134 insts, thread starved at fine
+                // cadences; the pend itself was never lost).
+                if (!entry.taken && pending[0] === 0 && pending[5]) {
+                    let rxAv = -1;
+                    if (typeof uart_rx_available_at === 'function') {
+                        rxAv = uart_rx_available_at(pending[5] || 0);
+                    } else if (USART_DR.has(pending[5] || 0) && typeof uart_rx_available === 'function') {
+                        rxAv = uart_rx_available((pending[5] || 0) - 4);
+                    }
+                    if (rxAv >= 0 && rxAv < Math.min(pending[4] || 0, 64)) continue;
                 }
                 if (!entry.taken) {
                     let curIdx = entry.idx;
@@ -1854,14 +1926,152 @@ export async function createEmulator(opts) {
                     const pSize = pending[8] || 4;
                     const pack = (bytes) => packMode > 0 && dSize > 0
                         ? wPackBlock(bytes, pSize, dSize, packMode) : bytes;
+                    // MDMA increment offsets + endianness exchange
+                    // (pending[12]=src_stride, [13]=dst_stride,
+                    // [14]=flags|mask<<2|width<<5; mdma.rs stage() is
+                    // the authority — this mirrors the Rust drain).
+                    const exMode = pending.length > 14 ? (pending[14] || 0) : 0;
+                    const srcStrided = (exMode & 1) !== 0, dstStrided = (exMode & 2) !== 0;
+                    const endianMask = (exMode >> 2) & 7, endianWidth = (exMode >> 5) & 7;
+                    const sStride = pending.length > 12 ? (pending[12] | 0) : 0;
+                    const dStride = pending.length > 13 ? (pending[13] | 0) : 0;
+                    // GPDMA exchange + burst/block descriptor
+                    // (pending[15]=exch, [16]=src_burst, [17]=dst_burst,
+                    // [18]=sao, [19]=dao, [20]=brsao, [21]=brdao,
+                    // [22]=block_src, [23]=nblocks, [24]=sinc|dinc<<1;
+                    // gpdma.rs stage() — descriptor active iff [16] != 0).
+                    const gExch = pending.length > 15 ? (pending[15] || 0) : 0;
+                    const descActive = pending.length > 16 && (pending[16] || 0) !== 0;
+                    const srcBurst = descActive ? (pending[16] || 0) : 0;
+                    const dstBurst = descActive ? (pending[17] || 0) : 0;
+                    const sao = descActive ? (pending[18] | 0) : 0;
+                    const dao = descActive ? (pending[19] | 0) : 0;
+                    const brsao = descActive ? (pending[20] | 0) : 0;
+                    const brdao = descActive ? (pending[21] | 0) : 0;
+                    const blockSrc = descActive ? (pending[22] || 0) : 0;
+                    const nblocks = descActive ? (pending[23] || 0) : 0;
+                    const gFlags = descActive ? (pending[24] || 0) : 0;
+                    const gSinc = (gFlags & 1) !== 0, gDinc = (gFlags & 2) !== 0;
+                    const xform = (bytes) => {
+                        let p = (gExch & 1) ? wSbxBlock(bytes, pSize) : bytes;
+                        p = pack(p);
+                        if (endianMask && endianWidth) p = wEndianBlock(p, endianWidth, endianMask);
+                        // GPDMA DBX/DHX/DWX post-PAM (same permute as
+                        // the MDMA endian mirror per dst element).
+                        const gMask = ((gExch >> 1) & 1) | (((gExch >> 2) & 1) << 1) | (((gExch >> 3) & 1) << 2);
+                        if (gMask) {
+                            const dstElem = packMode > 0 && dSize > 0 ? dSize : pSize;
+                            p = wEndianBlock(p, dstElem, gMask);
+                        }
+                        return p;
+                    };
+                    const gatherMem = (addr, ok) => {
+                        if (descActive) {
+                            // Per-segment GTZC judge (attr is in scope
+                            // by call time); denied segment reads 0.
+                            const out = new Uint8Array(size);
+                            let cur = 0;
+                            for (const [a, len] of wDescSegments(addr, size, srcBurst, blockSrc, nblocks, gSinc, sao, brsao)) {
+                                let segOk = ok;
+                                if (segOk && (attr & 8) !== 0 && typeof gtzc_judge_dma === 'function') {
+                                    segOk = gtzc_judge_dma(a, len, false, (attr & 1) !== 0, (attr & 4) !== 0) === 0;
+                                }
+                                if (segOk) out.set(wuc.mem_read(BigInt(a), len), cur);
+                                cur += len;
+                            }
+                            return out;
+                        }
+                        if (!srcStrided) return ok ? wuc.mem_read(BigInt(src), size) : new Uint8Array(size);
+                        if (!ok) return new Uint8Array(size);
+                        const ew = Math.max(1, pSize), n = Math.ceil(size / ew), parts = [];
+                        for (let i = 0; i < n; i++) parts.push(wuc.mem_read(BigInt(((addr + i * sStride) >>> 0)), ew));
+                        const all = new Uint8Array(n * ew);
+                        parts.forEach((p, i) => all.set(p, i * ew));
+                        return all.slice(0, size);
+                    };
+                    const scatterMem = (addr, bytes) => {
+                        if (descActive) {
+                            // Packed per-block length (mirrors the
+                            // Rust judge dstLen law per block).
+                            let blockDst = blockSrc;
+                            if (packMode > 0 && dSize > 0 && pSize > 0) {
+                                blockDst = (packMode === 1 && pSize < dSize)
+                                    ? Math.ceil(blockSrc / dSize) * dSize
+                                    : Math.floor(blockSrc / pSize) * dSize;
+                            }
+                            let cur = 0;
+                            for (const [a, len] of wDescSegments(addr, bytes.length, dstBurst, blockDst, nblocks, gDinc, dao, brdao)) {
+                                let segOk = true;
+                                if ((attr & 8) !== 0 && typeof gtzc_judge_dma === 'function') {
+                                    segOk = gtzc_judge_dma(a, len, true, (attr & 2) !== 0, (attr & 4) !== 0) === 0;
+                                }
+                                if (segOk) wuc.mem_write(BigInt(a), bytes.slice(cur, cur + len));
+                                cur += len;
+                            }
+                            return;
+                        }
+                        if (!dstStrided) { wuc.mem_write(BigInt(addr), bytes); return; }
+                        const dw = Math.max(1, packMode > 0 && dSize > 0 ? dSize : pSize);
+                        for (let j = 0, off = 0; off < bytes.length; j++, off += dw) {
+                            wuc.mem_write(BigInt(((addr + j * dStride) >>> 0)), bytes.slice(off, off + dw));
+                        }
+                    };
+                    // DMA-master GTZC judge (§dmaattr): pending[11] packs
+                    // src_secure | dst_secure<<1 | privileged<<2 |
+                    // enforcement<<3 (stage-time snapshot, Rust side).
+                    // Denied read -> zeros (peripheral FIFO not consumed);
+                    // denied write -> dropped. Inert when bit3 is clear.
+                    const attr = pending[11] || 0;
+                    let rdOk = true, wrOk = true;
+                    if ((attr & 8) !== 0 && typeof gtzc_judge_dma === 'function') {
+                        let dstLen = size;
+                        if (packMode > 0 && dSize > 0 && pSize > 0) {
+                            dstLen = (packMode === 1 && pSize < dSize)
+                                ? Math.ceil(size / dSize) * dSize
+                                : Math.floor(size / pSize) * dSize;
+                        }
+                        rdOk = gtzc_judge_dma(src, size, false, (attr & 1) !== 0, (attr & 4) !== 0) === 0;
+                        wrOk = gtzc_judge_dma(dst, dstLen, true, (attr & 2) !== 0, (attr & 4) !== 0) === 0;
+                    }
                     if (dir === 2 || !peripheral || !wIsPeriph(peri_addr)) {
-                        wuc.mem_write(BigInt(dst), pack(wuc.mem_read(BigInt(src), size)));
+                        const data = gatherMem(src, rdOk);
+                        // Descriptor jobs judge per segment inside
+                        // the walk; the global range gate is legacy.
+                        if (wrOk || descActive) scatterMem(dst, xform(data));
                     } else if (dir === 0) {
-                        const data = dma_periph_read(peri_addr, size, (pending[7] || 0) === 1, pSize);
-                        wuc.mem_write(BigInt(dst), pack(data));
+                        let data;
+                        if (srcStrided) {
+                            if (rdOk) {
+                                const ew = Math.max(1, pSize), n = Math.ceil(size / ew), parts = [];
+                                for (let i = 0; i < n; i++) {
+                                    parts.push(dma_periph_read(((peri_addr + i * sStride) >>> 0), ew, false, ew));
+                                }
+                                const all = new Uint8Array(n * ew);
+                                parts.forEach((p, i) => all.set(p instanceof Uint8Array ? p : new Uint8Array(p), i * ew));
+                                data = all.slice(0, size);
+                            } else {
+                                data = new Uint8Array(size);
+                            }
+                        } else {
+                            data = rdOk
+                                ? dma_periph_read(peri_addr, size, (pending[7] || 0) === 1, pSize)
+                                : new Uint8Array(size);
+                        }
+                        if (wrOk || descActive) scatterMem(dst, xform(data));
                     } else {
                         const chunk = packMode > 0 && dSize > 0 ? dSize : pSize;
-                        dma_periph_write(peri_addr, pack(wuc.mem_read(BigInt(src), size)), (pending[7] || 0) === 1, chunk);
+                        const data = xform(gatherMem(src, rdOk));
+                        if (wrOk) {
+                            if (dstStrided) {
+                                const dw = Math.max(1, chunk);
+                                for (let j = 0, off = 0; off < data.length; j++, off += dw) {
+                                    const piece = data.slice(off, off + dw);
+                                    dma_periph_write(((peri_addr + j * dStride) >>> 0), piece, false, piece.length);
+                                }
+                            } else {
+                                dma_periph_write(peri_addr, data, (pending[7] || 0) === 1, chunk);
+                            }
+                        }
                     }
                 } catch (e) { /* ignore */ }
                 dma_set_completed(stream, true);
@@ -1873,9 +2083,22 @@ export async function createEmulator(opts) {
         const wProcessFlash = () => {
             try {
                 const q = flash_take_erase();
-                if (!q || q.length < 2) return;
-                try { cpu.flash_fill_erase(q[0] >>> 0, q[1] >>> 0); } catch {}
-                try { flash_erase_applied(); } catch {}
+                if (q && q.length >= 2) {
+                    try { cpu.flash_fill_erase(q[0] >>> 0, q[1] >>> 0); } catch {}
+                    try { flash_erase_applied(); } catch {}
+                }
+            } catch {}
+            // WB0 FLASH_CTRL program queue: [addr, count, w0..w3] with
+            // NOR semantics via flash_program_word, then confirm.
+            try {
+                const p = flash_take_program();
+                if (p && p.length >= 2) {
+                    const addr = p[0] >>> 0, n = p[1] >>> 0;
+                    for (let i = 0; i < n && i < 4; i++) {
+                        try { cpu.flash_program_word((addr + i * 4) >>> 0, p[2 + i] >>> 0); } catch {}
+                    }
+                    try { flash_program_applied(); } catch {}
+                }
             } catch {}
         };
         // DMA2D Chrom-ART job: gather source lines from guest RAM, convert/
@@ -1888,13 +2111,25 @@ export async function createEmulator(opts) {
             if (!job || job.length < 16) return;
             const j = Array.from(job, (v) => v >>> 0);
             const [mode, w, h, fgA, fgCM, fgOff, bgA, bgCM, bgOff, outA, outCM, outOff, ocolr, fgAlpha] = j;
+            // DMA-master attrs (§dmaattr): word14 = secure | enforce<<1,
+            // word15 = privileged (TZSC DMA2DSEC/DMA2DPRIV snapshot at
+            // START). Per-line judge when the enforce bit is set:
+            // denied read -> zero line, denied write -> line dropped.
+            const dSec = (j[14] & 1) !== 0, dEnf = (j[14] & 2) !== 0, dPriv = (j[15] & 1) !== 0;
+            const dJudge = (addr, len, wr) => !dEnf || typeof gtzc_judge_dma !== 'function'
+                || gtzc_judge_dma(addr, len, wr, dSec, dPriv) === 0;
+            const dRead = (addr, len) => dJudge(addr, len, false)
+                ? wuc.mem_read(BigInt(addr >>> 0), len) : new Uint8Array(len);
+            const dWrite = (addr, bytes) => {
+                if (dJudge(addr, bytes.length, true)) wuc.mem_write(BigInt(addr >>> 0), bytes);
+            };
             try {
                 const ob = dma2dBpp(outCM);
                 if (mode === 0) {
                     // M2M: raw 32-bit word copy with line offsets.
                     for (let y = 0; y < h; y++) {
-                        const src = wuc.mem_read(BigInt(((fgA + y * (w + fgOff) * 4) >>> 0)), w * 4);
-                        wuc.mem_write(BigInt(((outA + y * (w + outOff) * 4) >>> 0)),
+                        const src = dRead(fgA + y * (w + fgOff) * 4, w * 4);
+                        dWrite(outA + y * (w + outOff) * 4,
                             new Uint8Array(src.buffer, src.byteOffset, w * 4));
                     }
                 } else if (mode === 3) {
@@ -1905,27 +2140,27 @@ export async function createEmulator(opts) {
                     const line = new Uint8Array(w * ob);
                     for (let x = 0; x < w; x++) line.set(px, x * ob);
                     for (let y = 0; y < h; y++) {
-                        wuc.mem_write(BigInt(((outA + y * (w + outOff) * ob) >>> 0)), line);
+                        dWrite(outA + y * (w + outOff) * ob, line);
                     }
                 } else if (mode === 1) {
                     // M2M+PFC: convert FG lines.
                     const fb = dma2dBpp(fgCM);
                     for (let y = 0; y < h; y++) {
-                        const src = wuc.mem_read(BigInt(((fgA + y * (w + fgOff) * fb) >>> 0)), w * fb);
+                        const src = dRead(fgA + y * (w + fgOff) * fb, w * fb);
                         const out = dma2d_convert(fgCM, outCM, w, 1,
                             new Uint8Array(src.buffer, src.byteOffset, w * fb));
-                        wuc.mem_write(BigInt(((outA + y * (w + outOff) * ob) >>> 0)), out);
+                        dWrite(outA + y * (w + outOff) * ob, out);
                     }
                 } else {
                     // M2M+blend: FG over BG, one line per convert call.
                     const fb = dma2dBpp(fgCM), bb = dma2dBpp(bgCM);
                     for (let y = 0; y < h; y++) {
-                        const fgs = wuc.mem_read(BigInt(((fgA + y * (w + fgOff) * fb) >>> 0)), w * fb);
-                        const bgs = wuc.mem_read(BigInt(((bgA + y * (w + bgOff) * bb) >>> 0)), w * bb);
+                        const fgs = dRead(fgA + y * (w + fgOff) * fb, w * fb);
+                        const bgs = dRead(bgA + y * (w + bgOff) * bb, w * bb);
                         const out = dma2d_blend(fgCM, bgCM, outCM, w, 1, fgAlpha,
                             new Uint8Array(fgs.buffer, fgs.byteOffset, w * fb),
                             new Uint8Array(bgs.buffer, bgs.byteOffset, w * bb));
-                        wuc.mem_write(BigInt(((outA + y * (w + outOff) * ob) >>> 0)), out);
+                        dWrite(outA + y * (w + outOff) * ob, out);
                     }
                 }
             } catch {}
@@ -1938,6 +2173,19 @@ export async function createEmulator(opts) {
         // latent bug where reset() never zeroed instCount.
         const fullReset = (sp, pc) => {
             try { reinitModel(); } catch {}
+            // reinitModel's reset_globals clears the v8-M/TZ profile
+            // latches (system atomics paired with this persistent CPU
+            // object): re-apply the creation profile or MPU attribution
+            // decodes v8 regions as v7 (Device) and faults unaligned
+            // accesses the guest legitimately makes (AE3 REPL eval:
+            // CFSR UNALIGNED with CCR.UNALIGN_TRP=0, proven in
+            // .pw-scratch/ae3usb/probe12.log).
+            try {
+                if (v8m && typeof cpu.set_v8m === 'function') cpu.set_v8m(true);
+                if (tz && typeof cpu.set_tz === 'function') cpu.set_tz(true);
+                if (typeof tzen === 'boolean' && typeof cpu.set_tzen === 'function') cpu.set_tzen(tzen);
+                if (secureOnly && typeof cpu.set_secure_only === 'function') cpu.set_secure_only(true);
+            } catch {}
             try { rxQueue.length = 0; } catch {}
             try { E.rxInjectIdx = 0; } catch {}
             lastTxLen = 0;
@@ -3687,7 +3935,19 @@ export async function createEmulator(opts) {
                         return { instCount, stopped: false, pc: cpu.get_pc() };
                     }
                 }
-                const c = tbEnabled ? tbRun(n) : cpu.step(n);
+                // Debug stand-down (debug fabric): translated blocks
+                // would skip breakpoint PCs / watched accesses and run
+                // straight through a halt, so while the core is halted
+                // or breakpoints/watchpoints are armed this step is
+                // interpreter-only. cpu.step() returns 0 while halted
+                // (the Rust run loop checks at slice entry).
+                let dbgHaltedNow = false;
+                let dbgActive = false;
+                try {
+                    dbgHaltedNow = typeof cpu.debug_halted === 'function' && cpu.debug_halted();
+                    dbgActive = dbgHaltedNow || (typeof cpu.debug_armed === 'function' && cpu.debug_armed());
+                } catch {}
+                const c = (tbEnabled && !dbgActive) ? tbRun(n) : cpu.step(n);
                 instCount += c;
                 if (dualOn) {
                     // CPU2 slice at half rate (WB CM0+ 32 MHz vs CM4
@@ -3711,7 +3971,7 @@ export async function createEmulator(opts) {
                 if (ENV.WASM_DBG && rxQueue.length > 0) console.log(`[wasm-step] pc=0x${(cpu.get_pc() >>> 0).toString(16)} rxpoll=${eth_is_rx_poll() ? 1 : 0} q=${rxQueue.length}`);
                 if (tbWatchdogPending || is_watchdog_reset_requested()) watchdogReboot();
                 const faulted = cpu.fault_pc() !== 0xFFFFFFFF;
-                return { instCount, stopped: faulted, pc: cpu.get_pc() };
+                return { instCount, stopped: faulted, halted: dbgHaltedNow || (typeof cpu.debug_halted === 'function' && cpu.debug_halted()), pc: cpu.get_pc() };
             },
             drainUart: () => { try { return get_uart_output(); } catch { return ''; } },
             dualCore: dualOn,
@@ -3826,6 +4086,26 @@ export async function createEmulator(opts) {
                 if (fpc === 0xFFFFFFFF) return null;
                 return { pc: fpc, op1: cpu.fault_op1(), op2: cpu.fault_op2(), len: cpu.fault_len() };
             },
+            // Debug fabric passthroughs (host SWD DP + halt/step/
+            // breakpoints/watchpoints — see debug_fabric.rs). Guarded:
+            // older wasm bundles without the exports degrade to the
+            // old honest-shim answers (never halted, empty trips).
+            debugHalt: () => { try { if (typeof cpu.debug_halt === 'function') cpu.debug_halt(); } catch {} },
+            debugRun: () => { try { if (typeof cpu.debug_run === 'function') cpu.debug_run(); } catch {} },
+            debugStep: () => { try { return typeof cpu.debug_step === 'function' ? cpu.debug_step() : 0; } catch { return 0; } },
+            debugHalted: () => { try { return typeof cpu.debug_halted === 'function' ? !!cpu.debug_halted() : false; } catch { return false; } },
+            debugArmed: () => { try { return typeof cpu.debug_armed === 'function' ? !!cpu.debug_armed() : false; } catch { return false; } },
+            debugSetBreakpoint: (addr) => { try { return typeof cpu.debug_set_breakpoint === 'function' ? cpu.debug_set_breakpoint(addr >>> 0) : -1; } catch { return -1; } },
+            debugClearBreakpoint: (slot) => { try { return typeof cpu.debug_clear_breakpoint === 'function' ? !!cpu.debug_clear_breakpoint(slot >>> 0) : false; } catch { return false; } },
+            debugSetWatchpoint: (kind, addr, len) => { try { return typeof cpu.debug_set_watchpoint === 'function' ? cpu.debug_set_watchpoint(kind >>> 0, addr >>> 0, len >>> 0) : -1; } catch { return -1; } },
+            debugClearWatchpoint: (slot) => { try { return typeof cpu.debug_clear_watchpoint === 'function' ? !!cpu.debug_clear_watchpoint(slot >>> 0) : false; } catch { return false; } },
+            debugTakeTrips: () => { try { return typeof cpu.debug_take_trips === 'function' ? Array.from(cpu.debug_take_trips(), (v) => v >>> 0) : []; } catch { return []; } },
+            swdDpRead: (addr) => { try { return typeof cpu.swd_dp_read === 'function' ? cpu.swd_dp_read(addr >>> 0) >>> 0 : 0; } catch { return 0; } },
+            swdDpWrite: (addr, v) => { try { if (typeof cpu.swd_dp_write === 'function') cpu.swd_dp_write(addr >>> 0, v >>> 0); } catch {} },
+            swdSelect: () => { try { return typeof cpu.swd_select === 'function' ? cpu.swd_select() >>> 0 : 0; } catch { return 0; } },
+            swdApRead: (bank, reg) => { try { return typeof cpu.swd_ap_read === 'function' ? cpu.swd_ap_read(bank >>> 0, reg >>> 0) >>> 0 : 0; } catch { return 0; } },
+            swdApWrite: (bank, reg, v) => { try { if (typeof cpu.swd_ap_write === 'function') cpu.swd_ap_write(bank >>> 0, reg >>> 0, v >>> 0); } catch {} },
+            swdRegWrite: (idx, v) => { try { return typeof cpu.swd_reg_write === 'function' ? !!cpu.swd_reg_write(idx >>> 0, v >>> 0) : false; } catch { return false; } },
         };
     }
 }

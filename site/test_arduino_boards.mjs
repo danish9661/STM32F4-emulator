@@ -63,6 +63,16 @@ const BOARDS = [
     // mask 0). Sizes boards.txt + _estack-verified.
     ['nucleo_wb09ke', 'stm32wb09', 0x80000, 0x10000, 0x41004000, 0x48100014, 0x2, 'Nucleo-WB09KE', { strictCm0: true, flashBase: 0x10040000 }],
     ['generic_wb05kz', 'stm32wb05', 0x30000, 0x6000, 0x41004000, 0x48100014, 0, 'Generic WB05KZ', { strictCm0: true, flashBase: 0x10040000 }],
+    // Variants round-5 rows (2026-12-14): Nucleo-F756ZG (USART3 VCP,
+    // PB0 LED; NUCLEO_F756ZG FQBN exists in core 2.12.0, _estack
+    // 0x20050000), Generic F405VG + F415OG (UART4 Serial, no
+    // LED_BUILTIN -> mask 0). The VGTX/OGYX FQBNs are ABSENT from
+    // core 2.12.0 boards.txt (verified invalid-value), so those two
+    // rows run the sibling-package RGTX builds (identical SVD +
+    // sizes; package-only difference) on the VG/OG maps.
+    ['nucleo_f756zg', 'stm32f756', 0x100000, 0x50000, 0x40004800, 0x40020414, 0x1, 'Nucleo-F756ZG'],
+    ['generic_f405vg', 'stm32f405', 0x100000, 0x20000, 0x40004C00, 0x40020014, 0, 'Generic F405VG (sibling RGTX bin)'],
+    ['generic_f415og', 'stm32f415', 0x100000, 0x20000, 0x40004C00, 0x40020014, 0, 'Generic F415OG (sibling RGTX bin)'],
 ];
 
 const wasmBytes = new Uint8Array(readFileSync(new URL('./vendor/stm32_periph_wasm_bg.wasm', import.meta.url)));

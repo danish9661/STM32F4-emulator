@@ -17,6 +17,11 @@ pub struct I2cRegFileConfig {
     /// e.g. LSM6DS3TR-C CTRL3 SW_RESET): a read returns the masked bits
     /// set, then clears them in storage. Empty/short = no masks.
     pub clear_on_read: Vec<u8>,
+    /// Register-pointer width in bytes (big-endian): 1 = classic
+    /// DS3231-style single pointer byte; 2 = SCCB camera sensors
+    /// (PAG7936: `omv_i2c_read_reg` writes a 2-byte BE pointer, data
+    /// auto-increments). 0 is treated as 1.
+    pub ptr_bytes: u8,
 }
 
 pub struct I2cRegFile {
@@ -26,6 +31,9 @@ pub struct I2cRegFile {
     clear_on_read: Vec<u8>,
     ptr: usize,
     phase: RegFilePhase,
+    /// Pointer-byte accumulation for ptr_bytes > 1 (big-endian).
+    ptr_acc: u32,
+    ptr_left: u8,
 }
 
 enum RegFilePhase {
@@ -39,6 +47,7 @@ impl I2cRegFile {
         regs.resize(config.size, 0);
         let mut clear_on_read = config.clear_on_read.clone();
         clear_on_read.resize(config.size, 0);
+        let ptr_left = config.ptr_bytes.max(1);
         I2cRegFile {
             config,
             name: String::new(),
@@ -46,6 +55,8 @@ impl I2cRegFile {
             clear_on_read,
             ptr: 0,
             phase: RegFilePhase::Addr,
+            ptr_acc: 0,
+            ptr_left,
         }
     }
 
@@ -68,6 +79,8 @@ impl ExtDevice<(), u8> for I2cRegFile {
 
     fn reset(&mut self) {
         self.phase = RegFilePhase::Addr;
+        self.ptr_acc = 0;
+        self.ptr_left = self.config.ptr_bytes.max(1);
     }
 
     fn read(&mut self, _sys: &System, _addr: ()) -> u8 {
@@ -88,8 +101,14 @@ impl ExtDevice<(), u8> for I2cRegFile {
     fn write(&mut self, _sys: &System, _addr: (), v: u8) {
         match self.phase {
             RegFilePhase::Addr => {
-                self.ptr = (v as usize) % self.config.size.max(1);
-                self.phase = RegFilePhase::Data;
+                // Big-endian multi-byte pointer (ptr_bytes=1 is the
+                // classic single-byte case: acc=v, left hits 0 at once).
+                self.ptr_acc = ((self.ptr_acc << 8) | v as u32) & 0x00FF_FFFF;
+                self.ptr = (self.ptr_acc as usize) % self.config.size.max(1);
+                self.ptr_left = self.ptr_left.saturating_sub(1);
+                if self.ptr_left == 0 {
+                    self.phase = RegFilePhase::Data;
+                }
             }
             RegFilePhase::Data => {
                 if self.ptr < self.regs.len() {
@@ -112,6 +131,7 @@ mod tests {
             size: 8,
             init: vec![0x11, 0x22, 0x33],
             clear_on_read: vec![],
+                ptr_bytes: 1,
         })
     }
 
@@ -156,6 +176,7 @@ mod tests {
                 m[0x12] = 0x01;
                 m
             },
+            ptr_bytes: 1,
         });
         d.reset();
         d.write(&crate::system::test_dummy_system(), (), 0x12); // pointer
@@ -180,5 +201,51 @@ mod tests {
         // pointer wrapped to 0 after the data write
         assert_eq!(d.read(&crate::system::test_dummy_system(), ()), 0x11);
         assert_eq!(d.read(&crate::system::test_dummy_system(), ()), 0x22);
+    }
+
+    #[test]
+    fn sccb_16bit_pointer_id_and_burst() {
+        // PAG7936 SCCB shape (AE3 omv_csi_probe): 2-byte BE pointer,
+        // ID bytes [0x36, 0x79] at regs 0x0000/0x0001 (guest swaps to
+        // 0x7936), data auto-increments, writes land past the pointer.
+        // Pre-fix the 1-byte pointer treated the high byte as the
+        // register and the low byte as data (ID read clobbered).
+        let mut init = vec![0u8; 0x10000];
+        init[0x0000] = 0x36;
+        init[0x0001] = 0x79;
+        init[0x300A] = 0xAB;
+        init[0x300B] = 0xCD;
+        let mut d = I2cRegFile::new(I2cRegFileConfig {
+            peripheral: "I2C0".into(),
+            address: 0x2A,
+            size: 0x10000,
+            init,
+            clear_on_read: vec![],
+            ptr_bytes: 2,
+        });
+        let sys = crate::system::test_dummy_system();
+        // ID read: pointer {0x00,0x00}, read 2.
+        d.reset();
+        d.write(&sys, (), 0x00);
+        d.write(&sys, (), 0x00);
+        d.reset(); // repeated start: Addr phase, ptr persists
+        let b0 = d.read(&sys, ());
+        let b1 = d.read(&sys, ());
+        assert_eq!((b0, b1), (0x36, 0x79), "PAG7936 ID bytes");
+        assert_eq!(d.get(0), 0x36, "pointer bytes did not clobber ID");
+        // Burst read at 0x300A auto-increments.
+        d.reset();
+        d.write(&sys, (), 0x30);
+        d.write(&sys, (), 0x0A);
+        d.reset();
+        assert_eq!(d.read(&sys, ()), 0xAB);
+        assert_eq!(d.read(&sys, ()), 0xCD);
+        // Write past a 2-byte pointer lands at ptr, ptr+1.
+        d.reset();
+        d.write(&sys, (), 0x30);
+        d.write(&sys, (), 0x0C);
+        d.write(&sys, (), 0x11);
+        d.write(&sys, (), 0x22);
+        assert_eq!((d.get(0x300C), d.get(0x300D)), (0x11, 0x22));
     }
 }

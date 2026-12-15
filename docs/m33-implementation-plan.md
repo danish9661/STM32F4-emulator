@@ -93,8 +93,17 @@ Priority order:
    (`ns_priority`) — correctness for dual-domain firmware with
    high-priority IRQs in both states.
 3. CPACR/FPCCR banking + FP lazy-push TS/VLSTM under TZ.
-4. Cross-state tail-chaining (currently declined → unstack +
-   fresh take; exact but one extra cycle — perf only, low priority).
+4. Cross-state tail-chaining — **LANDED (§130)**: rsemu
+   `taken(tail_chain)` semantics: callee shield pushed mid-return
+   only when absent, DCRS re-derived (clears on NS→Secure chains
+   over a shielded frame, passes through on Secure→Secure), zeroing
+   + bank switch in `enter_chained`; limit/MPU-denied shield pushes
+   still decline to the exact unstack+fresh-take path. Pins:
+   `tz_tail_chain_s_to_ns_pushes_shield_and_reuses_frame`,
+   `tz_tail_chain_ns_to_s_rederives_dcrs_and_keeps_shield`,
+   `tz_tail_chain_ns_frame_to_ns_handler_from_secure`,
+   `tz_tail_chain_declines_on_fp_frame_size_mismatch`,
+   `tz_tail_chain_declines_when_shield_would_cross_msplim`.
 5. SecCache (perf only, direct checks exact — defer indefinitely
    unless NS throughput measurements demand it).
 6. Sync mem-to-mem DMA attribution (SoC-gate class; document if

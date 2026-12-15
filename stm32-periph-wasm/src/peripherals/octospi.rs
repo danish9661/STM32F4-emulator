@@ -67,6 +67,11 @@ pub struct Octospi {
     ccr_fresh: bool,
     ir_fresh: bool,
     mmap: bool,
+    // MX25 device state: WEL latch (SR1 bit1; set by WREN 0x06,
+    // cleared when a write/erase completes) and CR2 contents
+    // (written via 0x71/0x72, read via 0x35; bit1 = QE).
+    wel: bool,
+    cfg2: [u8; 2],
     flash: Option<Vec<u8>>,
 }
 
@@ -86,6 +91,8 @@ impl Default for Octospi {
             ccr_fresh: false,
             ir_fresh: false,
             mmap: false,
+            wel: false,
+            cfg2: [0, 0],
             flash: None,
         }
     }
@@ -93,9 +100,18 @@ impl Default for Octospi {
 
 impl Octospi {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name != "OCTOSPI1" && name != "OCTOSPI2" {
-            return None;
-        }
+        // STM32N657 SVD spells the instances XSPI1/XSPI2 (census
+        // 2026-12-15): same OCTOSPI-class block, mmap window
+        // @0x70000000 — normalize to the OCTOSPI names every
+        // consumer (flash registry, with_octospi) keys on.
+        let name = match name {
+            "OCTOSPI1" | "XSPI1" => "OCTOSPI1",
+            "OCTOSPI2" | "XSPI2" => "OCTOSPI2",
+            // H563/H573 ST SVD names the D3 instance plain "OCTOSPI"
+            // (same register offsets as OCTOSPI1, SVD-verified).
+            "OCTOSPI" => "OCTOSPI1",
+            _ => return None,
+        };
         let mut o = Self::default();
         o.name = name.to_string();
         if let Some(flash) = OCTO_FLASH.lock().unwrap().get(name) {
@@ -151,16 +167,31 @@ impl Octospi {
         self.mmap
     }
 
-    /// MX25-style status register: WIP=0 (ready), everything clear.
+    /// MX25 SR1: WIP=0 (ready), WEL = write-enable latch.
     fn device_status(&self) -> u8 {
-        0x00
+        if self.wel { 0x02 } else { 0x00 }
+    }
+
+    /// Status byte the auto-poll compares against PSMKR/PSMAR:
+    /// follows the programmed instruction (0x35 -> CR2, else SR1).
+    fn poll_status(&self) -> u8 {
+        match self.instr {
+            0x35 | 0x71 | 0x72 => self.cfg2[0],
+            _ => self.device_status(),
+        }
     }
 
     fn staged_bytes(&self, instr: u8, addr: u32, len: u32) -> Vec<u8> {
         // Register-class commands answer from the device model.
+        let cfg2 = self.cfg2;
         let dev: Option<&[u8]> = match instr {
             0x05 => Some(&[self.device_status()]),
-            0x35 | 0x15 => Some(&[0x00, 0x00]),
+            // Security register read (0x48 STR / 0x2B DTR first byte):
+            // BSP_OSPI_NOR_GetStatus rejects nonzero lock bits
+            // (byte0 & 0x60 / & 0x0C) — unlocked part reads zeros.
+            0x48 | 0x2B => Some(&[0x00, 0x00, 0x00]),
+            0x35 | 0x71 | 0x72 => Some(&cfg2),
+            0x15 => Some(&[0x00, 0x00]),
             0x9F => Some(&[0xC2, 0x25, 0x3A, 0x00, 0x00, 0x00]),
             _ => None,
         };
@@ -177,6 +208,14 @@ impl Octospi {
 
     fn commit_write(&mut self) {
         let buf = std::mem::take(&mut self.write_buf);
+        // CR2 write (0x71 STR / 0x72 DTR): first two bytes land in the
+        // configuration register the 0x35 readback/poll observes.
+        if self.instr == 0x71 || self.instr == 0x72 {
+            for (i, b) in buf.iter().take(2).enumerate() {
+                self.cfg2[i] = *b;
+            }
+        }
+        self.wel = false; // write completes: latch drops
         if let Some(f) = &mut self.flash {
             let a = self.addr as usize;
             for (i, b) in buf.iter().enumerate() {
@@ -202,7 +241,15 @@ impl Octospi {
     fn execute(&mut self, ccr: u32) {
         let dmode = (ccr >> 24) & 7;
         let admode = (ccr >> 8) & 7;
-        self.instr = (self.reg(0x110) & 0xFF) as u8;
+        // Instruction byte: ISIZE>=1 (2+ byte instructions, DTR) puts
+        // the FIRST byte in IR[15:8] (bytes go out MSB-first: BL2's
+        // ReadCfg2Register programs IR=0x718E = 0x71 + complement).
+        let ir = self.reg(0x110);
+        self.instr = if (ccr >> 4) & 3 >= 1 {
+            ((ir >> 8) & 0xFF) as u8
+        } else {
+            (ir & 0xFF) as u8
+        };
         self.addr = if admode != 0 { self.reg(0x48) } else { 0 };
         self.tcf = false;
         self.smf = false;
@@ -210,11 +257,13 @@ impl Octospi {
         self.write_buf.clear();
         // Erases apply immediately (command-only or with address phase).
         match self.instr {
-            0x20 => self.erase_range(self.addr, 0x1000),
-            0xD8 | 0x52 => self.erase_range(self.addr, 0x1_0000),
+            0x06 => self.wel = true, // WREN sets the latch
+            0x20 => { self.erase_range(self.addr, 0x1000); self.wel = false; }
+            0xD8 | 0x52 => { self.erase_range(self.addr, 0x1_0000); self.wel = false; }
             0x60 | 0xC7 => {
                 let n = self.flash.as_ref().map(|f| f.len()).unwrap_or(0) as u32;
                 self.erase_range(0, n);
+                self.wel = false;
             }
             _ => {}
         }
@@ -263,7 +312,15 @@ impl Octospi {
     fn evaluate_poll(&mut self) {
         let mask = (self.reg(0x80) & 0xFF) as u8;
         let val = (self.reg(0x88) & 0xFF) as u8;
-        if (self.device_status() & mask) == (val & mask) {
+        let st = self.poll_status();
+        // CR.PMM: 0 = AND (all masked bits equal), 1 = OR (any
+        // masked bit equal to its match bit).
+        let matched = if self.reg(0x00) & (1 << 23) != 0 {
+            (!((st ^ val) & 0xFF)) & mask != 0
+        } else {
+            (st & mask) == (val & mask)
+        };
+        if matched {
             self.smf = true;
             self.tcf = true;
         }
@@ -285,8 +342,13 @@ impl Octospi {
         if self.smf {
             v |= 1 << 3; // SMF
         }
-        if (self.mode == 2 || self.mode == 3) && self.remaining > 0 {
-            v |= 1 << 5; // BUSY while armed/collecting
+        // BUSY reflects an in-flight DATA phase only. An armed
+        // command (mode 3, CCR+IR latched, data phase not yet raised
+        // via CR.FMODE) reads BUSY=0 — HAL_OSPI_AutoPolling waits
+        // BUSY=0 between HAL_OSPI_Command and its FMODE=2 write
+        // (TF-M BL2 census: armed RDSR/poll commands hung there).
+        if self.mode == 2 && self.remaining > 0 {
+            v |= 1 << 5; // BUSY while collecting write data
         }
         let level = match self.mode {
             1 => (self.staged.len() as u32).min(0x3F),
@@ -416,8 +478,11 @@ impl Default for OctospiMgr {
 impl OctospiMgr {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         let dlyb = match name {
-            "OCTOSPIM" => false,
-            "DLYB1" | "DLYB2" => true,
+            // STM32N657 SVD spells the manager XSPIM (same block).
+            "OCTOSPIM" | "XSPIM" => false,
+            // DLYB1/2 = fallback names; DLYBSD1/2 = U5/H5 SVD names
+            // for the same delay blocks (store model, same offsets).
+            "DLYB1" | "DLYB2" | "DLYBSD1" | "DLYBSD2" => true,
             _ => return None,
         };
         let mut m = Self::default();
@@ -500,6 +565,10 @@ mod tests {
         crate::system::set_access_width(1);
         prog(&mut o, &sys, 0x05, 0, 1, true);
         assert_eq!(o.read(&sys, 0x50) & 0xFF, 0x00, "RDSR byte = ready");
+        // Security register (0x48): unlocked zeros, not image bytes
+        // (BSP_OSPI_NOR_GetStatus rejects lock bits in byte0).
+        prog(&mut o, &sys, 0x48, 0x10, 3, true);
+        assert_eq!(o.read(&sys, 0x50) & 0xFF, 0x00, "security reg byte0 = unlocked");
         // JEDEC id.
         prog(&mut o, &sys, 0x9F, 0, 3, true);
         let id = [o.read(&sys, 0x50) & 0xFF, o.read(&sys, 0x50) & 0xFF, o.read(&sys, 0x50) & 0xFF];
@@ -541,6 +610,92 @@ mod tests {
         assert_ne!(sr & 2, 0, "TCF latched on match");
         o.write(&sys, 0x24, 8);
         assert_eq!(o.read(&sys, 0x20) & 8, 0, "FCR clears SMF");
+    }
+
+    #[test]
+    fn wel_latch_and_cfg2_poll() {
+        let _l = OCTO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        crate::system::set_access_width(1);
+        let mut o = Octospi::with_flash("OCTOSPI2_T5", vec![0xFF; 0x2000]);
+        let poll_wel = |o: &mut Octospi| {
+            o.write(&sys, 0x88, 0x02); // PSMAR: WEL=1
+            o.write(&sys, 0x80, 0x02); // PSMKR: mask bit1
+            o.write(&sys, 0x24, 8); // FCR clear SMF
+            o.write(&sys, 0x00, 1 | (2 << 28));
+            o.read(&sys, 0x20) & 8 != 0
+        };
+        assert!(!poll_wel(&mut o), "WEL=0 before WREN: no match");
+        // WREN (0x06, command-only pair) sets the latch. CCR IMODE=1,
+        // ISIZE=0 (STR) — a bare 0x66 would decode as ISIZE=2/DTR.
+        o.write(&sys, 0x00, 1);
+        o.write(&sys, 0x100, 0x01);
+        o.write(&sys, 0x110, 0x06);
+        assert!(poll_wel(&mut o), "WEL=1 after WREN: poll matches (WriteEnable flow)");
+        // A completed write drops the latch.
+        prog(&mut o, &sys, 0x02, 0x40, 1, false);
+        o.write(&sys, 0x50, 0xAA);
+        assert!(!poll_wel(&mut o), "WEL cleared after write commit");
+        // CR2 write (0x71) with QE (bit1) then poll via 0x35 reads back.
+        o.write(&sys, 0x00, 1);
+        o.write(&sys, 0x100, 0x01);
+        o.write(&sys, 0x110, 0x06); // WREN again
+        prog(&mut o, &sys, 0x71, 0, 2, false);
+        o.write(&sys, 0x50, 0x02); // CR2 = QE set
+        o.write(&sys, 0x50, 0x00);
+        prog(&mut o, &sys, 0x35, 0, 1, true);
+        assert_eq!(o.read(&sys, 0x50) & 0xFF, 0x02, "RDSR2 reads back CR2 QE");
+        // DTR readback: IR=0x718E with ISIZE=1 must decode instr 0x71
+        // (first byte in IR[15:8]) and return the CR2 pair.
+        o.write(&sys, 0x00, 1);
+        o.write(&sys, 0x40, 1); // DLR=1 (2 bytes)
+        o.write(&sys, 0x100, (1 << 24) | (1 << 4)); // DMODE=1, ISIZE=1
+        o.write(&sys, 0x110, 0x718E);
+        o.write(&sys, 0x00, 1 | (1 << 28));
+        crate::system::set_access_width(1);
+        assert_eq!(o.read(&sys, 0x50) & 0xFF, 0x02, "DTR ReadCfg2 byte0 = CR2");
+        assert_eq!(o.read(&sys, 0x50) & 0xFF, 0x00, "DTR ReadCfg2 byte1");
+    }
+
+    #[test]
+    fn auto_poll_or_mode_and_mmap_lifecycle() {
+        let _l = OCTO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        let mut img = vec![0xFFu8; 64];
+        img[0x20..0x24].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let mut o = Octospi::with_flash("OCTOSPI2_T6", img);
+        o.write(&sys, 0x00, 1);
+        o.write(&sys, 0x100, 0x01);
+        o.write(&sys, 0x110, 0x06); // WREN -> SR1 = 0x02
+        // OR mode (CR.PMM bit23): match when ANY masked bit equals
+        // the match value. SR1=0x02, Mask=0x03, Match=0x01: bit0
+        // differs (0 vs 1), bit1 differs (1 vs 0) — no wait: bit1
+        // status=1 match=0 differs; bit0 status=0 match=1 differs
+        // -> no equal masked bit -> no match.
+        o.write(&sys, 0x88, 0x01); // PSMAR
+        o.write(&sys, 0x80, 0x03); // PSMKR
+        o.write(&sys, 0x24, 8);
+        o.write(&sys, 0x00, 1 | (2 << 28) | (1 << 23));
+        assert_eq!(o.read(&sys, 0x20) & 8, 0, "OR mode: no equal masked bit -> no SMF");
+        // Match=0x02: bit1 equal (1==1) -> OR match.
+        o.write(&sys, 0x88, 0x02);
+        o.write(&sys, 0x24, 8);
+        o.write(&sys, 0x00, 1 | (2 << 28) | (1 << 23));
+        assert_ne!(o.read(&sys, 0x20) & 8, 0, "OR mode: bit1 equal -> SMF");
+        assert_ne!(o.read(&sys, 0x20) & 2, 0, "OR mode match also latches TCF");
+        // AND mode (PMM=0), Match=0x01: bit0 differs -> no match.
+        o.write(&sys, 0x88, 0x01);
+        o.write(&sys, 0x24, 8);
+        o.write(&sys, 0x00, 1 | (2 << 28));
+        assert_eq!(o.read(&sys, 0x20) & 8, 0, "AND mode: bit0 mismatch -> no SMF");
+        // mmap lifecycle: FMODE=3 enters, image reads live; leaving drops.
+        assert!(!o.mmap_live());
+        o.write(&sys, 0x00, 1 | (3 << 28));
+        assert!(o.mmap_live(), "mmap live after FMODE=3");
+        assert_eq!(o.mmap_read(0x20), 0x4433_2211, "mmap word from image");
+        assert_eq!(o.mmap_read(0x21), 0xFF44_3322, "mmap unaligned assembly");
+        o.write(&sys, 0x00, 1);
+        assert!(!o.mmap_live(), "mmap dropped on FMODE!=3");
     }
 
     #[test]

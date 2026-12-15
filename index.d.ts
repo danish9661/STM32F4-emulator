@@ -325,9 +325,22 @@ export class STM32F4 {
   swdHalt(): void;
   swdResume(): void;
   swdStep(): number;
-  swdAddWatch(kind: number, addr: number, len: number): number;
+  swdAddBreakpoint(addr: number): number;
+  swdRemoveBreakpoint(slot: number): boolean;
+  swdAddWatch(kind: number | string, addr: number, len: number): number;
   swdRemoveWatch(slot: number): void;
-  swdTakeTrip(): number[];
+  swdTakeTrip(): Array<{ code: number; kind: string; source: string; addr: number; pc: number }>;
+  debug: {
+    halt(): void; run(): void; step(): number; halted(): boolean;
+    setBreakpoint(addr: number): number; clearBreakpoint(slot: number): boolean;
+    setWatchpoint(kind: number | string, addr: number, len: number): number;
+    clearWatchpoint(slot: number): void;
+    takeTrip(): Array<{ code: number; kind: string; source: string; addr: number; pc: number }>;
+    dpRead(addr: number): number; dpWrite(addr: number, v: number): void;
+    apRead(bank: number, reg: number): number; apWrite(bank: number, reg: number, v: number): void;
+    regRead(idx: number): number; regWrite(idx: number, v: number): boolean;
+    idcode(): number;
+  };
   swdDpRead(addr: number): number;
   swdDpWrite(addr: number, value: number): void;
   swdApRead(bank: number, reg: number): number;

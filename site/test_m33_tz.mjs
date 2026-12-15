@@ -12,7 +12,7 @@ const firmware = new Uint8Array(readFileSync(new URL('../firmware/m33_tz_fixture
 
 const emu = await createEmulator({
     firmware, bindings, svdXml, wasmInit: wasmBytes, svdFile: 'stm32u575.svd',
-    flash_size: 0x200000, ram_size: 0xC0000, v8m: true, tz: true,
+    flash_size: 0x200000, ram_size: 0xC0000, v8m: true, tz: true, tzen: false, // fixture secure boot opens NS SRAM via SAU only; TZEN=0 MPCBB reset (§5.4.6)
 });
 let uart = '';
 for (let i = 0; i < 200 && !uart.includes('NS resumed'); i++) {

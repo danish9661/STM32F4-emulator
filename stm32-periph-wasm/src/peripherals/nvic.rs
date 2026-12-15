@@ -2,10 +2,16 @@ use crate::system::{System, INSTRUCTION_COUNT};
 use std::sync::atomic::Ordering;
 use super::Peripheral;
 
-const IRQ_COUNT: usize = 160; // covers H7 vectors (BDMA 129-136, COMP1 137, ...)
+const IRQ_COUNT: usize = 512; // N6 vectors reach 472+ (UTIMER CMP0/1/OVF); H7 tops at 149
+/// Model CAPACITY (bitmap sizing) — not every chip's implemented line
+/// count. Per-map implemented counts live on `Nvic::irq_count`
+/// (SVD-derived in `Peripherals::from_svd`; the §147 widening to this
+/// capacity must not let F4-class firmware pend/enable nonexistent
+/// IRQs through STIR/ISER/ISPR — the `stir_pends_and_gates` pin).
 pub(crate) const NVIC_IRQ_COUNT: usize = IRQ_COUNT;
 const IRQ_OFFSET: i32 = 16;
 const REG_WORDS: usize = (IRQ_COUNT + 31) / 32;
+const PEND_WORDS: usize = (IRQ_COUNT + 16 + 127) / 128;
 
 pub mod irq {
     pub const SVC: i32 = -5;
@@ -15,6 +21,15 @@ pub mod irq {
 
 #[derive(Clone)]
 pub struct Nvic {
+    /// Implemented external-IRQ count for this map (lines 0..count
+    /// exist). Defaults to the 512-line capacity (minimal/dummy maps
+    /// and the AE3 stand-in, whose UTIMER lines 467/469/472 no SVD
+    /// interrupt list carries); `from_svd` narrows it per chip from
+    /// the SVD interrupt census (F407: 90, H7: 150, N657: 195).
+    /// Guest-visible surfaces gate on it — STIR pends nothing at or
+    /// above the count, ISER/ICER/ISPR/ICPR/IABR/ITNS words mask to
+    /// the implemented bits (RAZ/WI beyond), IPR bytes read 0 beyond.
+    pub irq_count: usize,
     pub systick_period: Option<u32>,
     pub last_systick_trigger: u64,
     /// SysTick CSR COUNTFLAG: set when the counter reaches 0 (the fire
@@ -27,8 +42,8 @@ pub struct Nvic {
     /// the exact clear count keeps read-to-clear exact while letting a
     /// later fire re-set it (the fire advances the count).
     pub systick_cf_cleared_at: u64,
-    /// Pending bitmap, halves: bit (16+irq) in pending[bit/128].
-    /// Two halves cover IRQ -16..239 (H7 vectors exceed the old u128).
+    /// Pending bitmap, 128-bit words: bit (16+irq) in
+    /// pending[bit/128]. PEND_WORDS words cover IRQ -16..511.
     /// S4/S5c note: enable/priority of external IRQs stay ABSOLUTE (one
     /// set); the STATE an external IRQ targets comes from `itns` —
     /// rsemu's design exactly. The six banked system exceptions
@@ -36,7 +51,7 @@ pub struct Nvic {
     /// no ITNS bit and, since S5c, split pending/active/priority per
     /// security state (`ns_pending`/`ns_active`/`ns_priority` below);
     /// each instance targets its own state.
-    pending: [u128; 2],
+    pending: [u128; PEND_WORDS],
     in_interrupt: bool,
     enable: [u32; REG_WORDS],
     pending_reg: [u32; REG_WORDS],
@@ -86,11 +101,12 @@ pub struct Nvic {
 impl Default for Nvic {
     fn default() -> Self {
         Self {
+            irq_count: IRQ_COUNT,
             systick_period: None,
             last_systick_trigger: 0,
             systick_countflag: false,
             systick_cf_cleared_at: u64::MAX,
-            pending: [0, 0],
+            pending: [0; PEND_WORDS],
             in_interrupt: false,
             enable: [0; REG_WORDS],
             pending_reg: [0; REG_WORDS],
@@ -120,6 +136,33 @@ impl Nvic {
         if idx >= REG_WORDS { None } else { Some((idx, mask)) }
     }
 
+    /// Set the implemented external-IRQ count for this map (clamped
+    /// to the 512-line capacity). Called by `from_svd` with the SVD
+    /// interrupt census; see the `irq_count` field doc.
+    pub fn set_irq_count(&mut self, n: usize) {
+        self.irq_count = n.clamp(1, IRQ_COUNT);
+    }
+
+    /// Whether external IRQ `irq` exists on this map.
+    pub fn irq_implemented(&self, irq: i32) -> bool {
+        irq >= 0 && (irq as usize) < self.irq_count
+    }
+
+    /// Implemented-bits mask for ISER-style register word `word`
+    /// (word w covers IRQs w*32..w*32+31): whole words beyond the
+    /// count are 0 (RAZ/WI), the partial word keeps only its
+    /// implemented low bits.
+    fn word_mask(&self, word: usize) -> u32 {
+        let base = word * 32;
+        if base >= self.irq_count {
+            0
+        } else if base + 32 <= self.irq_count {
+            u32::MAX
+        } else {
+            (1u32 << (self.irq_count - base)) - 1
+        }
+    }
+
     fn pend_idx(irq: i32) -> (usize, u128) {
         let bit = (IRQ_OFFSET + irq) as u32;
         ((bit / 128) as usize, 1u128 << (bit % 128))
@@ -136,7 +179,7 @@ impl Nvic {
         self.pending[(bit / 128) as usize] &= !(1u128 << (bit % 128));
     }
     fn pend_any(&self) -> bool {
-        self.pending[0] | self.pending[1] != 0 || self.ns_pending != 0
+        self.pending.iter().any(|&w| w != 0) || self.ns_pending != 0
     }
 
     /// S5c: exception number (irq+16) of a banked system exception, or
@@ -176,6 +219,10 @@ impl Nvic {
     /// `SetPending`). For banked exceptions `ns` selects the instance;
     /// for everything else the absolute pending bit is used.
     pub fn pend_inst(&mut self, irq: i32, ns: bool, on: bool) {
+        // Nonexistent external lines cannot pend/clear (per-map count).
+        if irq >= 0 && !self.irq_implemented(irq) {
+            return;
+        }
         if let Some(exc) = Self::banked_exc_num(irq) {
             if ns && crate::system::tz_active() {
                 if on {
@@ -277,6 +324,13 @@ impl Nvic {
     }
 
     pub fn set_intr_pending(&mut self, irq: i32) {
+        // Nonexistent external lines cannot pend (per-map count; the
+        // capacity gate in irq_reg_idx alone let STIR 500 pend on F4
+        // maps after the 512 widening — stir.rs gates too, this keeps
+        // internal model pends of absent lines from latching bits).
+        if irq >= 0 && !self.irq_implemented(irq) {
+            return;
+        }
         // S5c: banked system exceptions pend the CURRENT state's
         // instance under TrustZone (a fault/SVC/SysTick raised in NS
         // state pends the NS instance); everything else is absolute.
@@ -297,6 +351,9 @@ impl Nvic {
     }
 
     pub fn clear_pending(&mut self, irq: i32) {
+        if irq >= 0 && !self.irq_implemented(irq) {
+            return;
+        }
         if Self::pend_targets_ns(irq) {
             self.pend_inst(irq, true, false);
             return;
@@ -322,7 +379,7 @@ impl Nvic {
     /// Hot path (called once per executed instruction): plain field read,
     /// no atomics — the NVIC lives behind one RefCell borrow already held
     /// by the caller sequence.
-    pub fn pending_bits(&self) -> [u128; 2] {
+    pub fn pending_bits(&self) -> [u128; PEND_WORDS] {
         self.pending
     }
 
@@ -351,6 +408,9 @@ impl Nvic {
         if irq < 0 {
             return true;
         }
+        if !self.irq_implemented(irq) {
+            return false;
+        }
         match Self::irq_reg_idx(irq) {
             Some((idx, mask)) => self.enable[idx] & mask != 0,
             None => false,
@@ -360,7 +420,7 @@ impl Nvic {
     /// S4: whether an external IRQ targets Non-secure state (ITNS bit).
     /// System exceptions return false here (banked — see field comment).
     pub fn targets_ns(&self, irq: i32) -> bool {
-        if irq < 0 {
+        if irq < 0 || !self.irq_implemented(irq) {
             return false;
         }
         match Self::irq_reg_idx(irq) {
@@ -381,7 +441,7 @@ impl Nvic {
     /// Programmed IPR priority byte for an external IRQ (raw as written;
     /// firmware writes its shifted values, ordered consistently).
     pub fn ext_priority(&self, irq: i32) -> u8 {
-        if irq >= 0 && (irq as usize) < IRQ_COUNT {
+        if self.irq_implemented(irq) {
             self.priority[irq as usize]
         } else {
             0
@@ -445,7 +505,7 @@ impl Nvic {
     /// Highest-priority bit in `pending` that is deliverable (system
     /// exception, or external IRQ with ISER set). Returns None if none.
     fn next_deliverable_pending(&self) -> Option<u32> {
-        for half in 0..2 {
+        for half in 0..PEND_WORDS {
             let mut pend = self.pending[half];
             while pend != 0 {
                 let bit = half as u32 * 128 + pend.trailing_zeros();
@@ -493,7 +553,7 @@ impl Nvic {
                 consider(exc);
             }
         } else {
-            for half in 0..2 {
+            for half in 0..PEND_WORDS {
                 let mut pend = self.pending[half];
                 while pend != 0 {
                     let bit = half as u32 * 128 + pend.trailing_zeros();
@@ -515,7 +575,7 @@ impl Nvic {
             }
         }
         if ns_view {
-            for half in 0..2 {
+            for half in 0..PEND_WORDS {
                 let mut pend = self.pending[half];
                 while pend != 0 {
                     let bit = half as u32 * 128 + pend.trailing_zeros();
@@ -536,7 +596,7 @@ impl Nvic {
     }
 
     pub fn get_and_clear_next_intr_pending(&mut self) -> Option<i32> {
-        for half in 0..2 {
+        for half in 0..PEND_WORDS {
             let mut pend = self.pending[half];
             while pend != 0 {
             let bit = half as u32 * 128 + pend.trailing_zeros();
@@ -652,38 +712,43 @@ impl Peripheral for Nvic {
         // RAZ in every NVIC register from Non-secure state.
         let ns_view = crate::system::tz_active() && !crate::system::current_secure();
         match offset {
-            0x00..=0x1C if offset < 4 * REG_WORDS as u32 => {
+            0x00..=0x43 if offset < 4 * REG_WORDS as u32 => {
                 let i = (offset / 4) as usize;
-                if ns_view { self.enable[i] & self.itns[i] } else { self.enable[i] }
+                let v = self.enable[i] & self.word_mask(i);
+                if ns_view { v & self.itns[i] } else { v }
             }
-            0x80..=0x9C if offset < 0x80 + 4 * REG_WORDS as u32 => {
+            0x80..=0xC3 if offset < 0x80 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x80) / 4) as usize;
-                if ns_view { self.enable[i] & self.itns[i] } else { self.enable[i] }
+                let v = self.enable[i] & self.word_mask(i);
+                if ns_view { v & self.itns[i] } else { v }
             }
-            0x100..=0x11C if offset < 0x100 + 4 * REG_WORDS as u32 => {
+            0x100..=0x143 if offset < 0x100 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x100) / 4) as usize;
-                if ns_view { self.pending_reg[i] & self.itns[i] } else { self.pending_reg[i] }
+                let v = self.pending_reg[i] & self.word_mask(i);
+                if ns_view { v & self.itns[i] } else { v }
             }
-            0x180..=0x19C if offset < 0x180 + 4 * REG_WORDS as u32 => {
+            0x180..=0x1C3 if offset < 0x180 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x180) / 4) as usize;
-                if ns_view { self.pending_reg[i] & self.itns[i] } else { self.pending_reg[i] }
+                let v = self.pending_reg[i] & self.word_mask(i);
+                if ns_view { v & self.itns[i] } else { v }
             }
-            0x200..=0x21C if offset < 0x200 + 4 * REG_WORDS as u32 => {
+            0x200..=0x243 if offset < 0x200 + 4 * REG_WORDS as u32 => {
                 // IABR - Active Bit Register
                 let i = ((offset - 0x200) / 4) as usize;
-                if ns_view { self.active[i] & self.itns[i] } else { self.active[i] }
+                let v = self.active[i] & self.word_mask(i);
+                if ns_view { v & self.itns[i] } else { v }
             }
-            0x280..=0x29C if offset < 0x280 + 4 * REG_WORDS as u32 => {
+            0x280..=0x2C3 if offset < 0x280 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x280) / 4) as usize;
                 if crate::system::tz_active() {
                     // NVIC_ITNS (ARMv8-M offset 0x280): RAZ from NS state.
-                    if ns_view { 0 } else { self.itns[i] }
+                    if ns_view { 0 } else { self.itns[i] & self.word_mask(i) }
                 } else {
                     // IABR alternate alias (pre-S4 behavior, tz off).
-                    self.active[i]
+                    self.active[i] & self.word_mask(i)
                 }
             }
-            0x300..=0x4EF => {
+            0x300..=0x4FF => {
                 // IPR: the model always receives an aligned full word (the
                 // bus layer merged byte/halfword accesses already), so
                 // unpack all four priority bytes — writing only byte 0
@@ -692,7 +757,7 @@ impl Peripheral for Nvic {
                 let mut w = 0u32;
                 for i in 0..4 {
                     let idx = base + i;
-                    let b = if idx < IRQ_COUNT && !(ns_view && !self.targets_ns(idx as i32)) { self.priority[idx] as u32 } else { 0 };
+                    let b = if idx < self.irq_count && !(ns_view && !self.targets_ns(idx as i32)) { self.priority[idx] as u32 } else { 0 };
                     w |= b << (8 * i);
                 }
                 w
@@ -706,16 +771,18 @@ impl Peripheral for Nvic {
         // (rsemu write_word_tz); masks computed per word below.
         let ns_view = crate::system::tz_active() && !crate::system::current_secure();
         match offset {
-            0x280..=0x29C if offset < 0x280 + 4 * REG_WORDS as u32 => {
+            0x280..=0x2C3 if offset < 0x280 + 4 * REG_WORDS as u32 => {
                 // NVIC_ITNS: Secure-writable only (S4); inert with tz off
                 // (the 0x280 window is the IABR alias there, read-only).
                 let i = ((offset - 0x280) / 4) as usize;
                 if crate::system::tz_active() && crate::system::current_secure() {
-                    self.itns[i] = value;
+                    self.itns[i] = value & self.word_mask(i);
                 }
             }
-            0x00..=0x1C if offset < 4 * REG_WORDS as u32 => {
+            0x00..=0x43 if offset < 4 * REG_WORDS as u32 => {
                 let i = (offset / 4) as usize;
+                // WI beyond the implemented count (per-map law).
+                let value = value & self.word_mask(i);
                 let value = if ns_view { value & self.itns[i] } else { value };
                 let was = self.enable[i];
                 self.enable[i] |= value;
@@ -730,14 +797,16 @@ impl Peripheral for Nvic {
                     self.publish_any_pending();
                 }
             }
-            0x80..=0x9C if offset < 0x80 + 4 * REG_WORDS as u32 => {
+            0x80..=0xC3 if offset < 0x80 + 4 * REG_WORDS as u32 => {
                 let i = ((offset - 0x80) / 4) as usize;
+                let value = value & self.word_mask(i);
                 let value = if ns_view { value & self.itns[i] } else { value };
                 self.enable[i] &= !value;
             }
-             0x100..=0x11C if offset < 0x100 + 4 * REG_WORDS as u32 => {
+             0x100..=0x143 if offset < 0x100 + 4 * REG_WORDS as u32 => {
                 // ISPR - Set Pending Register
                 let i = ((offset - 0x100) / 4) as usize;
+                let value = value & self.word_mask(i);
                 let value = if ns_view { value & self.itns[i] } else { value };
                 let new_pending = value & !self.pending_reg[i];
                 self.pending_reg[i] |= value;
@@ -748,9 +817,10 @@ impl Peripheral for Nvic {
                 }
                 self.publish_any_pending();
             }
-            0x180..=0x19C if offset < 0x180 + 4 * REG_WORDS as u32 => {
+            0x180..=0x1C3 if offset < 0x180 + 4 * REG_WORDS as u32 => {
                 // ICPR - Clear Pending Register
                 let i = ((offset - 0x180) / 4) as usize;
+                let value = value & self.word_mask(i);
                 let value = if ns_view { value & self.itns[i] } else { value };
                 let cleared = self.pending_reg[i] & value;
                 self.pending_reg[i] &= !value;
@@ -761,17 +831,17 @@ impl Peripheral for Nvic {
                 }
                 self.publish_any_pending();
             }
-            0x200..=0x21C if offset < 0x200 + 4 * REG_WORDS as u32 => {
+            0x200..=0x243 if offset < 0x200 + 4 * REG_WORDS as u32 => {
                 // IABR - Active Bit Register (read-only by software writes)
             }
-            0x300..=0x4EF => {
+            0x300..=0x4FF => {
                 let base = (offset - 0x300) as usize;
                 for i in 0..4 {
                     let idx = base + i;
                     if ns_view && !self.targets_ns(idx as i32) {
                         continue; // Secure-targeted IPR byte: WI from NS
                     }
-                    if idx < IRQ_COUNT {
+                    if idx < self.irq_count {
                         // Only the top nibble is implemented (4 priority
                         // bits, F4/H7 NVIC): low bits read back 0. FreeRTOS
                         // probes this by writing 0xFF to IPR0 and masking
@@ -881,6 +951,81 @@ mod tests {
         nvic.write(&sys, 0x300, 0x50AF_C33C);
         assert_eq!(nvic.read(&sys, 0x300), 0x50A0_C030, "low nibbles dropped per byte");
         assert_eq!(nvic.ext_priority(2), 0xA0);
+    }
+
+    /// N6-class wide vectors: UTIMER compare IRQs 467/469/472 must
+    /// pend, enable (ISER word 14+) and deliver. Pre-widening the
+    /// 160-IRQ model dropped them (REG_WORDS gate in set_intr_pending,
+    /// 2-word pending bitmap), which hung AE3 boot inside
+    /// mp_hal_delay_ms's WFE timeout (the UTIMER wake never fired).
+    #[test]
+    fn wide_irq_467_pends_enables_and_delivers() {
+        let sys = crate::system::test_dummy_system();
+        let mut nvic = Nvic::default();
+        nvic.set_intr_pending(467);
+        assert!(nvic.irq_pending(467), "IRQ467 pending bit stored");
+        assert!(!nvic.has_pending(), "disabled IRQ is not deliverable");
+        // ISER word 14 (offset 0x38 from the NVIC window base) must
+        // accept the enable write and read it back — the register-arm
+        // patterns capped at 8 words dropped word 14 silently.
+        nvic.write(&sys, 0x38, 1u32 << 19);
+        assert_eq!(nvic.read(&sys, 0x38), 1u32 << 19, "ISER14 write/readback");
+        assert!(nvic.has_pending(), "enabled IRQ467 deliverable");
+        assert_eq!(nvic.get_pending_vector(), 467 + 16);
+        nvic.take_pending_irq(467);
+        assert!(!nvic.irq_pending(467), "taken clears pending");
+        assert_eq!(nvic.active[467 / 32] >> (467 % 32) & 1, 1, "ACTIVE set");
+    }
+
+    /// Per-map count law (the stir_pends_and_gates regression class):
+    /// with an F407-class count (90 lines), STIR/ISER/ISPR/IPR above
+    /// the count are RAZ/WI and internal pends latch nothing, while
+    /// the partial word (ISER2, IRQs 64..89) keeps its implemented
+    /// bits. Restoring the 512 capacity re-enables IRQ467 end to end
+    /// (the wide_irq_467 semantics) — both coexist per map.
+    #[test]
+    fn per_map_irq_count_gates_registers_and_stir() {
+        let sys = crate::system::test_dummy_system();
+        let mut nvic = Nvic::default();
+        nvic.set_irq_count(90); // F407 census: max IRQ89 + 1
+        // ISER2 partial word: bits 0..25 (IRQ64..89) implemented.
+        nvic.write(&sys, 0x08, 0xFFFF_FFFF);
+        assert_eq!(nvic.read(&sys, 0x08), 0x03FF_FFFF, "ISER2 masked to implemented bits");
+        // ISER14 (IRQ467's word) is entirely beyond the count: WI/RAZ.
+        nvic.write(&sys, 0x38, 0xFFFF_FFFF);
+        assert_eq!(nvic.read(&sys, 0x38), 0, "ISER14 RAZ on a 90-line map");
+        // ISPR14 likewise, and a direct internal pend latches nothing.
+        nvic.write(&sys, 0x138, 0xFFFF_FFFF);
+        assert_eq!(nvic.read(&sys, 0x138), 0, "ISPR14 RAZ");
+        nvic.set_intr_pending(467);
+        assert!(!nvic.irq_pending(467), "pend of nonexistent line dropped");
+        assert!(!nvic.has_pending(), "nothing deliverable");
+        // IPR: IRQ88/89 bytes keep their top-nibble priorities,
+        // IRQ90/91 in the same word read 0; IRQ500 reads 0.
+        nvic.write(&sys, 0x358, 0xFFFF_FFFF);
+        assert_eq!(nvic.read(&sys, 0x358), 0x0000_F0F0, "IPR88..91 gated by count");
+        nvic.write(&sys, 0x4F4, 0xFFFF_FFFF);
+        assert_eq!(nvic.read(&sys, 0x4F4), 0, "IPR500 RAZ");
+        assert_eq!(nvic.ext_priority(500), 0, "ext_priority beyond count = 0");
+        assert_eq!(nvic.ext_priority(89), 0xF0, "ext_priority(89) kept");
+
+        // STIR through the real peripheral on the dummy map (fresh
+        // Peripherals, count narrowed to 90): 89 pends, 90/500 do not;
+        // at full capacity 467 pends.
+        crate::system::set_tz_active(false);
+        crate::system::set_cpu_context(true, false);
+        let mut stir = crate::peripherals::stir::Stir;
+        sys.p.nvic.borrow_mut().set_irq_count(90);
+        stir.write(&sys, 0, 89);
+        assert!(sys.p.nvic.borrow().irq_pending(89), "STIR89 pends at count 90");
+        sys.p.nvic.borrow_mut().clear_pending(89);
+        stir.write(&sys, 0, 90);
+        stir.write(&sys, 0, 500);
+        assert!(!sys.p.nvic.borrow().irq_pending(90), "STIR90 ignored at count 90");
+        assert!(!sys.p.nvic.borrow().irq_pending(500), "STIR500 ignored at count 90");
+        sys.p.nvic.borrow_mut().set_irq_count(NVIC_IRQ_COUNT);
+        stir.write(&sys, 0, 467);
+        assert!(sys.p.nvic.borrow().irq_pending(467), "STIR467 pends at capacity");
     }
 
     /// Unarmed SysTick (period None) never pends, however far the

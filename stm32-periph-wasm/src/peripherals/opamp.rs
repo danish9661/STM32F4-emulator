@@ -33,11 +33,17 @@ const OTR_MASK: u32 = 0x1F | (0x1F << 8);
 
 #[derive(Default)]
 pub struct Opamp {
-    /// 0 = H7 masks, 1 = L4 masks, 2 = G4 unmasked word store.
+    /// 0 = H7 masks, 1 = L4 masks, 2 = G4 plain word store (see `g4`).
     mask_mode: u8,
     csr: [u32; 3],
     otr: [u32; 3],
     hsotr: [u32; 3],
+    /// G4 register words: OPAMP1..6_CSR @+0x00..0x14 then
+    /// OPAMP1..6_TCMR @+0x18..0x2C (stm32g474/g491/g431 SVDs, stride 4 —
+    /// NOT the H7 0x10-stride CSR/OTR/HSOTR pages the stride decode
+    /// below serves modes 0/1). Plain store; the TCMR LOCK bit's
+    /// freeze is not modelled (documented store, mode-2 contract).
+    g4: [u32; 12],
 }
 
 impl Opamp {
@@ -62,6 +68,9 @@ impl Peripheral for Opamp {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+        if self.mask_mode == 2 {
+            return if offset % 4 == 0 && offset < 0x30 { self.g4[(offset / 4) as usize] } else { 0 };
+        }
         let i = (offset / 0x10) as usize;
         if i >= 3 {
             return 0;
@@ -75,6 +84,12 @@ impl Peripheral for Opamp {
     }
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
+        if self.mask_mode == 2 {
+            if offset % 4 == 0 && offset < 0x30 {
+                self.g4[(offset / 4) as usize] = value;
+            }
+            return;
+        }
         let i = (offset / 0x10) as usize;
         if i >= 3 {
             return;

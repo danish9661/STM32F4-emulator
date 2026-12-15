@@ -56,30 +56,60 @@
 //! Capture units (live datapath): CPT1R/CPT2R latch the timer CNT on
 //! the enabled CPTxCR sources — SWCPT (bit 0, software write trigger,
 //! self-clears), UDPCPT (bit 1, at the repetition-expired update
-//! event; latches PER, the end-of-period count) and EXEV1..10CPT
-//! (bits 2..11, external events injected by the harness via
+//! event; latches PER, the end-of-period count), EXEV1..10CPT (bits
+//! 2..11, external events injected by the harness via
 //! `hrtim_inject_event` — the model has no EEFx pin layer, the same
-//! seam as tim_inject_capture). CPTx flags (ISR bits 7/8) latch and
-//! pend via DIER CPTxIE; CPTxR is read-only on silicon (writes ignored
-//! here too) and DIR (bit 16) reads 0 (up-count only). Cross-timer
-//! capture trigger bits (CPTxCR[31:12]) stay stored: the HAL header
-//! exports no capture-trigger attribution and the SVD blocks do not
-//! cover the destination timer's own events, so the mapping is not
-//! verifiable from in-repo sources — guessing it would be silent
-//! wrongness.
+//! seam as tim_inject_capture) and the cross-timer sources (bits
+//! 12..31: RM0440 §28.3.14 Capture + per-timer SVD CPT1xCR fields —
+//! five 4-bit groups [SET,RST,CMP1,CMP2] for the five other timers,
+//! rotation table CPT_SRC below; output-1 set/reset edges come from
+//! the apply_latch choke point, compares from the tick batch).
+//! CPTx flags (ISR bits 7/8) latch and pend via DIER CPTxIE; CPTxR is
+//! read-only on silicon (writes ignored here too) and DIR (bit 16)
+//! reads 0 (up-count only). Cross-timer captures latch the
+//! destination CNT at tick-batch granularity (same documented
+//! simplification as the TIMEVNT crossbar).
+//!
+//! Chopper (live datapath, OUTR CHPx): RM0440 §28.3.16 — the output
+//! is ANDed with a carrier: an unmodulated start pulse of
+//! (STRPW+1)*16 fHRTIM ticks, then carrier period 16*(CARFRQ+1)
+//! ticks at CARDTY/8 duty (CARDTY=0: start pulse only). Applied in
+//! `output_level` before polarity (Figure 269 order), phase anchored
+//! at the physical rising edge; fault/idle overrides still win. The
+//! HAL table the earlier header called RM-only is in
+//! `stm32g4xx_hal_hrtim.h` (HRTIM_CHOPPER_* defines) — same numbers.
+//!
+//! Burst mode (live datapath): RM0440 §28.3.15 + BMCR/BMTRGR register
+//! descriptions. Trigger (SW bit — software, self-clearing — or the
+//! BMTRG timer/master event bits) enters the idle phase for
+//! BMCMPR+1 burst clocks, then RUN until BMPER+1; single-shot ends
+//! at the period wrap (BMSTAT clears, BMPER flag ISR bit 17 pends
+//! via BMPERIE), continuous repeats until BMSTAT is written 0
+//! (rc_w0) or BME clears. Burst clocks: BMCLK=0..5/11 roll-over
+//! events or 10 = fHRTIM/(1<<BMPRSC). During idle, outputs with
+//! IDLEM=1 sit at IDLES (DIDL delays entry by the output deadtime),
+//! and TxBM/MTBM timers are held reset. Documented simplifications:
+//! idle phase is anchored at the trigger (Figure 263's continuous
+//! rotation offset differs; lengths are exact); BMCLK=6..9 on-chip
+//! event clocks and the OCHPEV trigger are pin-layer stores; the
+//! EEV7/EEV8 triggers ride `hrtim_inject_event` (TAEEV7/TDEEV8 arm a
+//! pending flag consumed at the next period); BMPREN preload
+//! transfers on BME enable / period end with the RM write-ordering
+//! quirk (a BMPER write blocks transfer until BMCMPR is written).
+//!
+//! ADC triggers (live datapath): RM0440 §28.3.20 + Figure 278/279 +
+//! ADC1R..4R/ADCER register descriptions. Events matching
+//! ADC1R..4R (ORed source bits per trigger) or the single-source
+//! ADCER fields (triggers 5..10) fire through the per-trigger
+//! postscaler (ADCPSx: every PSC+1-th event) into every Adc instance,
+//! which converts iff its CFGR EXTSEL/JEXTSEL names that trigger
+//! (RM Table 67; see `Adc::hrtim_adc_trigger`). External-event
+//! sources ride `hrtim_inject_event`. Stores: ADCUR preload-update
+//! source selection (writes are immediate here, the documented
+//! PREEN-off behavior) and ADROM center-aligned postscaler gating
+//! (up-counting model only).
 //!
 //! Documented stores (read-back correct, no datapath):
-//! - Chopper (CHPxR): CHPFRQ's carrier-frequency table is RM0440-only
-//!   (not in the in-repo SVD/HAL excerpts), so the carrier phase
-//!   cannot be computed honestly; STRTPW/CHPDTY/CHPFRQ store.
-//! - Burst mode (BMCR/BMTRG/BMCMPR/BMPER): the burst counter is
-//!   clocked by BMCLK (timer counters or external-event pins — the
-//!   EEV sources need the absent pin layer) with BMPRSC prescaler
-//!   ratios and BMOM continuous/idle modes; a software-trigger-only
-//!   subset would mis-model BMSTAT/BMPER timing, so stores stand.
-//! - ADC trigger routing (ADCxR/ADCER/ADCUR/ADCPSx): no cross-
-//!   peripheral trigger fabric exists (the DMAMUX-less seam documented
-//!   in mdma.rs); the ADC models cannot be triggered from here.
 //! - Push-pull/single-pulse modes in CR, external-event filtering
 //!   (EECRx/EEFxR — EXEV capture reads the unfiltered event; the
 //!   filter/latch datapath needs the pin layer), DLL calibration
@@ -113,6 +143,44 @@ const TIMEVNT: [[(usize, usize); 9]; 6] = [
     [(0, 3), (1, 2), (1, 3), (2, 0), (2, 1), (3, 0), (3, 1), (5, 2), (5, 3)], // E
     [(0, 2), (1, 0), (1, 3), (2, 0), (2, 3), (3, 2), (3, 3), (4, 1), (4, 2)], // F
 ];
+
+/// Cross-timer capture groups (RM0440 §28.3.14 Capture; per-timer SVD
+/// CPT1xCR fields): CPTxCR bits 12..31 hold five 4-bit groups
+/// [SET,RST,CMP1,CMP2] (low->high) for the five OTHER timers.
+/// CPT_SRC[dst][g] = source timer of group g (bit 12+4g).
+const CPT_SRC: [[usize; 5]; 6] = [
+    [5, 1, 2, 3, 4], // A: F,B,C,D,E
+    [0, 5, 2, 3, 4], // B: A,F,C,D,E
+    [0, 1, 5, 3, 4], // C: A,B,F,D,E
+    [0, 1, 2, 5, 4], // D: A,B,C,F,E
+    [0, 1, 2, 3, 5], // E: A,B,C,D,F
+    [0, 1, 2, 3, 4], // F: A,B,C,D,E
+];
+
+/// BMTRG timer-event bit positions (RM0440 BMTRGR register desc +
+/// CMSIS HRTIM_BMTRGR_*_Pos; -1 = no such bit for that timer):
+/// [rst, rep, cmp1, cmp2] per timer A..F. Master sits at bits
+/// 1..6 (RST, REP, CMP1..4).
+const BMTRG_TIMER_BITS: [[i32; 4]; 6] = [
+    [7, 8, 9, 10],   // A
+    [11, 12, 13, 14], // B
+    [15, 16, 17, -1], // C (no CMP2)
+    [19, 20, -1, 22], // D (no CMP1)
+    [-1, 24, 25, 26], // E (no RST)
+    [18, 21, 23, -1], // F (no CMP2)
+];
+
+/// One event as seen by the ADC-trigger source decode (RM0440
+/// §28.3.20 Figures 278/279). TimerPer doubles as the reset/
+/// roll-over source (up-counting model: reset == roll-over).
+#[derive(Clone, Copy)]
+enum AdcEv {
+    MCmp(usize),
+    MPer,
+    TCmp { t: usize, c: usize },
+    TPer { t: usize },
+    Ext(u32),
+}
 
 const TIMER_X: usize = 6;
 
@@ -148,6 +216,7 @@ struct HtTimer {
     eef3: u32,
     latch: [bool; 2],
     phys: [bool; 2],
+    rise_at: [u64; 2], // instruction count of the last physical rise (chopper phase anchor)
     pend: [Option<u64>; 2], // due instruction count for a delayed rise
     phase: u64,             // prescaler remainder (instructions)
 }
@@ -159,7 +228,7 @@ impl Default for HtTimer {
             cmp: [0; 4], cmp1c: 0, cpt: [0; 2], dt: 0,
             set: [0; 2], rst: [0; 2], eef1: 0, eef2: 0, rstsrc: 0, chp: 0,
             cptcr: [0; 2], outr: 0, fltr: 0, cr2: 0, eef3: 0,
-            latch: [false; 2], phys: [false; 2], pend: [None; 2], phase: 0,
+            latch: [false; 2], phys: [false; 2], rise_at: [0; 2], pend: [None; 2], phase: 0,
         }
     }
 }
@@ -192,8 +261,30 @@ pub struct Hrtim {
     odsr: u32,
     bmcr: u32,
     bmtrg: u32,
+    /// Active burst compare/period (BMPER/BMCMPR writes land here
+    /// directly when BMPREN=0; preload copies transfer on BME enable
+    /// and period end when BMPREN=1 — RM0440 §28.3.15).
     bmcmpr: u32,
     bmper: u32,
+    bmcmpr_pre: u32,
+    bmper_pre: u32,
+    /// RM quirk: a BMPER write blocks the preload transfer until
+    /// BMCMPR is written again (register-pair consistency).
+    bmper_blocked: bool,
+    bm_active: bool, // BMSTAT
+    bm_cnt: u16,
+    bm_phase: u64, // prescaled-fHRTIM burst-clock remainder (instructions)
+    bm_idle_since: u64,
+    bm_pend_a7: bool, // TAEEV7 armed by an injected EEV7
+    bm_pend_d8: bool, // TDEEV8 armed by an injected EEV8
+    /// ADC trigger source registers ADC1R..4R + ADCER, postscaler
+    /// registers ADCPS1/2 and per-trigger event counters.
+    adc_trg: [u32; 4],
+    adcer: u32,
+    adcur: u32, // store (update-source selection, see module doc)
+    adcps1: u32,
+    adcps2: u32,
+    adc_psc_cnt: [u32; 10],
     dllcr: u32,
     fltinr1: u32,
     fltinr2: u32,
@@ -210,7 +301,13 @@ impl Default for Hrtim {
             master: HtMaster::default(),
             timers: Default::default(),
             cr1: 0, isr: 0, ier: 0, odsr: 0,
-            bmcr: 0, bmtrg: 0, bmcmpr: 0, bmper: 0, dllcr: 0,
+            bmcr: 0, bmtrg: 0, bmcmpr: 0, bmper: 0,
+            bmcmpr_pre: 0, bmper_pre: 0, bmper_blocked: false,
+            bm_active: false, bm_cnt: 0, bm_phase: 0, bm_idle_since: 0,
+            bm_pend_a7: false, bm_pend_d8: false,
+            adc_trg: [0; 4], adcer: 0, adcur: 0, adcps1: 0, adcps2: 0,
+            adc_psc_cnt: [0; 10],
+            dllcr: 0,
             fltinr1: 0, fltinr2: 0, misc: [0; 64],
             irqs: [67, 68, 69, 70, 71, 72, 74, 73], // G474 SVD
             fault_inputs: [false; 6],
@@ -276,6 +373,248 @@ impl Hrtim {
                 self.do_capture(sys, x, u, cnt);
             }
         }
+        // ADC trigger external-event sources (ADC1R bits 5..9 =
+        // EEV1..5 on trig 1/3, ADC2R bits 5..9 = EEV6..10 on trig
+        // 2/4; ADCER single-source decodes in adc_src_matches).
+        for trg in 1..=10u32 {
+            if Self::adc_src_matches(trg, AdcEv::Ext(ev), &self.adc_trg, self.adcer) {
+                self.adc_postscale_fire(sys, trg);
+            }
+        }
+        // Burst external triggers: EEV7/EEV8 immediate (BMTRG bits
+        // 29/30), TAEEV7/TDEEV8 (bits 27/28) arm a pending flag the
+        // next timer period consumes in tick2.
+        if ev == 7 {
+            if self.bmtrg & (1 << 27) != 0 {
+                self.bm_pend_a7 = true;
+            }
+            if self.bmtrg & (1 << 29) != 0 {
+                self.burst_trigger(sys);
+            }
+        }
+        if ev == 8 {
+            if self.bmtrg & (1 << 28) != 0 {
+                self.bm_pend_d8 = true;
+            }
+            if self.bmtrg & (1 << 30) != 0 {
+                self.burst_trigger(sys);
+            }
+        }
+    }
+
+    /// Cross-timer capture on a timer output-1 latch edge (RM0440
+    /// §28.3.14): SET bits fire on inactive->active, RST bits on
+    /// active->inactive, of the SOURCE timer's output 1. Called from
+    /// `apply_latch` (the single latch choke point) with the
+    /// destination CNT at batch granularity.
+    fn capture_on_out1_edge(&mut self, sys: &System, src: usize, rising: bool) {
+        for dst in 0..TIMER_X {
+            if dst == src {
+                continue;
+            }
+            let g = CPT_SRC[dst].iter().position(|&s| s == src).unwrap();
+            let bit = 12 + 4 * g + if rising { 0 } else { 1 };
+            for u in 0..2 {
+                if self.timers[dst].cptcr[u] & (1 << bit) != 0 {
+                    let cnt = self.timers[dst].cnt;
+                    self.do_capture(sys, dst, u, cnt);
+                }
+            }
+        }
+    }
+
+    /// ADC-trigger source decode (RM0440 §28.3.20): triggers 1/3
+    /// share the ADC1R bitfield, 2/4 the ADC2R bitfield; 5..10 are
+    /// single-source ADCER fields (5-bit codes at offsets
+    /// 0/5/10/16/21/26; odd triggers use the EEV1..5/CMP3,4 code
+    /// table, even triggers EEV6..10/CMP2,4 — ADCER register desc).
+    fn adc_src_matches(trg: u32, ev: AdcEv, adc_trg: &[u32; 4], adcer: u32) -> bool {
+        // Per-timer bit/code bases. trig1fam timer bits (ADC1R):
+        // CMP2 base [10,15,20,24,28] (F absent), PER [13,18,23,27,31],
+        // RST [14,19,-,-,-]. trig2fam (ADC2R): CMP2 base
+        // [10,14,18,23,28], PER [13,17,21,26,-], RST [-,-,22,27,31].
+        const B1: [i32; 6] = [10, 15, 20, 24, 28, -1];
+        const P1: [i32; 6] = [13, 18, 23, 27, 31, -1];
+        const R1: [i32; 6] = [14, 19, -1, -1, -1, -1];
+        const B2: [i32; 6] = [10, 14, 18, 23, 28, -1];
+        const P2: [i32; 6] = [13, 17, 21, 26, -1, -1];
+        const R2: [i32; 6] = [-1, -1, 22, 27, 31, -1];
+        // ADCER odd (5/7/9): CMP3 base codes [10,14,18,21,24], TF
+        // CMP2=27; PER [12,16,20,23,26,30], RST [13,17,-,-,-,31].
+        // ADCER even (6/8/10): CMP2 base [10,13,16,20,24,28];
+        // PER [12,15,18,22,-,31], RST [-,-,19,23,27,-].
+        const AC: [i32; 6] = [10, 14, 18, 21, 24, 27];
+        const AP: [i32; 6] = [12, 16, 20, 23, 26, 30];
+        const AR: [i32; 6] = [13, 17, -1, -1, -1, 31];
+        const BC: [i32; 6] = [10, 13, 16, 20, 24, 28];
+        const BP: [i32; 6] = [12, 15, 18, 22, -1, 31];
+        const BR: [i32; 6] = [-1, -1, 19, 23, 27, -1];
+        let bit = |reg: u32, b: i32| b >= 0 && (reg >> b) & 1 != 0;
+        if trg <= 4 {
+            let reg = adc_trg[(trg - 1) as usize];
+            let fam2 = trg % 2 == 0; // trig 2/4 use the ADC2R bitfield
+            let (cb, pb, rb) = if fam2 { (B2, P2, R2) } else { (B1, P1, R1) };
+            return match ev {
+                AdcEv::MCmp(i) => bit(reg, i as i32),
+                AdcEv::MPer => bit(reg, 4),
+                AdcEv::Ext(n) => {
+                    // bits 5..9: trig1/3 = EEV1..5, trig2/4 = EEV6..10
+                    let idx = if fam2 { n.wrapping_sub(6) } else { n.wrapping_sub(1) };
+                    idx < 5 && bit(reg, 5 + idx as i32)
+                }
+                AdcEv::TCmp { t, c } => {
+                    // ADC sources are CMP2/3/4 (c = 1,2,3 here)
+                    c >= 1 && bit(reg, cb[t] + (c as i32 - 1))
+                }
+                AdcEv::TPer { t } => bit(reg, pb[t]) || bit(reg, rb[t]),
+            };
+        }
+        // Triggers 5..10: single-source ADCER decode.
+        const OFF: [u32; 6] = [0, 5, 10, 16, 21, 26];
+        let code = (adcer >> OFF[(trg - 5) as usize]) & 0x1F;
+        let odd = trg % 2 == 1;
+        let (cb, pb, rb) = if odd { (AC, AP, AR) } else { (BC, BP, BR) };
+        let code_of = |ev: AdcEv| -> Option<u32> {
+            match ev {
+                AdcEv::MCmp(i) => Some(i as u32),
+                AdcEv::MPer => Some(4),
+                AdcEv::Ext(n) => {
+                    if odd {
+                        (1..=5).contains(&n).then_some(4 + n)
+                    } else {
+                        (6..=10).contains(&n).then_some(n - 1)
+                    }
+                }
+                AdcEv::TCmp { t, c } => {
+                    // Odd table codes CMP3 (c=2) at base, CMP4 (c=3)
+                    // at base+1, CMP2 (c=1) only for timer F (27);
+                    // even table codes CMP2 (c=1) at base, CMP4 at
+                    // base+1 (E also has CMP3 at base+1, CMP4 base+2).
+                    let b = cb[t];
+                    if b < 0 {
+                        return None;
+                    }
+                    let v = if odd {
+                        match (t, c) {
+                            (5, 1) => 27, // odd table: TF codes are 27/28/29
+                            (5, 2) => 28,
+                            (5, 3) => 29,
+                            (_, 2) => b as u32,
+                            (_, 3) => b as u32 + 1,
+                            _ => return None,
+                        }
+                    } else if t == 4 {
+                        match c {
+                            1 => 24,
+                            2 => 25,
+                            3 => 26,
+                            _ => return None,
+                        }
+                    } else {
+                        match c {
+                            1 => b as u32,
+                            3 => b as u32 + 1,
+                            _ => return None,
+                        }
+                    };
+                    Some(v)
+                }
+                AdcEv::TPer { t } => {
+                    // PER and RST codes differ; either may be the
+                    // programmed source — encode PER here and let the
+                    // caller also test the RST code via TPerRst below.
+                    let p = pb[t];
+                    if p >= 0 { Some(p as u32) } else { None }
+                }
+            }
+        };
+        if code_of(ev) == Some(code) {
+            return true;
+        }
+        // Reset-source codes fire on the same roll-over event.
+        if let AdcEv::TPer { t } = ev {
+            let r = rb[t];
+            return r >= 0 && code == r as u32;
+        }
+        false
+    }
+
+    /// Per-trigger postscaler (ADCPSx[4:0]): fire on every
+    /// (PSC+1)-th matched event, then broadcast to all ADC
+    /// instances (each converts iff its EXTSEL names the trigger).
+    fn adc_postscale_fire(&mut self, sys: &System, trg: u32) {
+        let (reg, off) = if trg <= 5 {
+            (self.adcps1, (trg - 1) * 6)
+        } else {
+            (self.adcps2, (trg - 6) * 6)
+        };
+        let psc = (reg >> off) & 0x1F;
+        self.adc_psc_cnt[(trg - 1) as usize] += 1;
+        if self.adc_psc_cnt[(trg - 1) as usize] % (psc + 1) != 0 {
+            return;
+        }
+        for slot in &sys.p.peripherals {
+            // try_borrow: our own slot is borrowed by the tick/write
+            // caller right now; ADC slots never are. Skip borrowed.
+            let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
+            if let Some(adc) = b.as_any_mut().downcast_mut::<crate::peripherals::adc::Adc>() {
+                adc.hrtim_adc_trigger(trg, false);
+                adc.hrtim_adc_trigger(trg, true);
+            }
+        }
+    }
+
+    /// Burst idle phase (BMSTAT set and counter inside the idle
+    /// window BMCMPR+1 clocks — RM0440 §28.3.15).
+    fn bm_idle_phase(&self) -> bool {
+        self.bm_active && (self.bm_cnt as u32) <= self.bmcmpr
+    }
+
+    /// Start a burst operation (RM0440 §28.3.15): no-op while BME=0
+    /// or a burst is already on going (not re-triggerable).
+    fn burst_trigger(&mut self, sys: &System) {
+        let _ = sys;
+        if self.bmcr & 1 == 0 || self.bm_active {
+            return;
+        }
+        self.bm_active = true;
+        self.bm_cnt = 0;
+        self.bm_idle_since = instruction_count();
+        if self.bmcr & (1 << 16) != 0 {
+            self.master.cnt = 0;
+        }
+        for x in 0..TIMER_X {
+            if self.bmcr & (1 << (17 + x)) != 0 {
+                self.timers[x].cnt = 0;
+            }
+        }
+    }
+
+    /// Burst period wrap: BMPER flag + IRQ, preload transfer,
+    /// single-shot termination (RM0440 §28.3.15).
+    fn burst_period_end(&mut self, sys: &System) {
+        self.isr |= 1 << 17;
+        self.pend_common(sys);
+        if self.bmcr & (1 << 10) != 0 && !self.bmper_blocked {
+            self.bmcmpr = self.bmcmpr_pre;
+            self.bmper = self.bmper_pre;
+        }
+        self.bm_idle_since = instruction_count();
+        if self.bmcr & (1 << 1) == 0 {
+            self.bm_active = false; // single-shot: idle sequence done
+        }
+    }
+
+    /// One burst-clock tick (roll-over clocked sources).
+    fn burst_clock(&mut self, sys: &System) {
+        if !self.bm_active {
+            return;
+        }
+        self.bm_cnt += 1;
+        if (self.bm_cnt as u32) > self.bmper {
+            self.bm_cnt = 0;
+            self.burst_period_end(sys);
+        }
     }
 
     fn pend_master(&self, sys: &System) {
@@ -285,7 +624,8 @@ impl Hrtim {
     }
 
     fn pend_common(&self, sys: &System) {
-        if self.isr & self.ier & 0x7F != 0 {
+        // FLT1..6/SYSFLT (bits 0..6) + BMPER (bit 17).
+        if self.isr & self.ier & (0x7F | (1 << 17)) != 0 {
             self.pend(sys, self.irqs[7]);
         }
     }
@@ -349,6 +689,7 @@ impl Hrtim {
             if now >= due {
                 t.pend[o] = None;
                 t.phys[o] = true;
+                t.rise_at[o] = due;
             }
         }
     }
@@ -361,17 +702,50 @@ impl Hrtim {
         }
     }
 
+    /// Chopper carrier level at instruction `now` (RM0440 §28.3.16):
+    /// start pulse (STRPW+1)*16 ticks unmodulated, then a carrier of
+    /// period 16*(CARFRQ+1) at CARDTY/8 duty (0 = start pulse only).
+    /// 1 fHRTIM tick = 1 instruction in this model (counter law).
+    fn chopper_high(&self, x: usize, o: usize, now: u64) -> bool {
+        let t = &self.timers[x];
+        let chp_bit = if o == 0 { 6 } else { 22 };
+        if t.outr & (1 << chp_bit) == 0 {
+            return true;
+        }
+        let carfrq = (t.chp & 0xF) as u64;
+        let cardty = (t.chp >> 4) & 0x7;
+        let strpw = ((t.chp >> 7) & 0xF) as u64;
+        let start = (strpw + 1) * 16;
+        let el = now.saturating_sub(t.rise_at[o]);
+        if el < start {
+            return true;
+        }
+        if cardty == 0 {
+            return false;
+        }
+        let period = 16 * (carfrq + 1);
+        ((el - start) % period) * 8 < period * cardty as u64
+    }
+
     /// Apply a new latch level to output (x, o) with deadtime insertion.
-    fn apply_latch(&mut self, x: usize, o: usize, newv: bool, now: u64) {
-        let t = &mut self.timers[x];
-        if t.latch[o] == newv {
+    fn apply_latch(&mut self, sys: &System, x: usize, o: usize, newv: bool, now: u64) {
+        if self.timers[x].latch[o] == newv {
             return;
         }
+        // Cross-timer capture on output-1 edges (the latch is the
+        // set/reset event source; deadtime shapes phys, not the event).
+        if o == 0 {
+            self.capture_on_out1_edge(sys, x, newv);
+        }
+        let t = &mut self.timers[x];
         t.latch[o] = newv;
         let dten = t.outr & (1 << 8) != 0;
         if !dten {
             t.pend[o] = None;
             t.phys[o] = newv;
+            if newv {
+                t.rise_at[o] = now;
+            }
             return;
         }
         if newv {
@@ -382,6 +756,7 @@ impl Hrtim {
             let d = Self::dead_inst(t, true);
             if d == 0 {
                 t.phys[o] = true;
+                t.rise_at[o] = now;
                 t.pend[o] = None;
             } else {
                 t.phys[o] = false;
@@ -415,12 +790,28 @@ impl Hrtim {
                 _ => {}
             }
         }
+        // Burst idle phase (RM0440 §28.3.15 Table 250): IDLEM=1
+        // outputs sit at IDLES (DIDL delays entry by this output's
+        // deadtime, output inactive meanwhile). IDLEM=0 outputs are
+        // unaffected. Fault above still wins (RM priority law).
+        let idlem_bit = if o == 0 { 2 } else { 18 };
+        if self.bm_idle_phase() && (t.outr >> idlem_bit) & 1 != 0 {
+            let didl_bit = if o == 0 { 7 } else { 23 };
+            if (t.outr >> didl_bit) & 1 != 0
+                && now < self.bm_idle_since + Self::dead_inst(t, o == 0)
+            {
+                return 0;
+            }
+            let bit = if o == 0 { 3 } else { 19 };
+            return ((t.outr >> bit) & 1) as u32;
+        }
         if !self.oden(x, o) {
             // Idle level: IDLES1 bit3, IDLES2 bit19.
             let bit = if o == 0 { 3 } else { 19 };
             return ((t.outr >> bit) & 1) as u32;
         }
-        let mut v = t.phys[o];
+        // Chopper (Figure 269: carrier AND before polarity insertion).
+        let mut v = t.phys[o] && self.chopper_high(x, o, now);
         let polbit = if o == 0 { 1 } else { 17 };
         if (t.outr >> polbit) & 1 != 0 {
             v = !v;
@@ -513,7 +904,11 @@ impl Hrtim {
 
         // ---- Master counter ----
         let mut mev: Vec<EvSrc> = Vec::new();
-        if self.master.mcr & (1 << 16) != 0 {
+        let mut mrep = false; // master repetition event this batch
+        // Burst hold (MTBM): counter stopped + reset during idle phase.
+        if self.bm_idle_phase() && (self.bmcr >> 16) & 1 != 0 {
+            self.master.cnt = 0;
+        } else if self.master.mcr & (1 << 16) != 0 {
             let div = CKPSC_DIV[(self.master.mcr & 7) as usize];
             let total = self.master.phase + dt;
             let ticks = total / div;
@@ -535,6 +930,7 @@ impl Hrtim {
                             if self.master.rep_cnt == 0 {
                                 self.master.misr |= (1 << 4) | (1 << 6); // MREP|MUPD
                                 self.master.rep_cnt = self.master.rep;
+                                mrep = true;
                             } else {
                                 self.master.rep_cnt -= 1;
                             }
@@ -552,6 +948,11 @@ impl Hrtim {
         // ---- Sub-timers ----
         let mut tev: Vec<EvSrc> = Vec::new();
         for x in 0..TIMER_X {
+            // Burst hold (TxBM): counter stopped + reset during idle.
+            if self.bm_idle_phase() && (self.bmcr >> (17 + x)) & 1 != 0 {
+                self.timers[x].cnt = 0;
+                continue;
+            }
             let cen_bit = 17 + x;
             if self.master.mcr & (1 << cen_bit) == 0 {
                 continue;
@@ -624,12 +1025,147 @@ impl Hrtim {
                     if s || r {
                         self.pend_timer(sys, x);
                         if r {
-                            self.apply_latch(x, o, false, now);
+                            self.apply_latch(sys, x, o, false, now);
                         } else if s {
-                            self.apply_latch(x, o, true, now);
+                            self.apply_latch(sys, x, o, true, now);
                         }
                     }
                 }
+            }
+        }
+
+        // ---- Cross-timer compare captures (batch granularity) ----
+        for ev in &tev {
+            if let EvSrc::TimerCmp { t, c } = *ev {
+                if c >= 2 {
+                    continue;
+                }
+                for dst in 0..TIMER_X {
+                    if dst == t {
+                        continue;
+                    }
+                    let g = CPT_SRC[dst].iter().position(|&s| s == t).unwrap();
+                    let bit = 12 + 4 * g + 2 + c;
+                    for u in 0..2 {
+                        if self.timers[dst].cptcr[u] & (1 << bit) != 0 {
+                            let cnt = self.timers[dst].cnt;
+                            self.do_capture(sys, dst, u, cnt);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Burst triggers (not re-triggerable while active) ----
+        if self.bmcr & 1 != 0 && !self.bm_active {
+            let bt = self.bmtrg;
+            let has_mper = mev.iter().any(|e| matches!(e, EvSrc::MasterPer));
+            let mut trig = (bt & 2 != 0 && has_mper) || (bt & 4 != 0 && mrep);
+            for i in 0..4 {
+                if bt & (1 << (3 + i)) != 0
+                    && mev.iter().any(|e| matches!(e, EvSrc::MasterCmp(j) if *j == i))
+                {
+                    trig = true;
+                }
+            }
+            for t in 0..TIMER_X {
+                let b = BMTRG_TIMER_BITS[t];
+                let hit = |bit: i32, p: &dyn Fn(&EvSrc) -> bool| {
+                    bit >= 0 && bt & (1u32 << bit) != 0 && tev.iter().any(|e| p(e))
+                };
+                if hit(b[0], &|e| matches!(e, EvSrc::TimerPer { t: tt } if *tt == t))
+                    || hit(b[1], &|e| matches!(e, EvSrc::TimerUpd { t: tt } if *tt == t))
+                    || hit(b[2], &|e| matches!(e, EvSrc::TimerCmp { t: tt, c: 0 } if *tt == t))
+                    || hit(b[3], &|e| matches!(e, EvSrc::TimerCmp { t: tt, c: 1 } if *tt == t))
+                {
+                    trig = true;
+                }
+            }
+            if trig {
+                self.burst_trigger(sys);
+            }
+        }
+        // TAEEV7/TDEEV8: armed by inject_event, consumed at the next
+        // period of timer A/D (RM0440 §28.3.15 Figure 264).
+        if self.bm_pend_a7 && tev.iter().any(|e| matches!(e, EvSrc::TimerPer { t: 0 })) {
+            self.bm_pend_a7 = false;
+            self.burst_trigger(sys);
+        }
+        if self.bm_pend_d8 && tev.iter().any(|e| matches!(e, EvSrc::TimerPer { t: 3 })) {
+            self.bm_pend_d8 = false;
+            self.burst_trigger(sys);
+        }
+
+        // ---- Burst clocks ----
+        if self.bm_active {
+            match (self.bmcr >> 2) & 0xF {
+                0 => {
+                    let n = mev.iter().filter(|e| matches!(e, EvSrc::MasterPer)).count();
+                    for _ in 0..n {
+                        self.burst_clock(sys);
+                    }
+                }
+                11 => {
+                    let n = tev.iter().filter(|e| matches!(e, EvSrc::TimerPer { t: 5 })).count();
+                    for _ in 0..n {
+                        self.burst_clock(sys);
+                    }
+                }
+                c @ 1..=5 => {
+                    let t = (c - 1) as usize;
+                    let n = tev.iter().filter(|e| matches!(e, EvSrc::TimerPer { t: tt } if *tt == t)).count();
+                    for _ in 0..n {
+                        self.burst_clock(sys);
+                    }
+                }
+                10 => {
+                    // Prescaled fHRTIM: 1 burst tick per 2^BMPRSC
+                    // instructions (model clock law).
+                    let div = 1u64 << ((self.bmcr >> 6) & 0xF);
+                    let total = self.bm_phase + dt;
+                    let n = total / div;
+                    self.bm_phase = total % div;
+                    if n > 0 && self.bm_active {
+                        let tot = self.bm_cnt as u64 + n;
+                        let per = self.bmper as u64 + 1;
+                        if tot >= per {
+                            self.bm_cnt = (tot % per) as u16;
+                            self.burst_period_end(sys);
+                        } else {
+                            self.bm_cnt = tot as u16;
+                        }
+                    }
+                }
+                _ => {} // 6..9: on-chip event clocks — pin-layer store
+            }
+        }
+
+        // ---- ADC trigger routing (postscaled, broadcast) ----
+        {
+            let mut fires: Vec<u32> = Vec::new();
+            let mut consider = |aev: AdcEv, fires: &mut Vec<u32>| {
+                for trg in 1..=10u32 {
+                    if Self::adc_src_matches(trg, aev, &self.adc_trg, self.adcer) {
+                        fires.push(trg);
+                    }
+                }
+            };
+            for ev in &mev {
+                match *ev {
+                    EvSrc::MasterCmp(i) => consider(AdcEv::MCmp(i), &mut fires),
+                    EvSrc::MasterPer => consider(AdcEv::MPer, &mut fires),
+                    _ => {}
+                }
+            }
+            for ev in &tev {
+                match *ev {
+                    EvSrc::TimerCmp { t, c } => consider(AdcEv::TCmp { t, c }, &mut fires),
+                    EvSrc::TimerPer { t } => consider(AdcEv::TPer { t }, &mut fires),
+                    _ => {}
+                }
+            }
+            for trg in fires {
+                self.adc_postscale_fire(sys, trg);
             }
         }
     }
@@ -699,10 +1235,17 @@ impl Hrtim {
                     self.timers[x].rst[o] = v;
                 }
                 // SST (bit 0 of SETxR): software set takes effect now.
+                // SRT (bit 0 of RSTxR): software reset, symmetric.
                 if is_set && v & 1 != 0 {
                     let now = instruction_count();
                     self.timers[x].isr |= if o == 0 { 1 << 9 } else { 1 << 11 };
-                    self.apply_latch(x, o, true, now);
+                    self.apply_latch(sys, x, o, true, now);
+                    self.pend_timer(sys, x);
+                }
+                if !is_set && v & 1 != 0 {
+                    let now = instruction_count();
+                    self.timers[x].isr |= if o == 0 { 1 << 10 } else { 1 << 12 };
+                    self.apply_latch(sys, x, o, false, now);
                     self.pend_timer(sys, x);
                 }
             }
@@ -778,10 +1321,18 @@ impl Hrtim {
             0x14 => 0, // OENR reads 0 (write-only command register)
             0x18 => 0, // ODISR read 0
             0x1C => self.odsr,
-            0x20 => self.bmcr,
+            0x20 => self.bmcr | if self.bm_active { 1 << 31 } else { 0 }, // BMSTAT
             0x24 => self.bmtrg,
             0x28 => self.bmcmpr,
             0x2C => self.bmper,
+            0x3C => self.adc_trg[0],
+            0x40 => self.adc_trg[1],
+            0x44 => self.adc_trg[2],
+            0x48 => self.adc_trg[3],
+            0x78 => self.adcer,
+            0x7C => self.adcur,
+            0x80 => self.adcps1,
+            0x84 => self.adcps2,
             0x4C => self.dllcr,
             0x50 => self.fltinr1,
             0x54 => self.fltinr2,
@@ -822,11 +1373,11 @@ impl Hrtim {
                         for o in 0..2 {
                             if self.timers[x].rst[o] & (1 << 1) != 0 {
                                 self.timers[x].isr |= if o == 0 { 1 << 10 } else { 1 << 12 };
-                                self.apply_latch(x, o, false, now);
+                                self.apply_latch(sys, x, o, false, now);
                             }
                             if self.timers[x].set[o] & (1 << 1) != 0 {
                                 self.timers[x].isr |= if o == 0 { 1 << 9 } else { 1 << 11 };
-                                self.apply_latch(x, o, true, now);
+                                self.apply_latch(sys, x, o, true, now);
                             }
                         }
                         self.pend_timer(sys, x);
@@ -844,10 +1395,56 @@ impl Hrtim {
             0x14 => self.odsr |= v & 0xFFF,          // OENR write-1 set
             0x18 => self.odsr &= !(v & 0xFFF),        // ODISR write-1 clear
             0x1C => { /* ODSR is read-only */ }
-            0x20 => self.bmcr = v & !(1u32 << 31),      // BMSTAT read-only, stays 0
-            0x24 => self.bmtrg = v,
-            0x28 => self.bmcmpr = v & 0xFFFF,
-            0x2C => self.bmper = v & 0xFFFF,
+            0x20 => {
+                // BMSTAT is rc_w0: writing bit31=0 terminates the burst
+                // early (RM0440 BMCR desc); BME 0->1 with BMPREN
+                // transfers the preload pair (unless BMPER-blocked).
+                if v & (1 << 31) == 0 {
+                    self.bm_active = false;
+                }
+                if v & 1 != 0 && self.bmcr & 1 == 0
+                    && (v >> 10) & 1 != 0 && !self.bmper_blocked
+                {
+                    self.bmcmpr = self.bmcmpr_pre;
+                    self.bmper = self.bmper_pre;
+                }
+                if v & 1 == 0 {
+                    self.bm_active = false; // BME=0 terminates too
+                }
+                self.bmcr = v & !(1u32 << 31);
+            }
+            0x24 => {
+                // SW (bit 0) is set-by-software / cleared-by-hardware.
+                self.bmtrg = v & !1;
+                if v & 1 != 0 {
+                    self.burst_trigger(sys);
+                }
+            }
+            0x28 => {
+                // BMCMPR write unblocks a pending BMPER preload transfer.
+                if (self.bmcr >> 10) & 1 != 0 {
+                    self.bmcmpr_pre = v & 0xFFFF;
+                    self.bmper_blocked = false;
+                } else {
+                    self.bmcmpr = v & 0xFFFF;
+                }
+            }
+            0x2C => {
+                if (self.bmcr >> 10) & 1 != 0 {
+                    self.bmper_pre = v & 0xFFFF;
+                    self.bmper_blocked = true;
+                } else {
+                    self.bmper = v & 0xFFFF;
+                }
+            }
+            0x3C => self.adc_trg[0] = v,
+            0x40 => self.adc_trg[1] = v,
+            0x44 => self.adc_trg[2] = v,
+            0x48 => self.adc_trg[3] = v,
+            0x78 => self.adcer = v,
+            0x7C => self.adcur = v,
+            0x80 => self.adcps1 = v,
+            0x84 => self.adcps2 = v,
             0x4C => self.dllcr = v,
             0x50 => {
                 self.fltinr1 = v;
@@ -1204,6 +1801,147 @@ mod tests {
         assert_eq!(p.read(&sys, TA + 0x30, 4), 0x0777, "captured value, DIR=0");
         p.write(&sys, TA + 0x30, 4, 0xBEEF); // CPT1R write: read-only reg
         assert_eq!(p.read(&sys, TA + 0x30, 4), 0x0777, "write ignored");
+    }
+
+    #[test]
+    fn chopper_carrier_modulates_output() {
+        // RM0440 §28.3.16: carrier period 16*(CARFRQ+1) fHRTIM ticks,
+        // duty CARDTY/8, start pulse (STRPW+1)*16 ticks unmodulated.
+        // Model clock: 1 instruction = 1 fHRTIM tick.
+        let p = g474();
+        let sys = test_dummy_system();
+        // CHPAR: CARFRQ=0 (period 16), CARDTY=4 (50%), STRPW=0 (start 16)
+        p.write(&sys, TA + 0x58, 4, 4 << 4);
+        p.write(&sys, TA + 0x64, 4, 1 << 6); // OUTAR CHP1
+        p.write(&sys, COM + 0x14, 4, 1); // OENR TA1
+        p.write(&sys, TA + 0x3C, 4, 1); // SETA1R SST: reference rises now
+        assert_eq!(out(&p, 0, 0), 1, "start pulse high at rise");
+        adv(&p, &sys, 15);
+        assert_eq!(out(&p, 0, 0), 1, "still in start pulse (16 ticks)");
+        adv(&p, &sys, 1); // t=16: carrier phase 0
+        assert_eq!(out(&p, 0, 0), 1, "carrier high phase");
+        adv(&p, &sys, 8); // t=24: carrier low half
+        assert_eq!(out(&p, 0, 0), 0, "carrier low half chops the output");
+        adv(&p, &sys, 8); // t=32: next carrier period
+        assert_eq!(out(&p, 0, 0), 1, "carrier high again");
+        // CARDTY=0: only the start pulse, then silence while latched.
+        p.write(&sys, TA + 0x64, 4, 0); // CHP1 off (silicon: may not edit while active; model stores)
+        p.write(&sys, TA + 0x58, 4, 0); // CARDTY=0
+        p.write(&sys, TA + 0x40, 4, 1); // RSTA1R SRT: reference falls
+        assert_eq!(out(&p, 0, 0), 0, "reference reset");
+        p.write(&sys, TA + 0x64, 4, 1 << 6); // CHP1 on again
+        p.write(&sys, TA + 0x3C, 4, 1); // SST: rises again
+        adv(&p, &sys, 15);
+        assert_eq!(out(&p, 0, 0), 1, "CARDTY=0 start pulse present");
+        adv(&p, &sys, 1);
+        assert_eq!(out(&p, 0, 0), 0, "CARDTY=0: no carrier after start pulse");
+        p.write(&sys, TA + 0x64, 4, 0); // chopper off exposes the latch
+        assert_eq!(out(&p, 0, 0), 1, "latch still high under CARDTY=0 silence");
+    }
+
+    #[test]
+    fn burst_single_shot_sw_trigger_idles_outputs() {
+        // RM0440 §28.3.15 + BMCR/BMTRG register desc: SW trigger enters
+        // idle (BMCMPR+1 burst clocks), run resumes, single-shot ends
+        // at BMPER wrap with the BMPER flag (common ISR bit 17).
+        let p = g474();
+        let sys = test_dummy_system();
+        p.write(&sys, TA + 0x00, 4, 1 << 3); // CONT
+        p.write(&sys, TA + 0x14, 4, 99); // PERA
+        p.write(&sys, TA + 0x64, 4, 1 << 2); // IDLEM1=1, IDLES1=0 (idle forces 0)
+        p.write(&sys, COM + 0x14, 4, 1); // OENR TA1
+        p.write(&sys, TA + 0x3C, 4, 1); // SST latch high
+        p.write(&sys, MST + 0x00, 4, 1 << 17); // TACEN
+        assert_eq!(out(&p, 0, 0), 1, "running before burst");
+        // BMCLK=1010 (prescaled fHRTIM), BMPRSC=2 (/4), BME=1, single-shot
+        p.write(&sys, COM + 0x28, 4, 2); // BMCMPR idle = 3 clocks
+        p.write(&sys, COM + 0x2C, 4, 4); // BMPER period = 5 clocks
+        p.write(&sys, COM + 0x10, 4, 1 << 17); // IER BMPERIE
+        p.write(&sys, COM + 0x20, 4, (10 << 2) | (2 << 6) | 1); // BMCR
+        p.write(&sys, COM + 0x24, 4, 1); // BMTRG SW
+        assert_ne!(p.read(&sys, COM + 0x20, 4) & (1 << 31), 0, "BMSTAT set on trigger");
+        assert_eq!(out(&p, 0, 0), 0, "idle phase forces IDLES1=0");
+        adv(&p, &sys, 11);
+        assert_eq!(out(&p, 0, 0), 0, "still idle (3 clocks x 4 inst)");
+        adv(&p, &sys, 1); // 3rd burst clock: cnt=3 > BMCMPR -> run
+        assert_eq!(out(&p, 0, 0), 1, "run resumes after idle period");
+        adv(&p, &sys, 8); // period wrap (5 clocks) ends single-shot
+        assert_eq!(p.read(&sys, COM + 0x20, 4) & (1 << 31), 0, "BMSTAT clears at burst end");
+        assert_ne!(p.read(&sys, COM + 0x08, 4) & (1 << 17), 0, "BMPER flag latched");
+        assert!(sys.p.nvic.borrow().irq_pending(73), "BMPERIE pends FLT IRQ");
+    }
+
+    #[test]
+    fn capture_cross_timer_cmp_and_output_set() {
+        // RM0440 §28.3.14 Capture: other timers' CMP1/2 and output-1
+        // set/reset trigger captures. SVD CPT1ACR (Timer A): bits
+        // 16..19 = TB group [SET,RST,CMP1,CMP2] low->high.
+        let p = g474();
+        let sys = test_dummy_system();
+        p.write(&sys, TB + 0x00, 4, 1 << 3); // CONT
+        p.write(&sys, TB + 0x14, 4, 99); // PERB
+        p.write(&sys, TB + 0x1C, 4, 10); // CMP1B
+        p.write(&sys, TA + 0x10, 4, 0x200); // CNTA preset (A not running)
+        p.write(&sys, TA + 0x5C, 4, 1 << 18); // CPT1ACR TBCMP1
+        p.write(&sys, MST + 0x00, 4, 1 << 18); // TBCEN
+        adv(&p, &sys, 15);
+        assert_eq!(p.read(&sys, TA + 0x30, 4) & 0xFFFF, 0x200, "TB CMP1 captured CNTA");
+        assert_ne!(p.read(&sys, TA + 0x04, 4) & (1 << 7), 0, "CPT1 flag from cross-timer CMP");
+        // Output-1 set: TB1 SST rising edge -> CPT2A via TB1SET (bit 16).
+        p.write(&sys, TA + 0x08, 4, 1 << 7); // clear CPT1
+        p.write(&sys, TA + 0x60, 4, 1 << 16); // CPT2ACR TB1SET
+        p.write(&sys, TB + 0x3C, 4, 1); // SETB1R SST: TB1 rises
+        assert_eq!(p.read(&sys, TA + 0x34, 4) & 0xFFFF, 0x200, "TB1 set captured CNTA");
+        assert_ne!(p.read(&sys, TA + 0x04, 4) & (1 << 8), 0, "CPT2 flag from TB1SET");
+    }
+
+    #[test]
+    fn adc_trigger_from_master_cmp_converts() {
+        // RM0440 §28.3.20 + Table 67: ADC1 regular EXTSEL=21 selects
+        // hrtim_adc_trg1; HRTIM ADC1R bit0 (AD1MC1) fires it on master
+        // CMP1. Real-map system so the cross-peripheral seam sees the
+        // ADC slot in sys.p.
+        use crate::system::adc_set_override;
+        adc_set_override("ADC1", 5, 0x555);
+        let p = g474();
+        let sys = crate::system::test_system_with_peripherals(
+            Peripherals::from_svd(
+                include_str!("../../../site/vendor/stm32g474.svd"),
+                crate::system::dummy_gpio(),
+                &crate::ext_devices::ExtDevices::default(),
+            ),
+        );
+        let _ = &p; // local map unused; all traffic via sys.p below
+        const ADC1: u32 = 0x5000_0000;
+        sys.p.write(&sys, ADC1 + 0x38, 4, 5); // SQR3 SQ1=ch5 (model conversion seat)
+        sys.p.write(&sys, ADC1 + 0x0C, 4, (21 << 5) | (1 << 10)); // CFGR EXTSEL=21 EXTEN=rising
+        assert_eq!((sys.p.read(&sys, ADC1 + 0x0C, 4) >> 5) & 0x1F, 21, "EXTSEL readback keeps bit9");
+        sys.p.write(&sys, ADC1 + 0x08, 4, 1); // CR ADEN
+        sys.p.write(&sys, COM + 0x3C, 4, 1); // HRTIM ADC1R AD1MC1
+        sys.p.write(&sys, MST + 0x14, 4, 99); // MPER
+        sys.p.write(&sys, MST + 0x1C, 4, 10); // MCMP1
+        sys.p.write(&sys, MST + 0x00, 4, (1 << 3) | (1 << 16)); // CONT|MCEN
+        for _ in 0..60 {
+            INSTRUCTION_COUNT.fetch_add(10, Relaxed);
+            for slot in &sys.p.peripherals {
+                slot.peripheral.borrow_mut().tick(&sys);
+            }
+            if sys.p.read(&sys, ADC1 + 0x00, 4) & (1 << 2) != 0 { break; }
+        }
+        assert_ne!(sys.p.read(&sys, ADC1 + 0x00, 4) & (1 << 2), 0, "EOC from HRTIM trigger");
+        assert_eq!(sys.p.read(&sys, ADC1 + 0x40, 4) & 0xFFF, 0x555, "DR = channel 5 override");
+        // Source deselected: no further conversions.
+        sys.p.write(&sys, COM + 0x3C, 4, 0);
+        let _ = sys.p.read(&sys, ADC1 + 0x40, 4); // EOC cleared by DR read
+        let _ = sys.p.read(&sys, ADC1 + 0x00, 4); // ISR read
+        for _ in 0..30 {
+            INSTRUCTION_COUNT.fetch_add(10, Relaxed);
+            for slot in &sys.p.peripherals {
+                slot.peripheral.borrow_mut().tick(&sys);
+            }
+        }
+        assert_eq!(sys.p.read(&sys, ADC1 + 0x00, 4) & (1 << 2), 0, "no EOC after deselect");
+        crate::system::adc_clear_override("ADC1", 5);
     }
 
     #[test]

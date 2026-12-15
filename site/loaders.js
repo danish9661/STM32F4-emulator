@@ -67,9 +67,9 @@ export function parseElf(bytes, flashSize = 0x100000, ramSize = 0x20000) {
     for (let i = 0; i < phnum; i++) {
         const o = phoff + i * phentsize;
         if (u32(o) !== 1) continue; // PT_LOAD
-        const off = u32(o + 4), vaddr = u32(o + 8), filesz = u32(o + 16), memsz = u32(o + 20);
+        const off = u32(o + 4), vaddr = u32(o + 8), paddr = u32(o + 12), filesz = u32(o + 16), memsz = u32(o + 20);
         if (!filesz) continue;
-        segments.push({ vaddr, data: new Uint8Array(b.slice(off, off + filesz)), memsz });
+        segments.push({ vaddr, paddr, data: new Uint8Array(b.slice(off, off + filesz)), memsz });
     }
     if (segments.length === 0) throw new Error('ELF has no PT_LOAD segments — not a linked executable firmware (expected FLASH@0x08000000 / RAM@0x20000000 segments)');
 
@@ -89,6 +89,13 @@ export function parseElf(bytes, flashSize = 0x100000, ramSize = 0x20000) {
                 ' is outside the chip memory map (FLASH 0x' + FLASH_START.toString(16) + '-0x' + FLASH_END.toString(16) +
                 ', RAM 0x' + RAM_START.toString(16) + '-0x' + RAM_END.toString(16) + '); ' +
                 'check the linker script targets this chip');
+        }
+        // LMA placement (.data with VMA in RAM, LMA in FLASH): the guest
+        // crt0 copies .data from its flash LMA at boot, so the flash image
+        // must also carry the bytes at paddr (ELF load semantics; ODrive's
+        // fake_otp hw-version check hung on zeroed LMA otherwise).
+        if (seg.paddr >= FLASH_START && seg.paddr + seg.data.length <= FLASH_END && seg.paddr !== seg.vaddr) {
+            flash.set(seg.data, seg.paddr - FLASH_START);
         }
     }
 

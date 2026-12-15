@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
 use crate::peripherals::{Peripherals, gpio::GpioPorts};
@@ -42,6 +42,23 @@ static MDMA_LINK_PENDING: AtomicBool = AtomicBool::new(false);
 pub fn mdma_link_pending() -> bool { MDMA_LINK_PENDING.load(Ordering::Relaxed) }
 pub(crate) fn set_mdma_link_pending(v: bool) { MDMA_LINK_PENDING.store(v, Ordering::Relaxed); }
 
+/// GPDMA linked-list fetch queued (peripherals/gpdma.rs latch): same
+/// contract as MDMA_LINK_PENDING — the CPU run loop peeks once per
+/// instruction and drains via `service_sync_dma`. The queue itself
+/// is per-system (WasmSystem.gpdma_link_fetches).
+static GPDMA_LINK_PENDING: AtomicBool = AtomicBool::new(false);
+pub fn gpdma_link_pending() -> bool { GPDMA_LINK_PENDING.load(Ordering::Relaxed) }
+pub(crate) fn set_gpdma_link_pending(v: bool) { GPDMA_LINK_PENDING.store(v, Ordering::Relaxed); }
+
+/// AE3 mailbox-USB staged guest-RAM job queued (peripherals/alif_usb.rs
+/// latch): the CPU run loop peeks this once per instruction (same class
+/// as MDMA_LINK_PENDING) and drains via cpu/mem.rs `service_sync_dma`,
+/// which owns guest RAM. The queue itself is per-system
+/// (WasmSystem.alif_usb_jobs).
+static ALIF_USB_JOB_PENDING: AtomicBool = AtomicBool::new(false);
+pub fn alif_usb_job_pending() -> bool { ALIF_USB_JOB_PENDING.load(Ordering::Relaxed) }
+pub(crate) fn set_alif_usb_job_pending(v: bool) { ALIF_USB_JOB_PENDING.store(v, Ordering::Relaxed); }
+
 static WATCHDOG_RESET_EVENT: AtomicBool = AtomicBool::new(false);
 // MPU master-enable latch (MPU_CTRL.ENABLE write). Level semantics follow
 // the register: clearing ENABLE clears this. The driver halts while set —
@@ -72,6 +89,20 @@ pub fn set_secure_only_active(v: bool) { SECURE_ONLY_ACTIVE.store(v, Ordering::R
 static TZ_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn tz_active() -> bool { TZ_ACTIVE.load(Ordering::Relaxed) }
 pub fn set_tz_active(v: bool) { TZ_ACTIVE.store(v, Ordering::Release); }
+// GTZC enforcement mirrors (RM0456 §5.4.2 lane): GTZC_PRESENT is the
+// hot-path gate for mem.rs (set by Peripherals::from_svd when the SVD
+// carries GTZC slots, cleared by reset_globals / the hardcoded map);
+// GTZC_TZEN is the option-bit state (default true = the TF-M target
+// reset fill 0xFFFFFFFF; set_tzen reseeds MPCBB). Enforcement itself
+// runs only in the full-TZ tier (tz_active) — see gtzc.rs.
+static GTZC_PRESENT: AtomicBool = AtomicBool::new(false);
+pub fn gtzc_present() -> bool { GTZC_PRESENT.load(Ordering::Relaxed) }
+pub(crate) fn set_gtzc_present(v: bool) { GTZC_PRESENT.store(v, Ordering::Relaxed); }
+static GTZC_TZEN: AtomicBool = AtomicBool::new(true);
+pub fn gtzc_tzen() -> bool { GTZC_TZEN.load(Ordering::Relaxed) }
+pub fn set_gtzc_tzen(v: bool) { GTZC_TZEN.store(v, Ordering::Relaxed); }
+#[inline]
+pub fn gtzc_enforcement() -> bool { TZ_ACTIVE.load(Ordering::Relaxed) && GTZC_PRESENT.load(Ordering::Relaxed) }
 // Current security state for the memory hot path (FlatMemory has no CPU
 // handle, like CURRENT_PRIV): true = Secure. Updated at every security
 // transition (switch_security) and reset (PE resets Secure).
@@ -131,15 +162,28 @@ pub fn periph_access_width() -> Option<usize> {
 pub(crate) fn unalign_trp() -> bool { UNALIGN_TRP.load(Ordering::Relaxed) }
 // Deferred alignment-fault channel: like the MPU data path, the faulting
 // access completes dropped and the UsageFault raises before the next
-// fetch (one-instruction imprecision, documented; flags exact).
+// fetch. The run loop restores the pre-instruction snapshot first
+// (cpu/mod.rs `apply_pend_precise`, S6 class 2), so the stacked frame is
+// precise for single-access instructions. Multi-loads keep the
+// sequential partial state (rsemu binds as it loads).
 static ALIGN_FAULT_VALID: AtomicBool = AtomicBool::new(false);
 static ALIGN_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
+/// Monotonic latch counter for the deferred fault channels: bumped on
+/// every SUCCESSFUL pend (first-wins guard passed). Multi-access decoder
+/// arms (LDM/POP/LDRD/VLDM…) snapshot it before their element loop and
+/// abort at the first element that changes it — partial-bind semantics
+/// (DDI 0403E.b B1.5.10: loaded-before stays bound, faulting/later
+/// untouched, base restored). Never reset (wrapping compare only).
+static FAULT_SEQ: AtomicU32 = AtomicU32::new(0);
+pub fn fault_seq() -> u32 { FAULT_SEQ.load(Ordering::Relaxed) }
+fn bump_fault_seq() { FAULT_SEQ.fetch_add(1, Ordering::Relaxed); }
 pub fn pend_align_fault(addr: u32) {
     if ALIGN_FAULT_VALID.load(Ordering::Relaxed) {
         return;
     }
     ALIGN_FAULT_ADDR.store(addr, Ordering::Relaxed);
     ALIGN_FAULT_VALID.store(true, Ordering::Release);
+    bump_fault_seq();
 }
 pub fn take_align_fault() -> Option<u32> {
     if ALIGN_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -156,7 +200,8 @@ pub fn align_fault_pending() -> bool {
 }
 // Deferred bus-fault channel (unmapped access = precise BusFault on
 // silicon): same deferred shape as the MPU/align paths (access completes
-// dummy, flags exact, PC one behind). Peripheral-space holes are NOT
+// dummy, flags exact; the run loop's precise-restore rewinds the frame
+// to the faulting instruction — see `apply_pend_precise`). Peripheral-space holes are NOT
 // routed here — unlisted SVD devices read-as-0 by design (many are
 // documented-reserved; HALs probe them), so only the mem.rs bad-arms
 // (wild memory: null derefs, overruns, gaps) pend.
@@ -170,6 +215,7 @@ pub fn pend_bus_fault(addr: u32, exec: bool) {
     BUS_FAULT_ADDR.store(addr, Ordering::Relaxed);
     BUS_FAULT_EXEC.store(exec, Ordering::Relaxed);
     BUS_FAULT_VALID.store(true, Ordering::Release);
+    bump_fault_seq();
 }
 pub fn take_bus_fault() -> Option<(u32, bool)> {
     if BUS_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -184,8 +230,11 @@ pub fn bus_fault_pending() -> bool {
 }
 // Deferred MPU data-fault channel (see cpu/mod.rs): FlatMemory latches a
 // violation (returning dummy/dropping the access); the run loop raises it
-// before the next fetch. One instruction may complete with dummy data —
-// documented imprecision; fault vector/flags/address are exact.
+// before the next fetch, restoring the pre-instruction snapshot first
+// (`apply_pend_precise`) so the stacked PC/Rd are the faulting
+// instruction's, not the dummy-completed successor's. Fault
+// vector/flags/address were always exact; multi-load partials remain
+// sequential (documented in cpu/mod.rs PreciseSnap).
 static MPU_FAULT_VALID: AtomicBool = AtomicBool::new(false);
 static MPU_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
 static MPU_FAULT_EXEC: AtomicBool = AtomicBool::new(false);
@@ -199,6 +248,7 @@ pub fn pend_mpu_fault(addr: u32, exec: bool) {
     MPU_FAULT_ADDR.store(addr, Ordering::Relaxed);
     MPU_FAULT_EXEC.store(exec, Ordering::Relaxed);
     MPU_FAULT_VALID.store(true, Ordering::Release);
+    bump_fault_seq();
 }
 pub fn take_mpu_fault() -> Option<(u32, bool)> {
     if MPU_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -228,6 +278,7 @@ pub fn pend_secure_fault(bits: u32, addr: Option<u32>) {
     SECURE_FAULT_ADDR.store(addr.unwrap_or(0), Ordering::Relaxed);
     SECURE_FAULT_HAS_ADDR.store(addr.is_some(), Ordering::Relaxed);
     SECURE_FAULT_VALID.store(true, Ordering::Release);
+    bump_fault_seq();
 }
 pub fn take_secure_fault() -> Option<(u32, Option<u32>)> {
     if SECURE_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -522,9 +573,49 @@ pub const TIM_AF_PINS: &[(u8, u8, u8, u32, u8, bool)] = &[
 
 pub const TIM_PIN_SLOTS: usize = 21;
 static TIM_PIN_WORDS: [AtomicU32; TIM_PIN_SLOTS] = [const { AtomicU32::new(0) }; TIM_PIN_SLOTS];
-static TIM_GPIO_MODER: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
-static TIM_GPIO_AFRL: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
-static TIM_GPIO_AFRH: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
+
+/// Alif AE3 GPIO pad output words (atomics mirror, TIM_PIN_WORDS
+/// pattern): index 0..15 = pad pages at 0x49000000+n*0x1000 (the
+/// guest's omv_gpio_write formula (port+0x49000)<<12), index 16 = the
+/// 0x42002000 page (port 15's special base). AlifSpi samples its CS
+/// pad bit from here — atomics only, because slot-held contexts must
+/// never borrow another slot (the §68 reentrancy rule). The companion
+/// STAMPS counters bump on every publish so a consumer can detect
+/// "the word changed since I last synced" even when the CS level
+/// itself is unchanged (a full assert/deassert pulse between two
+/// consumer accesses).
+static ALIF_PAD_WORDS: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static ALIF_PAD_STAMPS: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+
+/// Map an Alif pad word address to its mirror index.
+pub fn alif_pad_idx(addr: u32) -> usize {
+    if (0x4900_0000..0x4901_0000).contains(&addr) {
+        ((addr >> 12) & 0xF) as usize
+    } else {
+        16
+    }
+}
+
+/// Publish one Alif pad word (called from the pad peripheral's write
+/// arm; also the native-test entry point).
+pub(crate) fn alif_pad_publish(addr: u32, value: u32) {
+    let idx = alif_pad_idx(addr);
+    ALIF_PAD_WORDS[idx].store(value, Ordering::Release);
+    ALIF_PAD_STAMPS[idx].fetch_add(1, Ordering::AcqRel);
+}
+
+/// Current Alif pad word for `addr` (0 when never written).
+pub fn alif_pad_word(addr: u32) -> u32 {
+    ALIF_PAD_WORDS[alif_pad_idx(addr)].load(Ordering::Acquire)
+}
+
+/// Publish stamp for `addr`'s pad word (monotonic per publish).
+pub fn alif_pad_stamp(addr: u32) -> u32 {
+    ALIF_PAD_STAMPS[alif_pad_idx(addr)].load(Ordering::Acquire)
+}
+static TIM_GPIO_MODER: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static TIM_GPIO_AFRL: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static TIM_GPIO_AFRH: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
 
 pub(crate) fn tim_pin_publish(timer_num: u32, word: u32) {
     if (timer_num as usize) < TIM_PIN_SLOTS {
@@ -539,9 +630,10 @@ pub fn tim_pin_word(timer_num: u32) -> u32 {
 }
 
 /// GPIO mux publication for the TIM pin mirrors: MODER (off 0x00),
-/// AFRL (0x20) and AFRH (0x24) stored words per port index (0=A..10=K).
+/// AFRL (0x20) and AFRH (0x24) stored words per port index (0=A..16=Q;
+/// 17 since the STM32N657 census — banks N..Q are real there).
 pub(crate) fn tim_gpio_mux_store(port: usize, off: u32, v: u32) {
-    if port >= 11 { return; }
+    if port >= 17 { return; }
     match off {
         0x00 => TIM_GPIO_MODER[port].store(v, Ordering::Release),
         0x20 => TIM_GPIO_AFRL[port].store(v, Ordering::Release),
@@ -557,7 +649,7 @@ pub(crate) fn tim_gpio_mux_store(port: usize, off: u32, v: u32) {
 /// inside the GPIO read path.
 pub fn tim_pin_pad_level(port: u8, pin: u8) -> Option<bool> {
     let p = port as usize;
-    if p >= 11 || pin >= 16 { return None; }
+    if p >= 17 || pin >= 16 { return None; }
     if (TIM_GPIO_MODER[p].load(Ordering::Acquire) >> (pin * 2)) & 3 != 2 {
         return None; // not AF mode
     }
@@ -595,8 +687,8 @@ pub fn tim_pin_pad_level(port: u8, pin: u8) -> Option<bool> {
 // F1 GPIO write arm in gpio.rs (post-lock composed words).
 static AFIO_F1_PRESENT: AtomicBool = AtomicBool::new(false);
 static AFIO_F1_MAPR: AtomicU32 = AtomicU32::new(0);
-static F1_GPIO_CRL: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
-static F1_GPIO_CRH: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
+static F1_GPIO_CRL: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static F1_GPIO_CRH: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
 
 pub(crate) fn afio_f1_set_present(v: bool) {
     AFIO_F1_PRESENT.store(v, Ordering::Release);
@@ -607,7 +699,7 @@ pub(crate) fn afio_f1_publish(mapr: u32) {
 }
 
 pub(crate) fn f1_gpio_store(port: usize, hi: bool, v: u32) {
-    if port >= 11 { return; }
+    if port >= 17 { return; }
     if hi {
         F1_GPIO_CRH[port].store(v, Ordering::Release);
     } else {
@@ -621,7 +713,7 @@ pub(crate) fn f1_gpio_store(port: usize, hi: bool, v: u32) {
 /// the output (TIM_PIN_WORDS, same driven semantics as F4). Atomics
 /// only — safe inside the GPIO read path.
 pub fn f1_tim_pad_level(port: u8, pin: u8) -> Option<bool> {
-    if !AFIO_F1_PRESENT.load(Ordering::Acquire) || port >= 11 || pin >= 16 {
+    if !AFIO_F1_PRESENT.load(Ordering::Acquire) || port >= 17 || pin >= 16 {
         return None;
     }
     let mapr = AFIO_F1_MAPR.load(Ordering::Acquire);
@@ -732,9 +824,25 @@ pub fn take_flash_erase() -> Option<(u32, u32)> {
     FLASH_ERASE.lock().unwrap().take()
 }
 
+// WB0 FLASH_CTRL program queue (WRITE/BURSTWRITE/OTPWRITE): the model
+// cannot touch guest memory, so it queues (addr, words[4], count) for
+// the JS driver, which applies NOR semantics via `flash_program_word`
+// and completes the op with `flash_erase_applied` (same confirm channel
+// as the erase queue above).
+static FLASH_PROG: Mutex<Option<(u32, [u32; 4], u8)>> = Mutex::new(None);
+pub fn queue_flash_program(addr: u32, words: [u32; 4], n: u8) {
+    *FLASH_PROG.lock().unwrap() = Some((addr, words, n));
+}
+pub fn take_flash_program() -> Option<(u32, [u32; 4], u8)> {
+    FLASH_PROG.lock().unwrap().take()
+}
+
 impl WasmSystem {
     pub fn flash_erase_applied(&self) {
         self.p.flash_erase_applied();
+    }
+    pub fn flash_program_applied(&self) {
+        self.p.flash_program_applied();
     }
 }
 
@@ -762,6 +870,83 @@ pub struct DmaTransfer {
     // derived by the drain's transform. F4 DMA/BDMA stage these 0.
     pub d_size: usize,
     pub pack_mode: u8,
+    // GPDMA-class byte exchange (RM0456 §17.4.10 data handling order:
+    // SBX pre-PAM, DBX/DHX/DWX post-PAM). Bit0 SBX (swap middle bytes
+    // of each 4-byte source element), bit1 DBX (swap bytes in each
+    // dest half-word), bit2 DHX (swap half-words in each dest word),
+    // bit3 DWX (swap words in each dest double-word; HPDMA only).
+    // Width-gated at the drains exactly like the RM ignored cases
+    // (SBX iff src element is a word, DBX iff dst element > byte,
+    // DHX iff dst element >= word, DWX iff dst element is a double).
+    // 0 = no exchange. Serialized at index 15 (append-only, after
+    // the MDMA stride/endian words at 12..14).
+    pub exch_mode: u8,
+    // GPDMA-class burst/block addressing descriptor (RM0456
+    // §17.8.14-17; active iff src_burst > 0 — every other engine
+    // stages 0 and the drains keep the legacy contiguous walk).
+    // size = total SOURCE bytes (all blocks); block_src = source
+    // bytes per block (BNDT, repeated nblocks = BRC+1 times);
+    // src_burst/dst_burst = programmed burst sizes in SOURCE /
+    // DESTINATION (post-pack) stream bytes; sao/dao = signed
+    // per-burst jumps added after each completed burst (sign from
+    // SDEC/DDEC, not applied after a shortened final burst of a
+    // block); brsao/brdao = signed per-block jumps (BRSDEC/BRDDEC).
+    // sinc/dinc = per-beat contiguous advance inside a burst; a
+    // fixed side keeps its address constant inside the burst.
+    // Serialized at indices 16..24 (append-only): src_burst,
+    // dst_burst, sao, dao, brsao, brdao, block_src, nblocks,
+    // flags (bit0 sinc, bit1 dinc).
+    pub src_burst: u32,
+    pub dst_burst: u32,
+    pub sao: i32,
+    pub dao: i32,
+    pub brsao: i32,
+    pub brdao: i32,
+    pub block_src: u32,
+    pub nblocks: u32,
+    pub sinc: bool,
+    pub dinc: bool,
+    // MDMA increment-offset + endianness-exchange modes (mdma.rs
+    // stage(); RM0433 §14.3.6/§14.5.5/§14.5.6): per-element signed
+    // pointer strides for explicitly programmed SINC/DINC+SINCOS/DINCOS
+    // configs (0 = legacy flat stream — the stride only takes effect
+    // when the matching `strided_flags` bit is set), an endianness
+    // exchange mask (bit0 BEX, bit1 HEX, bit2 WEX) applied per
+    // `endian_width`-byte destination element, and the width itself
+    // (DSIZE). All other engines stage these 0. Serialized append-only
+    // at to_u32_vec indices 12 (src_stride), 13 (dst_stride),
+    // 14 (flags: bit0 src_strided | bit1 dst_strided |
+    // mask<<2 | width<<5).
+    pub src_stride: i32,
+    pub dst_stride: i32,
+    pub strided_flags: u8,
+    pub endian_mask: u8,
+    pub endian_width: u32,
+    // DMA-master security snapshot, taken at stage time (the transfer
+    // is judged with these attrs, never the drain-time CPU ctx):
+    // - L5 classic DMA (dma.rs, geom 3): decoded from CCRx SECM/SSEC/
+    //   DSEC/PRIV per RM0438 Table 12/13 — src_secure = SECM&&SSEC,
+    //   dst_secure = SECM&&DSEC, privileged = PRIV (rsemu GPDMA plan()
+    //   formula; the two engines share the law shape).
+    // - Seatless engines (F4 DMA, MDMA, BDMA — no SEC/PRIV registers
+    //   in silicon): inherit the staging CPU context (see
+    //   `inherit_dma_attrs`); on their geom-0 maps the GTZC judge is
+    //   inert, so behavior is byte-identical to the pre-snapshot model.
+    // - GPDMA/LPDMA/HPDMA (gpdma.rs): channel_master_attrs() there
+    //   (SECCFGR/PRIVCFGR) split by TR1 SSEC/DSEC at stage.
+    pub src_secure: bool,
+    pub dst_secure: bool,
+    pub privileged: bool,
+}
+
+/// Stage-time master attrs for seatless DMA engines: the CPU context
+/// of the write that staged the transfer (same atomics the CPU-path
+/// judge reads, so an unstaged-context transfer judges exactly like
+/// the CPU access that programmed it).
+pub fn inherit_dma_attrs() -> (bool, bool, bool) {
+    let secure = current_secure();
+    let priv_ = current_privileged() && !mpu_force_unpriv();
+    (secure, secure, priv_)
 }
 
 /// SDIO FIFO-port addresses covered by the queue gate: F4/F7 SDIO
@@ -784,6 +969,35 @@ impl DmaTransfer {
             self.p_size as u32,
             self.d_size as u32,
             self.pack_mode as u32,
+            // Index 11: packed master attrs — src_secure | dst_secure<<1
+            // | privileged<<2 | gtzc_enforcement()<<3 (evaluated at
+            // serialize/drain time). Append-only per the §83 pack-field
+            // pattern; JS drivers ignore the word when bit3 is clear.
+            (self.src_secure as u32)
+                | ((self.dst_secure as u32) << 1)
+                | ((self.privileged as u32) << 2)
+                | ((gtzc_enforcement() as u32) << 3),
+            // Indices 12..14: MDMA stride/endian fields (above).
+            // Append-only per the §83 pattern; JS drivers ignore the
+            // words when flag bits 0..1 (strided) and the mask are 0.
+            self.src_stride as u32,
+            self.dst_stride as u32,
+            (self.strided_flags as u32)
+                | ((self.endian_mask as u32) << 2)
+                | (self.endian_width << 5),
+            // Index 15: GPDMA exchange flags (append-only).
+            self.exch_mode as u32,
+            // Indices 16..24: GPDMA burst/block addressing
+            // descriptor, active iff src_burst (16) != 0.
+            self.src_burst,
+            self.dst_burst,
+            self.sao as u32,
+            self.dao as u32,
+            self.brsao as u32,
+            self.brdao as u32,
+            self.block_src,
+            self.nblocks,
+            (self.sinc as u32) | ((self.dinc as u32) << 1),
         ]
     }
 }
@@ -793,12 +1007,15 @@ impl DmaTransfer {
 /// 8..16 = DMA2 streams 0..7 (both F4-stream and F1-channel layouts;
 /// dma.rs `dma_global_slot`), 16..32 = MDMA channels 0..15
 /// (peripherals/mdma.rs SLOT=16), 32..40 = BDMA channels 0..7
-/// (peripherals/bdma.rs SLOT=32). One shared contract (JS/core drain
-/// -> mark_dma_completed -> ISR-read latch) for all three engines.
+/// (peripherals/bdma.rs SLOT=32), 40..104 = GPDMA-class instances
+/// (peripherals/gpdma.rs slot bases: GPDMA/GPDMA1 40..56, GPDMA2
+/// 56..72, LPDMA1 72..88, HPDMA 88..104 — each instance reserves a
+/// full 16-channel window). One shared contract (JS/core drain
+/// -> mark_dma_completed -> ISR-read latch) for all engines.
 /// The pre-global numbering aliased DMA1/DMA2 stream N onto slot N,
 /// so either controller's LISR/ISR read could consume the other's
 /// completion and the TC fan-out flipped BOTH controllers.
-pub const DMA_SLOTS: usize = 40;
+pub const DMA_SLOTS: usize = 104;
 static DMA_COMPLETED: [AtomicBool; DMA_SLOTS] = [const { AtomicBool::new(false) }; DMA_SLOTS];
 
 // Per-stream DMA interrupt info: IRQ number (-1 = none) and flags (bit 0=TCIE, 1=HTIE, 2=TEIE)
@@ -834,8 +1051,22 @@ pub fn dma_last_xfer(stream_idx: usize) -> Option<DmaTransfer> {
 }
 
 /// ADC DR seats whose DMA completions pace on staged conversions.
+/// Census of the 41 vendor SVDs (base + DR offset, derivedFrom resolved):
+/// classic DR@+0x4C (F1/F2/F4/F7) and new-layout DR@+0x40 (F0/F3/G0/G4/
+/// H5/H7/L4/L5/N6/U5/WB families). Previously only the three F4 seats
+/// were paced; H7 ArduPilot ADC DMA flooded TC at every JS chunk.
 pub fn is_adc_dr(addr: u32) -> bool {
-    matches!(addr, 0x4001_204C | 0x4001_214C | 0x4001_224C)
+    matches!(
+        addr,
+        0x4001_204C | 0x4001_214C | 0x4001_224C // F2/F4/F7 ADC1/2/3
+        | 0x4001_244C | 0x4001_284C | 0x4001_3C4C // F1 ADC1/2/3
+        | 0x4001_2440 // F0/F0x2/G0 ADC
+        | 0x4002_2040 | 0x4002_2140 | 0x5802_6040 // H7 ADC1/2/3 (N6 ADC1/2 share 0x40022040/0x40022140)
+        | 0x4202_8040 | 0x4202_8140 // U5/H5/L5 ADC1/2
+        | 0x4602_1040 // U5 ADC4
+        | 0x5000_0040 | 0x5000_0140 | 0x5000_0440 | 0x5000_0540 | 0x5000_0640 // F3/G4 ADC1..5
+        | 0x5004_0040 | 0x5004_0140 | 0x5004_0240 // L4 ADC1/2/3, WB55 ADC
+    )
 }
 
 pub fn adc_dma_queue_len() -> usize {
@@ -1375,6 +1606,56 @@ pub fn dcmi_clear() {
         *m.lock().unwrap() = None;
     }
 }
+// ── Alif CSI frame source + fill jobs (peripherals/alif_csi.rs) ──────────
+// Host-fed frame bytes (dcmi_feed_frame pattern; tiled to the programmed
+// frame size at capture start) and the staged guest-RAM fill jobs the
+// CSI model queues at its CR start write. Jobs drain through the memory
+// owner in cpu/mem.rs `service_sync_dma` (a peripheral cannot write RAM).
+static CSI_FRAME: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+static CSI_JOBS: OnceLock<Mutex<Vec<crate::peripherals::alif_csi::CsiFrameJob>>> = OnceLock::new();
+static CSI_JOB_PENDING: AtomicBool = AtomicBool::new(false);
+pub fn csi_feed_frame(pixels: &[u8]) {
+    *CSI_FRAME.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(pixels.to_vec());
+}
+pub fn csi_clear() {
+    if let Some(m) = CSI_FRAME.get() {
+        *m.lock().unwrap() = None;
+    }
+    if let Some(m) = CSI_JOBS.get() {
+        m.lock().unwrap().clear();
+    }
+    CSI_JOB_PENDING.store(false, Ordering::Relaxed);
+}
+pub(crate) fn csi_frame() -> Option<Vec<u8>> {
+    CSI_FRAME.get()?.lock().unwrap().clone()
+}
+pub(crate) fn queue_csi_frame_job(job: crate::peripherals::alif_csi::CsiFrameJob) {
+    CSI_JOBS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().push(job);
+    CSI_JOB_PENDING.store(true, Ordering::Relaxed);
+}
+pub fn csi_job_pending() -> bool {
+    CSI_JOB_PENDING.load(Ordering::Relaxed)
+}
+/// Take every queued CSI fill job without applying it (native pins).
+pub(crate) fn take_csi_frame_jobs_all() -> Vec<crate::peripherals::alif_csi::CsiFrameJob> {
+    let mut q = CSI_JOBS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+    let jobs: Vec<_> = q.drain(..).collect();
+    let empty = q.is_empty();
+    drop(q);
+    if empty {
+        CSI_JOB_PENDING.store(false, Ordering::Relaxed);
+    }
+    jobs
+}
+/// Drain queued CSI fill jobs through the memory owner's view.
+pub fn drain_csi_frame_jobs(mem: &mut dyn crate::peripherals::alif_csi::CsiMem) -> usize {
+    let jobs = take_csi_frame_jobs_all();
+    let n = jobs.len();
+    for job in &jobs {
+        mem.write(job.dest, &job.data);
+    }
+    n
+}
 // ── DCMI pin-sync harness levels (VSYNC/HSYNC/PCLK) ──────────────────────
 // The camera's sync lines, driven by the JS hardware layer (or tests):
 // VSYNC high = sensor in-frame (CAPTURE-rising with VSYNC high loads
@@ -1427,6 +1708,19 @@ pub struct WasmSystem {
     /// the CPU core's `service_sync_dma` (read_range) in cpu runs, or a
     /// test closure in model-only tests. Entries: (channel, LAR).
     mdma_link_fetches: RefCell<Vec<(usize, u32)>>,
+    /// GPDMA linked-list descriptor fetches queued by the GPDMA
+    /// SR-read latch (peripherals/gpdma.rs): same contract as
+    /// mdma_link_fetches. Entries: (instance slot base, channel,
+    /// descriptor address) — the slot base identifies the instance
+    /// (several GPDMA-class blocks share a map).
+    gpdma_link_fetches: RefCell<Vec<(usize, usize, u32)>>,
+    /// AE3 mailbox-USB staged guest-RAM jobs queued by the AlifUsb
+    /// model (GO-bit cmd6 descriptor reads/copies, harness
+    /// SETUP/OUT DMA): a peripheral cannot read guest RAM, so jobs
+    /// stage here and drain through the memory owner (`AlifUsbMem`:
+    /// core FlatMemory in runs, a host buffer in tests) into the
+    /// model's completion callbacks.
+    alif_usb_jobs: RefCell<Vec<crate::peripherals::alif_usb::AlifUsbJob>>,
     /// Deferred master->slave timer trigger pulses (master names). TIM
     /// advance() runs with its slot borrow held, so TRGO routing cannot
     /// touch other slots inline — pulses queue here and drain at the end
@@ -1437,6 +1731,12 @@ pub struct WasmSystem {
     /// pending count — and released into `pending_dma` by the system
     /// tick once the DPSM is running.
     deferred_sdio_dma: RefCell<Vec<DmaTransfer>>,
+    /// Timer-slot cache + instruction-count stamp for the GPIO IDR
+    /// live-advance (`advance_timers_for_idr`): slot indices of Timer
+    /// instances, built on first use (indices are stable — the slot
+    /// vec is fixed after Peripherals construction).
+    tim_idr_slots: RefCell<Option<Vec<usize>>>,
+    tim_idr_at: Cell<u64>,
 }
 
 #[cfg(test)]
@@ -1449,7 +1749,7 @@ pub fn test_dummy_system() -> ::std::rc::Rc<crate::system::System> {
     // tests run in parallel (see bug fix 2026-08-10).
     let empty = ExtDevices::default();
     let p = Rc::new(Peripherals::new_wasm(gpio, &empty));
-    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()) })
+    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) })
 }
 
 /// Like `test_dummy_system` but with a caller-supplied device list, for
@@ -1459,16 +1759,17 @@ pub fn test_dummy_system() -> ::std::rc::Rc<crate::system::System> {
 pub fn test_system_with(ext: &crate::ext_devices::ExtDevices) -> ::std::rc::Rc<crate::system::System> {
     use crate::peripherals::Peripherals;
     let p = Rc::new(Peripherals::new_wasm(GpioPorts::default(), ext));
-    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()) })
+    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) })
 }
 
 pub fn test_system_with_peripherals(p: crate::peripherals::Peripherals) -> ::std::rc::Rc<crate::system::System> {
     ::std::rc::Rc::new(WasmSystem {
         p: Rc::new(p),
         pending_dma: RefCell::new(Vec::new()),
-        mdma_link_fetches: RefCell::new(Vec::new()),
+        mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()),
+        alif_usb_jobs: RefCell::new(Vec::new()),
         pending_triggers: RefCell::new(Vec::new()),
-        deferred_sdio_dma: RefCell::new(Vec::new()),
+        deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX),
     })
 }
 
@@ -1484,7 +1785,7 @@ impl WasmSystem {
         let p = Rc::new(Peripherals::new_wasm(gpio, &*ext));
         drop(ext);
         Self::register_software_spis(&p);
-        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()) }
+        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) }
     }
 
     pub fn new_svd(svd_xml: &str) -> Self {
@@ -1493,7 +1794,7 @@ impl WasmSystem {
         let p = Rc::new(Peripherals::from_svd(svd_xml, gpio, &*ext));
         drop(ext);
         Self::register_software_spis(&p);
-        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()) }
+        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) }
     }
 
     fn register_software_spis(p: &Peripherals) {
@@ -1641,6 +1942,86 @@ impl WasmSystem {
         n
     }
 
+    /// Queue one GPDMA linked-list descriptor fetch (instance slot
+    /// base, channel, LBAR+LA address). Called by the GPDMA SR-read
+    /// latch at block completion with LLR != 0; drained by the
+    /// memory owner (core service_sync_dma / tests).
+    pub fn queue_gpdma_link_fetch(&self, slot_base: usize, channel: usize, addr: u32) {
+        self.gpdma_link_fetches.borrow_mut().push((slot_base, channel, addr));
+        set_gpdma_link_pending(true);
+    }
+
+    /// Drain queued GPDMA descriptor fetches, reading each 32-byte
+    /// descriptor window (up to 8 words; the apply consumes only the
+    /// UT1..ULL-selected prefix) through `read_mem` — same bus-master
+    /// contract as the MDMA drain. A failed read latches ULEF
+    /// instead of staging garbage. Returns the number handled.
+    pub fn drain_gpdma_link_fetches_with<F: FnMut(u32, &mut [u8]) -> bool>(&self, mut read_mem: F) -> usize {
+        let fetches: Vec<(usize, usize, u32)> = self.gpdma_link_fetches.borrow_mut().drain(..).collect();
+        let n = fetches.len();
+        for (slot_base, c, addr) in fetches {
+            let mut buf = [0u8; 32];
+            if read_mem(addr, &mut buf) {
+                let mut w = [0u32; 8];
+                for i in 0..8 {
+                    w[i] = u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
+                }
+                crate::peripherals::gpdma::gpdma_apply_link_desc(self, slot_base, c, &w);
+            } else {
+                crate::peripherals::gpdma::gpdma_link_fetch_failed(self, slot_base, c);
+            }
+        }
+        if self.gpdma_link_fetches.borrow().is_empty() {
+            set_gpdma_link_pending(false);
+        }
+        n
+    }
+
+    /// Queue one AE3 mailbox-USB guest-RAM job (peripherals/alif_usb.rs).
+    /// Called under the AlifUsb slot borrow (GO write / harness inject);
+    /// only touches this system's queue + the pending atomic.
+    pub fn queue_alif_usb_job(&self, job: crate::peripherals::alif_usb::AlifUsbJob) {
+        self.alif_usb_jobs.borrow_mut().push(job);
+        set_alif_usb_job_pending(true);
+    }
+
+    pub fn alif_usb_job_count(&self) -> usize {
+        self.alif_usb_jobs.borrow().len()
+    }
+
+    /// Take every queued AE3 job without applying it (model-only
+    /// tests drive `AlifUsb::apply_job` on a held instance directly).
+    pub fn take_alif_usb_jobs_all(&self) -> Vec<crate::peripherals::alif_usb::AlifUsbJob> {
+        let jobs: Vec<_> = self.alif_usb_jobs.borrow_mut().drain(..).collect();
+        if self.alif_usb_jobs.borrow().is_empty() {
+            set_alif_usb_job_pending(false);
+        }
+        jobs
+    }
+
+    /// Drain queued AE3 jobs through the memory owner's view
+    /// (`AlifUsbMem`): each job applies desc reads/copies, ring
+    /// appends and completion state on the AlifUsb slot. Jobs whose
+    /// slot is absent (map without the AE3 claim) drop silently.
+    /// Returns the number of jobs handled.
+    pub fn drain_alif_usb_jobs(&self, mem: &mut dyn crate::peripherals::alif_usb::AlifUsbMem) -> usize {
+        let jobs: Vec<_> = self.alif_usb_jobs.borrow_mut().drain(..).collect();
+        let n = jobs.len();
+        for job in jobs {
+            for slot in &self.p.peripherals {
+                let mut b = slot.peripheral.borrow_mut();
+                if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::alif_usb::AlifUsb>() {
+                    u.apply_job(job, self, mem);
+                    break;
+                }
+            }
+        }
+        if self.alif_usb_jobs.borrow().is_empty() {
+            set_alif_usb_job_pending(false);
+        }
+        n
+    }
+
     pub fn mark_dma_completed(&self, slot: usize, _success: bool) {
         // ADC-DR pacing gate: the JS driver completes a staged ADC DMA
         // buffer in one step (repeated DR copies), which would latch
@@ -1698,6 +2079,41 @@ impl WasmSystem {
         }
     }
 
+    /// Advance every timer once at the current instruction count
+    /// (GPIO IDR live evaluation, called from the GPIO read arm):
+    /// advance() republishes the OCx/OCxN pin words, so a guest (or
+    /// host) IDR read inside one step slice sees counter-accurate
+    /// pin levels instead of the last step-end tick's. No-op when
+    /// called again at the same instruction count. Timer slots only
+    /// (cached indices, built on first use); try_borrow_mut skips a
+    /// slot held by an outer borrow — this runs under the GPIO
+    /// peripheral's slot borrow, never a timer's.
+    pub fn advance_timers_for_idr(&self) {
+        let now = instruction_count();
+        if self.tim_idr_at.get() == now { return; }
+        self.tim_idr_at.set(now);
+        let slots = {
+            let mut cache = self.tim_idr_slots.borrow_mut();
+            if cache.is_none() {
+                let mut v = Vec::new();
+                for (i, slot) in self.p.peripherals.iter().enumerate() {
+                    if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                        if b.as_any_mut().downcast_mut::<crate::peripherals::tim::Timer>().is_some() {
+                            v.push(i);
+                        }
+                    }
+                }
+                *cache = Some(v);
+            }
+            cache.as_ref().unwrap().clone()
+        };
+        for i in slots {
+            if let Ok(mut b) = self.p.peripherals[i].peripheral.try_borrow_mut() {
+                b.tick(self);
+            }
+        }
+    }
+
     pub fn tick(&self) {
         let p = self.p.clone();
         for slot in &p.peripherals {
@@ -1706,6 +2122,12 @@ impl WasmSystem {
         self.drain_triggers();
         self.release_deferred_sdio_dma();
         crate::peripherals::can::arbitrate_bus(self);
+        // FDCAN shared-bus arbitration (fdcan.rs header contract:
+        // "called from WasmSystem::tick"). Was never wired: staged
+        // FDCAN frames only completed when native tests called
+        // arbitrate_in by hand, so no FDCAN guest could finish a
+        // transmission in wasm. Early-outs on an empty staged queue.
+        crate::peripherals::fdcan::arbitrate_bus(self);
         p.nvic.borrow_mut().maybe_set_systick_intr_pending();
         // Phase 2: CPU2's SysTick fire state lives in nvic2 — tick it
         // too (a no-op while unarmed: one Option check).
@@ -1884,6 +2306,7 @@ pub fn reset_runtime_state() {
     crate::peripherals::rtc::cal_accum_clear();
     if let Some(m) = AUDIO_CAPTURE.get() { m.lock().unwrap().clear(); }
     if let Some(m) = DCMI_FRAME.get() { *m.lock().unwrap() = None; }
+    crate::system::csi_clear();
     *FLASH_ERASE.lock().unwrap() = None;
     DMA_READ_ACTIVE.store(false, Relaxed);
     DMA_WRITE_ACTIVE.store(false, Relaxed);
@@ -1901,6 +2324,8 @@ pub fn reset_runtime_state() {
     ALIGN_FAULT_VALID.store(false, Relaxed);
     BUS_FAULT_VALID.store(false, Relaxed);
     MDMA_LINK_PENDING.store(false, Relaxed);
+    GPDMA_LINK_PENDING.store(false, Relaxed);
+    ALIF_USB_JOB_PENDING.store(false, Relaxed);
     UNALIGN_TRP.store(false, Relaxed);
     set_mpu_force_unpriv(false);
     CURRENT_PRIV.store(true, Relaxed);
@@ -1928,9 +2353,10 @@ pub fn reset_runtime_state() {
     MCO_GPIOC_MODER.store(0, Relaxed);
     MCO_GPIOC_AFRH.store(0, Relaxed);
     for i in 0..TIM_PIN_SLOTS { TIM_PIN_WORDS[i].store(0, Relaxed); }
+    for i in 0..17 { ALIF_PAD_WORDS[i].store(0, Relaxed); ALIF_PAD_STAMPS[i].store(0, Relaxed); }
     AFIO_F1_PRESENT.store(false, Relaxed);
     AFIO_F1_MAPR.store(0, Relaxed);
-    for i in 0..11 {
+    for i in 0..17 {
         F1_GPIO_CRL[i].store(0, Relaxed);
         F1_GPIO_CRH[i].store(0, Relaxed);
         TIM_GPIO_MODER[i].store(0, Relaxed);
@@ -1995,10 +2421,15 @@ pub fn reset_globals() {
     V8M_ACTIVE.store(false, Relaxed);
     SECURE_ONLY_ACTIVE.store(false, Relaxed);
     TZ_ACTIVE.store(false, Relaxed);
+    GTZC_PRESENT.store(false, Relaxed);
+    GTZC_TZEN.store(true, Relaxed);
     crate::cpu::mem::set_cache_enabled(false);
     // Debug-halt is emulator session state, not peripheral state: a fresh
     // instance must not inherit a frozen clock from a previous test.
     crate::peripherals::dbgmcu::dbgmcu_set_halt(false);
+    // Debug fabric is session state too: breakpoints/watchpoints, the
+    // halt, trips, and DP/AP storage never leak into a fresh instance.
+    crate::debug_fabric::reset_all();
     reset_runtime_state();
 }
 

@@ -24,9 +24,19 @@ pub struct Scb {
     /// USGFAULTENA/BUSFAULTENA banked halves in rsemu's SysBank).
     shcsr_ns: u32,
     cfsr: u32,       // 0x28
+    /// S6 CFSR banking (§170 lane): the other security state's banked
+    /// CFSR part (MMFSR 7:0 + UFSR 23:16, mask 0xFFFF_00FF — rsemu
+    /// `CFSR_BANKED`/`swap_masked`). The live `cfsr` field IS the
+    /// current state's bank (exchanged by `tz_swap_cfsr` on every
+    /// security transition); BFSR bits 15:8 never swap — one shared
+    /// register, as rsemu (`sys.cfsr |= trap.status` for BusFault).
+    cfsr_ns: u32,
     hfsr: u32,       // 0x2C
     dfsr: u32,       // 0x30
     mmfar: u32,      // 0x34
+    /// S6 CFSR banking: the other state's MMFAR (rsemu SysBank swaps
+    /// the whole `mmfar`; BFAR/HFSR stay shared/single).
+    mmfar_ns: u32,
     bfar: u32,       // 0x38
     afsr: u32,       // 0x3C
     cpacr: u32,      // 0x88 (0x0 in the SVD's split FPU_CPACR slot)
@@ -96,6 +106,36 @@ impl Scb {
     /// transition (rsemu SysBank `cpacr`).
     pub fn tz_swap_cpacr(&mut self) {
         std::mem::swap(&mut self.cpacr, &mut self.cpacr_ns);
+    }
+
+    /// S6 CFSR banking: rsemu `CFSR_BANKED` — MMFSR+UFSR swap masked,
+    /// BFSR stays in the live word (shared); MMFAR swaps whole.
+    pub const CFSR_BANKED: u32 = 0xFFFF_00FF;
+
+    pub fn tz_swap_cfsr(&mut self) {
+        let t = (self.cfsr ^ self.cfsr_ns) & Self::CFSR_BANKED;
+        self.cfsr ^= t;
+        self.cfsr_ns ^= t;
+        std::mem::swap(&mut self.mmfar, &mut self.mmfar_ns);
+    }
+
+    /// S6 CFSR banking: latch fault bits into the TARGET state's bank
+    /// (rsemu `set_cfsr_of`): BFSR bits always land in the shared live
+    /// word; banked MMFSR/UFSR bits land in the live field when the
+    /// target is the live state, else in the banked copy. With the
+    /// TrustZone tier off the live field is the only store (bit-
+    /// identical pre-banking behaviour). Used by paths that latch
+    /// AFTER a security switch (entry-STKOF derives) — ordinary fault
+    /// raises latch pre-switch through the live-view RMW and land in
+    /// the faulting state's bank the same way.
+    pub fn latch_cfsr_of(&mut self, target_ns: bool, bits: u32) {
+        self.cfsr |= bits & !Self::CFSR_BANKED;
+        let live_ns = crate::system::tz_active() && !crate::system::current_secure();
+        if !crate::system::tz_active() || target_ns == live_ns {
+            self.cfsr |= bits & Self::CFSR_BANKED;
+        } else {
+            self.cfsr_ns |= bits & Self::CFSR_BANKED;
+        }
     }
 
     /// S5c: AIRCR.BFHFNMINS from the stored AIRCR (Secure-owned bit;

@@ -43,7 +43,8 @@ _start:
     bxns r0
 1:  b 1b
 
-    // ---- shared UART1 print (old SR/DR map @0x40013800) ----
+    // ---- shared UART1 print (WB-layout map @0x40013800: U5 USART1
+    // is ISR@0x1C/TDR@0x28 per RM0456, flipped in the model §125) ----
     // r0 = NUL-terminated string ptr; clobbers r1,r2. Runs in
     // whichever state calls it (peripheral is NS-attributed in
     // the model's default map).
@@ -52,11 +53,11 @@ uart_puts:
     ldr r1, =0x40013800
 2:  ldrb r2, [r0], #1
     cbz r2, 3f
-4:  ldr r2, [r1]                // SR
+4:  ldr r2, [r1, #28]           // ISR
     lsls r2, r2, #24            // TXE is bit 7 -> N
     bpl 4b
     ldrb r2, [r0, #-1]
-    str r2, [r1, #4]            // DR
+    str r2, [r1, #40]           // TDR
     b 2b
 3:  bx lr
 

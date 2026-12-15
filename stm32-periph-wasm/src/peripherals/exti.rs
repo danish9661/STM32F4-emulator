@@ -57,6 +57,52 @@ pub struct Exti {
     rtsr3: u32, ftsr3: u32, pr3: u32,
     imr3: u32, emr3: u32,
     h7_store: std::collections::HashMap<u32, u32>,
+    /// STM32G071 reseating (stm32g071.svd EXTI @0x40021800; SVD-content
+    /// detection in mod.rs: bare RPR1+IMR1 registers with the grouped
+    /// EXTI0_1 interrupt — L5 shares the register seats but routes
+    /// per-line IRQs, U5/H5/N6 spell the registers EXTI_-prefixed).
+    /// Seats: RTSR1/FTSR1/SWIER1@0x00-0x08, RPR1/FPR1@0x0C/0x10
+    /// (split rising/falling pendings, w1c), EXTICR1-4@0x60-0x6C
+    /// (3-bit port fields, 4 lines/reg), IMR1/EMR1@0x80/0x84,
+    /// IMR2/EMR2@0x90/0x94. IRQ delivery is grouped: lines 0-1 -> 5,
+    /// 2-3 -> 6, 4-15 -> 7 (SVD interrupt values); lines >=16 are
+    /// wakeup-only. Canonical fields serve group 1 (rtsr/ftsr/imr/emr
+    /// + combined pr); rpr1/fpr1 track the split pendings (union ==
+    /// pr on G0 edges; SWIER1 sets both). Off = F4/WB/H7/G4 maps.
+    g0_layout: bool,
+    rpr1: u32, fpr1: u32,
+    exticr_g0: [u32; 4],
+    /// ARMv8-M (U5/H5/L5/N6) split-register reseating: same seat
+    /// law as G0 for bank 1 (RTSR1/FTSR1/SWIER1@0x00-0x08, split
+    /// RPR1/FPR1@0x0C/0x10 w1c, EXTICR1-4@0x60-0x6C in-block,
+    /// IMR1/EMR1@0x80/0x84) plus bank2 (lines 32-57: trigger group
+    /// @0x20-0x30, IMR2/EMR2@0x90/0x94; H5/L5/N6 silicon, absent on
+    /// U5) and bank3 (lines 64-77: group@0x40-0x50, IMR3/EMR3
+    /// @0xA0/0xA4; N6 silicon only). Differences vs G0: per-line
+    /// NVIC vectors EXTI0..15 at `v8m_irq0`..+15 (11 on U5/H5/L5,
+    /// 20 on N6, from the SVD census in mod.rs) instead of the
+    /// grouped 5/6/7; EXTICR port codes are full bytes (N6 codes
+    /// run past 7: PN=8, PO=9..), not G0's 3-bit fields;
+    /// SECCFGRn/PRIVCFGRn/LOCKR seats store verbatim in
+    /// `v8m_store` (L5 spells PRIVCFGR2@0x34/SECCFGR2@0x38 swapped
+    /// vs H5/N6 @0x34/0x38 — offset-keyed storage is correct under
+    /// both spellings; NS-write event judgement lives in
+    /// gtzc.rs `gtzc_judge_aware` at the same per-geom offsets).
+    /// SVD-content detection in mod.rs: IMR1-like register at
+    /// offset 0x80 + RPR1-like + SECCFGR1-like (bare or
+    /// EXTI_-prefixed; excludes G071 grouped, canonical IMR1@0x00
+    /// maps, WB C1IMR1 and H7 CPUIMR1). The SEC_* alias blocks
+    /// (SEC_EXTI/EXTI_S, derivedFrom EXTI) claim no slot —
+    /// sec_window mirror retries them at -0x10000000 onto this
+    /// instance, so no alias handling is needed here.
+    v8m_layout: bool,
+    v8m_irq0: i32,
+    v8m_bank2: bool,
+    v8m_bank3: bool,
+    rpr2: u32, fpr2: u32,
+    rpr3: u32, fpr3: u32,
+    last_state3: u32,
+    v8m_store: std::collections::HashMap<u32, u32>,
 }
 
 impl Default for Exti {
@@ -76,6 +122,17 @@ impl Default for Exti {
             rtsr3: 0, ftsr3: 0, pr3: 0,
             imr3: 0, emr3: 0,
             h7_store: std::collections::HashMap::new(),
+            g0_layout: false,
+            rpr1: 0, fpr1: 0,
+            exticr_g0: [0; 4],
+            v8m_layout: false,
+            v8m_irq0: 11,
+            v8m_bank2: false,
+            v8m_bank3: false,
+            rpr2: 0, fpr2: 0,
+            rpr3: 0, fpr3: 0,
+            last_state3: 0,
+            v8m_store: std::collections::HashMap::new(),
         }
     }
 }
@@ -105,11 +162,42 @@ impl Exti {
     pub fn set_h7_layout(&mut self, v: bool) { self.h7_layout = v; }
     pub fn h7_layout(&self) -> bool { self.h7_layout }
 
+    /// STM32G071 reseating flip (SVD-content detection in `from_svd`:
+    /// bare RPR1 + IMR1 + grouped EXTI0_1 interrupt). See field doc.
+    pub fn set_g0_layout(&mut self, v: bool) { self.g0_layout = v; }
+    pub fn g0_layout(&self) -> bool { self.g0_layout }
+
+    /// ARMv8-M split-register flip (SVD-content detection in
+    /// `from_svd`: IMR1-like@0x80 + RPR1-like + SECCFGR1-like).
+    /// `irq0` is the SVD EXTI0 vector (11 U5/H5/L5, 20 N6);
+    /// `bank2`/`bank3` are SVD silicon presence (IMR2/IMR3 seats).
+    pub fn set_v8m_layout(&mut self, v: bool, irq0: i32, bank2: bool, bank3: bool) {
+        self.v8m_layout = v;
+        self.v8m_irq0 = irq0;
+        self.v8m_bank2 = bank2;
+        self.v8m_bank3 = bank3;
+    }
+    pub fn v8m_layout(&self) -> bool { self.v8m_layout }
+
+    fn v8m_store_get(&self, off: u32) -> u32 { self.v8m_store.get(&off).copied().unwrap_or(0) }
+
     fn h7_store_get(&self, off: u32) -> u32 { self.h7_store.get(&off).copied().unwrap_or(0) }
 
     /// Current logical level of an EXTI line: the GPIO pin value of the port
     /// selected by SYSCFG EXTICR (defaults to port A per reset value).
     fn line_level(&mut self, sys: &System, line: u8) -> bool {
+        // G071: EXTICR1-4 live in the EXTI block (SYSCFG has none) —
+        // 3-bit port fields, 4 lines per register, line L at
+        // EXTICR[L/4] bits [8*(L%4) +2 : 8*(L%4)] (CMSIS G071
+        // EXTI_EXTICR1_EXTI0_Msk 0x7 << (8*i)).
+        if (self.g0_layout || self.v8m_layout) && line < 16 {
+            // G0: 3-bit port fields. v8m: full-byte port codes
+            // (U5/H5/L5 PA-PH = 0-7; N6 continues PN=8, PO=9...).
+            let mask: u32 = if self.v8m_layout { 0xFF } else { 0x7 };
+            let port = ((self.exticr_g0[(line / 4) as usize] >> (8 * (line % 4))) & mask) as u8;
+            let mut gpio = sys.p.gpio.borrow_mut();
+            return (gpio.read_port(sys, port) >> line) & 1 != 0;
+        }
         let port = sys.p.syscfg.borrow().line_port(line)
             .unwrap_or_else(|| (line as u8) % 11);
         let mut gpio = sys.p.gpio.borrow_mut();
@@ -118,23 +206,60 @@ impl Exti {
 
     fn scan_lines(&mut self, sys: &System) {
         let mut pr_new = 0u32;
+        let mut pr_rise = 0u32;
+        let mut pr_fall = 0u32;
         for line in 0..16 {
             let bit = 1 << line;
             let level = self.line_level(sys, line as u8);
             let was = (self.last_state >> line) & 1 != 0;
             if level != was {
-                if level && self.rtsr & bit != 0 { pr_new |= bit; }
-                if !level && self.ftsr & bit != 0 { pr_new |= bit; }
+                if level && self.rtsr & bit != 0 { pr_new |= bit; pr_rise |= bit; }
+                if !level && self.ftsr & bit != 0 { pr_new |= bit; pr_fall |= bit; }
             }
             if level { self.last_state |= bit; } else { self.last_state &= !bit; }
         }
         if pr_new != 0 {
             self.pr |= pr_new;
+            if self.g0_layout || self.v8m_layout {
+                self.rpr1 |= pr_rise;
+                self.fpr1 |= pr_fall;
+            }
             self.fire_interrupts(sys);
         }
     }
 
     fn fire_interrupts(&mut self, sys: &System) {
+        if self.v8m_layout {
+            // Per-line vectors EXTI0..15 at v8m_irq0..+15 (SVD
+            // census: 11 on U5/H5/L5, 20 on N6). Lines >=16
+            // (bank1 bits 16-31 and bank2/3) are wakeup/event
+            // only — no NVIC vectors exist for them.
+            let active = self.pr & self.imr;
+            for i in 0..16 {
+                if active & (1 << i) != 0 {
+                    sys.p.nvic.borrow_mut().set_intr_pending(self.v8m_irq0 + i as i32);
+                }
+            }
+            return;
+        }
+        if self.g0_layout {
+            // STM32G071 grouped vectors (stm32g071.svd): EXTI0_1=5,
+            // EXTI2_3=6, EXTI4_15=7; pending condition is
+            // (RPR1|FPR1) & IMR1. Lines >=16 have no NVIC vector
+            // (wakeup/combined-COMP only) — the WB IRQ22 arm and the
+            // canonical 6-10/23/40 arms must not fire here.
+            let active = (self.rpr1 | self.fpr1) & self.imr;
+            if active & 0x3 != 0 {
+                sys.p.nvic.borrow_mut().set_intr_pending(5);
+            }
+            if active & 0xC != 0 {
+                sys.p.nvic.borrow_mut().set_intr_pending(6);
+            }
+            if active & 0xFFF0 != 0 {
+                sys.p.nvic.borrow_mut().set_intr_pending(7);
+            }
+            return;
+        }
         let active = self.pr & self.imr;
         if active == 0 { return; }
         // Lines 0-4: IRQs 6,7,8,9,10
@@ -223,12 +348,48 @@ impl Exti {
                     self.fire_interrupts(sys);
                 }
             }
+            // v8m bank2 (lines 32-63 at bits line-32 of the *2
+            // fields; H5/L5/N6 silicon) and bank3 (lines 64-95 at
+            // bits line-64 of the *3 fields; N6 only): split
+            // RPR/FPR pendings, wakeup/event only (no NVIC).
+            if self.v8m_layout && self.v8m_bank2 && line < 64 {
+                let bit = 1u32 << (line - 32);
+                let was = self.last_state2 & bit != 0;
+                if level && !was && self.rtsr2 & bit != 0 {
+                    self.pr2 |= bit;
+                    self.rpr2 |= bit;
+                }
+                if !level && was && self.ftsr2 & bit != 0 {
+                    self.pr2 |= bit;
+                    self.fpr2 |= bit;
+                }
+                if level { self.last_state2 |= bit; } else { self.last_state2 &= !bit; }
+            }
+            if self.v8m_layout && self.v8m_bank3 && line >= 64 && line < 96 {
+                let bit = 1u32 << (line - 64);
+                let was = self.last_state3 & bit != 0;
+                if level && !was && self.rtsr3 & bit != 0 {
+                    self.pr3 |= bit;
+                    self.rpr3 |= bit;
+                }
+                if !level && was && self.ftsr3 & bit != 0 {
+                    self.pr3 |= bit;
+                    self.fpr3 |= bit;
+                }
+                if level { self.last_state3 |= bit; } else { self.last_state3 &= !bit; }
+            }
             return;
         }
         let bit = 1u32 << line;
         let was = self.last_state & bit != 0;
-        if level && !was && self.rtsr & bit != 0 { self.pr |= bit; }
-        if !level && was && self.ftsr & bit != 0 { self.pr |= bit; }
+        if level && !was && self.rtsr & bit != 0 {
+            self.pr |= bit;
+            if self.g0_layout || self.v8m_layout { self.rpr1 |= bit; }
+        }
+        if !level && was && self.ftsr & bit != 0 {
+            self.pr |= bit;
+            if self.g0_layout || self.v8m_layout { self.fpr1 |= bit; }
+        }
         if level { self.last_state |= bit; } else { self.last_state &= !bit; }
         if self.pr & bit != 0 {
             self.fire_interrupts(sys);
@@ -264,6 +425,72 @@ impl Peripheral for Exti {
                 0xA4 => self.emr3,
                 0xA8 => self.pr3,
                 _ => self.h7_store_get(offset),
+            };
+        }
+        if self.g0_layout {
+            // G071 seats (stm32g071.svd EXTI): RTSR1/FTSR1/SWIER1
+            // @0x00-0x08, split RPR1/FPR1@0x0C/0x10, EXTICR1-4
+            // @0x60-0x6C (EXTI-owned, unlike F4's SYSCFG seats),
+            // IMR1/EMR1@0x80/0x84, IMR2/EMR2@0x90/0x94. SWIER1 reads 0
+            // (write-only). HWCFGR/VERR/IPIDR/SIDR @0x3D8+ read 0.
+            return match offset {
+                0x00 => self.rtsr,
+                0x04 => self.ftsr,
+                0x08 => 0,
+                0x0C => self.rpr1,
+                0x10 => self.fpr1,
+                0x60 => self.exticr_g0[0],
+                0x64 => self.exticr_g0[1],
+                0x68 => self.exticr_g0[2],
+                0x6C => self.exticr_g0[3],
+                0x80 => self.imr,
+                0x84 => self.emr,
+                0x90 => self.imr2,
+                0x94 => self.emr2,
+                _ => 0,
+            };
+        }
+        if self.v8m_layout {
+            // v8m seats (U5/H5/L5/N6 SVD census): bank1 trigger
+            // group @0x00-0x10, SECCFGR/PRIVCFGR bank1 @0x14/0x18
+            // (verbatim store), bank2 group @0x20-0x30 + SEC/PRIV2
+            // @0x34/0x38 (H5/L5/N6; L5 swaps the two names — the
+            // store is offset-keyed), bank3 group @0x40-0x50 +
+            // SEC/PRIV3 @0x54/0x58 (N6), EXTICR1-4@0x60-0x6C,
+            // LOCKR@0x70 (store), IMR1/EMR1@0x80/0x84, IMR2/EMR2
+            // @0x90/0x94, IMR3/EMR3@0xA0/0xA4. SWIER reads 0.
+            // Absent-bank seats (U5 bank2/3, non-N6 bank3) read 0.
+            return match offset {
+                0x00 => self.rtsr,
+                0x04 => self.ftsr,
+                0x08 => 0,
+                0x0C => self.rpr1,
+                0x10 => self.fpr1,
+                0x14 | 0x18 => self.v8m_store_get(offset),
+                0x20 if self.v8m_bank2 => self.rtsr2,
+                0x24 if self.v8m_bank2 => self.ftsr2,
+                0x28 if self.v8m_bank2 => 0,
+                0x2C if self.v8m_bank2 => self.rpr2,
+                0x30 if self.v8m_bank2 => self.fpr2,
+                0x34 | 0x38 if self.v8m_bank2 => self.v8m_store_get(offset),
+                0x40 if self.v8m_bank3 => self.rtsr3,
+                0x44 if self.v8m_bank3 => self.ftsr3,
+                0x48 if self.v8m_bank3 => 0,
+                0x4C if self.v8m_bank3 => self.rpr3,
+                0x50 if self.v8m_bank3 => self.fpr3,
+                0x54 | 0x58 if self.v8m_bank3 => self.v8m_store_get(offset),
+                0x60 => self.exticr_g0[0],
+                0x64 => self.exticr_g0[1],
+                0x68 => self.exticr_g0[2],
+                0x6C => self.exticr_g0[3],
+                0x70 => self.v8m_store_get(offset),
+                0x80 => self.imr,
+                0x84 => self.emr,
+                0x90 if self.v8m_bank2 => self.imr2,
+                0x94 if self.v8m_bank2 => self.emr2,
+                0xA0 if self.v8m_bank3 => self.imr3,
+                0xA4 if self.v8m_bank3 => self.emr3,
+                _ => 0,
             };
         }
         if self.wb_layout {
@@ -349,6 +576,97 @@ impl Peripheral for Exti {
                 0xA4 => self.emr3 = value,
                 0xA8 => { self.pr3 &= !value; }
                 _ => { self.h7_store.insert(offset, value); }
+            }
+            return;
+        }
+        if self.g0_layout {
+            // G071 writes: SWIER1 gated on IMR1 sets BOTH split
+            // pendings (RM0444: software interrupt sets RPR1 and
+            // FPR1); RPR1/FPR1 are w1c into their own field and the
+            // combined pr (so a fully-cleared line stops matching).
+            match offset {
+                0x00 => self.rtsr = value,
+                0x04 => self.ftsr = value,
+                0x08 => {
+                    let bits = value & self.imr;
+                    self.swier = bits;
+                    self.pr |= bits;
+                    self.rpr1 |= bits;
+                    self.fpr1 |= bits;
+                    if bits != 0 { self.fire_interrupts(sys); }
+                }
+                0x0C => { self.rpr1 &= !value; self.pr &= !value; }
+                0x10 => { self.fpr1 &= !value; self.pr &= !value; }
+                0x60 => self.exticr_g0[0] = value,
+                0x64 => self.exticr_g0[1] = value,
+                0x68 => self.exticr_g0[2] = value,
+                0x6C => self.exticr_g0[3] = value,
+                0x80 => self.imr = value,
+                0x84 => self.emr = value,
+                0x90 => self.imr2 = value,
+                0x94 => self.emr2 = value,
+                _ => {}
+            }
+            return;
+        }
+        if self.v8m_layout {
+            // v8m writes mirror the G0 discipline per bank: SWIERn
+            // gated on IMRn sets BOTH split pendings (RPRn+FPRn)
+            // and the combined prn; RPRn/FPRn are w1c into their
+            // own field and the combined prn. SECCFGR/PRIVCFGR/
+            // LOCKR store verbatim (NS-write judgement is the
+            // gtzc.rs aware arm at mem level). Bank1 SWIER pends
+            // the per-line vector via fire_interrupts; bank2/3
+            // pendings are wakeup/event only.
+            match offset {
+                0x00 => self.rtsr = value,
+                0x04 => self.ftsr = value,
+                0x08 => {
+                    let bits = value & self.imr;
+                    self.swier = bits;
+                    self.pr |= bits;
+                    self.rpr1 |= bits;
+                    self.fpr1 |= bits;
+                    if bits != 0 { self.fire_interrupts(sys); }
+                }
+                0x0C => { self.rpr1 &= !value; self.pr &= !value; }
+                0x10 => { self.fpr1 &= !value; self.pr &= !value; }
+                0x14 | 0x18 => { self.v8m_store.insert(offset, value); }
+                0x20 if self.v8m_bank2 => self.rtsr2 = value,
+                0x24 if self.v8m_bank2 => self.ftsr2 = value,
+                0x28 if self.v8m_bank2 => {
+                    let bits = value & self.imr2;
+                    self.swier2 = bits;
+                    self.pr2 |= bits;
+                    self.rpr2 |= bits;
+                    self.fpr2 |= bits;
+                }
+                0x2C if self.v8m_bank2 => { self.rpr2 &= !value; self.pr2 &= !value; }
+                0x30 if self.v8m_bank2 => { self.fpr2 &= !value; self.pr2 &= !value; }
+                0x34 | 0x38 if self.v8m_bank2 => { self.v8m_store.insert(offset, value); }
+                0x40 if self.v8m_bank3 => self.rtsr3 = value,
+                0x44 if self.v8m_bank3 => self.ftsr3 = value,
+                0x48 if self.v8m_bank3 => {
+                    let bits = value & self.imr3;
+                    self.pr3 |= bits;
+                    self.rpr3 |= bits;
+                    self.fpr3 |= bits;
+                }
+                0x4C if self.v8m_bank3 => { self.rpr3 &= !value; self.pr3 &= !value; }
+                0x50 if self.v8m_bank3 => { self.fpr3 &= !value; self.pr3 &= !value; }
+                0x54 | 0x58 if self.v8m_bank3 => { self.v8m_store.insert(offset, value); }
+                0x60 => self.exticr_g0[0] = value,
+                0x64 => self.exticr_g0[1] = value,
+                0x68 => self.exticr_g0[2] = value,
+                0x6C => self.exticr_g0[3] = value,
+                0x70 => { self.v8m_store.insert(offset, value); }
+                0x80 => self.imr = value,
+                0x84 => self.emr = value,
+                0x90 if self.v8m_bank2 => self.imr2 = value,
+                0x94 if self.v8m_bank2 => self.emr2 = value,
+                0xA0 if self.v8m_bank3 => self.imr3 = value,
+                0xA4 if self.v8m_bank3 => self.emr3 = value,
+                _ => {}
             }
             return;
         }
@@ -549,6 +867,142 @@ mod tests {
         let fe = f.as_any_mut().downcast_mut::<Exti>().unwrap();
         fe.write(&sys, 0x00, 1 << 29);
         assert_eq!(fe.read(&sys, 0x00) & (1 << 29), 0, "F4 IMR drops bit29 (seat mask kept)");
+    }
+
+    /// G071 seats: RTSR1@0x00, split RPR1/FPR1@0x0C/0x10, EXTICR in
+    /// the EXTI block @0x60 (3-bit fields), IMR1@0x80, IMR2@0x90.
+    /// SWIER1 latches both split pendings gated by IMR1 and pends
+    /// the grouped vector (line5 -> EXTI4_15 = 7, not F4's 23);
+    /// GPIO edges latch RPR1 only (rising) / FPR1 only (falling)
+    /// through the EXTICR-selected port.
+    #[test]
+    fn g0_seats_are_reseated() {
+        let sys = crate::system::test_dummy_system();
+        let mut b = Exti::new("EXTI").unwrap();
+        let e = b.as_any_mut().downcast_mut::<Exti>().unwrap();
+        e.set_g0_layout(true);
+        e.write(&sys, 0x80, 1 << 5); // IMR1 line5
+        e.write(&sys, 0x00, 1 << 5); // RTSR1 line5
+        assert_eq!(e.read(&sys, 0x80), 1 << 5, "IMR1 readback");
+        assert_eq!(e.read(&sys, 0x00), 1 << 5, "RTSR1 readback");
+        e.write(&sys, 0x08, 1 << 5); // SWIER1
+        assert_ne!(e.read(&sys, 0x0C) & (1 << 5), 0, "RPR1 latched by SWIER1");
+        assert_ne!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 latched by SWIER1");
+        assert!(sys.p.nvic.borrow().irq_pending(7), "EXTI4_15 IRQ7 pended");
+        assert!(!sys.p.nvic.borrow().irq_pending(23), "F4 EXTI9_5 IRQ23 not pended");
+        e.write(&sys, 0x0C, 1 << 5); // RPR1 w1c
+        assert_eq!(e.read(&sys, 0x0C) & (1 << 5), 0, "RPR1 w1c cleared");
+        assert_ne!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 survives RPR1 w1c");
+        e.write(&sys, 0x10, 1 << 5); // FPR1 w1c
+        assert_eq!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 w1c cleared");
+        // F4 seats inert on G0: PR@0x14 reads 0 and writes nowhere.
+        assert_eq!(e.read(&sys, 0x14), 0, "F4 PR seat inert on G0");
+        e.write(&sys, 0x14, 1 << 5);
+        assert_eq!(e.read(&sys, 0x0C), 0, "F4 PR write does not alias RPR1");
+        // EXTICR2 (lines 4-7) routes line5 to port B (code 1 @8);
+        // a rising GPIO edge on PB5 latches RPR1 only + IRQ7.
+        e.write(&sys, 0x64, 1 << 8); // EXTICR2 line5 <- PB
+        assert_eq!(e.read(&sys, 0x64), 1 << 8, "EXTICR2 readback");
+        e.tick(&sys); // snapshot (PB5 low)
+        sys.p.gpio.borrow_mut().set_input_pin(1, 5, true);
+        e.tick(&sys); // scan: rising edge
+        assert_ne!(e.read(&sys, 0x0C) & (1 << 5), 0, "RPR1 latched by PB5 rising");
+        assert_eq!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 untouched by rising edge");
+        sys.p.nvic.borrow_mut().clear_pending(7);
+        // Falling edge needs FTSR1: enable it, drive low.
+        e.write(&sys, 0x04, 1 << 5); // FTSR1
+        sys.p.gpio.borrow_mut().set_input_pin(1, 5, false);
+        e.tick(&sys);
+        assert_ne!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 latched by PB5 falling");
+    }
+
+    /// v8m seats: G0-like bank1 (RTSR1@0x00, RPR1/FPR1@0x0C/0x10,
+    /// IMR1@0x80) but per-line IRQs (irq0=11: line5 -> 16, not the
+    /// F4 grouped 23 or G0 grouped 7), full-byte EXTICR port codes,
+    /// bank2 (lines 32+) and bank3 (lines 64+, N6) trigger/pending
+    /// groups, SECCFGR1 verbatim store at the F4 PR seat 0x14
+    /// (writing it must not clear pendings).
+    #[test]
+    fn v8m_seats_are_reseated() {
+        let sys = crate::system::test_dummy_system();
+        let mut b = Exti::new("EXTI").unwrap();
+        let e = b.as_any_mut().downcast_mut::<Exti>().unwrap();
+        e.set_v8m_layout(true, 11, true, true);
+        e.write(&sys, 0x80, 1 << 5); // IMR1 line5
+        e.write(&sys, 0x00, 1 << 5); // RTSR1 line5
+        assert_eq!(e.read(&sys, 0x80), 1 << 5, "IMR1 readback");
+        assert_eq!(e.read(&sys, 0x00), 1 << 5, "RTSR1 readback");
+        e.write(&sys, 0x08, 1 << 5); // SWIER1
+        assert_ne!(e.read(&sys, 0x0C) & (1 << 5), 0, "RPR1 latched by SWIER1");
+        assert_ne!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 latched by SWIER1");
+        assert!(sys.p.nvic.borrow().irq_pending(16), "EXTI5 IRQ16 pended (irq0=11)");
+        assert!(!sys.p.nvic.borrow().irq_pending(23), "F4 EXTI9_5 IRQ23 not pended");
+        assert!(!sys.p.nvic.borrow().irq_pending(7), "G0 EXTI4_15 IRQ7 not pended");
+        e.write(&sys, 0x0C, 1 << 5); // RPR1 w1c
+        assert_eq!(e.read(&sys, 0x0C) & (1 << 5), 0, "RPR1 w1c cleared");
+        assert_ne!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 survives RPR1 w1c");
+        e.write(&sys, 0x10, 1 << 5); // FPR1 w1c
+        assert_eq!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 w1c cleared");
+        // SECCFGR1@0x14 (F4 PR seat): stores, does not clear pendings.
+        e.write(&sys, 0x08, 1 << 5); // re-pend via SWIER1
+        e.write(&sys, 0x14, 1 << 5);
+        assert_eq!(e.read(&sys, 0x14), 1 << 5, "SECCFGR1 verbatim store");
+        assert_ne!(e.read(&sys, 0x0C) & (1 << 5), 0, "0x14 write does not alias PR1");
+        e.write(&sys, 0x0C, 1 << 5);
+        e.write(&sys, 0x10, 1 << 5);
+        // Bank2: line 46 = bit14 (H5 RT46). SWIER2 gated by IMR2.
+        e.write(&sys, 0x90, 1 << 14); // IMR2
+        e.write(&sys, 0x20, 1 << 14); // RTSR2
+        e.write(&sys, 0x28, 1 << 14); // SWIER2
+        assert_ne!(e.read(&sys, 0x2C) & (1 << 14), 0, "RPR2 latched by SWIER2");
+        assert_ne!(e.read(&sys, 0x30) & (1 << 14), 0, "FPR2 latched by SWIER2");
+        e.write(&sys, 0x2C, 1 << 14); // RPR2 w1c
+        assert_eq!(e.read(&sys, 0x2C) & (1 << 14), 0, "RPR2 w1c cleared");
+        assert_ne!(e.read(&sys, 0x30) & (1 << 14), 0, "FPR2 survives RPR2 w1c");
+        // fire_line bank2 route (line 46 rising -> RPR2 only).
+        e.write(&sys, 0x30, 1 << 14);
+        e.fire_line(&sys, 46, true);
+        assert_ne!(e.read(&sys, 0x2C) & (1 << 14), 0, "fire_line 46 rising -> RPR2");
+        assert_eq!(e.read(&sys, 0x30) & (1 << 14), 0, "rising edge leaves FPR2 clear");
+        // Bank3 (N6): line 66 = bit2.
+        e.write(&sys, 0xA0, 1 << 2); // IMR3
+        e.write(&sys, 0x40, 1 << 2); // RTSR3
+        e.write(&sys, 0x48, 1 << 2); // SWIER3
+        assert_ne!(e.read(&sys, 0x4C) & (1 << 2), 0, "RPR3 latched by SWIER3");
+        assert_ne!(e.read(&sys, 0x50) & (1 << 2), 0, "FPR3 latched by SWIER3");
+        // fire_line bank3 route: clear both, FTSR3 falling -> FPR3 only.
+        e.write(&sys, 0x4C, 1 << 2);
+        e.write(&sys, 0x50, 1 << 2);
+        e.write(&sys, 0x44, 1 << 2); // FTSR3
+        e.fire_line(&sys, 66, true); // rising (RTSR3 still set)
+        e.fire_line(&sys, 66, false); // falling
+        assert_ne!(e.read(&sys, 0x50) & (1 << 2), 0, "fire_line 66 falling -> FPR3");
+        // EXTICR2 (lines 4-7) routes line5 to port B (code 1 @8,
+        // full byte); rising PB5 edge latches RPR1 only + IRQ16.
+        e.write(&sys, 0x64, 1 << 8); // EXTICR2 line5 <- PB
+        assert_eq!(e.read(&sys, 0x64), 1 << 8, "EXTICR2 readback");
+        e.tick(&sys); // snapshot (PB5 low)
+        sys.p.gpio.borrow_mut().set_input_pin(1, 5, true);
+        e.tick(&sys); // scan: rising edge
+        assert_ne!(e.read(&sys, 0x0C) & (1 << 5), 0, "RPR1 latched by PB5 rising");
+        assert_eq!(e.read(&sys, 0x10) & (1 << 5), 0, "FPR1 untouched by rising edge");
+        assert!(sys.p.nvic.borrow().irq_pending(16), "PB5 rising pends EXTI5 IRQ16");
+    }
+
+    /// Absent-bank seats stay inert: U5-shaped instance (no bank2,
+    /// no bank3) reads 0 at IMR2/IMR3 even after writes.
+    #[test]
+    fn v8m_absent_banks_are_inert() {
+        let sys = crate::system::test_dummy_system();
+        let mut b = Exti::new("EXTI").unwrap();
+        let e = b.as_any_mut().downcast_mut::<Exti>().unwrap();
+        e.set_v8m_layout(true, 11, false, false);
+        e.write(&sys, 0x90, 0xFFFF);
+        assert_eq!(e.read(&sys, 0x90), 0, "IMR2 inert without bank2 silicon");
+        e.write(&sys, 0xA0, 0xFFFF);
+        assert_eq!(e.read(&sys, 0xA0), 0, "IMR3 inert without bank3 silicon");
+        e.write(&sys, 0x20, 0xFFFF);
+        assert_eq!(e.read(&sys, 0x20), 0, "RTSR2 inert without bank2 silicon");
     }
 
     /// H7: COMP1/2 wakeup lines 20/21 latch PR via fire_line but pend

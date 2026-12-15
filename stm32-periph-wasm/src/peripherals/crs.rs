@@ -82,6 +82,10 @@ pub struct Crs {
     cr: u32,
     cfgr: u32,
     isr: u32,
+    /// NVIC vector (mod.rs from_svd injection from the SVD's own CRS
+    /// interrupt entry: WB55=42 default, G4=75, L4=82, H5=75, H7=144,
+    /// U5/L5=74 — census .pw-scratch/g4seats/CENSUS.md).
+    irq: i32,
 }
 
 impl Default for Crs {
@@ -90,6 +94,7 @@ impl Default for Crs {
             cr: 0x0000_2000,    // SVD resetValue: CEN=1
             cfgr: 0x2022_BB7F,  // SVD resetValue
             isr: 0,
+            irq: CRS_IRQ,
         }
     }
 }
@@ -99,17 +104,24 @@ impl Crs {
         if name == "CRS" { Some(Box::new(Self::default())) } else { None }
     }
 
-    /// Level-evaluate IRQ 42 from flag/enable state.
+    /// Per-map NVIC vector injection (mod.rs from_svd, CEC pattern).
+    pub fn set_irq(&mut self, irq: i32) { self.irq = irq; }
+    pub fn irq(&self) -> i32 { self.irq }
+
+    /// Level-evaluate the CRS IRQ from flag/enable state.
     fn evaluate(&self, sys: &System) {
         let asserted = (self.isr & ISR_SYNCOKF != 0 && self.cr & CR_SYNCOKIE != 0)
             || (self.isr & ISR_SYNCWARNF != 0 && self.cr & CR_SYNCWARNIE != 0)
             || (self.isr & ISR_ERRF != 0 && self.cr & CR_ERRIE != 0)
             || (self.isr & ISR_ESYNCF != 0 && self.cr & CR_ESYNCIE != 0);
+        if self.irq < 0 {
+            return;
+        }
         let mut nvic = sys.p.nvic.borrow_mut();
         if asserted {
-            nvic.set_intr_pending(CRS_IRQ);
+            nvic.set_intr_pending(self.irq);
         } else {
-            nvic.clear_pending(CRS_IRQ);
+            nvic.clear_pending(self.irq);
         }
     }
 

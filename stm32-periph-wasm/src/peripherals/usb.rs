@@ -59,6 +59,19 @@ pub const USB_HS_BASE: u32 = 0x4004_0000;
 /// OTG2_HS_GLOBAL).
 pub const USB_OTG2_BASE: u32 = 0x4008_0000;
 pub const USB_OTG2_IRQ: i32 = 101; // OTG_FS_IRQn (H7 OTG2 global)
+/// STM32N657 OTG1 base (SVD peripheral "OTG1" @0x48040000, IRQ 177):
+/// DWC2 HS-capable core, same 0x5000 window shape. Claimed in
+/// from_svd only when the SVD describes OTG1 (OTG2 pattern).
+pub const USB_OTG1_BASE: u32 = 0x4804_0000;
+pub const USB_OTG1_IRQ: i32 = 177; // OTG1 global (N6 SVD)
+/// Alif Ensemble (STM32N6 / AE3) USB base: no in-tree SVD describes
+/// it; the guest reaches it through a runtime pointer
+/// (*(0x20000014) in the HP image). IRQ 101 (guest vector index 117).
+/// The core itself is the mailbox variant modeled in alif_usb.rs
+/// (this const is only its address/IRQ home); claimed span-free in
+/// from_svd only, under the svd_has_mhu gate.
+pub const USB_AE3_BASE: u32 = 0x4820_C100;
+pub const USB_AE3_IRQ: i32 = 101;
 
 const N_EPS: usize = 4;
 
@@ -272,10 +285,25 @@ impl UsbFs {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "USB_OTG_FS" {
             Some(Box::new(Self::default()))
+        } else if name == "OTG_FS" {
+            // STM32U575/U585 SVD spelling ("OTG_FS" @0x42040000,
+            // SVD interrupt OTG_FS = 73): FS personality core.
+            let mut u = Self::default();
+            u.irq = 73;
+            Some(Box::new(u))
         } else if name == "USB_OTG_HS" {
             // HS controller in FS mode: same device core, HS IRQ line.
             let mut u = Self::default();
             u.irq = USB_HS_IRQ;
+            u.hs = true;
+            Some(Box::new(u))
+        } else if name == "OTG1" {
+            // STM32N657 OTG1 @0x48040000 (SVD census 2026-12-15):
+            // DWC2 HS-capable core; SVD IRQ 177 (past the modeled
+            // 160-line NVIC — pends are range-guarded no-ops, the
+            // polling contract is exact, same class as UTIMER).
+            let mut u = Self::default();
+            u.irq = 177;
             u.hs = true;
             Some(Box::new(u))
         } else if name == "USB_OTG2_HS" {
@@ -284,6 +312,11 @@ impl UsbFs {
             let mut u = Self::default();
             u.irq = USB_OTG2_IRQ;
             Some(Box::new(u))
+        } else if name == "USB_AE3" {
+            // The AE3 core is the mailbox variant in alif_usb.rs —
+            // the standard DWC2 register map cannot enum it (census
+            // proven). Deliberately no UsbFs personality here.
+            None
         } else {
             None
         }

@@ -109,6 +109,9 @@ enum TxPhase {
 
 #[derive(Default)]
 pub struct Cec {
+    /// This instance's IRQ line (F746 CEC=94, F446 HDMI_CEC=93 via the
+    /// mod.rs SVD override, G0 HDMI_CEC=30 per stm32g071xx.h CEC_IRQn).
+    irq_num: i32,
     cr: u32,
     cfgr: u32,
     txdr: u32,
@@ -135,12 +138,24 @@ impl Default for TxPhase {
 
 impl Cec {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "CEC" { Some(Box::new(Self::default())) } else { None }
+        // "CEC" = F746/F7/F0 spelling (94 default; mod.rs override
+        // re-seats from the SVD per map, e.g. F0x2 = 30). "HDMI_CEC" =
+        // F446/G071 spelling, identical register map (SVD-verified);
+        // G0 default 30 (stm32g071xx.h), F446 override sets 93.
+        let irq = match name {
+            "CEC" => CEC_IRQ,
+            "HDMI_CEC" => 30,
+            _ => return None,
+        };
+        Some(Box::new(Self { irq_num: irq, ..Self::default() }))
     }
+
+    /// SVD IRQ override (mod.rs, LPTIM pattern).
+    pub fn set_irq(&mut self, irq: i32) { self.irq_num = irq; }
 
     fn fire(&self, sys: &System) {
         if self.isr & self.ier != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(CEC_IRQ);
+            sys.p.nvic.borrow_mut().set_intr_pending(if self.irq_num != 0 { self.irq_num } else { CEC_IRQ });
         }
     }
 
@@ -391,7 +406,9 @@ mod tests {
             assert_eq!(c.read(&sys, off), 0, "CEC +0x{off:X} reset 0 (SVD resetValue)");
         }
         assert!(Cec::new("CEC1").is_none(), "exact-name claim");
-        assert!(Cec::new("HDMI_CEC").is_none(), "IRQ name is not a peripheral claim");
+        // "HDMI_CEC" is the F446/G071 SVD peripheral name (identical
+        // register map, SVD-verified) — it claims the same model.
+        assert!(Cec::new("HDMI_CEC").is_some(), "HDMI_CEC SVD-name claim");
     }
 
     #[test]

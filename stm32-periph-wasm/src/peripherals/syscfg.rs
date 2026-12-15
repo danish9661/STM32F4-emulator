@@ -43,16 +43,15 @@ pub struct Syscfg {
     pub exticr: [u32; 4],
     cmpc_read: bool,
     /// VREFBUF lives INSIDE the SYSCFG window on L4/WB silicon
-    /// (CSR@+0x30, CCR@+0x34 relative to the SYSCFG base; the L476
-    /// SVD lists it as a separate VREFBUF peripheral at 0x40010030
-    /// whose slot would be shadowed by this dispatch window, which
-    /// is SYSCFG-checked first — see Peripherals::read). The window
-    /// is 0x100 wide from the SYSCFG base (SYSCFG_END-SYSCFG_BASE),
-    /// so +0x30/+0x34 are inside it with room to spare; no span
-    /// special-case is needed. Presence is SVD-gated
-    /// (set_vrefbuf from the mod.rs hook when a VREFBUF /
-    /// SYSCFG_VREFBUF peripheral exists): on F4 maps +0x30 stays
-    /// the read-0 hole it always was.
+    /// (CSR@+0x30, CCR@+0x34 relative to the SYSCFG base). Where the
+    /// SVD lists VREFBUF as a separate peripheral (G0/G4/L4/L5 at
+    /// 0x40010030), the bus routes those addresses to the Vrefbuf
+    /// slot model ahead of this window (Peripherals::vrefbuf_slot_covers,
+    /// §209 defect) — the regs below then serve only combined-window
+    /// maps with no separate slot (WB55 SYSCFG_VREFBUF shape) and the
+    /// direct unit pin. Presence is SVD-gated (set_vrefbuf from the
+    /// mod.rs hook when a VREFBUF / SYSCFG_VREFBUF peripheral exists):
+    /// on F4 maps +0x30 stays the read-0 hole it always was.
     vrefbuf: bool,
     vref_csr: u32,
     vref_ccr: u32,
@@ -79,6 +78,17 @@ pub struct Syscfg {
     comp_csr: [u32; 7],
     /// Last evaluated comparator outputs (OUT bits + edge detect).
     comp_out: [bool; 7],
+    /// STM32F0 SYSCFG_COMP layout flip (SVD-content detection: the
+    /// SYSCFG_COMP peripheral name). F0 packs COMP1 (low half) and
+    /// COMP2 (high half) into ONE COMP_CSR word @0x1C — not the F3
+    /// stride-4 CSR array. Halves share one field layout (CMSIS
+    /// stm32f072xb.h COMP_CSR_*_Pos): EN[0], MODE[2:1] (COMP2) /
+    /// SW1[1] (COMP1 only), INSEL[6:4], WNDWEN[7] (COMP2 only),
+    /// OUTSEL[10:8], POL[11], HYST[13:12], OUT[14] (RO), LOCK[15].
+    f0_layout: bool,
+    /// F0 packed COMP halves (stored masked; OUT composed on read).
+    comp_f0: [u32; 2],
+    comp_f0_out: [bool; 2],
     /// OPAMP1..4 CSR config words.
     opamp_csr: [u32; 4],
 }
@@ -167,6 +177,7 @@ impl Default for Syscfg {
                f1_layout: false, evcr: 0, mapr: 0, mapr2: 0,
                f3_layout: false, cfgr1: 0, rcr: 0, cfgr2: 0, cfgr3: 0,
                cfgr4: 0, comp_csr: [0; 7], comp_out: [false; 7],
+               f0_layout: false, comp_f0: [0; 2], comp_f0_out: [false; 2],
                opamp_csr: [0; 4] }
     }
 }
@@ -196,6 +207,64 @@ impl Syscfg {
     /// the SYSCFG_COMP_OPAMP peripheral name). F4/F1 seats untouched.
     pub fn set_f3_layout(&mut self, v: bool) { self.f3_layout = v; }
     pub fn f3_layout(&self) -> bool { self.f3_layout }
+
+    /// F0 SYSCFG_COMP flip (mod.rs: the SYSCFG_COMP peripheral name).
+    pub fn set_f0_layout(&mut self, v: bool) { self.f0_layout = v; }
+    pub fn f0_layout(&self) -> bool { self.f0_layout }
+
+    /// F0 COMP half masks (CMSIS stm32f072xb.h COMP_CSR positions):
+    /// COMP1 has SW1@1 (plus = DAC_OUT1 switch), COMP2 has MODE@2:1
+    /// and WNDWEN@7 instead.
+    fn f0_mask(i: usize) -> u32 {
+        if i == 0 {
+            (1 << 0) | (1 << 1) | (0x3 << 2) | (0x7 << 4) | (0x7 << 8)
+                | (1 << 11) | (0x3 << 12) | (1 << 15)
+        } else {
+            (1 << 0) | (0x3 << 1) | (0x7 << 4) | (1 << 7) | (0x7 << 8)
+                | (1 << 11) | (0x3 << 12) | (1 << 15)
+        }
+    }
+
+    /// F0 evaluate: COMP1 plus = SW1 ? DAC_OUT1 : PA1; COMP2 plus =
+    /// WNDWEN ? COMP1 output : PA3 (window mode, F3 COMP4 law);
+    /// minus INSEL@4: 4 = DAC_OUT1, 5 = DAC_OUT2, 6 = IO pin
+    /// (PA0/PA2), 0-3 = VREFINT fractions (no model source, like
+    /// the F3 path). POL@11. EXTI delivery is NOT fired: the F0
+    /// COMP->EXTI line mapping is not stated in the CMSIS/HAL
+    /// headers this model cites (documented store; OUT bits are
+    /// the guest-observable contract here).
+    fn evaluate_f0(&mut self, sys: &System) {
+        for i in 0..2 {
+            let csr = self.comp_f0[i];
+            let v = if csr & 1 == 0 {
+                false
+            } else {
+                let plus = if i == 0 {
+                    if csr & (1 << 1) != 0 {
+                        crate::peripherals::dac::dac_out1_level()
+                    } else {
+                        Some(Self::pin_level(sys, 0, 1)) // PA1
+                    }
+                } else if csr & (1 << 7) != 0 {
+                    Some(if self.comp_f0_out[0] { PIN_HIGH } else { 0 })
+                } else {
+                    Some(Self::pin_level(sys, 0, 3)) // PA3
+                };
+                let minus = match (csr >> 4) & 7 {
+                    4 => crate::peripherals::dac::dac_out1_level(),
+                    5 => crate::peripherals::dac::dac_out2_level(),
+                    6 => Some(Self::pin_level(sys, 0, if i == 0 { 0 } else { 2 })),
+                    _ => None,
+                };
+                let raw = match (plus, minus) {
+                    (Some(p), Some(m)) => p > m,
+                    _ => false,
+                };
+                raw ^ ((csr >> 11) & 1 != 0)
+            };
+            self.comp_f0_out[i] = v;
+        }
+    }
     /// SVD-content detection (mod.rs hook): the map carries VREFBUF
     /// silicon inside the SYSCFG window.
     pub fn set_vrefbuf(&mut self, v: bool) {
@@ -396,6 +465,15 @@ impl Peripheral for Syscfg {
                 self.cmpc_read = true;
                 v
             }
+            // F0 packed COMP_CSR (+0x1C): live-evaluate, then compose
+            // halves with OUT bits @14 (COMP1) / @30 (COMP2).
+            0x1C if self.f0_layout => {
+                self.evaluate_f0(sys);
+                self.comp_f0[0]
+                    | (self.comp_f0[1] << 16)
+                    | ((self.comp_f0_out[0] as u32) << 14)
+                    | ((self.comp_f0_out[1] as u32) << 30)
+            }
             // VREFBUF CSR (+0x30): ENVR[0] HIZ[1] VRS[2] stored;
             // VRR[3] (reference-ready) composed: the reference is
             // ready when enabled and not in high-impedance — the
@@ -463,6 +541,16 @@ impl Peripheral for Syscfg {
             0x10 => self.exticr[2] = value,
             0x14 => self.exticr[3] = value,
             0x20 => self.cmpc_read = false,
+            // F0 packed COMP_CSR: per-half LOCK (bit15 of the half)
+            // freezes that half's writes until reset.
+            0x1C if self.f0_layout => {
+                for i in 0..2 {
+                    if self.comp_f0[i] & (1 << 15) == 0 {
+                        self.comp_f0[i] = ((value >> (16 * i)) & 0xFFFF) & Self::f0_mask(i);
+                    }
+                }
+                self.evaluate_f0(sys);
+            }
             0x30 if self.vrefbuf => self.vref_csr = value & 0x7, // ENVR/HIZ/VRS
             0x34 if self.vrefbuf => self.vref_ccr = value & 0x3F, // TRIM[5:0]
             _ => {}

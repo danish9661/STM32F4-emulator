@@ -110,6 +110,14 @@ impl Lptim {
             // register map to LPTIM1; the mod.rs SVD hook overrides
             // the IRQ from the map (H743: 139/140/141).
             "LPTIM3" => 139, "LPTIM4" => 140, "LPTIM5" => 141,
+            // H5 LPTIM6 (SVD interrupt 130; mod.rs override re-asserts).
+            "LPTIM6" => 130,
+            // Digitless "LPTIM" = STM32F413's sole LPTIM (ST SVD names
+            // it without a digit): LPTIM1_IRQn = 97 (stm32f413xx.h).
+            // The F413 SVD misfiles I2C3_EV/ER (72/73) on this block,
+            // so the mod.rs SVD override deliberately excludes the
+            // digitless name (DFSDM-misfile precedent).
+            "LPTIM" => 97,
             _ => return None,
         };
         Some(Box::new(Self {

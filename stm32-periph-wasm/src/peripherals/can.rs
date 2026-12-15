@@ -43,30 +43,310 @@ pub struct Can {
     /// events share the single CEC_CAN vector 30.
     irq_seats: [i32; 4],
     node: u8,
-    // CAN2 shares the 28 global filter banks via its own register block,
-    // accessing banks 14..27 (real F407 behavior).
-    filter_off: usize,
+    /// Mailboxes (bits 0..2) whose TX request was latched while the node
+    /// clock was DBGMCU-frozen (halt + freeze bit): TXRQ set, mailbox
+    /// busy, frame NOT staged. tick() stages them on resume — bxCAN has
+    /// no counter-advance path like TIM, so the freeze hold lives here
+    /// and in the receive gate (§165 residual close).
+    tx_held: u8,
+    /// Claimed MMIO base (mod.rs sets it at map construction, like
+    /// set_irq_seats): CAN3's DBGMCU freeze bit is seat-positioned
+    /// (0x40006C00 -> APB1_FZ bit27, 0x40003400 -> bit13), and the
+    /// instance must know its seat because freeze queries run with
+    /// this slot borrowed.
+    base: u32,
+    // Filter-bank pool ownership (RM0430 §32.9.4/32.9.5, ST HAL
+    // HAL_CAN_ConfigFilter): CAN1+CAN2 share 28 banks configured ONLY via
+    // the CAN1 aperture; the pool storage lives on the CAN1 (master)
+    // instance and CAN2's aperture is a compat window starting at CANSB
+    // (silicon CAN2 has no filter registers at +0x200..0x31C). CAN3 and
+    // single-CAN parts own a private pool of 14 banks on their instance.
+}
+
+/// Snapshot of a bxCAN filter pool (28 global banks x 2 words).
+/// For dual CAN1/CAN2 the live pool is the CAN1 master's instance
+/// fields; CAN3/single-CAN pools are the node's own fields.
+#[derive(Clone, Copy)]
+struct FilterPool {
+    fm1r: u32, fs1r: u32, ffa1r: u32, fa1r: u32,
+    words: [u32; 56],
+}
+
+impl FilterPool {
+    /// Test whether `f` passes global filter `bank` (0..28):
+    /// fa1r enables, fm1r mask/list, fs1r 32/16-bit; mask in word 2b+1.
+    fn pass(&self, f: &CanFrame, bank: usize) -> bool {
+        if bank >= 28 { return false; }
+        if (self.fa1r >> bank) & 1 == 0 { return false; }
+        let w0 = self.words[2 * bank];
+        let w1 = self.words[2 * bank + 1];
+        let fbit = if f.ext {
+            (f.id << 3) | (1 << 2)
+        } else {
+            (f.id << 21)
+        } | (if f.rtr { 1 << 1 } else { 0 });
+        if (self.fm1r >> bank) & 1 == 0 {
+            // mask mode
+            if (self.fs1r >> bank) & 1 != 0 {
+                (fbit & w1) == (w0 & w1)
+            } else {
+                // 16-bit: two standard-frame filters (STID at bits 15:5 / 31:21)
+                if f.ext { return false; }
+                let id_a = (w0 >> 5) & 0x7FF; let msk_a = (w1 >> 5) & 0x7FF;
+                let id_b = (w0 >> 21) & 0x7FF; let msk_b = (w1 >> 21) & 0x7FF;
+                (((f.id ^ id_a) & msk_a) == 0) || (((f.id ^ id_b) & msk_b) == 0)
+            }
+        } else {
+            // list mode (exact match)
+            if (self.fs1r >> bank) & 1 != 0 {
+                (fbit & 0x1FFF_FFFE) == (w0 & 0x1FFF_FFFE)
+            } else {
+                if f.ext { return false; }
+                let id_a = (w0 >> 5) & 0x7FF;
+                let id_b = (w0 >> 21) & 0x7FF;
+                f.id == id_a || f.id == id_b
+            }
+        }
+    }
+
+    /// Window bitmask for global banks [lo,hi) within 0..28.
+    fn window_mask(lo: usize, hi: usize) -> u32 {
+        if lo >= hi { return 0; }
+        let hi = hi.min(28);
+        (((1u32 << (hi - lo)) - 1) << lo)
+    }
+
 }
 
 impl Can {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        let (irq_seats, node, filter_off) = match name {
-            "CAN1" => ([19, 20, 21, 22], 1u8, 0usize),
-            "CAN2" => ([63, 64, 65, 66], 2u8, 14usize),
+        let (irq_seats, node) = match name {
+            "CAN1" => ([19, 20, 21, 22], 1u8),
+            "CAN2" => ([63, 64, 65, 66], 2u8),
+            // CAN3 (F413 @0x40006C00 seats 74..77; F765/F767/F769
+            // @0x40003400 seats 104..107 — mod.rs overwrites these
+            // defaults from the SVD): single/master bxCAN with its own
+            // dedicated 14 filter banks sharing no pool with CAN1/CAN2
+            // (RM0430 Table 219; HAL `#if defined(CAN3)` branch). There
+            // is no CAN3SB field — FMR CANSB bits are reserved here.
+            "CAN3" => ([104, 105, 106, 107], 3u8),
             // STM32F303 carries a single bxCAN node the ST SVD names
             // plain "CAN" @0x40006400 (the CAN1 seat; shared vectors
             // USB_HP_CAN_TX=19 etc). Same register map as CAN1.
             // (F042/F072 also name it plain "CAN", but silicon seats
             // all events on the shared CEC_CAN vector 30 — mod.rs
             // overwrites these defaults from the SVD.)
-            "CAN" => ([19, 20, 21, 22], 1u8, 0usize),
+            "CAN" => ([19, 20, 21, 22], 1u8),
             _ => return None,
         };
         Some(Box::new(Can {
             mcr: 0x0001_0002, msr: 0x0000_0C02, tsr: 0x1C00_0000,
-            irq_seats, node, filter_off,
+            irq_seats, node,
             ..Self::default()
         }))
+    }
+
+    /// bxCAN node number (1=CAN1/"CAN", 2=CAN2 slave, 3=CAN3).
+    pub fn node(&self) -> u8 {
+        self.node
+    }
+
+    /// DBGMCU freeze-bit name for this node (CAN1 bit25 / CAN2 bit26 in
+    /// APB1_FZ on every map; CAN3's bit is family-positioned — see
+    /// dbgmcu_frozen). The plain-"CAN" single-node maps (F0/F3) ride the
+    /// CAN1 seat.
+    fn node_name(&self) -> &'static str {
+        match self.node {
+            3 => "CAN3",
+            2 => "CAN2",
+            _ => "CAN1",
+        }
+    }
+
+    fn dbg_frozen(&self, sys: &System) -> bool {
+        if self.node == 3 {
+            crate::peripherals::dbgmcu::dbgmcu_frozen_can3(sys, self.base)
+        } else {
+            crate::peripherals::dbgmcu::dbgmcu_frozen(sys, self.node_name())
+        }
+    }
+
+    /// Claimed MMIO base (mod.rs seat assignment, like set_irq_seats).
+    pub fn set_mmio_base(&mut self, base: u32) {
+        self.base = base;
+    }
+
+    /// CANSB (SVD: CAN2SB) split from an FMR value, clamped to the
+    /// 28-bank pool: CAN1 owns banks [0,cansb), CAN2 [cansb,28).
+    /// Reset value 14 (FMR reset 0x2A1C0E01).
+    fn cansb_of(fmr: u32) -> usize {
+        (((fmr >> 8) & 0x3F) as usize).min(28)
+    }
+
+    fn own_pool(&self) -> FilterPool {
+        FilterPool {
+            fm1r: self.fm1r, fs1r: self.fs1r, ffa1r: self.ffa1r,
+            fa1r: self.fa1r, words: self.filter,
+        }
+    }
+
+    /// Snapshot of the CAN1 master's filter pool + FMR (the shared
+    /// CAN1/CAN2 pool lives on the master instance). Scans with
+    /// try_borrow_mut: the caller's own slot is currently borrowed
+    /// and is skipped, so a CAN1 peer is found exactly when this
+    /// instance is CAN2. None = no master present (or transiently
+    /// borrowed by an outer probe — callers fall back to own fields).
+    fn master_snapshot(sys: &System) -> Option<(FilterPool, u32)> {
+        for slot in &sys.p.peripherals {
+            if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                if let Some(c) = b.as_any_mut().downcast_mut::<Can>() {
+                    if c.node == 1 {
+                        let pool = c.own_pool();
+                        let fmr = c.fmr;
+                        return Some((pool, fmr));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Run `f` on the CAN1 master instance (pool mutation from the
+    /// CAN2 compat window). Same try_borrow scan discipline.
+    fn with_master<R>(sys: &System, f: impl FnOnce(&mut Can) -> R) -> Option<R> {
+        for slot in &sys.p.peripherals {
+            if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                if let Some(c) = b.as_any_mut().downcast_mut::<Can>() {
+                    if c.node == 1 {
+                        return Some(f(c));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// True when a CAN2 slave instance is claimed on this system
+    /// (dual-CAN silicon: CANSB defines the split; single-CAN parts
+    /// ignore CANSB and own banks 0..14).
+    fn has_slave(sys: &System) -> bool {
+        for slot in &sys.p.peripherals {
+            if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                if let Some(c) = b.as_any_mut().downcast_ref::<Can>() {
+                    if c.node == 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// (pool, window) governing this node's acceptance matching.
+    /// node1: own pool, [0,CANSB) dual else [0,14). node2: master pool
+    /// [CANSB,28), legacy own-pool [14,28) when no master is present.
+    /// node3: own pool [0,14).
+    fn receive_pool(&self, sys: &System) -> (FilterPool, usize, usize) {
+        match self.node {
+            2 => {
+                if let Some((pool, fmr)) = Self::master_snapshot(sys) {
+                    let lo = Self::cansb_of(fmr);
+                    (pool, lo, 28)
+                } else {
+                    (self.own_pool(), 14, 28)
+                }
+            }
+            3 => (self.own_pool(), 0, 14),
+            _ => {
+                if Self::has_slave(sys) {
+                    let hi = Self::cansb_of(self.fmr);
+                    (self.own_pool(), 0, hi)
+                } else {
+                    (self.own_pool(), 0, 14)
+                }
+            }
+        }
+    }
+
+    /// CAN2 compat-window start bank + pool FMR: master's CANSB when a
+    /// master is present, else the legacy fixed 14.
+    fn window_start(&self, sys: &System) -> usize {
+        match Self::master_snapshot(sys) {
+            Some((_, fmr)) => Self::cansb_of(fmr),
+            None => 14,
+        }
+    }
+
+    fn get_reg(&self, sel: u8) -> u32 {
+        match sel { 0 => self.fm1r, 1 => self.fs1r, 2 => self.ffa1r, _ => self.fa1r }
+    }
+
+    fn set_reg(&mut self, sel: u8, v: u32) {
+        match sel { 0 => self.fm1r = v, 1 => self.fs1r = v, 2 => self.ffa1r = v, _ => self.fa1r = v }
+    }
+
+    /// Filter bit-register read (sel: 0=FM1R 1=FS1R 2=FFA1R 3=FA1R).
+    /// CAN1/CAN3 aperture: global bits as stored. CAN2 compat window:
+    /// bits [CANSB..28) of the shared pool shifted down to bit 0.
+    fn filter_reg_read(&self, sys: &System, sel: u8) -> u32 {
+        if self.node != 2 {
+            return self.get_reg(sel);
+        }
+        let (pool, lo, hi) = self.receive_pool(sys);
+        let v = match sel { 0 => pool.fm1r, 1 => pool.fs1r, 2 => pool.ffa1r, _ => pool.fa1r };
+        let width = hi.saturating_sub(lo).min(28);
+        (v >> lo) & (((1u32 << width) - 1) & 0xFFFF_FFFF)
+    }
+
+    /// Filter bit-register write. CAN2 window: merge into the shared
+    /// pool's window bits on the master (own fields only as fallback).
+    fn filter_reg_write(&mut self, sys: &System, sel: u8, value: u32) {
+        if self.node != 2 {
+            self.set_reg(sel, value);
+            return;
+        }
+        let lo = self.window_start(sys);
+        let mask = FilterPool::window_mask(lo, 28);
+        let done = Self::with_master(sys, |m| {
+            let cur = m.get_reg(sel);
+            m.set_reg(sel, (cur & !mask) | ((value << lo) & mask));
+        }).is_some();
+        if !done {
+            let cur = self.get_reg(sel);
+            self.set_reg(sel, (cur & !mask) | ((value << lo) & mask));
+        }
+    }
+
+    /// FINIT mirror on a pool holder (CAN2 window). Silicon FINIT entry
+    /// does NOT clear the filter configuration registers (RM0090
+    /// §32.9.4: FINIT only deactivates reception while configuring;
+    /// HAL deactivates each bank explicitly via FA1R). The pre-fix
+    /// emulator cleared fm1r/fa1r/ffa1r on FINIT=1, which silently
+    /// wiped previously programmed banks on any re-init — removed.
+    fn finit_window(c: &mut Can, finit: u32) {
+        c.fmr = (c.fmr & !1) | finit;
+    }
+
+    /// FMR write. CAN1/CAN3 aperture (silicon): FINIT=bit0, CANSB stored
+    /// from bits 13:8 — with one documented compat carve-out: a written
+    /// CANSB of 0 keeps the previous split (reset 14), because bare-metal
+    /// guests ubiquitously full-write FMR=FINIT / FMR=0 ignoring the field
+    /// (RMW/HAL guests always write back a nonzero split; on silicon
+    /// CANSB=0 would assign all banks to CAN2). FINIT entry does NOT
+    /// clear the filter registers (see finit_window). CAN2 aperture
+    /// (compat window only; silicon has no CAN2 FMR): FINIT bit only,
+    /// CANSB bits ignored.
+    fn fmr_write(&mut self, sys: &System, value: u32) {
+        if self.node == 2 {
+            let finit = value & 1;
+            if Self::with_master(sys, |m| Self::finit_window(m, finit)).is_none() {
+                Self::finit_window(self, finit);
+            }
+            return;
+        }
+        let written = (value >> 8) & 0x3F;
+        let cansb = if written != 0 { written << 8 } else { self.fmr & (0x3F << 8) };
+        self.fmr = (self.fmr & !0x3F01) | (value & 1) | cansb;
     }
 
     /// SVD-parsed event seats [TX, RX0, RX1, SCE] (mod.rs).
@@ -110,6 +390,14 @@ impl Can {
         self.tsr &= !(1 << (16 + i));              // clear TME (mailbox busy)
         let rqcp = (self.tsr >> 26) & 7;
         self.tsr = (self.tsr & !(7 << 26)) | ((rqcp & !(1 << i)) << 26);
+        if self.dbg_frozen(sys) {
+            // Clock stopped (halt + DBG_CANx_STOP): the request stays
+            // latched in the mailbox (TXRQ set, TME clear above) and is
+            // staged by tick() when the core resumes — silicon would
+            // not start transmitting with the CAN clock frozen.
+            self.tx_held |= 1 << i;
+            return;
+        }
         let ext = m.tir & (1 << 2) != 0;
         let id = if ext { (m.tir >> 3) & 0x1FFF_FFFF } else { (m.tir >> 21) & 0x7FF };
         let b = [
@@ -152,11 +440,41 @@ impl Can {
     /// the ID is identical); the first 8 payload bytes land in the classic
     /// mailbox words (guest reads them without knowing FD), the full
     /// payload in the FD window, and TDTR carries DLC + FDF (bit 16).
+    /// FINIT (FMR bit0) reception gate state for this node (RM0090
+    /// §32.4.1 Note: "When FINIT=1, CAN reception is deactivated").
+    /// Dual-CAN: FINIT lives in the CAN1 master's FMR and gates both
+    /// nodes (the CAN2 compat window mirrors onto the master); CAN3
+    /// and single-CAN parts gate on their own FMR bit0.
+    fn finit_active(&self, sys: &System) -> bool {
+        if self.node == 2 {
+            match Self::master_snapshot(sys) {
+                Some((_, fmr)) => fmr & 1 != 0,
+                None => self.fmr & 1 != 0,
+            }
+        } else {
+            self.fmr & 1 != 0
+        }
+    }
+
     fn receive_frame(&mut self, sys: &System, f: &CanFrame) -> bool {
+        if self.dbg_frozen(sys) {
+            // Clock stopped (halt + DBG_CANx_STOP): nothing is received
+            // or filter-qualified while frozen, like FINIT reception off.
+            return false;
+        }
+        if self.finit_active(sys) {
+            // RM0090 §32.4.1: FINIT=1 deactivates reception — the frame
+            // is lost (no FIFO store, no RX flags/overrun). TX is not
+            // FINIT-gated (filter-init mode only gates reception).
+            return false;
+        }
+        // Ownership-gated matching: only banks inside this node's
+        // CANSB window (see receive_pool) can accept for this node.
+        let (pool, lo, hi) = self.receive_pool(sys);
         let mut fifo = None;
-        for bank in 0..14usize {
-            if self.filter_pass(f, bank) {
-                fifo = Some(if (self.ffa1r >> (bank + self.filter_off)) & 1 != 0 { 1 } else { 0 });
+        for bank in lo..hi {
+            if pool.pass(f, bank) {
+                fifo = Some(if (pool.ffa1r >> bank) & 1 != 0 { 1 } else { 0 });
                 break;
             }
         }
@@ -321,44 +639,6 @@ impl Can {
         v
     }
 
-    /// Test whether `f` passes any filter bank of this node. Filter layout
-    /// follows the real F407: 28 global banks (CAN2 uses 14..27), fa1r
-    /// enables, fm1r mask/list, fs1r 32/16-bit; masks live in word 2b+1.
-    fn filter_pass(&self, f: &CanFrame, bank_local: usize) -> bool {
-        let g = bank_local + self.filter_off;
-        if g >= 28 { return false; }
-        if (self.fa1r >> g) & 1 == 0 { return false; }
-        let w0 = *self.filter.get(2 * g).unwrap_or(&0);
-        let w1 = *self.filter.get(2 * g + 1).unwrap_or(&0);
-        let fbit = if f.ext {
-            (f.id << 3) | (1 << 2)
-        } else {
-            (f.id << 21)
-        } | (if f.rtr { 1 << 1 } else { 0 });
-        if (self.fm1r >> g) & 1 == 0 {
-            // mask mode
-            if (self.fs1r >> g) & 1 != 0 {
-                (fbit & w1) == (w0 & w1)
-            } else {
-                // 16-bit: two standard-frame filters (STID at bits 15:5 / 31:21)
-                if f.ext { return false; }
-                let id_a = (w0 >> 5) & 0x7FF; let msk_a = (w1 >> 5) & 0x7FF;
-                let id_b = (w0 >> 21) & 0x7FF; let msk_b = (w1 >> 21) & 0x7FF;
-                (((f.id ^ id_a) & msk_a) == 0) || (((f.id ^ id_b) & msk_b) == 0)
-            }
-        } else {
-            // list mode (exact match)
-            if (self.fs1r >> g) & 1 != 0 {
-                (fbit & 0x1FFF_FFFE) == (w0 & 0x1FFF_FFFE)
-            } else {
-                if f.ext { return false; }
-                let id_a = (w0 >> 5) & 0x7FF;
-                let id_b = (w0 >> 21) & 0x7FF;
-                f.id == id_a || f.id == id_b
-            }
-        }
-    }
-
     /// Free a FIFO entry (RFOM write-1). Mirrors the real F407: the oldest
     /// entry is released and FULL cleared. The FD window shifts with the
     /// classic slots so fd_byte(fifo, 0, i) always reads the oldest frame.
@@ -398,14 +678,14 @@ impl Default for Can {
             fd_len: [0; 6],
             fmr: 0x2A1C_0E01, fm1r: 0, fs1r: 0xFFFF_FFFF, ffa1r: 0, fa1r: 0,
             filter: [0; 56],
-            irq_seats: [0; 4], node: 0, filter_off: 0,
+            irq_seats: [0; 4], node: 0, tx_held: 0, base: 0,
         }
     }
 }
 
 impl Peripheral for Can {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
         match offset {
             0x000 => self.mcr,
             0x004 => self.msr,
@@ -438,14 +718,32 @@ impl Peripheral for Can {
                     _ => 0,
                 }
             }
-            0x200 => self.fmr,
-            0x204 => self.fm1r >> self.filter_off,
-            0x20C => self.fs1r >> self.filter_off,
-            0x214 => self.ffa1r >> self.filter_off,
-            0x21C => self.fa1r >> self.filter_off,
+            0x200 => {
+                // CAN2 aperture reads the master's FMR (compat window;
+                // silicon CAN2 has no FMR — registers 0x200+ exist only
+                // in CAN1 and CAN3, RM0430 §32.9.5).
+                if self.node == 2 {
+                    match Self::master_snapshot(sys) {
+                        Some((_, fmr)) => fmr,
+                        None => self.fmr,
+                    }
+                } else {
+                    self.fmr
+                }
+            }
+            0x204 => self.filter_reg_read(sys, 0),
+            0x20C => self.filter_reg_read(sys, 1),
+            0x214 => self.filter_reg_read(sys, 2),
+            0x21C => self.filter_reg_read(sys, 3),
             0x240..=0x31C => {
                 let i = ((offset - 0x240) / 4) as usize;
-                self.filter.get(i + 2 * self.filter_off).copied().unwrap_or(0)
+                if self.node == 2 {
+                    let (pool, lo, _hi) = self.receive_pool(sys);
+                    let g = lo + i / 2;
+                    if g >= 28 { 0 } else { pool.words[2 * g + i % 2] }
+                } else {
+                    self.filter.get(i).copied().unwrap_or(0)
+                }
             }
             // ---- FDCAN bit-timing registers (model extension in the FD
             // guard band): NBTP @0x3E0, DBTP @0x3E4 (between F0 slots
@@ -526,7 +824,11 @@ impl Peripheral for Can {
                 self.ier = value & 0x7FF;
                 self.fire_interrupts(sys);
             }
-            0x01C => self.btr = value & 0x3FFF_FFFF,
+            // BTR fields (SVD): BRP[9:0] | TS1[19:16] | TS2[23:20] |
+            // SJW[25:24] | LBKM[30] | SILM[31]; 29:26 reserved. The old
+            // 0x3FFF_FFFF mask dropped both mode bits, so loopback/
+            // silent programming read back cleared (§193 residual).
+            0x01C => self.btr = value & 0xC3FF_FFFF,
             0x180..=0x1AC => {
                 let i = ((offset - 0x180) / 0x10) as usize;
                 if i >= 3 { return; }
@@ -555,23 +857,44 @@ impl Peripheral for Can {
                     _ => {}
                 }
             }
-            0x200 => {
-                if value & 1 != 0 {
-                    self.fm1r = 0; self.fs1r = 0xFFFF_FFFF; self.ffa1r = 0; self.fa1r = 0;
-                }
-                self.fmr = value & 0x3F;
-            }
-            0x204 => self.fm1r = value << self.filter_off,
-            0x20C => self.fs1r = value << self.filter_off,
-            0x214 => self.ffa1r = value << self.filter_off,
-            0x21C => self.fa1r = value << self.filter_off,
+            0x200 => self.fmr_write(sys, value),
+            0x204 => self.filter_reg_write(sys, 0, value),
+            0x20C => self.filter_reg_write(sys, 1, value),
+            0x214 => self.filter_reg_write(sys, 2, value),
+            0x21C => self.filter_reg_write(sys, 3, value),
             0x240..=0x31C => {
-                let i = ((offset - 0x240) / 4) as usize + 2 * self.filter_off;
-                if let Some(f) = self.filter.get_mut(i) { *f = value; }
+                let i = ((offset - 0x240) / 4) as usize;
+                if self.node == 2 {
+                    // Compat window word -> global bank CANSB + i/2 on the
+                    // master's pool (own fields only as fallback, lo=14).
+                    let lo = self.window_start(sys);
+                    let g = lo + i / 2;
+                    if g < 28 {
+                        let idx = 2 * g + i % 2;
+                        if Self::with_master(sys, |m| m.filter[idx] = value).is_none() {
+                            self.filter[idx] = value;
+                        }
+                    }
+                } else if let Some(f) = self.filter.get_mut(i) { *f = value; }
             }
             0x3E0 => self.nbtp = value,
             0x3E4 => self.dbtp = value,
             _ => {}
+        }
+    }
+
+    fn tick(&mut self, sys: &System) {
+        // Resume path for freeze-held TX mailboxes (see tx_held): once
+        // unfrozen, stage from the current mailbox registers; System::
+        // tick arbitrates right after this, so the frame completes in
+        // the same slice. No direct staging while frozen (clock stopped).
+        if self.tx_held != 0 && !self.dbg_frozen(sys) {
+            let held = std::mem::take(&mut self.tx_held);
+            for i in 0..3 {
+                if held & (1 << i) != 0 {
+                    self.stage_mailbox(i, sys);
+                }
+            }
         }
     }
 }
@@ -708,15 +1031,20 @@ mod tests {
     }
 
     /// Enable a pass-all filter (bank 0, 32-bit mask mode, FIFO0) + RX irqs.
+    /// FMR writes preserve CAN2SB=14 (the reset split): a bare `1`/`0`
+    /// write would set CAN2SB=0 (all banks to CAN2) on silicon/RM0090
+    /// §32.9.4. For CAN2 these filter writes are the local-alias view
+    /// (bank 14) — silicon programs CAN2 filters via the CAN1 block;
+    /// the alias is the model's documented compat surface.
     fn enable_rx(sys: &Rc<System>, base: u32) {
-        sys.p.write(&sys, base + 0x200, 4, 1);       // FMR FINIT
+        sys.p.write(&sys, base + 0x200, 4, (14 << 8) | 1); // FMR FINIT, CAN2SB=14
         sys.p.write(&sys, base + 0x204, 4, 0);       // FM1R mask mode
         sys.p.write(&sys, base + 0x20C, 4, 0xFFFF_FFFF); // FS1R all 32-bit
         sys.p.write(&sys, base + 0x214, 4, 0);       // FFA1R FIFO0
         sys.p.write(&sys, base + 0x240, 4, 0);       // filter0 id=0
         sys.p.write(&sys, base + 0x244, 4, 0);       // filter0 mask=0 (pass all)
         sys.p.write(&sys, base + 0x21C, 4, 1);       // FA1R bank 0 active
-        sys.p.write(&sys, base + 0x200, 4, 0);       // leave FINIT
+        sys.p.write(&sys, base + 0x200, 4, 14 << 8); // leave FINIT, CAN2SB=14
         sys.p.write(&sys, base + 0x014, 4, 0x7F);    // IER: all TX/RX interrupts
     }
 
@@ -777,15 +1105,33 @@ mod tests {
     }
 
     #[test]
+    fn btr_lbkm_silm_and_timing_bits_persist() {
+        // SVD BTR fields (stm32f407.svd): BRP[9:0], TS1[19:16], TS2[23:20],
+        // SJW[25:24], LBKM[30], SILM[31]; 29:26 reserved. The store mask
+        // must keep both mode bits (pre-fix 0x3FFF_FFFF dropped LBKM/SILM,
+        // so guest loopback programming read back 0).
+        let _g = CAN_TEST_LOCK.lock().unwrap();
+        let sys = test_dummy_system();
+        sys.p.write(&sys, CAN1 + 0x01C, 4, 0xFFFF_FFFF);
+        assert_eq!(sys.p.read(&sys, CAN1 + 0x01C, 4), 0xC3FF_FFFF,
+            "BTR stores defined fields incl LBKM(30)/SILM(31), drops reserved 29:26");
+        // LBKM=1 alone persists (loopback engages off this stored bit).
+        sys.p.write(&sys, CAN1 + 0x01C, 4, 0x0012_0014 | (1 << 30));
+        let btr = sys.p.read(&sys, CAN1 + 0x01C, 4);
+        assert_eq!(btr & (1 << 30), 1 << 30, "LBKM persists on readback");
+        assert_eq!(btr & 0x03FF_FFFF, 0x0012_0014, "timing fields persist");
+    }
+
+    #[test]
     fn filter_gated_delivery() {
         let _g = CAN_TEST_LOCK.lock().unwrap();
         let sys = test_dummy_system();
-        sys.p.write(&sys, CAN1 + 0x200, 4, 1);
+        sys.p.write(&sys, CAN1 + 0x200, 4, (14 << 8) | 1); // FINIT, CAN2SB=14
         sys.p.write(&sys, CAN1 + 0x21C, 4, 1);       // bank 0 active
         sys.p.write(&sys, CAN1 + 0x240, 4, 0x300 << 21); // only id 0x300 passes
         sys.p.write(&sys, CAN1 + 0x244, 4, 0x7FF << 21); // mask = STID
         sys.p.write(&sys, CAN1 + 0x20C, 4, 0xFFFF_FFFF); // 32-bit scale
-        sys.p.write(&sys, CAN1 + 0x200, 4, 0);
+        sys.p.write(&sys, CAN1 + 0x200, 4, 14 << 8);
         sys.p.write(&sys, CAN1 + 0x014, 4, 0x7F);
         tx_frame(&sys, CAN2, 0x200, b"HELLO-2!");
         arbitrate_bus(&sys);
@@ -885,5 +1231,289 @@ mod tests {
         for v in [19, 20, 21, 22] {
             assert!(!sys.p.nvic.borrow().irq_pending(v), "never segregated seat {v}");
         }
+    }
+
+    // ── CAN2SB split + CAN3 pins (2026-12-15) ──────────────────────────
+    // Law: RM0430 §32.9.4/§32.9.5 + Table 219, ST HAL HAL_CAN_ConfigFilter:
+    // CAN1/CAN2 share 28 banks via the CAN1 aperture only; CAN1 FMR
+    // CANSB[13:8] (SVD CAN2SB, reset 14) splits [0,CANSB)->CAN1,
+    // [CANSB,28)->CAN2. CAN3 is a single/master bxCAN with its own 14
+    // banks (no CAN3SB field exists).
+
+    /// Write CANSB via the CAN1 (master) aperture, HAL RMW style values.
+    fn set_cansb(sys: &Rc<System>, cansb: u32) {
+        sys.p.write(&sys, CAN1 + 0x200, 4, (cansb << 8) | 1); // FINIT|CANSB
+        sys.p.write(&sys, CAN1 + 0x200, 4, cansb << 8);        // leave FINIT
+    }
+
+    /// Configure one GLOBAL bank via the CAN1 aperture (HAL style):
+    /// 32-bit mask mode, mask=0 (pass all), FIFO0, active.
+    fn global_bank_passall(sys: &Rc<System>, bank: u32) {
+        sys.p.write(&sys, CAN1 + 0x200, 4, (14 << 8) | 1); // FINIT (CANSB=14 kept sane)
+        let bit = 1u32 << bank;
+        let fa = sys.p.read(&sys, CAN1 + 0x21C, 4);
+        sys.p.write(&sys, CAN1 + 0x21C, 4, fa & !bit); // deactivate while configuring
+        sys.p.write(&sys, CAN1 + 0x204, 4, sys.p.read(&sys, CAN1 + 0x204, 4) & !bit); // mask mode
+        let fs = sys.p.read(&sys, CAN1 + 0x20C, 4);
+        sys.p.write(&sys, CAN1 + 0x20C, 4, fs | bit); // 32-bit scale
+        let ffa = sys.p.read(&sys, CAN1 + 0x214, 4);
+        sys.p.write(&sys, CAN1 + 0x214, 4, ffa & !bit); // FIFO0
+        sys.p.write(&sys, CAN1 + 0x240 + bank * 8, 4, 0);     // id = 0
+        sys.p.write(&sys, CAN1 + 0x240 + bank * 8 + 4, 4, 0); // mask = 0
+        let fa = sys.p.read(&sys, CAN1 + 0x21C, 4);
+        sys.p.write(&sys, CAN1 + 0x21C, 4, fa | bit); // activate
+        sys.p.write(&sys, CAN1 + 0x200, 4, 14 << 8); // leave FINIT, CANSB=14
+    }
+
+    fn fmp0(sys: &Rc<System>, base: u32) -> u32 {
+        sys.p.read(&sys, base + 0x00C, 4) & 0x3
+    }
+
+    #[test]
+    fn fmr_cansb_field_stored_and_reset_is_14() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        let reset = sys.p.read(&sys, CAN1 + 0x200, 4);
+        assert_eq!((reset >> 8) & 0x3F, 14, "reset CANSB=14 (FMR 0x2A1C0E01), got {reset:#x}");
+        assert_ne!(reset & 1, 0, "reset FINIT=1");
+        // Written CANSB must stick (pre-fix: fmr = value & 0x3F dropped it).
+        set_cansb(&sys, 20);
+        let v = sys.p.read(&sys, CAN1 + 0x200, 4);
+        assert_eq!((v >> 8) & 0x3F, 20, "written CANSB=20 readback, got {v:#x}");
+        assert_eq!(v & 1, 0, "FINIT cleared after leaving init");
+        // COMPAT (documented): a FINIT-only full write (CANSB field 0, the
+        // in-tree bare-metal style) leaves the programmed split untouched.
+        sys.p.write(&sys, CAN1 + 0x200, 4, 1);
+        let v = sys.p.read(&sys, CAN1 + 0x200, 4);
+        assert_eq!((v >> 8) & 0x3F, 20, "CANSB=0 write keeps split (compat), got {v:#x}");
+        assert_ne!(v & 1, 0, "FINIT set by the FINIT-only write");
+    }
+
+    #[test]
+    fn cansb_split_boundary_gates_acceptance_per_owner() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        // Split at 20: CAN1 owns banks 0..19, CAN2 owns 20..27.
+        set_cansb(&sys, 20);
+        // Only bank 19 (CAN1-owned, configured via CAN1 aperture) active.
+        global_bank_passall(&sys, 19);
+        set_cansb(&sys, 20);
+        can_inject(&sys, 0x111, 2, b"AB", false, false);
+        assert_eq!(fmp0(&sys, CAN1), 1, "bank19 < CANSB=20 accepts for CAN1");
+        assert_eq!(fmp0(&sys, CAN2), 0, "bank19 must not accept for CAN2");
+        // Release + reconfigure: only bank 20 (CAN2-owned) active.
+        sys.p.write(&sys, CAN1 + 0x200, 4, (20 << 8) | 1);
+        sys.p.write(&sys, CAN1 + 0x21C, 4, 0); // all banks off (FINIT clear side effect aside)
+        sys.p.write(&sys, CAN1 + 0x200, 4, 20 << 8);
+        sys.p.write(&sys, CAN1 + 0x00C, 4, 0x20); // RFOM release CAN1 FIFO
+        global_bank_passall(&sys, 20);
+        set_cansb(&sys, 20);
+        can_inject(&sys, 0x222, 2, b"CD", false, false);
+        assert_eq!(fmp0(&sys, CAN2), 1, "bank20 >= CANSB=20 accepts for CAN2");
+        assert_eq!(fmp0(&sys, CAN1), 0, "bank20 must not accept for CAN1");
+    }
+
+    #[test]
+    fn can2_window_aperture_shares_pool_at_cansb() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        // Legacy in-tree style: configure CAN2 via its own aperture local
+        // bank 0. With reset CANSB=14 that is global bank 14 in the shared
+        // pool (visible through the CAN1 aperture — pre-fix private copies
+        // kept CAN1's FA1R bit14 at 0).
+        enable_rx(&sys, CAN2);
+        let fa1 = sys.p.read(&sys, CAN1 + 0x21C, 4);
+        assert_ne!(fa1 & (1 << 14), 0, "CAN2-window bank0 lands on global bank14, CAN1 FA1R={fa1:#x}");
+        can_inject(&sys, 0x123, 8, b"CANLOOP!", false, false);
+        assert_eq!(fmp0(&sys, CAN2), 1, "CAN2 receives via its window bank");
+        assert_eq!(fmp0(&sys, CAN1), 0, "CAN1 has no active bank (bank0 unconfigured)");
+    }
+
+    #[test]
+    fn can3_claimed_on_f413_with_own_14_banks() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::ext_devices::ExtDevices;
+        let ext = ExtDevices::default();
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f413.svd"),
+            crate::system::dummy_gpio(),
+            &ext,
+        );
+        let sys = crate::system::test_system_with_peripherals(p);
+        const CAN3: u32 = 0x4000_6C00;
+        // Slot claims as a Can node 3 with SVD seats 74..77.
+        let slot = sys.p.peripherals.iter().find(|s| s.start == CAN3)
+            .expect("CAN3 slot must claim at 0x40006C00 on the F413 map");
+        {
+            let mut b = slot.peripheral.borrow_mut();
+            let c = b.as_any_mut().downcast_mut::<Can>().expect("CAN3 slot is a Can");
+            assert_eq!(c.node(), 3, "CAN3 node id");
+            assert_eq!(c.irq_seats(), [74, 75, 76, 77], "F413 CAN3 SVD seats");
+        }
+        // CAN3 bank 13 (last of its dedicated 14) pass-all via its aperture.
+        sys.p.write(&sys, CAN3 + 0x200, 4, 1); // FINIT (own FMR)
+        sys.p.write(&sys, CAN3 + 0x204, 4, 0);
+        sys.p.write(&sys, CAN3 + 0x20C, 4, 0xFFFF_FFFF);
+        sys.p.write(&sys, CAN3 + 0x214, 4, 0);
+        sys.p.write(&sys, CAN3 + 0x240 + 13 * 8, 4, 0);
+        sys.p.write(&sys, CAN3 + 0x240 + 13 * 8 + 4, 4, 0);
+        sys.p.write(&sys, CAN3 + 0x21C, 4, 1 << 13);
+        sys.p.write(&sys, CAN3 + 0x200, 4, 0);
+        can_inject(&sys, 0x321, 2, b"XY", false, false);
+        assert_eq!(fmp0(&sys, CAN3), 1, "CAN3 bank13 accepts");
+        assert_eq!(fmp0(&sys, CAN1), 0, "CAN3 bank must not leak into CAN1");
+        assert_eq!(fmp0(&sys, CAN2), 0, "CAN3 bank must not leak into CAN2");
+        // Bank 14 does not exist on CAN3 (single-CAN 14-bank law): even if
+        // configured+activated via the aperture, it must never accept.
+        sys.p.write(&sys, CAN3 + 0x00C, 4, 0x20); // release FIFO0
+        sys.p.write(&sys, CAN3 + 0x21C, 4, (1 << 13) | (1 << 14));
+        sys.p.write(&sys, CAN3 + 0x240 + 14 * 8, 4, 0);
+        sys.p.write(&sys, CAN3 + 0x240 + 14 * 8 + 4, 4, 0);
+        sys.p.write(&sys, CAN3 + 0x21C, 4, 1 << 14); // only bank14 active now
+        can_inject(&sys, 0x322, 2, b"ZW", false, false);
+        assert_eq!(fmp0(&sys, CAN3), 0, "CAN3 has no bank14 (14 dedicated banks)");
+    }
+
+    #[test]
+    fn can3_claimed_f767_tx_and_cansb28_all_to_can1() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::ext_devices::ExtDevices;
+        let ext = ExtDevices::default();
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f767.svd"),
+            crate::system::dummy_gpio(),
+            &ext,
+        );
+        let sys = crate::system::test_system_with_peripherals(p);
+        const CAN3: u32 = 0x4000_3400;
+        let slot = sys.p.peripherals.iter().find(|s| s.start == CAN3)
+            .expect("CAN3 slot must claim at 0x40003400 on the F767 map");
+        {
+            let mut b = slot.peripheral.borrow_mut();
+            let c = b.as_any_mut().downcast_mut::<Can>().expect("CAN3 slot is a Can");
+            assert_eq!(c.node(), 3, "CAN3 node id");
+            assert_eq!(c.irq_seats(), [104, 105, 106, 107], "F767 CAN3 SVD seats");
+        }
+        // TX from CAN3 arbitrates/completes on the shared bus model.
+        tx_frame(&sys, CAN3, 0x210, b"F767-TX!");
+        arbitrate_bus(&sys);
+        let tsr3 = sys.p.read(&sys, CAN3 + 0x008, 4);
+        assert_ne!(tsr3 & (1 << 16), 0, "CAN3 TX completes (TME0)");
+        assert_ne!(tsr3 & (1 << 8), 0, "CAN3 TXOK0 set");
+        // CANSB=28 extreme (RM0090 §32.9.4): every bank belongs to CAN1.
+        set_cansb(&sys, 28);
+        global_bank_passall(&sys, 27); // last bank, CAN1-owned at sb=28
+        set_cansb(&sys, 28);
+        can_inject(&sys, 0x777, 2, b"HI", false, false);
+        assert_eq!(fmp0(&sys, CAN1), 1, "CANSB=28: bank27 accepts for CAN1");
+        assert_eq!(fmp0(&sys, CAN2), 0, "CANSB=28: CAN2 owns no banks");
+    }
+
+    // ── DBGMCU CAN3 freeze consumer (2026-12-15, §165 residual) ───────
+    // Law: ST CMSIS headers — F413 DBG_CAN3_STOP = APB1_FZ bit27;
+    // F765/F767/F769 = APB1_FZ bit13 (bit-position pin lives in
+    // dbgmcu.rs). While halted+frozen the CAN3 clock is stopped: frames
+    // are not received, and a TX request is held (TXRQ latched, mailbox
+    // busy) until the core resumes, when it stages and completes.
+    #[test]
+    fn can3_freeze_gates_rx_and_holds_tx_until_resume() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::ext_devices::ExtDevices;
+        let ext = ExtDevices::default();
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32f413.svd"),
+            crate::system::dummy_gpio(),
+            &ext,
+        );
+        let sys = crate::system::test_system_with_peripherals(p);
+        const CAN3: u32 = 0x4000_6C00;
+        const DBG: u32 = 0xE004_2000;
+        enable_rx(&sys, CAN3);
+        // Control: unfrozen CAN3 receives.
+        can_inject(&sys, 0x321, 2, b"XY", false, false);
+        assert_eq!(fmp0(&sys, CAN3), 1, "control: CAN3 receives unfrozen");
+        sys.p.write(&sys, CAN3 + 0x00C, 4, 0x20); // RFOM release FIFO0
+        // Halt + F413 CAN3 freeze bit (APB1_FZ bit27).
+        sys.p.write(&sys, DBG + 0x08, 4, 1 << 27);
+        crate::peripherals::dbgmcu::dbgmcu_set_halt(true);
+        can_inject(&sys, 0x322, 2, b"ZW", false, false);
+        let frozen_fmp = fmp0(&sys, CAN3);
+        // TX request while frozen: latched/busy, not staged — arbitration
+        // must not complete it.
+        tx_frame(&sys, CAN3, 0x210, b"F413-TX!");
+        arbitrate_bus(&sys);
+        let frozen_tsr = sys.p.read(&sys, CAN3 + 0x008, 4);
+        // Resume (freeze bit stays set; halt alone gates): the held TX
+        // stages on tick and completes in the same tick's arbitration.
+        crate::peripherals::dbgmcu::dbgmcu_set_halt(false);
+        sys.tick();
+        let resumed_tsr = sys.p.read(&sys, CAN3 + 0x008, 4);
+        // The resumed TX frame also lands in CAN3's own RX FIFO (the bus
+        // model delivers the winner to every node) — FMP0=1 from it.
+        let echo_fmp = fmp0(&sys, CAN3);
+        // RX works again after resume.
+        can_inject(&sys, 0x323, 2, b"OK", false, false);
+        let resumed_fmp = fmp0(&sys, CAN3);
+        crate::peripherals::dbgmcu::dbgmcu_set_halt(false);
+        assert_eq!(frozen_fmp, 0, "frozen CAN3 clock must not receive");
+        assert_eq!(frozen_tsr & (1 << 16), 0, "frozen CAN3 TX held (TME0 clear)");
+        assert_ne!(frozen_tsr & (1 << 0), 0, "TXRQ0 latched while held");
+        assert_ne!(resumed_tsr & (1 << 16), 0, "held TX completes after resume (TME0)");
+        assert_ne!(resumed_tsr & (1 << 8), 0, "held TX completes after resume (TXOK0)");
+        assert_eq!(echo_fmp, 1, "resumed TX delivered to CAN3 RX FIFO");
+        assert_eq!(resumed_fmp, 2, "CAN3 receives injected frames again after resume");
+    }
+
+    // ── FINIT reception gate (RM0090 §32.4.1) ─────────────────────────
+    // "Note: When FINIT=1, CAN reception is deactivated." Frames arriving
+    // while FINIT=1 are lost (no FIFO store, no RX flags); FINIT entry
+    // must NOT clear the filter configuration (§165 silicon law).
+    #[test]
+    fn finit_gates_reception_until_cleared() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        enable_rx(&sys, CAN1); // pass-all bank0, FINIT left 0
+        // Control: FINIT=0 receives.
+        can_inject(&sys, 0x120, 2, b"OK", false, false);
+        assert_eq!(fmp0(&sys, CAN1), 1, "control: FINIT=0 receives");
+        sys.p.write(&sys, CAN1 + 0x00C, 4, 0x20); // RFOM release
+        // Enter FINIT: reception deactivated.
+        sys.p.write(&sys, CAN1 + 0x200, 4, (14 << 8) | 1);
+        can_inject(&sys, 0x123, 2, b"AB", false, false);
+        assert_eq!(sys.p.read(&sys, CAN1 + 0x00C, 4), 0,
+            "FINIT=1: injected frame lost, no RX flags");
+        // Loopback TX under FINIT completes but self-reception is gated.
+        sys.p.write(&sys, CAN1 + 0x01C, 4, 1 << 30);
+        tx_frame(&sys, CAN1, 0x124, b"LOOPBACK");
+        arbitrate_bus(&sys);
+        assert_eq!(fmp0(&sys, CAN1), 0, "FINIT=1: loopback frame not stored");
+        assert_ne!(sys.p.read(&sys, CAN1 + 0x008, 4) & (1 << 16), 0,
+            "TX still completes under FINIT (reception-only gate)");
+        // FINIT entry did not clear the filter configuration.
+        assert_ne!(sys.p.read(&sys, CAN1 + 0x21C, 4) & 1, 0,
+            "FINIT entry keeps filter config (FA1R bank0)");
+        // Leave FINIT: the same injection now lands.
+        sys.p.write(&sys, CAN1 + 0x200, 4, 14 << 8);
+        can_inject(&sys, 0x125, 2, b"CD", false, false);
+        assert_eq!(fmp0(&sys, CAN1), 1, "FINIT=0: reception resumes");
+        assert_eq!((sys.p.read(&sys, CAN1 + 0x1B0, 4) >> 21) & 0x7FF, 0x125);
+    }
+
+    #[test]
+    fn finit_gates_can2_via_master_fmr() {
+        let _g = CAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = test_dummy_system();
+        enable_rx(&sys, CAN2); // window bank14 pass-all, FINIT left 0
+        can_inject(&sys, 0x120, 2, b"OK", false, false);
+        assert_eq!(fmp0(&sys, CAN2), 1, "control: CAN2 receives with FINIT=0");
+        sys.p.write(&sys, CAN2 + 0x00C, 4, 0x20); // RFOM release
+        // FINIT lives in the CAN1 (master) FMR on dual-CAN silicon; the
+        // CAN2 compat window mirrors onto it.
+        sys.p.write(&sys, CAN1 + 0x200, 4, (14 << 8) | 1);
+        can_inject(&sys, 0x126, 2, b"EF", false, false);
+        assert_eq!(fmp0(&sys, CAN2), 0, "FINIT=1 (master FMR): CAN2 reception gated");
+        sys.p.write(&sys, CAN1 + 0x200, 4, 14 << 8);
+        can_inject(&sys, 0x127, 2, b"GH", false, false);
+        assert_eq!(fmp0(&sys, CAN2), 1, "FINIT cleared: CAN2 receives again");
     }
 }

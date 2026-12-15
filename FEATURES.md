@@ -7,14 +7,16 @@ cell, board-matrix entry, native pin or mock-consumer check (spec/cell/test
 cited per subsystem below); a red ✗ means the peripheral **is** in that
 chip's silicon but is not emulated (or has no passing end-to-end proof)
 yet; N/A means the peripheral is not present in that chip's silicon at
-all.
+all. ⚠️ means the peripheral **is** in that chip's silicon (SVD census)
+and claimed via the shared models, but has no passing end-to-end proof on
+that chip's map yet (or a documented partial gap — see notes below).
 
-Chips covered: STM32F407VG (DISCO_F407VG, the primary test host), STM32F401CE
+Chips covered (44 board records, one column each): STM32F407VG (DISCO_F407VG, the primary test host), STM32F401CE
 (BLACKPILL_F401CE), STM32F411CE (BLACKPILL_F411CE), STM32F407VE
-(BLACK_F407VE), STM32F429ZI (DISCO_F429ZI), STM32F746ZI (Nucleo-144,
-Cortex-M7), STM32WB55RG (Cortex-M4F + Cortex-M0+ dual-core), STM32G474RE
-(Nucleo-64), STM32F207VE, STM32L476RG (Nucleo-64) and STM32F303RE
-(Nucleo-64) and STM32H743ZI (Nucleo-144) and STM32H745ZI (Nucleo-144, dual-core) and STM32F103CB (Blue Pill pilot). The newer columns carry the
+(BLACK_F407VE), STM32F413ZH (Nucleo-144), STM32F405RG, STM32F405VG, STM32F415OG, STM32F412CE (BlackPill), STM32F417IG, STM32F446RE (Nucleo-64), STM32F429ZI (DISCO_F429ZI), STM32F469II (Discovery), STM32F746ZI (Nucleo-144,
+Cortex-M7), STM32F767ZI (Nucleo-144), STM32F756ZG (Nucleo-144), STM32F765II, STM32F769II (Discovery), STM32WB55RG (Cortex-M4F + Cortex-M0+ dual-core), STM32WB09KE (Nucleo-64 WB0), STM32WB05KZ, STM32G474RE
+(Nucleo-64), STM32G491RE (Nucleo-64), STM32G431KB (Nucleo-32), STM32F207VE, STM32L476RG (Nucleo-64) and STM32L432KC (Nucleo-32) and STM32F303RE
+(Nucleo-64) and STM32H743ZI (Nucleo-144) and STM32H742II and STM32H750VB and STM32F103CB (Blue Pill pilot) and STM32F042F6 (CANtact), STM32F072RB (Nucleo-64), STM32F030R8 (Nucleo-64), STM32G071RB (Nucleo-64) and STM32H745ZI (Nucleo-144, dual-core) and STM32U585AI (Cortex-M33) and STM32U575ZI (Nucleo-144), STM32H563ZI (Nucleo-144), STM32H573, STM32L552ZE (Nucleo-144), STM32L562 (all Cortex-M33) and STM32N657X0 (Nucleo-144, Cortex-M55). The newer columns carry the
 same ✅ bar as the F4 columns (firmware cell, matrix entry, native pin
 or mock check, cited in their sections below); red ✗ marks silicon that
 is present but whose seat/model is not yet correct (wrong-seat claims
@@ -23,63 +25,63 @@ and missing models are itemised per chip below).
 ## Support matrix
 
 <!-- chip-matrix:begin -->
-| | F407VG | F401CE | F411CE | F407VE | F429ZI | F746ZI | WB55RG | G474RE | F207VE | L476RG | F303RE | H743ZI | F103CB | H745ZI |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| CPU | Cortex-M4 @168 MHz | Cortex-M4 @84 MHz | Cortex-M4 @100 MHz | Cortex-M4 @168 MHz | Cortex-M4 @180 MHz | Cortex-M7 @216 MHz | Cortex-M4F @64 MHz + Cortex-M0+ @32 MHz | Cortex-M4F @170 MHz | Cortex-M3 @120 MHz | Cortex-M4F @80 MHz | Cortex-M4F @72 MHz | Cortex-M7 @480 MHz|Cortex-M3 @72 MHz| Cortex-M7 @480 MHz + Cortex-M4 @240 MHz |
-| **Buses and networking** | | | | | | | | | | | | | | |
-| GPIO · EXTI timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| I2C master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| SWPMI (single-wire protocol master) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | ✅ |
-| USART/UART | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| CAN (bxCAN/FDCAN) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| Ethernet MAC | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | ✅ | N/A | N/A | ✅| N/A| ✅ |
-| USB OTG FS (device) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A| ✅ |
-| UCPD (USB-C PD controller) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A |
-| USB device, F1-style (CNTR/ISTR/PMA; WB55 + F103) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A|✅| N/A |
-| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| SDIO/SDMMC host | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅| N/A| ✅ |
-| DCMI camera interface | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅| N/A| ✅ |
-| FSMC/FMC bus + framebuffer tap | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A| ✅ |
-| LTDC display (silicon) | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| LTDC touch (FT5336 over I2C, board-level) | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A| N/A |
-| I2S/SAI audio | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| N/A| ✅ |
-| **Timing and analog** | | | | | | | | | | | | | | |
-| Timers / PWM (capture+compare) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| ADC (12-bit, DMA) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| DFSDM (sigma-delta ADC interface) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | ✅ |
-| DAC | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅| N/A| ✅ |
-| VREFBUF (voltage reference buffer) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | N/A | ✅ | N/A | ✅ |
-| **Compute, graphics and RTC** | | | | | | | | | | | | | | |
-| FPU (single-precision VFPv4-SP) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅| N/A| ✅ |
-| DMA2D / Chrom-ART | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| JPEG codec | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| QUADSPI | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅| N/A| ✅ |
-| RTC + backup domain (20× BKPR) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| **Security and integrity** | | | | | | | | | | | | | | |
-| CRYP (AES/DES/TDES; WB55 = AES only) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | N/A | N/A| N/A| N/A |
-| HASH (MD5/SHA1 + HMAC) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A| N/A| N/A |
-| FIREWALL (partition/proxy) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A |
-| CRC | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| RNG | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| N/A| ✅ |
-| DMA (ADC/SPI/USART streams) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| DMAMUX (DMA request multiplexer) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | ✅ |
-| Internal FLASH (program/erase, RDP/OPT) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅|✅| ✅ |
-| CEC | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| SPDIFRX | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| LPTIM (low-power timer) | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅| N/A| ✅ |
-| COMP (analog comparator) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A| ✅ |
-| OPAMP (operational amplifiers) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ |
-| IPCC (inter-processor comms, WB55 dual-core) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A| N/A| N/A |
-| HSEM (hardware semaphore, WB55 dual-core) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| PKA (public-key accelerator, WB55) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A| N/A| N/A |
-| CORDIC (trigonometric accelerator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A |
-| FMAC (filter accelerator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A |
-| HRTIM (high-resolution timer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅| N/A| ✅ |
-| MDMA/BDMA (H7 DMA engines) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| N/A| ✅ |
-| LCD glass controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | N/A | N/A| N/A| N/A |
-| TSC touch-sense controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A| N/A| N/A |
-| CRS clock-recovery (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | N/A | ✅| N/A| ✅ |
+|  | F407VG | F401CE | F411CE | F407VE | F413ZH | F405RG | F405VG | F415OG | F412CE | F417IG | F446RE | F429ZI | F469II | F746ZI | F767ZI | F756ZG | F765II | F769II | WB55RG | WB09KE | WB05KZ | G474RE | G491RE | G431KB | F207VE | L476RG | L432KC | F303RE | H743ZI | H742II | H750VB | F103CB | F042F6 | F072RB | F030R8 | G071RB | H745ZI | U585AI | U575ZI | H563ZI | H573 | L552ZE | L562 | N657X0 |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| CPU | Cortex-M4 @168 MHz | Cortex-M4 @84 MHz | Cortex-M4 @100 MHz | Cortex-M4 @168 MHz | Cortex-M4F @100 MHz | Cortex-M4F @168 MHz | Cortex-M4F @168 MHz | Cortex-M4F @168 MHz | Cortex-M4F @100 MHz | Cortex-M4F @168 MHz | Cortex-M4F @180 MHz | Cortex-M4 @180 MHz | Cortex-M4F @180 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M7 @216 MHz | Cortex-M4F @64 MHz + Cortex-M0+ @32 MHz | Cortex-M0+ @64 MHz | Cortex-M0+ @64 MHz | Cortex-M4F @170 MHz | Cortex-M4F @170 MHz | Cortex-M4F @170 MHz | Cortex-M3 @120 MHz | Cortex-M4F @80 MHz | Cortex-M4F @80 MHz | Cortex-M4F @72 MHz | Cortex-M7 @480 MHz | Cortex-M7 @480 MHz | Cortex-M7 @480 MHz | Cortex-M3 @72 MHz | Cortex-M0 @48 MHz | Cortex-M0 @48 MHz | Cortex-M0 @48 MHz | Cortex-M0+ @64 MHz | Cortex-M7 @480 MHz + Cortex-M4 @240 MHz | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | Cortex-M55 @800 MHz (ARMv8.1-M + Helium + TrustZone) |
+| **Buses and networking** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| GPIO · EXTI timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| I2C master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SWPMI (single-wire protocol master) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| USART/UART | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| CAN (bxCAN/FDCAN) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Ethernet MAC | ✅ | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ |
+| USB OTG FS (device) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| ✅ | ✅| N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| UCPD (USB-C PD controller) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| N/A | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| USB device, F1-style (CNTR/ISTR/PMA; WB55 + F103) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅ | ✅| ✅| ✅ | ✅ | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SDIO/SDMMC host | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅| N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DCMI camera interface | ✅ | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ |
+| FSMC/FMC bus + framebuffer tap | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LTDC display (silicon) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅|
+| LTDC touch (FT5336 over I2C, board-level) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| I2S/SAI audio | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅| ✅| ✅ | ✅ | ✅| ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Timing and analog** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| Timers / PWM (capture+compare) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ADC (12-bit, DMA) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DFSDM (sigma-delta ADC interface) | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
+| DAC | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A |
+| VREFBUF (voltage reference buffer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Compute, graphics and RTC** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| FPU (single-precision VFPv4-SP) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅| ✅| N/A | ✅ | ✅| ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DMA2D / Chrom-ART | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ |
+| JPEG codec | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ |
+| QUADSPI | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| RTC + backup domain (20× BKPR) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Security and integrity** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| CRYP (AES/DES/TDES; WB55 = AES only) | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅| N/A | N/A | ✅| N/A | ✅| ✅|
+| HASH (MD5/SHA1 + HMAC) | ✅ | N/A | N/A | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| FIREWALL (partition/proxy) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| CRC | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| RNG | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅| ✅| ✅| ✅| ✅| ✅| ✅|
+| DMA (ADC/SPI/USART streams) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DMAMUX (DMA request multiplexer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅| ✅| ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
+| Internal FLASH (program/erase, RDP/OPT) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅| ✅| ✅| ✅| ✅| N/A |
+| CEC | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | ✅| ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| SPDIFRX | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ |
+| LPTIM (low-power timer) | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| COMP (analog comparator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | ✅| ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A |
+| OPAMP (operational amplifiers) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A |
+| IPCC (inter-processor comms, WB55 dual-core) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| HSEM (hardware semaphore, WB55 dual-core) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| PKA (public-key accelerator, WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅| ✅| N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| N/A | ✅| N/A | ✅| ✅|
+| CORDIC (trigonometric accelerator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| ✅| ✅| N/A | N/A | N/A |
+| FMAC (filter accelerator) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅| ✅| ✅| ✅| N/A | N/A | N/A |
+| HRTIM (high-resolution timer) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| MDMA/BDMA (H7 DMA engines) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| LCD glass controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| TSC touch-sense controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅| ✅| N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A |
+| CRS clock-recovery (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅| ✅| N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A |
 <!-- chip-matrix:end -->
 
 - The F401/F411 have no CAN, no Ethernet MAC, no LTDC and no RNG in
@@ -96,6 +98,386 @@ and missing models are itemised per chip below).
   cross-validated) and N/A elsewhere
   (N/A-by-silicon; verified against the F746 and WB55 SVDs — neither chip
   has a JPEG codec).
+- New columns (F767ZI / F413ZH / F469II / WB09KE / U585AI): F767ZI was
+  SVD-census-present and claimed via the shared models (census pin
+  `f767_map_claims_flash_ltdc_dfsdm`); its bare demos remain honest
+  expectFails (F4-layout USART poll vs the new-layout ISR@0x1C — a faithful
+  hang); the Arduino NUCLEO_F767ZI build boots the full stack, hence the
+  USART ✅, and the wave-2/3 through-map pins below now prove the column
+  (0 ⚠️). F413ZH LPTIM (digitless SVD name) is ✅ via pin
+  `f413_lptim_counter_through_map` (counter/CMP/ARR + IRQ97 through
+  its own map). F469II LTDC touch is ✅ via pin
+  `f469_ft5336_touch_image_through_map` (FT5336 regfile image at 0x38
+  read over I2C3 on the F469 map, X/Y decode + LTDC SSCR; the
+  chip-independent frontend component remains the F429ZI ✅ proof). WB09KE: FLASH_CTRL programming executes
+  (COMMAND macro engine + JS-confirm channel, guest proof
+  `site/test_wb0flash.mjs`; FLASH ✅), RCC ENR seats are
+  storage-only, and its ADC is
+  claimed on the WB0 map (§159 wb0_layout ADC). U585AI:
+  GTZC access enforcement is implemented (MPCBB/TZSC/MPCWM judge +
+  TZIC IRQ8, RM0456 §5.4.2; AGENTS §171/§178/§180/§181/§182/§223), and
+  its security rows are ✅ via the wave-2/3 through-map pins (AES/HASH
+  vectors in `m33prove2_tests`/`m33prove3_tests`, not TF-M attribution
+  alone); its QUADSPI cell
+  is the SVD's OCTOSPI block — ✅ via the TF-M e2e (`site/test_tfm_e2e.mjs`
+  Arm A: BL2 OCTOSPI2 indirect reads + auto-polling on the U585 map),
+  and Internal FLASH ✅ via TF-M guest OPTR/SECWM reads on the U5
+  seats (`u5_seats_optr_secwm_and_unlock`, the F756 ACR precedent
+  class). Presence in all five new columns is judged
+  by SVD census (e.g. U585AI FDCAN1 and WB09KE COMP/AES blocks are present
+  per census even where board notes predate them).
+- Yellow-proof wave 2 (2026-12-15): F767ZI/F756ZG/F765II/F769II upgrades
+  rest on chip-specific native pins through each chip's own SVD map
+  (`f7prove2_tests`: CRC vector, RNG seeded drain, CRYP AES-128 ECB +
+  HASH SHA-256 vectors, USB OTG FS enumeration/SETUP/EP1 roundtrip,
+  DAC SWTRIG conversion, TIM prescaled count + CC1IF, ADC
+  conversion EOC/DR, RTC INIT-programmed calendar advance, bxCAN
+  filter-accept + loopback TX — plus the F767 Ethernet trio guest
+  passes on new-layout-USART bins). I2C/SPI CR readbacks in the same
+  pin are storage-only and did not upgrade those rows.
+- Yellow-proof wave 3 (2026-12-15): the remaining F767ZI/F756ZG/
+  F765II/F769II datapath cells are upgraded on chip-specific proof
+  through each chip's own SVD map (`f7prove3_tests`: wb-layout I2C1
+  eeprom write/read round-trip, SPI1 MFRC-regfile transfer, SD-over-
+  SPI CMD17 512-byte read, SDMMC1 CMD24->CMD17 round-trip, DCMI
+  DMA-path frame drain, QUADSPI indirect read, DMA1 stream0
+  mem2mem stage+TC, DMA2D job stage + RGB565->ARGB8888 convert +
+  TCIF/SVD-seat pend, JPEG 4:4:4 encode EOCF/SOI/EOI on F767/F769,
+  DFSDM ones-settle + FLT0 pend on F767/F765/F769, CEC TX/RX exact
+  ticks, SPDIFRX BMC subframe decode, LPTIM1 CMPM/ARRM, SAI1/SAI2
+  DR->audio-capture, F769 FT5336 touch image over I2C3 wb seats) —
+  plus guest proof: `firmware/fpu_f7` exact-bit VFPv4-SP checks PASS
+  on all four maps (board-matrix `fpu_f7test`) and the F765 Ethernet
+  trio guest passes (new `f765` fam mirroring f767). FSMC/FMC earned
+  ✅ on all four by the FMC-span lane below (own-map engine
+  data-window pins, `fmcspan_tests`). Counts now: F767ZI 31 OK /
+  0 WARN, F756ZG 29/0, F765II 30/0, F769II 32/0.
+- Yellow-proof wave 2, M33/N657 columns (2026-12-15): U585AI/U575ZI/
+  H563ZI/H573/L552ZE/L562/N657X0 upgrades rest on chip-specific native
+  pins through each chip's own SVD map (`m33prove2_tests` in
+  peripherals/mod.rs + `m33_l562_dma_mem2mem_judged` in cpu/tests.rs:
+  CRC vector, TIM prescaled counting, RTC SSR/TR calendar tick, ADC
+  EOC+DR, DAC DHR->DOR, RNG seeded drain, LPTIM counter/CMPM, HASH
+  SHA-256 + AES-128 ECB (WB seats on AES blocks, canonical on N657
+  CRYP) + PKA MODEXP + CORDIC sin + FMAC FIR vectors, OCTOSPI/XSPI
+  indirect read, USB FS smokes (DWC2 SETUP/EP1 on U5/N6 OTG1,
+  F1-style EP0 SETUP decode on H5/L5), COMP DAC-vs-pin compare,
+  DFSDM ones-settle (L5), SPDIFRX BMC decode (N657), FLASH
+  ACR/KEYR-unlock seats, L562 judged DMA mem2mem; I2C/SPI CR1
+  readbacks follow the F0 wave-2 precedent). Disclosed seat gaps
+  (wave-2 audit): EXTI IMR asserts the model-canonical seat (SVD
+  IMR1@0x80 misses every flip on these maps) — since fixed by the v8m
+  split-register flip (AGENTS §204; IMR1@0x80/RPR1/FPR1 through-map pins
+  on all seven maps); H5/L5 FLASH lock readbacks use the model's
+  canonical/L4 CR seats (SVD lock regs differ).
+- Yellow-proof wave 3, M33/N657 columns (2026-12-15): the last
+  wave-2 held rows earned on chip-specific proofs through each
+  chip's own SVD map (`m33prove3_tests`, 17 pins: compact FDCAN +
+  N657 programmable-fallback loopbacks, I2C/SPI engine-regfile
+  transfers (re-earning the §195 CR-tier downgrades), SD-over-SPI
+  CMD0/8/55/41/58 init + CMD24->CMD17 round-trip, SDMMC CMD24->17
+  round-trip, DCMI fed-frame capture, FMC register window +
+  NAND/ECC slot datapath (cells held — see below), SAI1/2 audio
+  capture at SVD seats, VREFBUF/OPAMP store datapaths, TSC
+  injected-count acquisition, CRS SWSYNC lock + FECAP, DMA2D job
+  staging/TCIF, JPEG PIL-vector decode (N657), ETH MACCR + MDIO
+  PHY round-trip (H5/N6), DMAMUX C1CR masks (L5)) plus guest FPU
+  evidence (`firmware/m33_fpu_probe` + `site/test_m33fpu.mjs`:
+  exact VFP bit patterns vadd/vmul/vmla/vcvt/vdiv, PASS x7).
+  Two flagged one-line seat fixes landed with fail-pre pins:
+  SPI h7-layout detector suffix-matches SPI_CFG1/SPI_TXDR (U5/H5/N6
+  SVDs prefix register names; exact-name seating ran the F4 layout
+  on those blocks) and the FMC reg_off census accepts the N657
+  `FMC1` spelling. Census corrections (no such SVD block): U585AI
+  JPEG, N657X0 DMAMUX and MDMA/BDMA read N/A, not ⚠️. Held at the
+  time: FMC stayed ⚠️ on all seven — on from_svd maps the FMC slot
+  spans only the register window, so guest data-window accesses did
+  not route to the model (F7 wave-3 precedent, §208); earned by the
+  FMC-span lane below (own-map bus pins, `fmcspan_tests`). Counts
+  now: zero WARN per column.
+- FMC span lane (2026-12-15): the last ⚠️ on the F767ZI/F756ZG/
+  F765II/F769II + U585AI/U575ZI/H563ZI/H573/L552ZE/L562/N657X0
+  columns earned (11 cells). Law: F4/F7/G4/L4/F3 keep the single
+  full-span slot (SVD base ≥ 0x60000000); H7/U5/H5/L5/N6
+  (register window below 0x60000000, regs_at_zero) now claim
+  segmented data-window slots — NOR banks 1-4
+  (0x60000000..0xA0000000) + SDRAM1/2 (0xC0000000..0xE0000000) —
+  as `FsmcWin` aliases over the SAME shared Fsmc core as the
+  register slot (the legacy second-instance fallback split
+  NAND/tap/ECC state: data writes landed on an instance whose
+  NAND was never bound). Pins `fmcspan_tests` (fail-pre verified):
+  NAND program/clear-only + ECC fold through the bus at
+  0x60000000/0x70000000 on H743/U585/U575/H563/H573/L552/L562/N657
+  own maps, F7 full-span regression x4, H563 SDRAM plain-RAM.
+  OCTOSPI/QSPI mmap windows inside the spans stay mem.rs-first
+  (live-gated), QSPI fallback slot @0xA0001000 untouched.
+- Remaining 25 columns (F405RG/F405VG/F415OG/F412CE/F417IG/F446RE/F756ZG/
+  F765II/F769II/WB05KZ/G491RE/G431KB/L432KC/H742II/H750VB/F042F6/F072RB/
+  F030R8/G071RB/U575ZI/H563ZI/H573/L552ZE/L562/N657X0): wave-1/wave-2
+  audit state — since superseded by the wave-2/3, smallprove,
+  G4/L4-seat, F0/WB0, M33/N657 and FMC-span proofs recorded above and
+  below (all 44 columns now 0 ✗ / 0 ⚠️ in the matrix above). The F4 six
+  (F405RG/F405VG/F415OG/F412CE/F417IG/F446RE) carry the full bare-family
+  board-matrix entries (`site/test_board_matrix.mjs` ALLN set: adc/pwm/
+  oled/tft/buzzer/audio/watchdog/tim_capture/spi_flash/flash/exti/
+  comprehensive/can/dac/fsmc/dcmi/qspi/gap10_*/rtc/fpu/mpu/freertos/
+  usb_cdc+hid+msc + eth trio where the MAC exists), hence their broad ✅ —
+  with the same honest expectFail exceptions as the twins (F446RE I2S/SAI
+  ✅ via pin `f446_i2s_sai_audio_capture_through_map` (I2S2ext + SAI1/SAI2
+  capture through its map; the `i2s_sai_test` expectFail there is the
+  firmware's I2S3ext-seat assumption — F446 silicon has no I2S3ext,
+  SPDIF_RX owns 0x40004000); F412CE DFSDM ✅ via pin
+  `f412_dfsdm_injected_settle_through_map`; the F405-family QUADSPI ✅ rides the explicit 0xA0001000
+  fallback slot — the ST SVD omits the block — proven by qspi_test/
+  gap10_qspi on those maps; F417IG has no QUADSPI silicon, N/A). The other
+  19 follow the F767ZI/WB09KE/U585AI bar: USART ✅ from the chip's own
+  Arduino/blinky/browser Serial proof, plus only chip-specific e2e beyond
+  it (F042F6 CAN ✅ via the `site/test_m0_can.mjs` bxCAN loopback; F756ZG/
+  F769II Ethernet ✅ via their eth trios; F756ZG/F765II FLASH+LTDC ✅ via
+  census-pin ACR/SSCR readbacks `f756_map_claims_flash_ltdc_eth_qspi` /
+  `f765_map_claims_flash_ltdc_dbg_sdmmc`, the F767ZI precedent; U585AI
+  QUADSPI ✅ via TF-M e2e OCTOSPI2 + Internal FLASH ✅ via TF-M guest
+  OPTR/SECWM reads; L552ZE DMA ✅ via `dmaattr_l5_snapshot_judge`
+  memcopy exercised on its own map);
+  H742II/H750VB gained chip-specific proofs (2026-12-15): Ethernet ✅ via
+  their eth trios (`eth_http_h742`/`eth_dhcp_h742`/`eth_test_h742` +
+  `_h750` twins, `site/test_board_matrix.mjs` + build_family fams
+  h742/h750); FPU ✅ via `fpdp_h742`/`fpdp_h750` matrix entries;
+  GPIO/FLASH/LTDC/CRC ✅ via pin `h742_h750_functional_readbacks`;
+  RNG ✅ via `h742_h750_rng_entropy_through_map`; USB OTG FS ✅ via
+  `h742_h750_otg2_fs_seat_smoke`; H750VB-only CRYP/HASH ✅ via
+  `h750_cryp_hash_vectors_through_map`; all other present-and-claimed
+  rows stay ⚠️. F767ZI CAN ✅ via the CAN3 native pin on its own map
+  (`can3_claimed_f767_tx_and_cansb28_all_to_can1`: CAN3 at 0x40003400 TX
+  completes TME0/TXOK0 + CANSB=28 bank27 accepts for CAN1, seats 104–107;
+  DBGMCU CAN3 freeze bit13 pinned on the F767 map). The F7 census pins
+  assert slot claims only for Ethernet_MAC/QUADSPI/JPEG/SDMMC — no MACCR
+  or QSPI register readback — so those rows stay ⚠️ on F767ZI/F765II
+  (F756ZG/F769II Ethernet ✅ rides the trios, not the pins). F765II
+  SDIO/SPI stay ⚠️: the PX4 FMU-v5 probe (`.pw-scratch/f765/`, SDMMC1 +
+  SPI2/PF5 FRAM peers) bound both cards and reached mount-fail →
+  `formatting /dev/mmcsd0`, then HardFault panic-loops in mkfs at every
+  cadence tried (identify/init exercised, no clean block round-trip;
+  probe-only, no preset). Arduino boots on F767ZI/F756ZG/F765II
+  (`test_arduino_boards`: banner/ticks/`Arduino done`; PB0 toggles
+  host-asserted on F767/F756, mask 0 on F765) exercise RCC/FLASH/
+  GPIO/SysTick/USART only — SystemInit never enables or pets IWDG
+  (verified in core 2.12.0 `system_stm32f7xx.c`: zero IWDG references),
+  and the bundled GPIO·EXTI·watchdog row needs EXTI/watchdog evidence
+  beyond a toggle, so it stays ⚠️ (the tier-2 precedent). F769II has
+  no Arduino FQBN; `blinky_f769` (USART+GPIO only, no DMA/interrupts)
+  + eth trio are its proofs, and its census pin asserts no FLASH/LTDC
+  register readback, so FLASH/LTDC stay ⚠️ there. Everything
+  else present-and-claimed is ⚠️ — including on the census-identical
+  siblings (H742II vs H743ZI, F756ZG vs F746ZI, the M33 quintet vs U585AI),
+  whose twin ✅s do not transfer without a chip-specific proof. ✗ cells in
+  this tranche: F769II CEC/LPTIM (claimed since the §159 name-arm sweep — pin
+  `f769_cec_lptim_claimed` downcasts both + LPTIM ARR reset read, no
+  functional exercise, so ⚠️ stands; CAN3 likewise claimed (§165,
+  0x40003400, pin-proven on F767/F413 maps only — F769 ⚠️; I2C4/SAI2
+  remain sub-instance holes under their ⚠️ rows), G431KB CAN/CORDIC/FMAC/UCPD
+  (claimed since the G474 completion — pin
+  `g431_fdcan_cordic_fmac_ucpd_claimed` downcasts all four on the G431 SVD
+  plus a UCPD1 CFG1 write→readback: UCPD ✅, CAN/CORDIC/FMAC ⚠️), WB05KZ ADC (wb0_layout
+  since §159; conversion pinned on the WB05 map in the wave-2 audit below →
+  ✅), N657X0 DMA/LPTIM/SPDIFRX/UCPD
+  (GPDMA/HPDMA claimed and executing (AGENTS §199/§222; own-map DMA ✅
+  §202), LPTIM1–3/SPDIFRX/UCPD claimed and pin-proven (§196/§194/§209);
+  N657X0 has no internal FLASH block — N/A, the XSPI window is the app
+  image). Census corrections vs stale board-doc prose: U575ZI/H563ZI/
+  L552ZE have no AES/CRYP block in their ST SVDs (CRYP N/A; HASH present);
+  F756ZG's board-doc benign-0 list for CEC/SPDIFRX/LPTIM is superseded by
+  the F746-identical census (⚠️); G491RE's "FDCAN/DAC unclaimed" line
+  predates the G474 completion — its census pin asserts the FDCAN1 slot
+  (`g491_map_claims_reduced_set`), so CAN/DAC are ⚠️. MDF/ADF blocks (U5/H5/
+  N6) do not count as DFSDM silicon for the DFSDM row (N/A, mirroring
+  U585AI). Presence is judged by SVD census throughout; board docs that
+  target-agnostically template "Full" rows (e.g. G491RE SDIO) were not
+  trusted over the census.
+- Smallprove lane (2026-12-15): the last single-digit ⚠️ columns closed
+  via native pins through each chip's own SVD map (`smallprove_tests` in
+  `peripherals/mod.rs`): F413ZH LPTIM ✅ (`f413_lptim_counter_through_map`),
+  F412CE DFSDM ✅ (`f412_dfsdm_injected_settle_through_map`), F446RE I2S/SAI ✅
+  (`f446_i2s_sai_audio_capture_through_map`), CEC ✅
+  (`f446_cec_tx_rx_through_map`), SPDIFRX ✅
+  (`f446_spdifrx_bmc_decode_through_map`; per-map IRQ seat since landed
+  — AGENTS §196: F446 pends 94, F746/F7/H7 97, N657 152; polled BMC
+  decode proven here, interrupt seat pinned there), F469II LTDC touch ✅
+  (`f469_ft5336_touch_image_through_map`), H743ZI/H745ZI SWPMI ✅
+  (`h743_h745_swpmi_loopback_through_maps`). All six columns: 0 ⚠️.
+- G491RE/G431KB/L432KC proof audit (2026-12-15): Arduino boots
+  re-verified PASS on all three maps (`test_arduino_boards`:
+  generic_g491re ok (mask 0), nucleo_g431kb/nucleo_l432kc ok with
+  toggles=5 host-asserted) and `blinky_g491` PASSes its board-matrix
+  entry. Boot exercises RCC/FLASH/GPIO/SysTick/USART only, so per
+  the tier-2 precedent above the bundled GPIO·EXTI·watchdog row and
+  the FLASH row stay ⚠️ on all three (no EXTI/watchdog/TIM-matrix
+  entries for these boards, no per-map FLASH ACR readback pin);
+  USART ✅ already rides the boot. Per-map census pins run:
+  `g491_map_claims_reduced_set` (slot-claims only — ADC1/FDCAN1/
+  USART2/RCC, no register readback, so CAN/ADC stay ⚠️),
+  `g431_map_claims_aes_sai_dac` (slot-claims) +
+  `g431_fdcan_cordic_fmac_ucpd_claimed` (Fdcan/Cordic/Fmac/Ucpd
+  downcasts + FDCAN CREL reset read + UCPD1 CFG1 write→readback:
+  UCPD ✅ on the F767 readback precedent, CAN/CORDIC/FMAC ⚠️),
+  `l432_map_claims_sdmmc_dfsdm_adc_common_usb` (slot/downcast/vector
+  claims + PB3 ODR/BRR GPIO readback — GPIO subpart only, so the
+  bundled row stays ⚠️; SDMMC/DFSDM/USB/DAC/AES/ADC stay ⚠️).
+  G474-map pins (`g474()` helpers in fdcan/hrtim/comp/tim/usart) and
+  mock `t_rcc` (stm32f407 map) are not parameterized by these SVDs
+  and do not transfer. All other present-and-claimed rows stay ⚠️.
+- F042F6/F072RB/F030R8/G071RB/WB09KE/WB05KZ wave-2 proof audit
+  (2026-12-15, `.pw-scratch/f0prove2/`): test-only native pins drive
+  each chip's own SVD map (F042/F072 share the f0x2 map): CRC32
+  vector (`f0_wb0_crc_vector_through_maps`), FLASH ACR 0x705 readback
+  on F0/G071 (`f0_g071_flash_acr_through_maps`) + WB05 FLASH_CTRL
+  WRITE queue/CMDDONE through the WB05 map
+  (`wb05_flash_ctrl_write_through_map` — WB05-specific functional
+  pin, superseding the WB09-sized guest-proof hold), GPIO
+  MODER/BSRR/BRR + IWDG KR-unlock PR/RLR + WWDG readbacks
+  (`f0_g071_wb0_gpio_watchdog_through_maps`), F0 EXTI IMR/RTSR
+  (`f0_exti_imr_through_maps`), TIM PSC/ARR + CNT advance under CEN
+  (`f0_g071_wb0_tim_counter_through_maps`), RTC BKP0R/BKP1R storage
+  on F0/WB0 (`f0_wb0_rtc_bkpr_through_maps`), G071 DMA1 CH1 MEM2MEM
+  TC→IRQ9 (`g071_dma_mem2mem_through_map`), ADC conversions (EOC+DR
+  on the F0/G071 new-layout maps; CTRL→IRQ_STATUS EOC on both WB0
+  maps), I2C1 CR1 / SPI CR1+CR2 readbacks (F756-ACR/G431-CFG1
+  readback precedent; no bus transfer claimed), WB0 RNG/TRNG
+  seeded-entropy drain (`wb0_rng_entropy_through_maps`). Upgrades:
+  CRC/Timers/I2C/SPI/ADC on all six; FLASH on
+  F042/F072/F030/G071/WB05; RTC on F042/F072/F030/WB09/WB05; RNG on
+  WB09/WB05; DMA on G071; GPIO·EXTI·watchdog on F042/F072/F030.
+  WB0 DMA follow-up (2026-12-15, `.pw-scratch/wb0dma/`): the single
+  "DMA" IRQ17 panic is FIXED — `dma_f1_seats` now seats every
+  channel from the exact-name SVD vector ([17;8] on both WB0 maps),
+  `stream_irq` degrades to no-IRQ (-1) unseated instead of panicking
+  on any map, and "DMA" is a slot-0 owner in `flip_stream_target`
+  (EN/CNDTR settle + CIRC requeue). WB09/WB05 DMA ✅ via
+  `wb0_dma_mem2mem_through_maps` (CH1 MEM2MEM staged + TC→IRQ17 +
+  ISR through each map) + dma.rs pins (seated settle/CIRC, unseated
+  degrade). Held: G071 GPIO-row (EXTI IMR1@0x80 reads 0 — G0 seat unserved,
+  probe-verified) and RTC (G0 CR@0x18 / backup seats differ from the
+  canonical model, so no silicon-offset pin is honest); WB09/WB05
+  GPIO-row (WB0 SVDs carry no EXTI block or slot); F072 CAN (no F072-sizes
+  loopback), F042/F030 USB (no enumeration proof at those sizes),
+  SD-over-SPI/DAC/CEC/COMP/TSC/CRS/DFSDM/WB09-CRYP/DMAMUX/PKA/
+  UCPD/VREFBUF/LPTIM (claimed, no per-map functional proof).
+  Checker 50×44 0 bad.
+- G071RB seat-fix audit (2026-12-15, `.pw-scratch/g071seats/`): the
+  two held wave-2 defects are FIXED — EXTI G0 split-register seats
+  (IMR1@0x80, RTSR1@0x00, RPR1/FPR1@0x0C/0x10 split pendings,
+  in-block EXTICR1-4@0x60 with 3-bit port fields, IMR2@0x90;
+  grouped IRQs EXTI0_1=5/EXTI2_3=6/EXTI4_15=7) and RTC ICSR seats
+  (SSR@0x08, CR@0x18, CALR@0x28, ALRMAR@0x40, SR@0x50/MISR@0x54
+  translated flags, SCR@0x5C clear; no BKP/CALIBR/TAFCR in G071
+  silicon — alarm IRQ2 = the RTC_STAMP census vector) flip by SVD
+  content (`Exti::set_g0_layout` keyed on bare RPR1+IMR1+EXTI0_1,
+  `Rtc::set_g0_layout` keyed on bare ICSR+CR, which also reseats
+  the G4/L5/U5 maps sharing the ICSR seat law). Pins fail-pre
+  (through-map IMR1@0x80 + SR-not-BKP discriminators +
+  flip-off-on-F407 pin; unit pins cover EXTICR port routing,
+  SR/SCR/MISR translation and alarm→IRQ2). Upgrades: G071RB
+  GPIO·EXTI·watchdogs ✅ (wave-2 GPIO/IWDG/WWDG pin + this lane's
+  EXTI pin) and RTC ✅. F4-family paths byte-identical.
+- G491RE/G431KB/L432KC chip-specific proofs (2026-12-15, wave-2,
+  `g4l4_wave2_prove_tests` in peripherals/mod.rs, 15 pins):
+  G491RE ⚠️ 25→4, G431KB 25→4, L432KC 29→5. Upgraded on through-map
+  functional pins (CRC vector, RNG drain, FLASH ACR+KEYR, GPIO/EXTI/
+  WWDG, TIM3 tick+IRQ29, ADC conversion, DAC TEN/DOR, I2C NACK flow,
+  SPI transfer, RTC init+BKP at silicon seats — G4 backup registers
+  via the TAMP block at +0x100, L432 via RTC+0x50 — CAN (FDCAN
+  loopback on G4, bxCAN delivery on L432), USB_WB SETUP smoke (G4,
+  EP0R reset + EPR0/ISTR via bus), AES-128 ECB vector (G431/L432),
+  CORDIC sin + FMAC FIR + LPTIM counter + DMA MEM2MEM staging +
+  DMAMUX store (G4), COMP DAC-vs-pin compare (L432), OPAMP/CRS/
+  VREFBUF/UCPD stores, SWPMI LPBK echo + LCD UDR flow + TSC
+  acquisition + DFSDM sinc settle + QUADSPI indirect read +
+  FIREWALL masks (L432)). Held: COMP on G491/G431 (the g4_layout
+  flip detector keys on COMP_C7CSR; their 4-comparator SVDs
+  C1..C4 don't flip, so WB fields seat a G4-field block — INPSEL
+  @7-WB vs @8-silicon), USB on L432 (model PMA at +0x100 vs silicon
+  USB_SRAM at +0x400), FPU (needs a guest cell), SD-over-SPI/SDIO/
+  I2S-SAI (peer/guest proof not replicated this lane; COMP/USB seats
+  since fixed — AGENTS §205; FPU/SD-over-SPI/SDIO/I2S-SAI since earned
+  — §210 wave-3 bullet below). Flagged
+  residuals: OPAMP on G4 maps runs the model's H7-mask mode (the
+  TCMR1-name detector misses OPAMPn_TCMR on every G4 SVD; the
+  asserted EN/PGA_GAIN/TCMR fields are silicon-defined under both
+  masks — same behavior the G474RE ✅ already stands on); CRS IRQ
+  pends the model's WB-seat 42 (silicon 75 G4 / 82 L4 — register
+  datapath proven, IRQ number not); bxCAN BTR write mask drops
+  LBKM (delivery proven, loopback-bit readback not asserted);
+  L432 BKPR20-31 sit beyond the model's 20-entry array; EXTI
+  *2-group seats are F303-style in the model (IMR2@0x18 vs SVD
+  0x20 on G4/L4 — bank-1 proven only; the OPAMP-detector/CRS-seat/
+  BTR-mask/BKPR-count items above since fixed (AGENTS §205)). Checker
+  50×44 0 bad.
+- F042F6/F072RB/F030R8/G071RB/WB09KE/WB05KZ/G491RE/G431KB/L432KC
+  wave-3 proof audit (2026-12-15, `.pw-scratch/f0prove3/`): 52 cells
+  earned — I2C/SPI regfile-peer transfers + SD-over-SPI CMD17
+  byte-exact through each map (`f0prove3_tests`: i2c/spi/sd pins),
+  F072 CAN guest loopback at F072 sizes (`site/test_f072_can.mjs`),
+  F0 USB UsbWb SETUP+IN at the +0x400 PMA window, DAC TEN-law, CEC
+  TX/RX exact-tick, TSC acquisition, CRS sync/FECAP, G071 UCPD/
+  VREFBUF/DMAMUX/LPTIM, WB0 PKA MODEXP + DMAMUX, G4/L4 SAI capture,
+  L432 SDMMC CMD24->17 round-trip, FPU via portable hard-float
+  guest `firmware/fpu_g4` (`site/test_fpu_g4l4.mjs`, PASS x3).
+  Model fixes landed with fail-pre pins: VRINT gate missing the
+  bit23 term claimed VSUB Vn=7 forms as VRINTX (`fpu_vsub_vn7_not_
+  vrintx`, thumb.rs); SYSCFG dispatch window now enabled for the
+  SYSCFG_COMP (F0) / SYSCFG_COMP_OPAMP (F3/H7) names (EXTICR+COMP
+  read 0 over the bus on F0x2 before); F0 packed COMP_CSR decode
+  (syscfg.rs f0_layout) + G0 COMP layout (comp.rs g0_layout,
+  INPSEL@8/INMSEL@4/EXTI17-18); SAI/TSC/PKA IRQ seats from the SVD
+  census (set_irq overrides); G071 LPTIM1/2 CMSIS fallback seats
+  17/18 (its SVD declares none). Held: WB09KE/WB05KZ GPIO row (WB0
+  SVDs carry no EXTI block — bundled row cannot conjunctively
+  prove), WB09/WB05 DFSDM + WB09 CRYP/COMP (no such blocks in the
+  WB0 SVDs — census absence, cells stay ⚠️). Checker 50×44 0 bad.
+- WB0 census-absence resolution (2026-12-15, `.pw-scratch/wb0census/`):
+  full SVD XML census of `stm32wb09.svd`/`stm32wb05.svd` (27 peripheral
+  entries each, zero `derivedFrom` aliases anywhere) resolves the held
+  cells: DFSDM (both chips), WB09 CRYP and WB09 COMP are absent as
+  peripheral entries (0 name matches; DFSDM/sigma-delta/MDF/ADF and
+  AESEN/CRYPEN/DFSDMEN clock-bit strings all count 0) → ⚠️→N/A.
+  The look-alike mentions are intra-block, not CRYP/COMP silicon:
+  WB09 AES appears only as TRNG post-processing fields inside TRNG
+  @0x48600000 (AES_RESET/NB_LOOP_AES/AES_INIT/… — entropy
+  post-processing, no DIN/DOUT cipher datapath) and as BLE-radio
+  manual-AES registers inside BLUE @0x60000000 (MANAESKEY*/MANAESCMDREG/
+  AESLEPRIV* — identical register set on WB05, whose CRYP cell was
+  already N/A); COMP_1..4/COMP_SEL are ADC offset/gain-compensation
+  registers inside ADC @0x41006000 (identical on WB05, COMP already
+  N/A there). The GPIO·EXTI·watchdogs row on both chips stays ⚠️:
+  mixed census — GPIOA @0x48000000 (IRQ15) / GPIOB @0x48100000 (IRQ16),
+  TIM2/16/17 and IWDG @0x40003000 are present and claimed, but there is
+  no EXTI or WWDG block anywhere in either SVD (0 substring hits; the
+  only SYSCFG strings are RCC APB0ENR/APB0RSTR fields SYSCFGEN/
+  SYSCFGRST), so the bundled row cannot conjunctively earn ✅ and a
+  whole-row N/A would falsely deny the present GPIO/timer/watchdog
+  silicon. Checker 50×44 0 bad.
+- WB09KE/WB05KZ GPIO row earned (2026-12-15, `.pw-scratch/wb0prove/`):
+  test-only `wb0prove_tests` pins drive each chip's own SVD map —
+  `wb0_gpio_through_maps` (GPIOA/GPIOB MODER/OTYPER/OSPEEDR/PUPDR/
+  AFR readbacks, ODR direct write, BSRR set+reset halves, BRR
+  clears, IDR output-level + pull-up resolution),
+  `wb0_iwdg_kr_gating_sr_through_maps` (KR=0x5555 gating: locked
+  PR/RLR writes ignored, unlocked PR=5 / RLR=0x2AB read back, SR
+  PVU|RVU flags), `wb0_absent_subblocks_census` (census carries
+  GPIOA/GPIOB/IWDG; EXTI/DFSDM/WWDG/CRYP zero hits, no COMP
+  peripheral, no AES/EXTI slot bases claimed). Row judgment: the
+  bundled row is judged on its present subparts — the EXTI subpart
+  is N/A-by-silicon on WB0 (no EXTI block in the SVD census) and
+  WWDG is likewise absent (IWDG is the only watchdog silicon);
+  GPIO+watchdogs proven through-map, hence ✅ (cf. the I2S/SAI row
+  ✅ on F401/F411 with SAI absent). GPIOA/GPIOB port-IRQ pend
+  (IRQ15/16) landed since: WB0 has no EXTI block — the interrupt
+  config lives in SYSTEM_CTRL IO_DTR/IBER/IEVR/IER/ISCR (RM0505
+  §8), now live with edge/level detection on tick (pin
+  `wb0_gpio_port_irq_pends_through_system_ctrl`, §244; MODER
+  input-mode gate documented not enforced). DFSDM/CRYP/COMP cells are already
+  N/A via the census lane. Checker 50×44 0 bad; WB09KE/WB05KZ
+  WARN 0.
 
 ## Chips
 
@@ -104,8 +486,8 @@ and missing models are itemised per chip below).
 | STM32F407VG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB + 64 KB SRAM | Ethernet MAC, CAN ×2, USB OTG FS+HS, SDIO, DAC, RNG, CRC. DISCO_F407VG board (primary sweep host): Serial = USART2 (PA2/PA3), I2C1 = PB6/PB7, SPI1 = PA5/PA6/PA7. |
 | STM32F401CE | Cortex-M4F @84 MHz | 512 KB flash, 96 KB SRAM | No CAN, no Ethernet, no DAC, no LTDC. BLACKPILL_F401CE. |
 | STM32F411CE | Cortex-M4F @100 MHz | 512 KB flash, 128 KB SRAM | No CAN, no Ethernet, no LTDC. BLACKPILL_F411CE. |
-| STM32F446RE | Cortex-M4F @180 MHz | 512 KB flash, 128 KB SRAM | CAN ×2, DAC, DCMI, FMC, QUADSPI, SAI ×2, USB OTG FS+HS; no Ethernet/LTDC/RNG/CRYP/HASH. FMPI2C/SPDIF_RX/HDMI_CEC present but unclaimed (benign-0). Nucleo-64 (PA5 LED, USART2 VCP). DEV_ID 0x423 assumed (RM0390). |
-| STM32F412CE | Cortex-M4F @100 MHz | 512 KB flash, 256 KB SRAM | CAN ×2, RNG, QUADSPI, DFSDM, SPI5, SDIO; no DAC/DCMI/Ethernet/LTDC/CRYP/HASH. I2C4 present but unclaimed (benign-0). BlackPill (PC13 LED, USART1). DEV_ID 0x422 assumed (RM0409). |
+| STM32F446RE | Cortex-M4F @180 MHz | 512 KB flash, 128 KB SRAM | CAN ×2, DAC, DCMI, FMC, QUADSPI, SAI ×2, USB OTG FS+HS; no Ethernet/LTDC/RNG/CRYP/HASH. FMPI2C/SPDIF_RX/HDMI_CEC claimed (§159 name arms; CEC/SPDIFRX ✅ via smallprove pins). Nucleo-64 (PA5 LED, USART2 VCP). DEV_ID 0x423 assumed (RM0390). |
+| STM32F412CE | Cortex-M4F @100 MHz | 512 KB flash, 256 KB SRAM | CAN ×2, RNG, QUADSPI, DFSDM, SPI5, SDIO; no DAC/DCMI/Ethernet/LTDC/CRYP/HASH. I2C4 claimed (pin `f412_dfsdm_i2c4_claimed`). BlackPill (PC13 LED, USART1). DEV_ID 0x422 assumed (RM0409). |
 | STM32F417IG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | F407 silicon + GPIOI/J/K: Ethernet MAC, CAN ×2, DAC, DCMI, CRYP/HASH/RNG; no LTDC/DMA2D/SAI/QUADSPI. Generic (USART1). DEV_ID 0x413 (shared with F405/F407). |
 | STM32F407VE | Cortex-M4F @168 MHz | 512 KB flash, 128 KB + 64 KB SRAM | Ethernet MAC, CAN ×2, USB OTG, SDIO — same peripheral set as F407VG at smaller flash/SRAM. BLACK_F407VE. |
 | STM32F429ZI | Cortex-M4F @180 MHz | 2 MB flash, 256 KB SRAM (192 KB main + 64 KB CCM) | Ethernet MAC, CAN ×2, USB OTG, SDIO, **LTDC** + Chrom-ART, RNG, CRC. DISCO_F429ZI. |
@@ -117,31 +499,35 @@ and missing models are itemised per chip below).
 | STM32F303RE | Cortex-M4F @72 MHz | 512 KB flash, 64 KB + 16 KB CCM | Mixed-signal: COMP/OPAMP modeled (SYSCFG_COMP_OPAMP block); ADC/USB/FMC claimed per matrix. Nucleo-64 (PA5). |
 | STM32H743ZI | Cortex-M7 @480 MHz | 2 MB flash, 128 KB DTCM + 512 KB AXI SRAM | DP-FPU on (fp_dp), caches opt-in. JPEG/MDMA/BDMA/FDCAN/HRTIM modeled (see matrix). Nucleo-144 (PB0, USART3 VCP). |
 | STM32H745ZI | Cortex-M7 @480 MHz + Cortex-M4 @240 MHz | 2 MB flash, 128 KB DTCM + 256 KB SRAM1/2 + 512 KB AXI SRAM | Dual-core CM7+CM4 interpreter pair (`set_fp_dp2` gate for the CM4 core; console preset `h745_dual_test` — `h745_cm7` bank1 as CPU1 + `h745_cm4` bank2 as CPU2, marker `H745 HANDSHAKE OK`). |
+| STM32N657X0 | Cortex-M55 @800 MHz (ARMv8.1-M + Helium + TrustZone) | 2 MB XSPI window @0x70000000, 2 MB AXISRAM @0x34000000 | Nucleo-144 N657X0 record (`v8m`+`tz`): official ST SVD (Keil.STM32N6xx_DFP 1.2.2 — absent from the Arduino-core 2.12.0 SVD cache; no GenN6 FQBN there, bare proof only). Census pin `n657_map_claims_svd_seats` (28 claimed seats at census; GPDMA/HPDMA since claimed and executing, incl. fixed-side/exchange/2D modes — AGENTS §199/§222, trigger-conditioned moves parked; RAMCFG/RISAF-class blocks since implemented as storage+locks — §170; LPTIM1–3 claimed). Synthetic `n657_blinky` boots on the real map (`site/test_n657_blinky.mjs`); DEV_ID 0x486 from the SVD's own DBGMCU_IDCODE enum. NOT the OpenMV AE3 chip — AE3 is Alif Ensemble (its MHU/UTIMER seats stay SVD-gated off this map; AE3 images fault into BusFault_Handler ≤500k inst here, stand-in remains the AE3 vehicle). |
 | STM32F103CB | Cortex-M3 @72 MHz | 128 KB flash, 20 KB SRAM | F1 pilot (phase 1): shared decoder + M3 strict profile (`strict_cm3`), F1 GPIO/RCC layout variants, BKP + F1 RTC counter + AFIO models with live TIM remapping (see F103 pilot section). Blue Pill (PC13 LED). |
 | STM32F469II | Cortex-M4F @180 MHz | 2 MB flash, 320 KB SRAM + 64 KB CCM | F429 silicon + QUADSPI + DSIHOST (SVD census: F429 + those two blocks, same bases). Ethernet, LTDC, DMA2D, CAN ×2, DAC, DCMI, CRYP/HASH/RNG. Discovery F469I (PG6 LED1). DEV_ID 0x434 (ST ll_system.h). No Arduino FQBN in core 2.12.0 (boards_entry.txt template only). |
-| STM32F769II | Cortex-M7 @216 MHz | 2 MB flash, 384 KB SRAM | F746-class M7 with LTDC + QUADSPI + JPEG + Ethernet; CAN3/I2C4/SAI2 present but unmodelled (benign-0). Discovery F769I (PJ13 LED1). DEV_ID 0x451 (ST ll_system.h). No Arduino FQBN in core 2.12.0. |
+| STM32F769II | Cortex-M7 @216 MHz | 2 MB flash, 384 KB SRAM | F746-class M7 with LTDC + QUADSPI + JPEG + Ethernet; CAN3 claimed (AGENTS §165); I2C4/SAI2 claimed via the I2C/SAI name arms (SAI2 capture-pinned in `f7prove3_tests` where the SVD carries it). Discovery F769I (PJ13 LED1). DEV_ID 0x451 (ST ll_system.h). No Arduino FQBN in core 2.12.0. |
 | STM32H742II | Cortex-M7 @480 MHz | 2 MB flash, 128 KB DTCM + 512 KB AXI SRAM | SVD peripheral-identical to H743 (122 entries incl. JPEG — census pin); DP-FPU on (fp_dp). Generic (PB0 blinky convention). DEV_ID 0x450 (STM32H7_DEV_ID). Arduino GENERIC_H742IITX boots (UART4 Serial). |
 | STM32H750VB | Cortex-M7 @480 MHz | 128 KB flash, 128 KB DTCM + 512 KB AXI SRAM | Small internal flash (external QSPI is the app image on real boards; QUADSPI mmap window models it). SVD merges Ethernet into one ETH block (Mac + DMA fallback claimed — census pin); CRYP/HASH silicon H743 lacks. WeAct Mini (PB0 convention). DEV_ID 0x450. |
 | STM32G491RE | Cortex-M4F @170 MHz | 512 KB flash, 112 KB SRAM (usable) | G474-reduced die: no FMC/HRTIM/QUADSPI/I2C4/TIM5/ADC4-5/FDCAN2-3 silicon (66-entry SVD vs G474's 83). G4 seats by SVD content. Nucleo-64 G491RE (PA5 LED). DEV_ID 0x479 assumed (no local header pins it). |
 | STM32F042F6 | Cortex-M0 @48 MHz | 32 KB flash, 6 KB SRAM | CANtact: ARMv6-M strict (`strict_cm0` — BL + DSB/DMB/ISB NOP carve-outs, restricted MRS/MSR). F0x2 SVD: bxCAN (plain "CAN" claim), USB FS device, DAC/CEC/TSC/CRS. RCC takes the F3 seat flip, DMA1 the F1 channel flip, GPIO BRR modeled, HSI48RDY composes in CR2. Arduino GENERIC_F042F6PX + bare-metal `m0_can` bxCAN loopback PASS (`test_m0_can.mjs`). DEV_ID 0x448. No LED_BUILTIN in variant. |
 | STM32F072RB | Cortex-M0 @48 MHz | 128 KB flash, 16 KB SRAM | Nucleo-64 F072RB: same F0x2 map as F042 at Nucleo sizes. Arduino NUCLEO_F072RB boots full stack (test_arduino_boards). DEV_ID 0x448. |
-| STM32G071RB | Cortex-M0+ @64 MHz | 128 KB flash, 32 KB SRAM (Arduino cap; 36 KB silicon) | Nucleo-64 G071RB: G0 RCC flip (RCC_CRRCR), DMA1/2 F1-channel flip (DMA_CCR1 names), LPUART1 claimed (Nucleo Serial), GPIO @0x50000000 (no GPIOE), DMAMUX/UCPD1/VREFBUF/COMP claimed, DMA2 present. Arduino NUCLEO_G071RB boots full stack. DEV_ID 0x460 ASSUMPTION. |
+| STM32G071RB | Cortex-M0+ @64 MHz | 128 KB flash, 32 KB SRAM (Arduino cap; 36 KB silicon) | Nucleo-64 G071RB: G0 RCC flip (RCC_CRRCR), DMA1/2 F1-channel flip (DMA_CCR1 names), LPUART1 claimed (Nucleo Serial), GPIO @0x50000000 (no GPIOE), DMAMUX/UCPD1/VREFBUF/COMP claimed, DMA2 present. EXTI G0 seats (split RPR1/FPR1, IMR1@0x80, in-block EXTICR) + RTC ICSR seats (CR@0x18, SR/SCR, no BKP in silicon) flip by SVD content. Arduino NUCLEO_G071RB boots full stack. DEV_ID 0x460 ASSUMPTION. |
 | STM32F030R8 | Cortex-M0 @48 MHz | 64 KB flash, 8 KB SRAM | Nucleo-64 F030R8: F0x0 map (no CAN/DAC/TIM2 silicon). Arduino NUCLEO_F030R8 boots full stack. DEV_ID 0x440. |
-| STM32WB09KE | Cortex-M0+ @64 MHz | 512 KB flash @0x10040000, 64 KB SRAM | Nucleo-64 WB09KE (BLE): ARMv6-M strict (`strict_cm0`). App flash at 0x10040000 with erased-read ROM window below (trim table); PWRC wb0 flip (SR2 SMPSRDY), RCC WB flip via RFSWHSECR + wb0 HSIPLL compose, FLASH_CTRL claimed (CONFIG stores), plain "USART" IRQ8, DMA F1-channel flip, TRNG claimed, SYSTEM_CTRL DIE_ID. Arduino NUCLEO_WB09KE + GENERIC_WB05KZVX boot full stack (`test_arduino_boards`); no bare-metal matrix family (F4-seat demos). DIE_ID 0x120 (SVD reset, all WB0 parts). |
+| STM32WB09KE | Cortex-M0+ @64 MHz | 512 KB flash @0x10040000, 64 KB SRAM | Nucleo-64 WB09KE (BLE): ARMv6-M strict (`strict_cm0`). App flash at 0x10040000 with erased-read ROM window below (trim table); PWRC wb0 flip (SR2 SMPSRDY), RCC WB flip via RFSWHSECR + wb0 HSIPLL compose, FLASH_CTRL COMMAND macro engine (programming executes, guest-proven), plain "USART" IRQ8, DMA F1-channel flip, TRNG claimed, SYSTEM_CTRL DIE_ID. Arduino NUCLEO_WB09KE + GENERIC_WB05KZVX boot full stack (`test_arduino_boards`); no bare-metal matrix family (F4-seat demos). DIE_ID 0x120 (SVD reset, all WB0 parts). |
 | STM32WB05KZ | Cortex-M0+ @64 MHz | 192 KB flash @0x10040000, 24 KB SRAM | Generic WB05 module: WB09 sibling (TIM2/16/17, SPI3, RNG spelling). Arduino GENERIC_WB05KZVX boots full stack (no LED_BUILTIN). DIE_ID 0x120 (SVD). |
-| STM32F767ZI | Cortex-M7 @216 MHz | 2 MB flash, 512 KB SRAM | Nucleo-144 F767ZI: F746-class M7 + Ethernet/LTDC/DMA2D/JPEG/QUADSPI. ST SVD spells LTDC "LTCD" + Flash "Flash" (both claimed); DFSDM vectors SVD-driven. DSI/MDIOS present but unclaimed (benign-0). Bare F4-layout demos hang on the new-layout USART (ISR@0x1C) — faithful; Arduino NUCLEO_F767ZI boots full stack. DEV_ID 0x451 (ST ll_system.h). |
+| STM32F767ZI | Cortex-M7 @216 MHz | 2 MB flash, 512 KB SRAM | Nucleo-144 F767ZI: F746-class M7 + Ethernet/LTDC/DMA2D/JPEG/QUADSPI. ST SVD spells LTDC "LTCD" + Flash "Flash" (both claimed); DFSDM vectors SVD-driven. DSI/MDIOS claimed as register-store skeletons (§244; DSI_VR/WPCR4 SVD resets, no datapath). Bare F4-layout demos hang on the new-layout USART (ISR@0x1C) — faithful; Arduino NUCLEO_F767ZI boots full stack. DEV_ID 0x451 (ST ll_system.h). |
 | STM32F765II | Cortex-M7 @216 MHz | 2 MB flash, 512 KB SRAM | Generic F765II (PX4 FMU-v5 target): F767 sibling minus JPEG/DSI silicon. ST SVD spells FLASH/LTDC/DBG/SPDIF_RX (all claimed, census pin `f765_map_claims_flash_ltdc_dbg_sdmmc`); RAM 512K flat silicon (DTCM+SRAM1+SRAM2; Arduino generic _estack caps at 384K, inside the record). Arduino GENERIC_F765IITX boots full stack (UART4 Serial, no LED_BUILTIN). PX4 FMU-v5 v1.18 boots on the F765 map with FRAM (SPI2/PF5) + SD peers to mkfs formatting, then HardFault panic-loops (§70 cadence family, all cadences tried) — nsh not reached, probe-only (no preset). DEV_ID 0x451 (ST ll_system.h F76x). |
-| STM32F413ZH | Cortex-M4F @100 MHz | 1.5 MB flash, 320 KB SRAM | Nucleo-144 F413ZH / SPIKE Prime: CAN ×2, DAC ×2, DFSDM1/2 (SVD-driven vectors), SAI, QUADSPI, FSMC, SDIO, SPI5, AES+RNG; no Ethernet/LTDC/DCMI/HASH. FMPI2C/LPTIM present but unclaimed (benign-0). PB0 LED, USART3 VCP. DEV_ID 0x463 (ST ll_system.h). |
+| STM32F413ZH | Cortex-M4F @100 MHz | 1.5 MB flash, 320 KB SRAM | Nucleo-144 F413ZH / SPIKE Prime: CAN ×2, DAC ×2, DFSDM1/2 (SVD-driven vectors), SAI, QUADSPI, FSMC, SDIO, SPI5, AES+RNG; no Ethernet/LTDC/DCMI/HASH. FMPI2C/LPTIM claimed (§159 digitless/name arms; LPTIM ✅ via smallprove pin). PB0 LED, USART3 VCP. DEV_ID 0x463 (ST ll_system.h). |
 | STM32L432KC | Cortex-M4F @80 MHz | 256 KB flash, 64 KB SRAM | Nucleo-32 L432KC: L4 small die — MSI range in CR[7:4] + CSR MSISRANGE mirror, SDMMC + DFSDM claimed under generic SVD spellings, USB FS device, CAN1, DAC1, QUADSPI; no Ethernet/LTDC/DCMI/FSMC. PB3 LED, USART2 VCP. DEV_ID 0x435 assumed (RM0394, OpenOCD table). Arduino preset pins TB off (translated tick-poll hang in SystemClock_Config; interpreter proven). |
-| STM32G431KB | Cortex-M4F @170 MHz | 128 KB flash, 32 KB SRAM | Nucleo-32 G431KB: G4 small die — FDCAN/CORDIC/FMAC/UCPD1 present but unmodelled (benign-0, G474 precedent); DAC1, SAI, USB FS device, AES+RNG; no Ethernet/LTDC/DCMI/FSMC/QUADSPI/HRTIM. PB8 LED, USART1 VCP. DEV_ID 0x468 assumed (RM0440, OpenOCD + ST Community). |
-| STM32F405RG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | Generic F405RG (Betaflight ecosystem): F407 platform minus LTDC/SAI/UART7-8/UART9-10 — Ethernet, CAN ×2, DAC, DCMI, CRYP/HASH/RNG, QUADSPI. SPI4/5/6 silicon present but the ST SVD omits their entries (benign-0). UART4 Serial, no LED_BUILTIN in variant. DEV_ID 0x413 (shared with F405/F407, RM0090). |
-| STM32U575ZI | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | 2 MB flash, 768 KB SRAM | Nucleo board record (`v8m`+`tz` tiers S0–S4): NS `m33_blinky` boots (banner/tick/PA5 toggles, `site/test_m33.mjs`); GTZC/DCACHE blocks claim as storage (`gtzc.rs`, MPCBB GLOCK freeze modeled, watermark enforcement a documented store — attribution is SAU/IDAU in the core); hand-built S+NS SG-veneer fixture boots end-to-end (`site/test_m33_tz.mjs`: SAU config → BXNS entry → BLXNS/SG call → BXNS return). SEC_* SVD aliases unclaimed (benign-0). DEV_ID 0x483 assumed. |
+| STM32G431KB | Cortex-M4F @170 MHz | 128 KB flash, 32 KB SRAM | Nucleo-32 G431KB: G4 small die — FDCAN/CORDIC/FMAC/UCPD1 claimed (pin `g431_fdcan_cordic_fmac_ucpd_claimed`; UCPD1 CFG1 write→readback → UCPD ✅, FDCAN/CORDIC/FMAC ✅ via the G4/L4 wave-2/3 through-map pins); DAC1, SAI, USB FS device, AES+RNG; no Ethernet/LTDC/DCMI/FSMC/QUADSPI/HRTIM. PB8 LED, USART1 VCP. DEV_ID 0x468 assumed (RM0440, OpenOCD + ST Community). |
+| STM32F405RG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | Generic F405RG (Betaflight ecosystem): F407 platform minus LTDC/SAI/UART7-8/UART9-10 — Ethernet, CAN ×2, DAC, DCMI, CRYP/HASH/RNG, QUADSPI. SPI4/5/6 silicon present; the ST SVD omits their entries — claimed via guarded explicit slots (RM0090 seats 84/85/86, §244). UART4 Serial, no LED_BUILTIN in variant. DEV_ID 0x413 (shared with F405/F407, RM0090). |
+| STM32F405VG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | LQFP100 package sibling of F405RG (Betaflight SpeedyBee/Kakute class): same `stm32f405.svd` file and sizes — identical map (census pin `f405vg_shares_f405_map`). No `GENERIC_F405VGTX` FQBN in core 2.12.0 boards.txt (verified); Arduino proof runs the sibling RGTX bin. Full bare family matrix-verified (unbundled) + ETH trio bundled. DEV_ID 0x413 (shared, RM0090). |
+| STM32F415OG | Cortex-M4F @168 MHz | 1 MB flash, 128 KB SRAM + 64 KB CCM | Generic F415OG: ST SVD census-identical to F405/F417 (76 peripherals, same bases; census pin `f415_map_claims_eth_flash_c_adc`) — Ethernet, CAN ×2, DAC, DCMI, CRYP/HASH/RNG; no LTDC/SAI. No `GENERIC_F415OGYX` FQBN in core 2.12.0 (verified); Arduino proof via sibling RGTX build. DEV_ID 0x413 (shared F405/F415/F407/F417, RM0090). |
+| STM32F756ZG | Cortex-M7 @216 MHz | 1 MB flash, 320 KB SRAM | Nucleo-144 F756ZG: SVD census-identical to F746 (88 peripherals, same names+bases — no JPEG/DSI silicon; census pin `f756_map_claims_flash_ltdc_eth_qspi`). Ethernet, LTDC, DMA2D, QUADSPI, CAN ×2. PB0 LED, USART3 VCP. Arduino NUCLEO_F756ZG boots full stack (`_estack` 0x20050000); ETH trio matrix-verified. DEV_ID 0x449 (shared with F746). |
+| STM32U575ZI | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | 2 MB flash, 768 KB SRAM | Nucleo board record (`v8m`+`tz` tiers S0–S4): NS `m33_blinky` boots (banner/tick/PA5 toggles, `site/test_m33.mjs`); GTZC implements full access enforcement (`gtzc.rs` + mem.rs judge: MPCBB/TZSC/MPCWM grant + RM0456 §5.4.2 outcomes + TZIC IRQ8; attribution is SAU/IDAU in the core, GTZC gates behind it); hand-built S+NS SG-veneer fixture boots end-to-end (`site/test_m33_tz.mjs`: SAU config → BXNS entry → BLXNS/SG call → BXNS return). SEC_* SVD aliases mirror the NS windows (sec_window). DEV_ID 0x483 assumed. |
 | STM32U585AI | Cortex-M33 @160 MHz (ARMv8-M + TrustZone) | 2 MB flash, 768 KB SRAM | U575 sibling sizes/map — NS `m33_blinky` boots (`site/test_m33.mjs`). DEV_ID 0x483 assumed. |
-| STM32H563ZI | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | 2 MB flash, 640 KB SRAM | Nucleo board record (`v8m`+`tz`): NS `m33_blinky` boots (`site/test_m33.mjs`); GTZC/ICACHE/DCACHE claim as storage. DEV_ID 0x485 assumed. |
+| STM32H563ZI | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | 2 MB flash, 640 KB SRAM | Nucleo board record (`v8m`+`tz`): NS `m33_blinky` boots (`site/test_m33.mjs`); GTZC full enforcement (MPCBB/TZSC/MPCWM+TZIC) / ICACHE/DCACHE claim as storage. DEV_ID 0x485 assumed. |
 | STM32H573 | Cortex-M33 @250 MHz (ARMv8-M + TrustZone) | 2 MB flash, 640 KB SRAM | H563 sibling sizes/map — NS `m33_blinky` boots (`site/test_m33.mjs`). DEV_ID 0x485 assumed. |
-| STM32L552ZE | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | 512 KB flash, 192 KB SRAM | Nucleo board record (`v8m`+`tz`): NS `m33_blinky` boots (`site/test_m33.mjs`); single-GTZC spellings claim as storage. DEV_ID 0x4B2 assumed. |
+| STM32L552ZE | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | 512 KB flash, 192 KB SRAM | Nucleo board record (`v8m`+`tz`): NS `m33_blinky` boots (`site/test_m33.mjs`); single-GTZC spellings claim with full enforcement (L5 NSWMR scheme + no-PRIV judge). DEV_ID 0x4B2 assumed. |
 | STM32L562 | Cortex-M33 @110 MHz (ARMv8-M + TrustZone) | 512 KB flash, 192 KB SRAM | L552 sibling sizes/map — NS `m33_blinky` boots (`site/test_m33.mjs`). DEV_ID 0x4B2 assumed. |
-| STM32WB0x | Cortex-M0+ (not M33 — ARMv6-M) | varies (WB05–WB09) | **Not wired (documented blocker)**: the WB0 family is Cortex-M0+, not M33, so it belongs to the strict_cm0 lane, not S5a. Its ST 1.20.0 SVDs exist (28 peripherals; RNG/PKA sit at 0x48xxxxxx outside the modeled windows) but no board record/blinky proof was built in this slice. |
+| STM32WB0x | Cortex-M0+ (not M33 — ARMv6-M) | varies (WB05–WB09) | **Wired via the WB09KE/WB05KZ records above** (strict_cm0 lane, not S5a): Arduino NUCLEO_WB09KE + GENERIC_WB05KZVX boot the full stack (`test_arduino_boards`); no separate WB0x record. |
 
 Every chip boots firmware from its vector table like real silicon (VTOR,
 initial SP/PC from the image), runs the full instruction stream including
@@ -297,8 +683,9 @@ pins where seats moved):
   and HRTIM (counter/compare/deadtime/fault datapath) + FDCAN
   (message-RAM windows, arbitration, FD) + DMAMUX/CORDIC/FMAC/UCPD/
   TAMP/OPAMP/VREFBUF models added — G474 is now fully claimed apart
-  from documented stores (HRTIM capture/chopper/burst-mode/ADC-trigger
-  routing remain read-back stores per the `hrtim.rs` header; the BDMA
+  from narrow documented HRTIM sub-stores (BMCLK on-chip clocks/OCHPEV,
+  ADCUR/ADROM gating — AGENTS §224; the capture/chopper/burst-mode/
+  ADC-trigger/cross-capture datapaths themselves landed live; the BDMA
   block itself landed as its own H7 model, `bdma.rs`).
 - **STM32F207VE** — 71/71 covered, zero genuinely missing, **no layout
   flips needed** (F4-identical seats; census pin proves no F1/WB flip
@@ -333,10 +720,12 @@ pins where seats moved):
   `h745_cm7` firmware; console preset `h745_dual_test` wired),
   H7 COMP1's own model (`comp_h7.rs` — DAC/pin compares real), and
   MDMA linked-list descriptors + HW-request mode (`mdma.rs`).
-  Residuals: MDMA endian/burst modes and SINCOS/DINCOS≠0 are stored
-  (raw copy; PKE pack/unpack + PAM pad modes are applied — §83);
-  HRTIM chopper/burst/ADC-trigger routing remain documented stores
-  (capture is live via `hrtim_inject_event` — §83).
+  MDMA endian exchange (BEX/HEX/WEX) + SINCOS/DINCOS strides landed
+  live (AGENTS §225; bursts stay stored — bus grouping only, no
+  datapath effect);
+  HRTIM chopper/burst-mode/ADC-trigger routing + cross-timer capture
+  landed as live datapaths (AGENTS §224; capture also live via
+  `hrtim_inject_event` — §83).
 
 ## Variants round-3: F469I / F769I / H742II / H750VB / G491RE (2026-12-14)
 
@@ -366,8 +755,10 @@ bare-metal blinky proof + census pins (`variants3_tests`):
 - **STM32G491RE** — 66 entries, G474-reduced (no FMC/HRTIM/
   QUADSPI/I2C4/TIM5/ADC4-5/FDCAN2-3 — pin). Usable SRAM is 112K
   per boards.txt + `_estack` 0x2001c000. Arduino generic build
-  never reaches Serial (same clock-wait class as the G431KB row)
-  — documented FAIL, blinky proof PASS. DEV_ID 0x479 assumed.
+  PASSes (`test_arduino_boards` generic_g491re ok — the earlier
+  clock-wait FAIL is superseded by the HSI48RDY compose in `rcc.rs`)
+  and the bare `blinky_g491` board-matrix entry PASSes. DEV_ID
+  0x479 assumed.
 
 ## Timers and PWM
 
@@ -423,20 +814,24 @@ the same path real firmware uses. Evidence: `analog1` (ldr, soil, NTC×2,
 slide-pot, joystick, photoresistor), `analog2` (incl. MQ2 gasLevel), solo
 `stm32f4-adc` — all PASS on DISCO_F407VG. Dual/interleaved ADC modes
 are modelled with the silicon dual-latch hold (CDR pair reads one
-latched conversion set; AGENTS.md §34) — engine-proven, sweep cell
-pending alongside the injected/watchdog note below.
+latched conversion set; AGENTS.md §34) — engine-proven; the injected/
+watchdog sub-features below are guest-cell proven (`adc_injected_test`).
 
 Engine-side depth beyond the sweep cells (matrix therefore stays ✅ for the
-regular/DMA path, with these sub-features sweep-pending): injected groups
-are modelled (`adc.rs`: JSQR sequence, JDR1–4 with JOFR offsets,
-JSTRT/JEOC clear discipline; native pins
-`injected_group_runs_jsqr_sequence`/`injected_flags_clear_on_jdr_drain`),
-and the analog watchdog is modelled with silicon gating — regular-group
-watch needs AWDEN (CR1 bit 23), injected-group watch needs JAWDEN
-(`adc.rs::awd_watches`; AWDEN-only runs demonstrably ignore injected
-results). Dedicated injected/watchdog sweep cells are still pending
-(engine-side pins are the current proof; the matrix ✅ covers the
-regular/DMA path).
+regular/DMA path): injected groups are modelled (`adc.rs`: JSQR sequence
+with the RM0090 §13.13.12 JL field selection — JL=0 converts only JSQ4 —
+JDR1–4 with JOFR offsets SUBTRACTED and sign-extended per §13.4/§13.13.6,
+JSTRT/JEOC clear discipline on JDR drains; native pins
+`injected_group_runs_jsqr_sequence`/`injected_flags_clear_on_jdr_drain`/
+`injected_jsqr_jl_selects_fields_from_jsq4`/
+`injected_jofr_subtracts_and_sign_extends`), and the analog watchdog is
+modelled with silicon gating — regular-group watch needs AWDEN (CR1
+bit 23), injected-group watch needs JAWDEN (`adc.rs::awd_watches`;
+AWDEN-only runs demonstrably ignore injected results). Guest proof:
+`firmware/adc_injected_test` + `site/test_adc_injected.mjs` PASS on
+F407VG and F429ZI (JSQR JL=0/1/2 field order, JOFR subtract/SEXT in both
+alignments, JEOC/JSTRT drain discipline, JAUTO, JEOC IRQ18, regular/
+injected AWD gating incl. AWDSGL — AGENTS.md §243).
 
 The DAC is present on F407/F429 silicon (absent on F401/F411) and is modelled
 (matrix ✅ also on F746ZI/G474RE/L476RG/F303RE/H743ZI/H745ZI/F207VE silicon)
@@ -456,7 +851,7 @@ board matrix (f429 + F407VG/F407VE board-matrix entries, all passing) plus the s
   (LCD1602/DS1307/PCA9685), `i2c3` (INA219/PCA9685), `i2c4`
   (MCP23017/PCF8574) in `stm32f4-components.spec.js`. Multi-device read
   demux on a shared bus (ADXL345, MPU-6050 register reads) is implemented
-  at the tap layer and under re-verification — see Known limitations.
+  at the tap layer and in-app re-verified (limitation #4, RESOLVED).
   SMBus support includes General Call (ENGC), ALERT response address
   (harness-armed) and ARP allocation answers at the model level with
   no registered device needed, and the I2C slave role (OAR1/OAR2
@@ -783,8 +1178,9 @@ Engine-process totals ~100 MB sit far under the ≤512 MB engine-idle
 budget; the in-app ≤2 GB page budget and the 1024 MB per-cell
 renderer watchdog (baseline 1,050–1,160 MB renderer-only during
 compile, tree peaks measured 1.3–1.7 GB in the first resumed cells)
-remain frontend-lane verification — see
-`OPENHW-INTEGRATION-STATUS.md` Blockers.
+are now FE-verified in-app (limitation #7: budgets/top-of-RAM/120 s
+heap session PASS); pace quiet-window cells remain open (limitation
+#13) — see `OPENHW-INTEGRATION-STATUS.md` Blockers.
 
 ## Known limitations and remaining work
 
@@ -854,8 +1250,23 @@ remain frontend-lane verification — see
    were a runner pin-mirroring bug (NRF24 CSN net idling HIGH latched
    model `input_state=1`, hiding the guest's CSN LOW from SPI CS
    selection); runner now skips input mirroring for regfile CS pins
-   and guest-output pins. Not covered: RX air/pair two-node behavior
-   (runner does not pump the JS radio environment into the regfile).
+   and guest-output pins. RX air/pair two-node behavior is now modeled
+   engine-side (Rust radio environment in `spi_regfile.rs`): two NRF24
+   regfiles on one system link at registration and exchange payloads
+   over the air on RF_CH + TX_ADDR/RX_ADDR_P0 (pipe 0) match at
+   W_TX_PAYLOAD commit, with EN_AA ACK semantics (TX_DS on
+   delivery/no-ACK transmission, MAX_RT with retained head when an
+   expected ACK never arrives), live TX_DS/MAX_RT W1C via STATUS, and
+   live FIFO_STATUS/STATUS reads. Proven by 5 native pins and guest
+   firmware `firmware/nrf_air_test` (`site/test_nrf24_air.mjs` PASS).
+   FE wiring DONE (AGENTS §186): two NRF24 modules on one FE board
+   pair over the engine radio env end-to-end in the runner
+   (`nrfCePoll` CE-edge → `spi.nrfAirFlush`); unit test
+   `stm32f4-nrf24-air.test.mjs` 2/2 PASS and the `nrf_air_test` guest
+   passes all 19 markers on FE-vendored bytes. CE timing, role/CRC/
+   data-rate gating, and pipes 1–5 addressing remain documented
+   simplifications; both modules must share the default SPI bus.
+   `spi_regfile_air_flush`/`spi.nrfAirFlush` is the host CE-pulse hook.
 9. **Flash ART fetch stalls + oscillator tolerance — ART-lite
    implemented.** The interpreter fetch path tracks 128-bit flash
    lines (buffered/prefetched hits free; a miss charges the FLASH_ACR
@@ -887,7 +1298,7 @@ remain frontend-lane verification — see
     with HSEON+CSSON latches CIR.CSSF and pends the RCC interrupt
     (IRQ5) when CSSIE is set (incl. enable-after-latch); CSSF is w1c
     via CIR and survives HSE re-enable; no CSSF when CSSON/HSEON is
-    off; the HSI fallback behaviour is unchanged (8 native pins +
+    off; the HSI fallback behaviour is unchanged (4 CSS test functions in `rcc.rs` +
     mock-consumer `t_rcc` extensions).
 11. **TIM dead-time insertion — RESOLVED.** DTG decoding (all RM0090
     ranges) now narrows both complementary pulses by DT (clamped ≥ 0)
@@ -903,53 +1314,110 @@ remain frontend-lane verification — see
     idle levels, CCxP/CCxNP polarity — native pins + mock `t_tim_pins`
     + guest `tim_deadtime_test` (DT GAP/MAIN/NGAP/N, DT0, MOE OFF,
     IDLE HI). `components.js` Pwm.duty/dutyN now apply the same
-    DT/MOE/polarity/mode shaping. Residuals: DT narrowing analytic
-    for PWM1/PWM2 modes (stateful modes pass through), pin levels
-    republish on advance/register writes (tick-cadence resolution
-    inside one guest step), F1-layout GPIO remap not mirrored.
+    DT/MOE/polarity/mode shaping. Residuals: none for dead-time
+    insertion itself — shaping is exact at counter-tick resolution in
+    every OC mode (PWM1/PWM2 analytic CNT-distance, incl. DT≥segment
+    swallow and saturated CCR=0/CCR>ARR (up) / CCR≥ARR (down) duties;
+    frozen/active/inactive/toggle/force via §81 edge stamps), native
+    pins `tim1_pwm_dt_saturated_duty_pin_levels` +
+    `tim1_toggle_force_dt_pin_levels`. IDR reads advance the timers
+    first, so guest-observed pad levels are counter-accurate at the
+    read point inside a step slice (host sampling between slices sees
+    the last step-end publish); F1 TIM1–TIM4 OCx/OCxN pads follow
+    AFIO MAPR remapping live (§84), while SPI1/I2C1/USART1–3/CAN1
+    remap fields are store+readback only (no pin-level consumer in
+    those models). Combined/asymmetric PWM OCREF combining census
+    (2026-12-15, AGENTS.md §243): not F4 silicon — RM0090 OCxM is 3-bit
+    (§17.4.7, values 000–111) with no Combined/Asymmetric section, and
+    AN4013 §2.7/§2.8 marks both modes "not available in the original
+    series". The 4-bit OCxM[3:0] forms (split bit3 at CCMR bit16/24:
+    1100 Combined-PWM1 = OR of the channel pair's OCxREFs, 1101
+    Combined-PWM2 = AND, 1110/1111 Asymmetric mux on count direction,
+    1000/1001 retriggerable OPM) exist on newer families whose SVDs
+    carry OCxM_3 (F3/G0/G4/H5/L4/L5/N6/U5/WB0-class in-tree census;
+    RM0410 §26.3.10/11 F7, RM0432 §37.3.13/14 L4). Model state:
+    `tim.rs` `oc_mode()` reads the 3-bit field only (CCMR writes
+    store bit16/24 verbatim, ignored), so on 4-bit maps 1100/1101
+    decode as ForceInactive/ForceActive and 1110/1111 as PWM1/PWM2 at
+    the pads; pair-combining, the direction mux, and retriggerable
+    gating are unmodelled. Dead-time shaping keys off `oc_ref_level`
+    edges, so it would compose unchanged if combining landed.
+    Closed as a documented store: zero demand found (no in-tree
+    firmware use of OCxM[3]/combined/asymmetric modes, and the
+    Arduino-core 2.12.0 HardwareTimer API exposes none; only the
+    H7 HAL header defines the constants), and the law varies by
+    family (pairing rules, OC5/6 forms, true center-aligned DIR for
+    asymmetric — `advance()` simplifies center-aligned to upcount).
+    Reopen on a guest that programs OCxM[3]=1.
 12. **MCO clock outputs — RESOLVED.** MCO1 (PA8) / MCO2 (PC9) pin
     levels follow the RM0090 select/prescaler law from the shared
     instruction clock, observable in GPIO IDR when the pin is AF0-muxed
     (mux-gated mirrors; `mco_level(n)` scope probe). Nominal source
     rates are approximations documented in code; USB host mode is
     covered by the minimal slice in the USB section.
-13. **Pace@2x on F401/F411/F429 (blinky-class) is environment/engine-
-   bound, measured — and NOT TB-share-bound (census 2026-12-14)**:
-   blinky.bin on the F429 map (Node TB_DIAG census, `emu.tbStats()`:
-   19,957,567 translated of 20,000,000 insts = **99.79% TB share**,
-   identical tick counts in both arms) shows the stack-counter delay
-   shape is already fully covered (loop TB; the interpreter's
-   fused_memcntdn path is comparably fast with TB off — same work,
-   247–271 vs 118–232 Node-diag MIPS on a load-16 box, direction
-   consistent both reps). The Dec-12 live ratios above were measured
-   under concurrent load (HANDOVER §15) and are pace-invariant
-   because the live loop is duty/governor-bound there, not because
-   of translation coverage. Honest residuals: F429@2x needs
-   360 MIPS sustained live; the best observed loop-stopped page
-   peaks for this shape are ~276–301 MIPS (§49 controlled A/B), so
-   even at peak the box is ~20% short — a raw-throughput gap, not a
-   coverage gap. F401@2x (168 MIPS) / F411@2x (200 MIPS) sit inside
-   the engine peak and need a quiet window + performance governor
-   to sustain live (powersave governor + rAF burst duty are the
-   live-loop ceiling). F407 pace ratios are fully proven (see
-   Speed). Do not chase bigger step batches (proven harmful:
-   rounds collapse, AGENTS.md §41). Timers' prescaler carries no
-   perf caveat — PSC+1 fixed in `66c405f`.
+13. **Pace@2x on F401/F411/F429 (blinky-class) — re-measured 2026-12-15:
+   still environment-bound, NOT TB-bound (census replicated to the digit).**
+   Node TB_DIAG census on current tree: 19,957,567/20,000,000 insts translated
+   = **99.79%** (1189 hits, 9 UART ticks both arms; identical translated count
+   on F401/F411/F407 maps) — the stack-counter loop is fully TB-covered and
+   the interpreter's fused path is comparably fast (page TB-off ceiling ≥
+   TB-on, same-window), so the gap is raw sustained live throughput, not
+   coverage. Page-side re-measure (loop-stopped best-of-5 + live pace windows,
+   interleaved rounds, flagged storm conditions — load 17–31, powersave
+   governor, no quiet window obtainable): best observed page ceilings reached
+   602 MIPS (F407 blinky) / 633 MIPS (F429 eth_http) in fast windows, above
+   the 360 MIPS F429@2x bar, but sustained storm windows collapse to ~20–35
+   MIPS ceilings with pace-invariant live crawl (F429 pace1 ≈0.08× of target),
+   so the Dec-12 ratios stand as environment readings, not gate verdicts; the
+   §52 pace=1 contract (0.98–1.0× on a quiet box) is neither confirmed nor
+   refuted by this run. Duty audit: unpaced bursts are BURST_STEPS-bound
+   (12.8M inst/burst, ~37 ms cycles ≈ wall budget) in fast windows and
+   wall-bound under storm — no burst underfill to tune (128→160 already swept
+   in §49; bigger batches proven harmful, §41). Sustained 2x on
+   F401/F411/F429 needs a quiet performance-governor host; F407 pace ratios
+   remain proven (Speed). Timers' prescaler carries no perf caveat (PSC+1,
+   `66c405f`). Final-tree re-measure (2026-12-15, post-§228 battery;
+   load 25–42 rising, powersave, sibling-agent contention throughout):
+   TB census replicated again to the digit (19,957,567/20,000,000 =
+   99.79%, 1189 hits, 9 ticks both arms, identical on F401/F411/F407/
+   F429 maps) and the §52 pace=1 contract is now **confirmed** in a
+   fast window (F407 blinky pace1 = 1.002× of the 168M target in an
+   877-MIPS-ceiling visit, inside the 0.98–1.02 band; best observed
+   page ceiling updated to 877 MIPS, F429-eth 450 MIPS), while the
+   sustained storm crawl stays pace-invariant at ~22–42 MIPS on
+   F401/F411/F429 blinky (pace1 ≈0.48–0.50 / 0.22–0.40 / 0.18–0.23×;
+   pace2 ≈0.09–0.24×) — verdict unchanged: sustained 2x still needs a
+   quiet performance-governor host (AGENTS §234).
 
 ## Debug, loaders and host API
 
-**Debug (honest shim).** There is no SWD/JTAG DP/AP and no
-breakpoint/watchpoint fabric (FPB/ETM/TPIU stay unmapped-benign);
-DBGMCU freeze bits are a queryable state the timers/watchdogs/I2C
-consult in their advance paths (no debugger exists here to halt
-against);
-what exists is the live-file surface: JTAG IDCODE and SWD register
-reads return the model's real values (`facade` `swdRegRead`/
-`jtagIdcode`), ITM port-0 stimulus reaches the UART console when
-TCR.ITMENA + TER[0] are set (a debugger-disconnected target, exactly
-like silicon with no trace probe), and the driver exposes
-`faultInfo`/`takeFault` plus a PC trace (`cli --verbose`). Faults are
-loud (exact pc/opcode), never silent.
+**Debug (live fabric, host-facing DP).** A software debugger interface
+backs the facade's `debug` object (`site/stm32f4.js`, AGENTS.md §19;
+flat `swd*`/`jtag*` methods delegate to it). The SWD DP register file
+is a host-facing register set (`swd_dp_read`/`swd_dp_write` wasm
+exports — on silicon the DP has no memory address, so there is no
+MMIO window): DPIDR mirrors the per-chip DBGMCU IDCODE word pinned by
+`init_svd_chip` (the same source as `jtagIdcode`), CTRL/STAT
+CSYSPWRUPACK/CDBGPWRUPACK follow the REQ bits live, SELECT stores
+APSEL+bank, RDBUFF mirrors the last AP read. AP fabric is AP0-only
+(documented subset): CSW/TAR/DRW (32-bit, AddrInc-single
+post-increment, DRW through live guest memory) plus BASE/IDR
+constants; AP1+ reads 0 — there is no AP fabric beyond AP0. Halt/step
+act on the live core at instruction boundaries: `debug.halt()`
+freezes PC/regs readable (and drives the DBGMCU halt flag, so freeze
+bits engage), `debug.step()` executes exactly one instruction
+(interpreter fusions and translated blocks stand down while halted
+or armed), `debug.run()` resumes stepping over a breakpoint at the
+resume PC. Host breakpoints halt BEFORE the instruction at the
+address (PC reads the breakpoint address, resume steps over it);
+guest-programmed FPB comparators (0xE0002000 — FP_CTRL keyed enable,
+FP_COMPn storage, 6 slots, word-granular match) feed the same list
+and halt identically. Data watchpoints (address+length+read/write
+kind) halt after the accessing instruction; trips drain via
+`debug.takeTrip()` as `{code, kind, source, addr, pc}`. ETM/TPIU
+stay unmapped-benign (no trace fabric exists to program); ITM port-0
+stimulus to the UART console and the `faultInfo`/`takeFault` plus
+PC-trace surfaces are unchanged. Faults remain loud.
 
 **Firmware loading.** `.bin` (raw flash at 0x08000000), Intel `.hex`,
 `.elf` (PT_LOAD flash/RAM segments preloaded + symtab symbols) and
@@ -969,23 +1437,27 @@ path the console and Node tests use.
   --target web` (fat-LTO linking OOMs small hosts). Full-fat builds are
   memory-gated.
 - The browser build is mirrored byte-identically into the frontend at
-  `src/engines/stm32-emu/vendor/`,
-  `public/vendor/board-engines/stm32-emu/site/vendor/` and `public/wasm/`
+  `src/engines/stm32f4-emu/vendor/`,
+  `public/vendor/board-engines/stm32f4-emu/site/vendor/` and `public/wasm/`
   (glue + wasm + `emulator.js` + `stm32f4.js` always as one matched set).
-- Current engine build (vendor v156, 2026-12-14 re-measure):
-  wasm sha256
-  `2402ca18fa84907248156f31e819e400c74a43f9cdc16bd40677e92e1ba26027`,
-  facade `stm32f4.js` sha256
-  `5fa9e3be233e1dca383c14279a4bdbc11a45a3d4e90c23f7849cb83076e3efc9`
-  (carries I2C clock-stretch `514b5f9`, START address encoding
-  `c2a5f15`, SPI tap-index demux, per-address I2C RX queues + demux,
-  SpiRegFile incl. NRF24 framing `4239d04`, bus-reset config
-  preservation, TIM prescaler PSC+1 `66c405f`, the USB reset split
-  `9f215b6`, and the §53–§76 real-firmware model wave). The frontend
-  mirror is sha-verified against this build at each FE sync
+- Current engine build (vendor v270, 2026-12-15 re-measure):
+  wasm sha256 (web target, `site/vendor/`)
+  `4a51c4a652add808304baf1d9c77f05c38d70526f27cf846e6cf89908fa531d3`
+  (bundler target `stm32-periph-wasm/pkg/` converged to the same
+  bytes),
+  facade `site/stm32f4.js` sha256
+  `22251e99d52d2d4d3a90d14af71c6340752448888793cad0af3ba3f18f99dc97`
+  (carries the §53–§225 waves: real-firmware defect fixes, all-family
+  boards, M33/TrustZone + GTZC enforcement, Helium phases 1–3 + tail,
+  debug fabric, GPDMA/FDCAN/FMC executions; full battery §228 PASS).
+  The frontend mirror is sha-verified against this build at each FE sync
   (AGENTS.md §62/§73); re-measure these hashes after any vendor
   rebuild before quoting them.
-- Engine self-tests: `cargo test` in `stm32-periph-wasm` (718
-  `#[test]` attributes in-tree; single-threaded green at the last
-  full batteries, AGENTS.md §§65/75/76) plus the owner node tests
-  (wire/regfile/spi_sd_arduino) and the `npm test` chain.
+- Engine self-tests: `cargo test` in `stm32-periph-wasm` (~999
+  `#[test]` attributes in-tree; single-threaded batteries AGENTS.md
+  §§65/120/128) plus the owner node tests (wire/regfile/spi_sd_arduino)
+  and the `npm test` chain.
+- Real-firmware boot tests (externally produced firmware actually
+  booted: PX4, Betaflight, iNav, Zephyr, Micro-/CircuitPython,
+  OpenMV incl. AE3, Pybricks, TF-M, Flipper, ArduPilot, Crazyflie):
+  maintained master list at `docs/real-firmware-list.md`.

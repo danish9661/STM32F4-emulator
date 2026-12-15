@@ -1,19 +1,35 @@
-//! STM32 FDCAN (Bosch M_CAN) — STM32G474 FDCAN1/2 and STM32H743
-//! FDCAN1/2 share this model; the register map differs between the two
-//! families (G4 has the compact map with fixed message-RAM layout, H7
-//! has programmable RAM start addresses), so the variant is selected
-//! by the slot base in mod.rs (`set_variant`), the same way HRTIM
-//! seats its IRQ table.
+//! STM32 FDCAN (Bosch M_CAN) — one model for all families; the register
+//! map differs between the compact families (G4/U5/H5/L5: fixed
+//! message-RAM layout) and the programmable families (H7/N6:
+//! SIDFC/XIDFC/RXF0C… programmable RAM start addresses), so the variant
+//! is selected in mod.rs by SVD content (SIDFC presence), and the two
+//! IT0/IT1 IRQ numbers come from the SVD <interrupt> entries — never
+//! from the chip name. Message-RAM (SRAMCAN) windows are per node:
 //!
 //! Sources (register/bit/element values cite these, per repo discipline):
-//! - G474 SVD `site/vendor/stm32g474.svd`: FDCAN1 @0x40006400
-//!   (IRQ 21/22), FDCAN2 @0x40006800 (IRQ 86/87), both derived from the
-//!   "FDCAN" definition @0x4000A400 whose 0x400-byte block is the
-//!   message-RAM window (SRAMCAN_BASE, see below). FDCAN3 in the SVD is
-//!   a family-superset artifact (no G474 silicon) and stays unclaimed.
+//! - G474: DS12229 datasheet "The three CAN modules (FDCAN1, FDCAN2 and
+//!   FDCAN3)" — FDCAN3 IS G474 silicon (an earlier header called it a
+//!   superset artifact; that was wrong). SVD `stm32g474.svd`: FDCAN1
+//!   @0x40006400 (IRQ 21/22), FDCAN2 @0x40006800 (IRQ 86/87), FDCAN3
+//!   @0x40006C00 (IRQ 88/89), compact map; SRAMCAN @0x4000A400 stride
+//!   0x350/node (CMSIS stm32g474xx.h SRAMCAN_BASE; RM0440 §44 FDCAN
+//!   message-RAM 212 words/instance).
 //! - H743 SVD `site/vendor/stm32h743.svd`: FDCAN1 @0x4000A000
 //!   (IRQ 19/21), FDCAN2 @0x4000A400 (IRQ 20/22); CAN_CCU @0x4000A800
 //!   stays a benign hole (clock-calibration unit, not modeled).
+//!   SRAMCAN @0x4000AC00 stride 0x1400 (CMSIS stm32h743xx.h).
+//! - N657 SVD `stm32n657.svd`: FDCAN1 @0x4000A000 (IRQ 180/181 + CU
+//!   186), FDCAN2 @0x4000A400 (182/183), FDCAN3 @0x4000E800 (184/185),
+//!   programmable map. RM0486 §71.1: three modules, shared 10-Kbyte
+//!   message RAM (up to 2560 words, §71.4.3); CMSIS SRAMCAN_BASE =
+//!   APB1+0xC000. No fixed per-node partition exists in RM law — guest
+//!   HAL partitions via MessageRAMOffset; the static windows here
+//!   follow Zephyr's stm32n6.dtsi partition (bytes 0 / 0xD54 / 0x1AA8).
+//!   TT registers (FDCAN1 only, RM0486 §71.6) and the CCU (§71.7) are
+//!   plain stores / unclaimed like CAN_CCU above.
+//! - U5/H5/L5 compact: FDCAN1 regs @0x4000A400 (H5 FDCAN2 @0x4000A800),
+//!   SRAMCAN @0x4000AC00 stride 0x350 (U575 SVD FDCAN1_RAM entry;
+//!   CMSIS stm32h563xx.h/stm32u585xx.h SRAMCAN_BASE_NS).
 //! - CMSIS headers (Arduino core 2.12.0): `SRAMCAN_BASE` =
 //!   APB1+0xA400 (G4) / D2_APB1+0xAC00 (H7); G4 fixed RAM layout and
 //!   element sizes from `stm32g4xx_hal_fdcan.c` (SRAMCAN_FLSSA/FLESA/
@@ -29,21 +45,51 @@
 //!   word = SFT[31:30]|SFEC[29:27]|SFID1[26:16]|SFID2[10:0];
 //!   extended filter words = EFEC[31:29]|EFID1[28:0], EFT[31:30]|
 //!   EFID2[28:0]. SFEC/EFEC: 1/4/5 -> FIFO0, 2/6 -> FIFO1, 3 reject,
-//!   0/7 disabled. SFT: 0 mask, 1 list, 2 range (3 = swapped range).
-//!   EFT: 0 mask, 1 list-ID1, 2 list-ID2, 3 range.
+//!   0 disabled. SFT: 0 mask, 1 list, 2 range (3 = swapped range).
+//!   EFT: 0 mask, 1 list-ID1, 2 list-ID2, 3 range. SFEC/EFEC=7
+//!   (FDCAN_FILTER_TO_RXBUFFER, H7 HAL ConfigFilter) exists only on
+//!   the programmable variant (compact HAL defines configs 0..6 and
+//!   its SVDs have no NDAT/RXBC seats): SFEC=7 matches SFID1 only
+//!   (FilterType ignored) and stores to Rx Buffer index = filter
+//!   word bits[5:0]; EFEC=7 matches EFID1 only and takes the index
+//!   from filter word2 bits[5:0]. Element = RBSA + index *
+//!   elem_words(RXESC RBDS), NDAT1/2 New-Data bit set (w1c), IR.DRX
+//!   (bit19, stm32h743xx.h) + HPMS (BIDX=index, MSI=2, FIDX, FLST).
 //!
 //! Modeled datapath:
-//! - Message RAM: internal word array per node, exposed to the guest
-//!   through a second MMIO slot at the SRAMCAN_BASE seat (G4:
-//!   0x4000A400 + node*0x350; H7: 0x4000AC00 + node*0x1400) sharing the
-//!   node core with the register slot — HAL writes filters/elements
-//!   through pointers into this window exactly like silicon.
+//! - Message RAM: ONE shared word array for the whole SRAMCAN window
+//!   (all nodes share it, so guest-chosen partitions alias exactly as
+//!   on silicon), exposed to the guest through a second MMIO slot per
+//!   node at the node's static SRAMCAN partition seat (geometry table
+//!   in the header Sources; pushed by mod.rs from `configure`) sharing
+//!   the node core with the register slot — HAL writes
+//!   filters/elements through pointers into this window exactly like
+//!   silicon. Programmable-variant area registers (FLSSA/FLESA/F0SA/
+//!   F1SA/RBSA/EFSA/TBSA: word offset at bits[15:2] of each config
+//!   register — HAL `FDCAN_CalcultateRamBlockAddresses` shifts the
+//!   word offset by `*_Pos` (2); Zephyr `can_mcan_configure_mram`
+//!   masks the byte offset with GENMASK(15,2) from the SRAMCAN base)
+//!   hold ABSOLUTE SRAMCAN word addresses and index the shared array
+//!   directly. Counts/sizes per SVD field law: LSS/LSE/F0S at
+//!   [23:16] (8b), F1S at [23:16] (7b), NDTB at [21:16], TFQS at
+//!   [29:24], EFS at [21:16]; element sizes from RXESC F0DS[2:0] /
+//!   F1DS[6:4] and TXESC TBDS[2:0] (0=8B..7=64B data field, element =
+//!   2 header words + data/4). The compact/fixed layout (and the
+//!   unprogrammed H7 fallback) indexes the node's static partition
+//!   (`ram_partition_words` + fixed relative offset) instead.
 //! - Filters: dedicated standard/extended lists from RAM (counts and
 //!   start addresses per variant above), then the RXGFC global filter
 //!   (ANFS/ANFE non-matching actions, RRFE/RRFS remote rejection).
 //! - RX FIFO0/1: ring put/get/fill in RAM elements, RXFxS status
 //!   composed live, RXFxA acknowledgement advances the get index,
 //!   overwrite mode (RXGFC F0OM/F1OM) vs block+RFxL on full.
+//! - Dedicated Rx Buffers (programmable variant only, SFEC/EFEC=7):
+//!   element written at RBSA + RxBufferIndex*elem_words in the shared
+//!   SRAMCAN array (§211 absolute law), NDAT1/2 bit set, IR.DRX pended
+//!   (IE bit19; ILS bit19 routes to IT1 — the one H7-layout bit routed
+//!   per-bit in pend(), the remaining IR/ILS positions keep the
+//!   compact group mapping this model has always used, e.g. the
+//!   fdcan_h7_test guest polls compact TC bit7: pre-existing).
 //! - TX: TXBAR staging reads the element from RAM, computes the wire
 //!   cost from NBTP/DBTP (real M_CAN field layout; arbitration bytes
 //!   at nominal rate, FD payload at data rate iff BRS — the same
@@ -150,6 +196,14 @@ fn frame_cost(nbtp: u32, dbtp: u32, fd: bool, brs: bool, payload: usize) -> u64 
     arb + payload as u64 * rate
 }
 
+/// Filter-match destination: an Rx FIFO (0/1) or a dedicated Rx
+/// Buffer (SFEC/EFEC=7, index 0..63 from the filter element).
+#[derive(Clone, Copy, PartialEq)]
+enum RxDest {
+    Fifo(usize),
+    RxBuf(u32),
+}
+
 pub struct Core {
     variant: Variant,
     node: u8,
@@ -200,11 +254,31 @@ pub struct Core {
     txev_get: usize,
     txev_fill: usize,
     tx_pending: u32,
+    /// Dedicated-Rx-Buffer New-Data flags (NDAT1 bits0..31 =
+    /// buffers 0..31, NDAT2 bits32..63); set on RxBuffer store,
+    /// cleared by writing 1 to NDAT1/2 (programmable variant seats).
+    ndta: u64,
     txbto: u32,
     txbcf: u32,
     tx_put_next: u32,
     hpms: u32,
-    ram: Vec<u32>,
+    /// Shared SRAMCAN word array (one per system, all FDCAN nodes):
+    /// index = absolute SRAMCAN word offset. The guest MMIO window
+    /// slots tile the window statically, but the datapath follows the
+    /// guest-programmed absolute word addresses, so any partition the
+    /// guest chooses (HAL equal-split, Zephyr 0x350-byte partitions,
+    /// …) lands at the physical SRAMCAN word it programmed.
+    ram: Rc<RefCell<Vec<u32>>>,
+    /// Absolute SRAMCAN word offset of this node's STATIC MMIO window
+    /// (partition seat from mod.rs `configure`). Used only to index
+    /// the compact fixed layout and the unprogrammed H7 fallback
+    /// (`ram_partition_words` + fixed relative offset) and to map this
+    /// node's MMIO RAM slot into the shared array. NOT subtracted
+    /// from programmed area fields (those are absolute — see header).
+    ram_partition_words: usize,
+    /// Absolute guest window [base, base+size) pushed by mod.rs.
+    ram_abs_base: u32,
+    ram_abs_size: u32,
 }
 
 const G4_RAM_WORDS: usize = 0x350 / 4;
@@ -232,8 +306,9 @@ impl Core {
             ir: 0, tec: 0, rec: 0, cel: 0, lec: 0, dlec: 0, busoff: false,
             rx_put: [0; 2], rx_get: [0; 2], rx_fill: [0; 2], rx_lost: [false; 2],
             txev_put: 0, txev_get: 0, txev_fill: 0,
-            tx_pending: 0, txbto: 0, txbcf: 0, tx_put_next: 0, hpms: 0,
-            ram: vec![0; words],
+            tx_pending: 0, ndta: 0, txbto: 0, txbcf: 0, tx_put_next: 0, hpms: 0,
+            ram: Rc::new(RefCell::new(vec![0; words])),
+            ram_partition_words: 0, ram_abs_base: 0, ram_abs_size: 0,
         }
     }
 
@@ -241,22 +316,36 @@ impl Core {
         self.sidfc != 0 || self.xidfc != 0 || self.rxf0c != 0 || self.rxf1c != 0 || self.txbc != 0 || self.txefc != 0
     }
 
+    /// Area-register start field (bits[15:2]) = absolute SRAMCAN word
+    /// offset (HAL `word << Pos(2)`; Zephyr byte offset & GENMASK(15,2)).
     fn addr2word(reg: u32) -> usize {
         ((reg & 0xFFFC) >> 2) as usize
+    }
+
+    /// Shared-array index for an area start: the programmed absolute
+    /// SRAMCAN word on H7-programmed configs, else the fixed relative
+    /// offset inside this node's static partition (compact law /
+    /// unprogrammed fallback — byte-identical to the pre-fix model).
+    fn area_idx(&self, programmed_word: usize, fallback_rel: usize) -> usize {
+        if self.variant == Variant::H7 && self.h7_programmed() {
+            programmed_word
+        } else {
+            self.ram_partition_words + fallback_rel
+        }
     }
 
     fn std_off(&self) -> (usize, usize) {
         if self.variant == Variant::H7 && self.h7_programmed() {
             (Self::addr2word(self.sidfc), ((self.sidfc >> 16) & 0xFF) as usize)
         } else {
-            (G4_STD_OFF, 28)
+            (self.area_idx(0, G4_STD_OFF), 28)
         }
     }
     fn ext_off(&self) -> (usize, usize) {
         if self.variant == Variant::H7 && self.h7_programmed() {
             (Self::addr2word(self.xidfc), ((self.xidfc >> 16) & 0xFF) as usize)
         } else {
-            (G4_EXT_OFF, 8)
+            (self.area_idx(0, G4_EXT_OFF), 8)
         }
     }
     fn ds_bytes(code: u32) -> usize {
@@ -278,16 +367,31 @@ impl Core {
                 (Self::addr2word(self.rxf1c), ((self.rxf1c >> 16) & 0x7F) as usize)
             }
         } else if fifo == 0 {
-            (G4_RX0_OFF, 3)
+            (self.area_idx(0, G4_RX0_OFF), 3)
         } else {
-            (G4_RX1_OFF, 3)
+            (self.area_idx(0, G4_RX1_OFF), 3)
+        }
+    }
+    /// Dedicated Rx Buffer area: (base word, element words).
+    /// Programmed RBSA (absolute SRAMCAN word, §211 law) when the
+    /// programmable variant is configured; element size from RXESC
+    /// RBDS[10:8] (H7 SVD), else the compact 18-word element. The
+    /// unprogrammed-H7 fallback has no fixed RxBuffer area in the
+    /// compact layout it borrows — seat it just past the compact TX
+    /// area (partition + 212w, documented choice; only reachable by
+    /// an SFEC/EFEC=7 filter in an otherwise unprogrammed config).
+    fn rxbuf_area(&self) -> (usize, usize) {
+        if self.variant == Variant::H7 && (self.h7_programmed() || self.rxbc != 0) {
+            (Self::addr2word(self.rxbc), 2 + Self::ds_bytes((self.rxesc >> 8) & 7) / 4)
+        } else {
+            (self.ram_partition_words + G4_TX_OFF + 3 * G4_ELEM_WORDS, G4_ELEM_WORDS)
         }
     }
     fn txev_area(&self) -> (usize, usize) {
         if self.variant == Variant::H7 && self.h7_programmed() {
             (Self::addr2word(self.txefc), ((self.txefc >> 16) & 0x3F) as usize)
         } else {
-            (G4_TXEV_OFF, 3)
+            (self.area_idx(0, G4_TXEV_OFF), 3)
         }
     }
     fn tx_area(&self) -> (usize, usize, usize) {
@@ -297,7 +401,7 @@ impl Core {
             let fifo = ((self.txbc >> 24) & 0x3F) as usize;
             (Self::addr2word(self.txbc), ded + fifo, ded)
         } else {
-            (G4_TX_OFF, 3, 0)
+            (self.area_idx(0, G4_TX_OFF), 3, 0)
         }
     }
     fn tx_elem_words(&self) -> usize {
@@ -313,11 +417,15 @@ impl Core {
     }
 
     fn ram_rd(&self, idx: usize) -> u32 {
-        self.ram.get(idx).copied().unwrap_or(0)
+        // Out-of-window absolute words (guest misprogram) read 0 and
+        // drop writes — bounds-checked, never panics (MRAM size law
+        // beyond the modelled SRAMCAN window is a documented store).
+        self.ram.borrow().get(idx).copied().unwrap_or(0)
     }
     fn ram_wr(&mut self, idx: usize, v: u32) {
-        if idx < self.ram.len() {
-            self.ram[idx] = v;
+        let mut ram = self.ram.borrow_mut();
+        if idx < ram.len() {
+            ram[idx] = v;
         }
     }
 
@@ -341,7 +449,15 @@ impl Core {
         let mut b = 0u32;
         while bits != 0 {
             if bits & 1 != 0 {
-                if (self.ils >> group(b)) & 1 != 0 { l1 |= 1 << b; } else { l0 |= 1 << b; }
+                // IR.DRX (bit19, programmable variant) is routed by
+                // its own ILS bit19 (stm32h743xx.h FDCAN_ILS_DRXE);
+                // every other bit keeps the compact group mapping.
+                let line1 = if self.variant == Variant::H7 && b == 19 {
+                    (self.ils >> 19) & 1 != 0
+                } else {
+                    (self.ils >> group(b)) & 1 != 0
+                };
+                if line1 { l1 |= 1 << b; } else { l0 |= 1 << b; }
             }
             bits >>= 1;
             b += 1;
@@ -408,14 +524,15 @@ impl Core {
     }
 
     /// Evaluate dedicated + global filters. Returns
-    /// Some((fifo, filter_index, accepted_nonmatching)) or None (drop/reject).
-    fn eval_filter(&self, f: &Staged) -> Option<(usize, u32, bool)> {
+    /// Some((destination, filter_index, accepted_nonmatching)) or
+    /// None (drop/reject).
+    fn eval_filter(&self, f: &Staged) -> Option<(RxDest, u32, bool)> {
         let anfe = (self.rxgfc >> 2) & 3;
         let anfs = (self.rxgfc >> 4) & 3;
-        let global = |fifo_act: u32| -> Option<(usize, u32, bool)> {
+        let global = |fifo_act: u32| -> Option<(RxDest, u32, bool)> {
             match fifo_act {
-                0 => Some((0, 0x7F, true)),
-                1 => Some((1, 0x7F, true)),
+                0 => Some((RxDest::Fifo(0), 0x7F, true)),
+                1 => Some((RxDest::Fifo(1), 0x7F, true)),
                 _ => None, // 2 reject; 3 reserved -> reject (documented)
             }
         };
@@ -425,8 +542,18 @@ impl Core {
                 let w1 = self.ram_rd(base + i * 2);
                 let w2 = self.ram_rd(base + i * 2 + 1);
                 let efec = (w1 >> 29) & 7;
-                if efec == 0 || efec == 7 { continue; }
+                if efec == 0 { continue; }
                 let id1 = w1 & 0x1FFF_FFFF;
+                if efec == 7 {
+                    // TO_RXBUFFER: matches EFID1 only (EFT ignored);
+                    // buffer index = filter word2 bits[5:0] (HAL
+                    // ConfigFilter ext encoding). Programmable
+                    // variant only — compact treats 7 as disabled.
+                    if self.variant == Variant::H7 && f.id == id1 {
+                        return Some((RxDest::RxBuf(w2 & 0x3F), i as u32, false));
+                    }
+                    continue;
+                }
                 let id2 = w2 & 0x1FFF_FFFF;
                 let eft = (w2 >> 30) & 3;
                 let hit = match eft {
@@ -437,8 +564,8 @@ impl Core {
                 };
                 if hit {
                     return match efec {
-                        1 | 4 | 5 => Some((0, i as u32, false)),
-                        2 | 6 => Some((1, i as u32, false)),
+                        1 | 4 | 5 => Some((RxDest::Fifo(0), i as u32, false)),
+                        2 | 6 => Some((RxDest::Fifo(1), i as u32, false)),
                         _ => None, // 3 reject
                     };
                 }
@@ -449,8 +576,18 @@ impl Core {
             for i in 0..count {
                 let w = self.ram_rd(base + i);
                 let sfec = (w >> 27) & 7;
-                if sfec == 0 || sfec == 7 { continue; }
+                if sfec == 0 { continue; }
                 let id1 = (w >> 16) & 0x7FF;
+                if sfec == 7 {
+                    // TO_RXBUFFER: matches SFID1 only (SFT ignored);
+                    // buffer index = filter word bits[5:0] (HAL
+                    // ConfigFilter std encoding; bit8 = calibration
+                    // flag, ignored here). Programmable only.
+                    if self.variant == Variant::H7 && f.id == id1 {
+                        return Some((RxDest::RxBuf(w & 0x3F), i as u32, false));
+                    }
+                    continue;
+                }
                 let id2 = w & 0x7FF;
                 let sft = (w >> 30) & 3;
                 let hit = match sft {
@@ -460,8 +597,8 @@ impl Core {
                 };
                 if hit {
                     return match sfec {
-                        1 | 4 | 5 => Some((0, i as u32, false)),
-                        2 | 6 => Some((1, i as u32, false)),
+                        1 | 4 | 5 => Some((RxDest::Fifo(0), i as u32, false)),
+                        2 | 6 => Some((RxDest::Fifo(1), i as u32, false)),
                         _ => None,
                     };
                 }
@@ -470,36 +607,10 @@ impl Core {
         }
     }
 
-    /// Store a received frame into a FIFO element. Returns true when the
-    /// frame was consumed (stored or deliberately rejected/dropped).
-    fn receive(&mut self, sys: &System, f: &Staged) {
-        if self.cccr & 1 != 0 {
-            return; // INIT: no reception
-        }
-        // Remote rejection (RXGFC RRFE/RRFS).
-        if f.rtr {
-            let rej = if f.ext { (self.rxgfc >> 1) & 1 != 0 } else { self.rxgfc & 1 != 0 };
-            if rej { return; }
-        }
-        let Some((fifo, fidx, anmf)) = self.eval_filter(f) else { return };
-        let (base, size) = self.rx_fifo(fifo);
-        if size == 0 { return; }
-        if self.rx_fill[fifo] >= size {
-            let overwrite = (self.rxgfc >> (9 - fifo)) & 1 != 0; // F0OM bit9, F1OM bit8
-            if overwrite {
-                // Discard oldest, then store.
-                self.rx_get[fifo] = (self.rx_get[fifo] + 1) % size;
-                self.rx_fill[fifo] -= 1;
-            } else {
-                self.rx_lost[fifo] = true;
-                self.ir |= (1 << (1 + fifo * 3)) | (1 << (2 + fifo * 3)); // RFxF|RFxL
-                self.pend(sys);
-                return;
-            }
-        }
-        let words = self.rx_elem_words(fifo);
-        let idx = self.rx_put[fifo];
-        let at = base + idx * words;
+    /// Write one RX element (word0/word1/data words, HAL
+    /// FDCAN_CopyMessageToRAM packing) at an absolute SRAMCAN word.
+    /// Shared by the FIFO and dedicated-Rx-Buffer store paths.
+    fn write_rx_element(&mut self, at: usize, f: &Staged, fidx: u32, anmf: bool) {
         let w0 = (if f.ext { 1 << 30 } else { 0 })
             | (if f.rtr { 1 << 29 } else { 0 })
             | if f.ext { f.id & 0x1FFF_FFFF } else { (f.id & 0x7FF) << 18 };
@@ -527,16 +638,67 @@ impl Core {
             }
             self.ram_wr(at + 2 + wi, w);
         }
-        self.rx_put[fifo] = (idx + 1) % size;
-        self.rx_fill[fifo] += 1;
-        // RFxN set; RFxF when full.
-        self.ir |= 1 << (fifo * 3);
-        if self.rx_fill[fifo] >= size {
-            self.ir |= 1 << (1 + fifo * 3);
+    }
+
+    /// Store a received frame into a FIFO element or a dedicated Rx
+    /// Buffer. Returns when the frame was consumed (stored or
+    /// deliberately rejected/dropped).
+    fn receive(&mut self, sys: &System, f: &Staged) {
+        if self.cccr & 1 != 0 {
+            return; // INIT: no reception
         }
-        // HPMS: last stored descriptor.
-        self.hpms = (idx as u32) | (0 << 6) | ((fidx & 0x1F) << 8);
-        self.pend(sys);
+        // Remote rejection (RXGFC RRFE/RRFS).
+        if f.rtr {
+            let rej = if f.ext { (self.rxgfc >> 1) & 1 != 0 } else { self.rxgfc & 1 != 0 };
+            if rej { return; }
+        }
+        let Some((dest, fidx, anmf)) = self.eval_filter(f) else { return };
+        match dest {
+            RxDest::Fifo(fifo) => {
+                let (base, size) = self.rx_fifo(fifo);
+                if size == 0 { return; }
+                if self.rx_fill[fifo] >= size {
+                    let overwrite = (self.rxgfc >> (9 - fifo)) & 1 != 0; // F0OM bit9, F1OM bit8
+                    if overwrite {
+                        // Discard oldest, then store.
+                        self.rx_get[fifo] = (self.rx_get[fifo] + 1) % size;
+                        self.rx_fill[fifo] -= 1;
+                    } else {
+                        self.rx_lost[fifo] = true;
+                        self.ir |= (1 << (1 + fifo * 3)) | (1 << (2 + fifo * 3)); // RFxF|RFxL
+                        self.pend(sys);
+                        return;
+                    }
+                }
+                let words = self.rx_elem_words(fifo);
+                let idx = self.rx_put[fifo];
+                let at = base + idx * words;
+                self.write_rx_element(at, f, fidx, anmf);
+                self.rx_put[fifo] = (idx + 1) % size;
+                self.rx_fill[fifo] += 1;
+                // RFxN set; RFxF when full.
+                self.ir |= 1 << (fifo * 3);
+                if self.rx_fill[fifo] >= size {
+                    self.ir |= 1 << (1 + fifo * 3);
+                }
+                // HPMS: last stored descriptor.
+                self.hpms = (idx as u32) | (0 << 6) | ((fidx & 0x1F) << 8);
+                self.pend(sys);
+            }
+            RxDest::RxBuf(buf) => {
+                // Dedicated Rx Buffer: overwrite-in-place store at
+                // RBSA + buf*elem_words (HAL GetRxMessage RxBufferSA
+                // law), NDAT New-Data bit + IR.DRX, HPMS descriptor
+                // (BIDX=buf, MSI=2 = RxBuffer, FIDX, FLST=ext).
+                let (base, words) = self.rxbuf_area();
+                let at = base + (buf as usize) * words;
+                self.write_rx_element(at, f, fidx, anmf);
+                self.ndta |= 1u64 << (buf & 63);
+                self.ir |= 1 << 19; // DRX: message stored to dedicated Rx Buffer
+                self.hpms = (buf & 0x3F) | (2 << 6) | ((fidx & 0x7F) << 8) | ((f.ext as u32) << 15);
+                self.pend(sys);
+            }
+        }
     }
 
     fn rx_ack(&mut self, sys: &System, fifo: usize) {
@@ -688,27 +850,50 @@ pub struct FdcanRam {
 impl Fdcan {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         let (node, irq0, irq1) = match name {
-            "FDCAN1" => (1u8, 21, 22), // G474 SVD; H7 corrected by set_variant
+            // Name defaults are the G474 SVD seats (stm32g474.svd);
+            // mod.rs `configure` overrides them from each map's own
+            // SVD <interrupt> entries (H7 19/21…, N6 180/181…, U5 39/40).
+            "FDCAN1" => (1u8, 21, 22),
             "FDCAN2" => (2u8, 86, 87),
-            // Plain "FDCAN" (G474 @0x4000A400) is the message-RAM seat,
-            // claimed as FdcanRam windows; FDCAN3 is a superset artifact.
+            "FDCAN3" => (3u8, 88, 89),
+            // Plain "FDCAN" (G474 @0x4000A400 definition block) and
+            // "FDCAN1_RAM" (U575 @0x4000AC00) are message-RAM seats,
+            // claimed as FdcanRam windows by mod.rs — no reg slot here.
             _ => return None,
         };
         Some(Box::new(Self { core: Rc::new(RefCell::new(Core::new(node, Variant::G4, irq0, irq1))) }))
     }
 
-    /// Seat per slot base (mod.rs from_svd): 0x4000A000 = H743 map.
-    pub fn set_variant(&mut self, base: u32) {
-        if base == 0x4000_A000 {
-            let mut c = self.core.borrow_mut();
+    /// Seat this node from SVD facts computed in mod.rs from_svd:
+    /// `programmable` = the block defines SIDFC (H7/N6 register map);
+    /// `ram_abs_base`/`ram_abs_size` = this node's static guest
+    /// message-RAM MMIO window; `ram_partition_words` = that window's
+    /// absolute SRAMCAN word offset; `shared_ram` = the system's one
+    /// SRAMCAN array (all FDCAN nodes share it — see Core::ram);
+    /// irq0/irq1 < 0 keeps the name default.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure(&mut self, programmable: bool, ram_abs_base: u32, ram_abs_size: u32,
+                     ram_partition_words: usize, irq0: i32, irq1: i32,
+                     shared_ram: Rc<RefCell<Vec<u32>>>) {
+        let mut c = self.core.borrow_mut();
+        if programmable {
             c.variant = Variant::H7;
-            let (i0, i1) = if c.node == 1 { (19, 21) } else { (20, 22) };
-            c.irq0 = i0;
-            c.irq1 = i1;
-            if c.ram.len() < H7_RAM_WORDS {
-                c.ram.resize(H7_RAM_WORDS, 0);
+        }
+        c.ram = shared_ram;
+        // Grow the shared array to cover this node's static window
+        // (later nodes extend it further; build-time only).
+        let need = ram_partition_words + (ram_abs_size / 4).max(1) as usize;
+        {
+            let mut ram = c.ram.borrow_mut();
+            if ram.len() < need {
+                ram.resize(need, 0);
             }
         }
+        c.ram_abs_base = ram_abs_base;
+        c.ram_abs_size = ram_abs_size;
+        c.ram_partition_words = ram_partition_words;
+        if irq0 >= 0 { c.irq0 = irq0; }
+        if irq1 >= 0 { c.irq1 = irq1; }
     }
 
     pub fn core_rc(&self) -> Rc<RefCell<Core>> {
@@ -716,6 +901,11 @@ impl Fdcan {
     }
     pub fn node_index(&self) -> u8 { self.core.borrow().node }
     pub fn is_h7(&self) -> bool { self.core.borrow().variant == Variant::H7 }
+    /// Guest message-RAM window (start, end) for mod.rs to push.
+    pub fn ram_window(&self) -> (u32, u32) {
+        let c = self.core.borrow();
+        (c.ram_abs_base, c.ram_abs_base + c.ram_abs_size)
+    }
 
     fn read_reg(&mut self, sys: &System, off: u32) -> u32 {
         let mut c = self.core.borrow_mut();
@@ -768,8 +958,8 @@ impl Fdcan {
                         0x88 => c.xidfc,
                         0x90 => c.xidam,
                         0x94 => c.hpms,
-                        0x98 => c.tx_pending & 0xFFFF,       // NDAT1
-                        0x9C => (c.tx_pending >> 16) & 0xFFFF, // NDAT2
+                        0x98 => c.ndta as u32,                // NDAT1 New Data buffers 0..31
+                        0x9C => (c.ndta >> 32) as u32,        // NDAT2 New Data buffers 32..63
                         0xA0 => c.rxf0c,
                         0xA4 => c.rxfifo_status(0),
                         0xAC => c.rxbc,
@@ -827,7 +1017,9 @@ impl Fdcan {
                 c.ie = v;
                 c.pend(sys);
             }
-            0x58 => c.ils = v & 0x7F,
+            // Compact ILS is the 7-group select; the programmable
+            // variant additionally routes IR.DRX by ILS bit19.
+            0x58 => c.ils = if c.variant == Variant::H7 { v } else { v & 0x7F },
             0x5C => c.ile = v & 3,
             _ => {
                 if c.variant == Variant::G4 {
@@ -865,6 +1057,8 @@ impl Fdcan {
                         0x84 => c.sidfc = v,
                         0x88 => c.xidfc = v,
                         0x90 => c.xidam = v,
+                        0x98 => c.ndta &= !(v as u64),           // NDAT1 w1c clear
+                        0x9C => c.ndta &= !((v as u64) << 32),  // NDAT2 w1c clear
                         0xA0 => c.rxf0c = v,
                         0xA8 => c.rx_ack(sys, 0),
                         0xAC => c.rxbc = v,
@@ -947,11 +1141,13 @@ impl FdcanRam {
 impl Peripheral for FdcanRam {
     fn read(&mut self, _sys: &System, offset: u32) -> u32 {
         let c = self.core.borrow();
-        c.ram_rd((offset >> 2) as usize)
+        // MMIO window offset -> absolute SRAMCAN word in the shared array.
+        c.ram_rd(c.ram_partition_words + (offset >> 2) as usize)
     }
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         let mut c = self.core.borrow_mut();
-        c.ram_wr((offset >> 2) as usize, value);
+        let idx = c.ram_partition_words + (offset >> 2) as usize;
+        c.ram_wr(idx, value);
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -1292,6 +1488,163 @@ mod tests {
     }
 
     #[test]
+    fn h7_programmed_layout_node1_hal_partition() {
+        let _g = FDCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fdcan_clear_staged();
+        let p = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let sys = test_dummy_system();
+        let (f1, ram) = (0x4000_A000u32, 0x4000_AC00u32);
+        let wr = |a: u32, v: u32| p.write(&sys, a, 4, v);
+        let rd = |a: u32| p.read(&sys, a, 4);
+        // HAL FDCAN_CalcultateRamBlockAddresses shape, MessageRAMOffset=0:
+        // words: std@0(2), ext@2(1x2w), rx0@4(3x4w), rx1@16(2x5w),
+        // rxbuf@26(0), txev@26(3x2w), txbuf@32(ded1+fifo2, 4w each).
+        wr(f1 + 0x84, 2 << 16); // SIDFC FLSSA=0 LSS=2
+        wr(f1 + 0x88, (1 << 16) | (2 << 2)); // XIDFC FLESA=2 LSE=1
+        wr(f1 + 0xA0, (3 << 16) | (4 << 2)); // RXF0C F0SA=4 F0S=3
+        wr(f1 + 0xB0, (2 << 16) | (16 << 2)); // RXF1C F1SA=16 F1S=2
+        wr(f1 + 0xAC, 26 << 2); // RXBC RBSA=26
+        wr(f1 + 0xF0, (3 << 16) | (26 << 2)); // TXEFC EFSA=26 EFS=3
+        wr(f1 + 0xC0, (2 << 24) | (1 << 16) | (32 << 2)); // TXBC TBSA=32 NDTB=1 TFQS=2
+        wr(f1 + 0xBC, 1 << 4); // RXESC F0DS=0 (8B) F1DS=1 (12B)
+        wr(f1 + 0xC8, 0); // TXESC TBDS=0 (8B)
+        wr(f1 + 0x1C, 0x0007_0C06); // NBTP
+        wr(f1 + 0x18, 0); // CCCR leave INIT
+        wr(f1 + 0x10, 1 << 4); // TEST LBCK
+        // std filter0 @word0: list 0x123 -> FIFO0; filter1 @word1: 0x124 -> FIFO1
+        wr(ram, (1 << 30) | (1 << 27) | (0x123 << 16) | 0x123);
+        wr(ram + 4, (1 << 30) | (2 << 27) | (0x124 << 16) | 0x124);
+        // ext filter @word2: EFEC=2 (FIFO1) EFT=1 id1=0x12345
+        wr(ram + 8, (2 << 29) | 0x12345);
+        wr(ram + 12, (1 << 30) | 0x12345);
+        // TX dedicated buf0 @word32: id 0x123 DLC4 "PING" EFC=1
+        let at = ram + 32 * 4;
+        wr(at, 0x123 << 18);
+        wr(at + 4, (1 << 23) | (4 << 16));
+        wr(at + 8, 0x474E_4950);
+        // TX FIFO buf1 @word36: id 0x124 DLC2 "AB"
+        let at2 = ram + 36 * 4;
+        wr(at2, 0x124 << 18);
+        wr(at2 + 4, 2 << 16);
+        wr(at2 + 8, 0x0000_4241);
+        wr(f1 + 0xD0, 0b11); // TXBAR buf0+buf1
+        adv(&p, &sys, 300_000);
+        // first (lowest ID) frame looped back into RXFIFO0 @word4
+        assert_eq!(rd(f1 + 0xA4) & 0xF, 1, "RXF0S F0FL=1 after buf0 loopback");
+        assert_eq!(rd(ram + 4 * 4) >> 18, 0x123, "RX0 elem0 @word4 ID");
+        assert_eq!(&rd(ram + 4 * 4 + 8).to_le_bytes(), b"PING", "RX0 elem0 data");
+        // event FIFO @word26
+        assert_eq!(rd(ram + 26 * 4) >> 18, 0x123, "TXEV elem0 @word26 ID");
+        adv(&p, &sys, 300_000);
+        // second frame via std filter1 -> RXFIFO1 @word16
+        assert_eq!(rd(f1 + 0xB4) & 0xF, 1, "RXF1S F1FL=1 after buf1 loopback");
+        assert_eq!(rd(ram + 16 * 4) >> 18, 0x124, "RX1 elem0 @word16 ID");
+        assert_eq!(&rd(ram + 16 * 4 + 8).to_le_bytes()[..2], b"AB", "RX1 elem0 data");
+        // second FIFO0 frame lands at elem1 = word4+4 (8B element size)
+        p.fdcan_inject(&sys, 1, 0x123, b"WXYZ", false, false, false, false);
+        assert_eq!(rd(ram + 8 * 4) >> 18, 0x123, "RX0 elem1 @word8 ID (inject)");
+        assert_eq!(&rd(ram + 8 * 4 + 8).to_le_bytes(), b"WXYZ", "RX0 elem1 data (inject)");
+        // extended frame via ext filter -> FIFO1 elem1 @word16+5 (12B element)
+        p.fdcan_inject(&sys, 1, 0x12345, b"EXT!", true, false, false, false);
+        assert_eq!(rd(ram + 21 * 4) & 0x1FFF_FFFF, 0x12345, "RX1 elem1 @word21 ext ID");
+    }
+
+    #[test]
+    fn h7_programmed_layout_node2_hal_equal_split() {
+        let _g = FDCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fdcan_clear_staged();
+        let p = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let sys = test_dummy_system();
+        let (f2, ram2) = (0x4000_A400u32, 0x4000_AC00u32 + 0x1400);
+        let wr = |a: u32, v: u32| p.write(&sys, a, 4, v);
+        let rd = |a: u32| p.read(&sys, a, 4);
+        // HAL equal-split convention: MessageRAMOffset = 0x1400/4 = 0x500 words.
+        let base_w: u32 = 0x500;
+        // Same HAL-shaped config as node1, shifted by base_w words.
+        wr(f2 + 0x84, (2 << 16) | (base_w << 2)); // SIDFC FLSSA=0x500 LSS=2
+        wr(f2 + 0x88, (1 << 16) | ((base_w + 2) << 2)); // XIDFC FLESA
+        wr(f2 + 0xA0, (3 << 16) | ((base_w + 4) << 2)); // RXF0C
+        wr(f2 + 0xB0, (2 << 16) | ((base_w + 16) << 2)); // RXF1C
+        wr(f2 + 0xAC, (base_w + 26) << 2); // RXBC
+        wr(f2 + 0xF0, (3 << 16) | ((base_w + 26) << 2)); // TXEFC
+        wr(f2 + 0xC0, (2 << 24) | (1 << 16) | ((base_w + 32) << 2)); // TXBC
+        wr(f2 + 0xBC, 1 << 4); // RXESC
+        wr(f2 + 0xC8, 0); // TXESC
+        wr(f2 + 0x1C, 0x0007_0C06);
+        wr(f2 + 0x18, 0);
+        wr(f2 + 0x10, 1 << 4); // LBCK
+        wr(ram2, (1 << 30) | (1 << 27) | (0x321 << 16) | 0x321); // std filter @partition+0
+        let at = ram2 + 32 * 4;
+        wr(at, 0x321 << 18);
+        wr(at + 4, 2 << 16);
+        wr(at + 8, 0x0000_4241); // "AB"
+        wr(f2 + 0xD0, 1); // TXBAR buf0
+        adv(&p, &sys, 300_000);
+        assert_eq!(rd(f2 + 0xA4) & 0xF, 1, "FDCAN2 RXF0S F0FL=1 (HAL offset partition)");
+        assert_eq!(rd(ram2 + 4 * 4) >> 18, 0x321, "FDCAN2 RX0 elem ID @partition+word4");
+        assert_eq!(&rd(ram2 + 4 * 4 + 8).to_le_bytes()[..2], b"AB", "FDCAN2 RX0 data");
+    }
+
+    // Fail-pre pin for the §207 programmed-layout defect: with the old
+    // per-node arrays + base subtraction, this Zephyr-partition config
+    // stored the RX element in node2's private array (physical word 0
+    // of the 0x4000C000 window) instead of SRAMCAN word 0xD4+44 — the
+    // guest read at SRAMCAN+0x350+44*4 saw 0.
+    #[test]
+    fn h7_programmed_layout_node2_zephyr_partition() {
+        let _g = FDCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fdcan_clear_staged();
+        let p = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let sys = test_dummy_system();
+        let (f2, sram) = (0x4000_A400u32, 0x4000_AC00u32);
+        let wr = |a: u32, v: u32| p.write(&sys, a, 4, v);
+        let rd = |a: u32| p.read(&sys, a, 4);
+        // Zephyr stm32h7.dtsi fdcan2: message_ram @SRAMCAN+0x350 bytes,
+        // mram-cfg <0x350 28 8 3 3 0 3 3>: byte offset 0x350 = word 0xD4.
+        // Elements are 72B (18w) in Zephyr classic config.
+        let base_w: u32 = 0x350 / 4;
+        // words: std@0(28), ext@28(8x2w), rx0@44(3x18w), rx1@98(3x18w),
+        // rxbuf@152(0), txev@152(3x2w), tx@158(3x18w) -- relative layout.
+        wr(f2 + 0x84, (28 << 16) | (base_w << 2));
+        wr(f2 + 0x88, (8 << 16) | ((base_w + 28) << 2));
+        wr(f2 + 0xA0, (3 << 16) | ((base_w + 44) << 2));
+        wr(f2 + 0xB0, (3 << 16) | ((base_w + 98) << 2));
+        wr(f2 + 0xAC, (base_w + 152) << 2);
+        wr(f2 + 0xF0, (3 << 16) | ((base_w + 152) << 2));
+        wr(f2 + 0xC0, (3 << 24) | ((base_w + 158) << 2)); // TFQS=3 queue
+        wr(f2 + 0xBC, (7) | (7 << 4) | (7 << 8)); // RXESC all 64B codes
+        wr(f2 + 0xC8, 7); // TXESC 64B
+        wr(f2 + 0x1C, 0x0007_0C06);
+        wr(f2 + 0x18, 0);
+        wr(f2 + 0x10, 1 << 4);
+        let ram2 = sram + 0x350;
+        wr(ram2, (1 << 30) | (1 << 27) | (0x321 << 16) | 0x321); // std filter0
+        let at = ram2 + 158 * 4;
+        wr(at, 0x321 << 18);
+        wr(at + 4, (1 << 23) | (4 << 16)); // EFC=1, DLC=4
+        wr(at + 8, 0x474E_4950); // "PING"
+        wr(f2 + 0xD0, 1);
+        adv(&p, &sys, 300_000);
+        assert_eq!(rd(f2 + 0xA4) & 0xF, 1, "FDCAN2 RXF0S F0FL=1 (Zephyr 0x350B partition)");
+        assert_eq!(rd(ram2 + 44 * 4) >> 18, 0x321, "FDCAN2 RX0 elem ID @+0x350+word44");
+        assert_eq!(&rd(ram2 + 44 * 4 + 8).to_le_bytes(), b"PING", "FDCAN2 RX0 elem data");
+        // Tx event FIFO element lands at the programmed EFSA (word 152).
+        assert_eq!(rd(ram2 + 152 * 4) >> 18, 0x321, "FDCAN2 TXEV elem ID @+0x350+word152");
+    }
+
+    #[test]
     fn h7_map_claims_and_variant_regs() {
         let _g = FDCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = Peripherals::from_svd(
@@ -1307,5 +1660,135 @@ mod tests {
         assert_eq!(p.read(&sys, 0x4000_A000 + 0x84, 4), 0x0005_0004, "SIDFC readback (H7 offset)");
         p.write(&sys, 0x4000_AC00 + 0x10, 4, 0xDEAD_BEEF);
         assert_eq!(p.read(&sys, 0x4000_AC00 + 0x10, 4), 0xDEAD_BEEF, "RAM window round-trip");
+    }
+
+    // Dedicated Rx Buffer datapath (SFEC/EFEC=7, FDCAN_FILTER_TO_RXBUFFER).
+    // Law (H7 HAL stm32h7xx_hal_fdcan.c HAL_FDCAN_ConfigFilter +
+    // IsRxBufferMessageAvailable; stm32h743xx.h FDCAN_IR_DRX@19,
+    // NDAT1/2 New-Data flags, RXESC RBDS): a std filter with SFEC=7
+    // matches SFID1 only (FilterType ignored) and stores into Rx
+    // Buffer RxBufferIndex (filter word bits[5:0]) at RBSA +
+    // idx*elem_words(RBDS); an ext filter with EFEC=7 matches EFID1
+    // only and takes the buffer index from filter word2 bits[5:0].
+    // NDAT1/2 bit idx is set on store and cleared by writing 1;
+    // IR.DRX (bit19) pends IT0/IT1 by IE bit19 + ILS bit19.
+    #[test]
+    fn h7_rxbuffer_dedicated_std_ext_ndta_drx() {
+        let _g = FDCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fdcan_clear_staged();
+        let p = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let sys = test_dummy_system();
+        let (f1, ram) = (0x4000_A000u32, 0x4000_AC00u32);
+        let wr = |a: u32, v: u32| p.write(&sys, a, 4, v);
+        let rd = |a: u32| p.read(&sys, a, 4);
+        // HAL-shaped programmed layout (words): std@0(2), ext@2(1x2w),
+        // rx0@4(3x4w), rx1@16(2x5w), rxbuf@26(RBDS=16B=6w),
+        // txev@300(3x2w), tx@306(ded1+fifo2, 4w each).
+        wr(f1 + 0x84, 2 << 16); // SIDFC FLSSA=0 LSS=2
+        wr(f1 + 0x88, (1 << 16) | (2 << 2)); // XIDFC FLESA=2 LSE=1
+        wr(f1 + 0xA0, (3 << 16) | (4 << 2)); // RXF0C F0SA=4 F0S=3
+        wr(f1 + 0xB0, (2 << 16) | (16 << 2)); // RXF1C F1SA=16 F1S=2
+        wr(f1 + 0xAC, 26 << 2); // RXBC RBSA=26
+        wr(f1 + 0xF0, (3 << 16) | (300 << 2)); // TXEFC EFSA=300 EFS=3
+        wr(f1 + 0xC0, (2 << 24) | (1 << 16) | (306 << 2)); // TXBC TBSA=306 NDTB=1 TFQS=2
+        wr(f1 + 0xBC, (2 << 8) | (1 << 4)); // RXESC F0DS=0 F1DS=1 RBDS=2 (16B)
+        wr(f1 + 0xC8, 0); // TXESC TBDS=0 (8B)
+        wr(f1 + 0x1C, 0x0007_0C06); // NBTP
+        wr(f1 + 0x80, 2 << 4); // RXGFC ANFS=2 (reject non-matching std)
+        wr(f1 + 0x18, 0); // CCCR leave INIT
+        wr(f1 + 0x54, 1 << 19); // IE.DRXE
+        wr(f1 + 0x5C, 1); // ILE.EIE0 (line0)
+        // std filter0: SFEC=7 list 0x321 -> Rx Buffer 5 (HAL encoding:
+        // (7<<27)|(ID1<<16)|RxBufferIndex, SFT bits zero).
+        wr(ram, (7 << 27) | (0x321 << 16) | 5);
+        // std filter1: SFEC=1 list 0x322 -> FIFO0 (regression path).
+        wr(ram + 4, (1 << 30) | (1 << 27) | (0x322 << 16) | 0x322);
+        // ext filter0: EFEC=7 EFID1=0x12345, word2 = Rx Buffer 40.
+        wr(ram + 8, (7 << 29) | 0x12345);
+        wr(ram + 12, 40);
+        let buf5 = ram + (26 + 5 * 6) * 4; // RBSA + 5*6w = word56
+        p.fdcan_inject(&sys, 1, 0x321, b"PING", false, false, false, false);
+        assert_eq!(rd(f1 + 0xA4) & 0xF, 0, "SFEC=7 frame NOT stored to FIFO0");
+        assert_eq!(rd(buf5) >> 18, 0x321, "RxBuf5 element ID");
+        let w1 = rd(buf5 + 4);
+        assert_eq!((w1 >> 16) & 0xF, 4, "RxBuf5 DLC=4");
+        assert_eq!((w1 >> 24) & 0x7F, 0, "RxBuf5 FIDX=filter0");
+        assert_eq!(&rd(buf5 + 8).to_le_bytes(), b"PING", "RxBuf5 data");
+        assert_eq!(rd(f1 + 0x98), 1 << 5, "NDAT1 bit5 set");
+        assert_eq!(rd(f1 + 0x9C), 0, "NDAT2 clear");
+        assert_ne!(rd(f1 + 0x50) & (1 << 19), 0, "IR.DRX set");
+        let hpms = rd(f1 + 0x94);
+        assert_eq!(hpms & 0x3F, 5, "HPMS.BIDX=5");
+        assert_eq!((hpms >> 6) & 3, 2, "HPMS.MSI=2 (RxBuffer)");
+        assert!(sys.p.nvic.borrow().irq_pending(19), "DRX pends IT0 (FDCAN1_IT0=19)");
+        assert!(!sys.p.nvic.borrow().irq_pending(21), "DRX does not pend IT1 by default");
+        // Second frame overwrites the dedicated buffer; NDTA stays set.
+        p.fdcan_inject(&sys, 1, 0x321, b"PONG", false, false, false, false);
+        assert_eq!(&rd(buf5 + 8).to_le_bytes(), b"PONG", "RxBuf5 overwritten by new frame");
+        // NDTA clear is write-1-to-clear (HAL IsRxBufferMessageAvailable).
+        wr(f1 + 0x98, 1 << 5);
+        assert_eq!(rd(f1 + 0x98), 0, "NDAT1 bit5 cleared by w1c write");
+        // Extended filter EFEC=7 -> Rx Buffer 40 (NDAT2 bit8).
+        let buf40 = ram + (26 + 40 * 6) * 4; // word266
+        p.fdcan_inject(&sys, 1, 0x12345, b"EXT!", true, false, false, false);
+        assert_eq!(rd(buf40) & 0x1FFF_FFFF, 0x12345, "RxBuf40 ext ID");
+        assert_ne!(rd(buf40) & (1 << 30), 0, "RxBuf40 XTD set");
+        assert_eq!(&rd(buf40 + 8).to_le_bytes(), b"EXT!", "RxBuf40 data");
+        assert_eq!(rd(f1 + 0x9C), 1 << 8, "NDAT2 bit8 (buffer40) set");
+        let hpms = rd(f1 + 0x94);
+        assert_eq!(hpms & 0x3F, 40, "HPMS.BIDX=40");
+        assert_eq!((hpms >> 6) & 3, 2, "HPMS.MSI=2 (RxBuffer, ext)");
+        assert_ne!(hpms & (1 << 15), 0, "HPMS.FLST=ext list");
+        // Non-matching std frame rejected by global filter (ANFS=2):
+        // NDTA unchanged, FIFO0 untouched.
+        p.fdcan_inject(&sys, 1, 0x7FF, b"NOPE", false, false, false, false);
+        assert_eq!(rd(f1 + 0xA4) & 0xF, 0, "rejected frame not stored");
+        assert_eq!(rd(f1 + 0x98), 0, "no new NDAT1 after reject");
+        // FIFO0-matched filter in the same config still lands in FIFO0.
+        p.fdcan_inject(&sys, 1, 0x322, b"FIFO", false, false, false, false);
+        assert_eq!(rd(f1 + 0xA4) & 0xF, 1, "FIFO0 path unchanged alongside RxBuffer filters");
+        assert_eq!(rd(ram + 4 * 4) >> 18, 0x322, "FIFO0 elem0 ID");
+        // ILS bit19 routes DRX to line1 (IT1=21), not line0.
+        sys.p.nvic.borrow_mut().clear_pending(19);
+        wr(f1 + 0x50, 1 << 19); // IR w1c DRX
+        wr(f1 + 0x58, 1 << 19); // ILS.DRXE
+        wr(f1 + 0x5C, 2); // ILE.EIE1
+        wr(f1 + 0x98, 1 << 5); // (already clear; keeps NDAT1 at 0)
+        p.fdcan_inject(&sys, 1, 0x321, b"PING", false, false, false, false);
+        assert!(sys.p.nvic.borrow().irq_pending(21), "DRX pends IT1 with ILS bit19 (FDCAN1_IT1=21)");
+        assert!(!sys.p.nvic.borrow().irq_pending(19), "DRX does not pend IT0 with ILS bit19");
+        // Wire loopback: dedicated TX buffer frame returns into RxBuf5.
+        wr(f1 + 0x58, 0); // ILS back to line0 routing
+        wr(f1 + 0x5C, 1);
+        wr(f1 + 0x10, 1 << 4); // TEST.LBCK
+        let at = ram + 306 * 4;
+        wr(at, 0x321 << 18);
+        wr(at + 4, 4 << 16); // DLC=4
+        wr(at + 8, 0x4B42_434C); // "LCBK" little-endian word
+        wr(f1 + 0xD0, 1); // TXBAR buf0 (dedicated)
+        adv(&p, &sys, 300_000);
+        assert_eq!(&rd(buf5 + 8).to_le_bytes(), b"LCBK", "loopback TX landed in RxBuf5");
+        assert_eq!(rd(f1 + 0x98), 1 << 5, "NDAT1 bit5 set again by loopback frame");
+    }
+
+    // Compact variant (G4/U5/H5/L5 fixed layout): the HAL filter
+    // config set has no TO_RXBUFFER (stm32g4xx_hal_fdcan.h defines
+    // SFEC/EFEC 0..6 only) and the compact SVDs carry no NDAT/RXBC
+    // registers — SFEC=7 stays disabled there, as before.
+    #[test]
+    fn g4_sfec7_stays_disabled_no_rxbuffer() {
+        let _g = FDCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = g474();
+        let sys = test_dummy_system();
+        start(&p, &sys, F1);
+        p.write(&sys, F1 + 0x80, 4, 2 << 4); // RXGFC ANFS=2 reject (isolates the filter)
+        std_filter(&p, &sys, RAM1, 0, 0x123, 7); // SFEC=7 on compact map
+        p.fdcan_inject(&sys, 1, 0x123, b"HELLO", false, false, false, false);
+        assert_eq!(p.read(&sys, F1 + 0x90, 4) & 0xF, 0, "compact SFEC=7 does not store to FIFO0");
+        assert_eq!(p.read(&sys, RAM1 + RX0_OFF, 4), 0, "compact SFEC=7 leaves FIFO0 elem zero");
     }
 }

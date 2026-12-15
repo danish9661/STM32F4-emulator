@@ -23,7 +23,13 @@ impl Default for Ucpd {
 
 impl Ucpd {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "UCPD1" { Some(Box::new(Self::default())) } else { None }
+        // UCPD1 (G4/G0/U5/H5/L5), UCPD2 (G0 second instance @0x4000A400)
+        // and digitless "UCPD" (STM32N657 SVD @0x4000FC00) share this
+        // exact register map (SVD-verified offsets on all three).
+        match name {
+            "UCPD1" | "UCPD2" | "UCPD" => Some(Box::new(Self::default())),
+            _ => None,
+        }
     }
 
     /// Harness seam: latch status bits into SR (the BMC engine that

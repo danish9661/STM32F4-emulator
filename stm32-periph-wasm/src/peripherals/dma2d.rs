@@ -41,6 +41,11 @@ struct Dma2dJob {
     out_off: u32,
     ocolr: u32,
     fgpfccr_alpha: u8,
+    // DMA-master attrs snapshot at START (gtzc_dma2d_attrs: TZSC
+    // DMA2DSEC/DMA2DPRIV, geom 1 only) — §dmaattr lane.
+    secure: bool,
+    privileged: bool,
+    enforce: bool,
 }
 
 // One staged job max (silicon runs one transfer at a time); guarded because
@@ -55,17 +60,27 @@ pub fn clear_job() {
 }
 
 /// Take the staged transfer for the JS driver (16 words, or empty).
+/// Words 14/15 (zero padding before the §dmaattr lane) now carry the
+/// master-attrs snapshot: word14 = secure | enforce<<1, word15 =
+/// privileged. Geom-0 jobs read 0/0 — the JS driver judges per line
+/// only when the enforce bit is set.
 pub fn take_job() -> Option<[u32; 16]> {
     DMA2D_JOB.lock().unwrap().take().map(|j| {
         [
             j.mode, j.w, j.h, j.fg_addr, j.fg_cm, j.fg_off, j.bg_addr, j.bg_cm,
             j.bg_off, j.out_addr, j.out_cm, j.out_off, j.ocolr,
-            (j.fgpfccr_alpha) as u32, 0, 0,
+            (j.fgpfccr_alpha) as u32,
+            (j.secure as u32) | ((j.enforce as u32) << 1),
+            j.privileged as u32,
         ]
     })
 }
 
 pub struct Dma2d {
+    /// Interrupt vector: 56 default (F429/F469 CMSIS DMA2D seat);
+    /// from_svd overrides from the SVD census on SDMMC1-class maps
+    /// (F746/F7/H7 SVD DMA2D=90, N6=60, U5=118 — all CMSIS-true there).
+    irq_num: i32,
     cr: u32,
     isr: u32,
     fgmar: u32,
@@ -86,6 +101,7 @@ pub struct Dma2d {
 impl Default for Dma2d {
     fn default() -> Self {
         Self {
+            irq_num: DMA2D_IRQ,
             cr: 0, isr: 0, fgmar: 0, fgor: 0, bgmar: 0, bgor: 0, fgpfccr: 0,
             fgcolr: 0, bgpfccr: 0, bgcolr: 0, opfccr: 0, ocolr: 0, omar: 0,
             oor: 0, nlr: 0,
@@ -104,7 +120,7 @@ impl Dma2d {
 
     /// Validate the programmed transfer and stage it for the JS driver.
     /// Bad geometry or color modes raise CEIF instead (silicon behavior).
-    fn start(&mut self) {
+    fn start(&mut self, sys: &System) {
         let mode = (self.cr >> 16) & 3;
         let w = (self.nlr >> 16) & 0x3FFF;
         let h = self.nlr & 0xFFFF;
@@ -121,6 +137,7 @@ impl Dma2d {
             self.isr |= CEIF;
             return;
         }
+        let attrs = sys.p.gtzc_dma2d_attrs();
         *DMA2D_JOB.lock().unwrap() = Some(Dma2dJob {
             mode,
             w,
@@ -136,6 +153,9 @@ impl Dma2d {
             out_off: self.oor & 0x3FFF,
             ocolr: self.ocolr,
             fgpfccr_alpha: (self.fgpfccr >> 24) as u8,
+            secure: attrs.0,
+            privileged: attrs.1,
+            enforce: attrs.2,
         });
     }
 
@@ -145,8 +165,12 @@ impl Dma2d {
         self.isr |= TCIF;
         self.cr &= !1;
         if self.cr & (1 << 9) != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(DMA2D_IRQ);
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_num);
         }
+    }
+
+    pub(crate) fn set_irq(&mut self, irq: i32) {
+        self.irq_num = irq;
     }
 }
 
@@ -246,7 +270,7 @@ impl Peripheral for Dma2d {
         }
     }
 
-    fn write(&mut self, _sys: &System, offset: u32, value: u32) {
+    fn write(&mut self, sys: &System, offset: u32, value: u32) {
         match offset {
             // CR: MODE[17:16] + IE[13:8] + ABORT[2] + SUSP[1] + START[0].
             0x00 => {
@@ -255,7 +279,7 @@ impl Peripheral for Dma2d {
                     // ABORT: drop any staged job, no flags.
                     *DMA2D_JOB.lock().unwrap() = None;
                 } else if value & 1 != 0 {
-                    self.start();
+                    self.start(sys);
                 }
             }
             // IFCR: write-1-clear.

@@ -98,6 +98,11 @@ pub struct Spi {
     /// leave readable residue in the single-slot rx_buffer semantics.
     rx_fifo: std::collections::VecDeque<u32>,
     udr_latched: bool,
+    /// IRQ seat override (USART set_irq pattern): the F4-layout
+    /// name map below inherits the Keil derivedFrom trap
+    /// (SPI4->35, SPI5->36, SPI6->51); explicit-slot claims on the
+    /// F405/F415 maps (RM0090 seats 84/85/86) set this instead.
+    irq_override: Option<i32>,
 }
 
 impl Spi {
@@ -148,6 +153,19 @@ impl Spi {
         let presc = 1u64 << (br + 1);
         let bits: u64 = if self.is_16bits() { 16 } else { 8 };
         self.arm_bsy(bits * presc);
+    }
+
+    pub(crate) fn set_irq(&mut self, irq: i32) { self.irq_override = Some(irq); }
+
+    /// Effective IRQ seat: override when set, else the legacy F4
+    /// name map (SPI1..3 identity; SPI4/5/6 inherited-trap seats).
+    pub fn irq_num(&self) -> i32 {
+        self.irq_override.unwrap_or(match self.name.as_str() {
+            "SPI1" | "SPI4" => 35,
+            "SPI2" | "SPI5" => 36,
+            "SPI3" | "SPI6" => 51,
+            _ => -1,
+        })
     }
 
     pub fn is_16bits(&self) -> bool {
@@ -418,16 +436,22 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
         }
         if self.name.starts_with("SPI") && !self.is_i2s() {
             // SPI mode: fire when TXEIE or RXNEIE enabled and ready
-            let irq = match self.name.as_str() {
+            let legacy = match self.name.as_str() {
                 "SPI1" | "SPI4" => Some(35),
                 "SPI2" | "SPI5" => Some(36),
                 "SPI3" | "SPI6" => Some(51),
                 _ => None,
             };
+            let irq = self.irq_override.filter(|&v| v >= 0).or(legacy);
             if let Some(irq) = irq {
                 let txeie = (self.cr2 >> 1) & 1;
                 let rxneie = self.cr2 & 1;
-                if (txeie != 0 || rxneie != 0) && self.ready_toggle {
+                // Level flags as composed in SR: TXE is always set in the
+                // instant-completion model (TX buffer empty), RXNE while a
+                // received word waits unread. (The pre-fix ready_toggle
+                // gate pended on alternating SR reads — same defect class
+                // as the SR compose, fwhunt5d2.)
+                if txeie != 0 || (rxneie != 0 && self.rx_pending) {
                     sys.p.nvic.borrow_mut().set_intr_pending(irq);
                 }
                 // ERRIE (CR2 bit 5): any latched error flag pends the
@@ -618,16 +642,22 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
             }
             0x0014 => {}
             0x0018 => {
+                // IFCR (RM0433/SVD): each clear bit drops only its SR
+                // flag — UDRC(5), OVRC(6), CRCEC(7), TIFREC(8),
+                // MODFC(9), SUSPC(11); EOTC(3)/TXTFC(4)/TSERFC(10)
+                // flag state here is level-composed in the SR read.
+                // MODFC must NOT clear CFG2.MASTER or CR1.SPE (the
+                // pre-fix arm did: ChibiOS spi_lld_start writes
+                // CFG2|MASTER then IFCR=0xFFFFFFFF, leaving MASTER=0
+                // and every master TXDR write in the slave preload
+                // path — ArduPilot Pixhawk6X FRAM RDID returned
+                // zeros, "Unknown RAMTRON device", fwhunt5a).
                 if value & (1 << 11) != 0 { self.h7_susp = false; }
                 if value & (1 << 5) != 0 { self.udr_latched = false; }
                 if value & (1 << 6) != 0 { self.ovr_latched = false; }
                 if value & (1 << 7) != 0 { self.crc_err_latched = false; }
                 if value & (1 << 8) != 0 { self.fre_latched = false; }
-                if value & (1 << 9) != 0 {
-                    self.modf_latched = false;
-                    self.cfg2 &= !(1 << 22);
-                    self.cr1 &= !1;
-                }
+                if value & (1 << 9) != 0 { self.modf_latched = false; }
             }
             0x0020 => {
                 if self.is_i2s() {
@@ -700,13 +730,26 @@ impl Peripheral for Spi {
             0x0004 => self.cr2,
             0x0008 => {
                 self.ready_toggle = !self.ready_toggle;
-                // Live SR: TXE/RXNE toggle with the ready bit (as before);
-                // BSY mirrors SPE (busy while enabled); OVR/MODF/FRE are
-                // the latched error flags; CRCERR is computed on CRCNEXT
+                // Live SR: TXE and RXNE are INDEPENDENT silicon flags
+                // (RM0090/RM0434 SPI_SR): TXE=1 whenever the TX buffer is
+                // empty (the instant-completion transfer model empties it
+                // in the DR write itself, so TXE reads 1 always, SR reset
+                // value included); RXNE=1 only while a received word waits
+                // unread (rx_pending, set on transfer completion, cleared
+                // on DR read). The pre-fix per-read ready_toggle composed
+                // both flags from one alternating bit: firmware that reads
+                // SR exactly twice per loop iteration (TXE test, then RXNE
+                // test — Flipper's furi_hal_spi_bus_trx) phase-locks with
+                // one flag sampled clear forever and never writes DR
+                // (fwhunt5d2 pin classic_sr_txe_rxne_independent_paired_
+                // reads; same law already applied to the H7 arm above).
+                // BSY follows a transfer in flight; OVR/MODF/FRE are the
+                // latched error flags; CRCERR is computed on CRCNEXT
                 // compares (see DR write path). Reading SR arms the
                 // SR→DR clear sequence for the latched flags.
                 self.sr_seen = true;
-                let mut sr = if self.ready_toggle { 0b11 } else { 0 };
+                let mut sr = 0b10; // TXE
+                if self.rx_pending { sr |= 0b01; } // RXNE
                 // BSY follows an actual transfer in flight: set on a DR
                 // write; master clears at byte-time end, slave preload
                 // clears when the byte is drained by a DR read
@@ -740,9 +783,11 @@ impl Peripheral for Spi {
                 } else {
                     // Oldest queued byte first (DMA atomic servicing);
                     // empty queue falls back to the legacy single slot.
+                    // RXNE follows the unread backlog (cleared here when
+                    // the last waiting word is drained).
                     match self.rx_fifo.pop_front() {
-                        Some(v) => v,
-                        None => self.rx_buffer,
+                        Some(v) => { self.rx_pending = !self.rx_fifo.is_empty(); v }
+                        None => { self.rx_pending = false; self.rx_buffer }
                     }
                 };
                 self.rx_buffer = 0;
@@ -839,6 +884,7 @@ impl Peripheral for Spi {
                     // preload so firmware polls correctly.
                     self.slave_tx = value & if self.is_16bits() { 0xFFFF } else { 0xFF };
                     self.slave_tx_valid = true;
+                    self.rx_pending = true; // RXNE follows the preload (above)
                     self.arm_bsy(u64::MAX);
                     // A DR write also completes the SR→DR sequence.
                     if self.sr_seen {
@@ -884,6 +930,7 @@ impl Peripheral for Spi {
                             self.crc_err_latched = true;
                         }
                         self.rx_buffer = rx;
+                        self.rx_pending = true; // RXNE: CRC word waiting
                         if crate::system::dma_write_active() && self.rx_fifo.len() < 8192 {
                             self.rx_fifo.push_back(rx);
                         }
@@ -937,6 +984,9 @@ impl Peripheral for Spi {
                     }
                     // CRC advances over the transferred TX/RX pair.
                     self.crc_advance(value, self.rx_buffer);
+                    // The received word waits unread: RXNE asserts until
+                    // the DR read drains it (SR compose above).
+                    self.rx_pending = true;
                     // The transfer is now in flight (BSY) for one byte
                     // time; it clears without a DR read (silicon).
                     self.arm_master_bsy();
@@ -1086,6 +1136,51 @@ mod tests {
         assert_eq!((e0 & 0xFF, e1 & 0xFF, e2 & 0xFF), (0xFF, 0xFF, 0xFF), "erased");
     }
 
+    /// Classic-layout SR TXE/RXNE independence (Flipper Zero 1.5.1 stall,
+    /// fwhunt5d2): Flipper's furi_hal_spi_bus_trx reads SR exactly twice
+    /// per loop iteration (TXE test, then RXNE test) and writes DR only
+    /// when the TXE read passes (r4 latch). The pre-fix ready_toggle
+    /// alternation composes both flags from one per-read toggle, so the
+    /// paired reads phase-lock and the DR-write path is never taken
+    /// again — proven live by a 40k single-step census looping at
+    /// 0x800e9a8..0xe9ca forever (LR in cc1101_spi_trx, no fault, no
+    /// transfer). Silicon (RM0434/RM0090 SPI_SR): TXE and RXNE are
+    /// independent flags (TXE=1 with TX buffer empty, RXNE=1 with an
+    /// RX word waiting). The H7 arm already carries this fix for the
+    /// identical shape (see the read_h7 SR comment); this pin covers
+    /// the classic layout the WB55/F4 HAL uses.
+    #[test]
+    fn classic_sr_txe_rxne_independent_paired_reads() {
+        let sys = sys_with_flash();
+        let ext_devs = crate::system::get_ext_devices();
+        let mut ext = ext_devs.lock().unwrap();
+        let mut boxed = Spi::new_layout("SPI1", &ext, false).expect("SPI1");
+        drop(ext);
+        let spi = boxed.as_any_mut().downcast_mut::<Spi>().unwrap();
+        assert!(!spi.h7);
+        spi.write(&sys, 0x00, 0x354); // CR1 SPE|MSTR|SSM|SSI|BR=/8 (Flipper)
+        // Idle SR: TXE set, RXNE clear, stable across repeated reads.
+        let s0 = spi.read(&sys, 0x08);
+        assert_eq!(s0 & 0b11, 0b10, "idle SR TXE=1 RXNE=0: {:#x}", s0);
+        let s1 = spi.read(&sys, 0x08);
+        assert_eq!(s1 & 0b11, 0b10, "idle SR stable on re-read: {:#x}", s1);
+        // Flipper loop shape: one TXE read (write DR if set), one RXNE
+        // read (consume if set), bounded iterations. No peer: MISO=0xFF.
+        let mut rx = None;
+        for _ in 0..100 {
+            if spi.read(&sys, 0x08) & 0b10 != 0 {
+                spi.write(&sys, 0x0C, 0x30); // DR: SRES strobe byte
+            }
+            if spi.read(&sys, 0x08) & 0b01 != 0 {
+                rx = Some(spi.read(&sys, 0x0C) & 0xFF);
+                break;
+            }
+        }
+        assert_eq!(rx, Some(0xFF), "paired-read loop must complete");
+        // RXNE clears after the DR read.
+        assert_eq!(spi.read(&sys, 0x08) & 0b01, 0, "RXNE cleared after DR read");
+    }
+
     /// H7-layout pin (OpenMV4 stall, 2026-12-13): an SPI3 built with the
     /// H7 register map must (a) present TXP at SR+0x14 so HAL TX polls
     /// terminate, (b) clock bytes on TXDR+0x20 writes and return MISO on
@@ -1144,6 +1239,61 @@ mod tests {
             if sr(spi) & (1 << 6) == 0 { cleared = true; break; }
         }
         assert!(cleared, "IFCR cleared OVR");
+    }
+
+    /// H7 IFCR (ArduPilot Pixhawk6X RDID stall, fwhunt5a): ChibiOS
+    /// spi_lld_start writes CFG2=(cfg2|MASTER|SSOE), then
+    /// IFCR=0xFFFFFFFF, then CR1|=SPE. IFCR.MODFC (bit 9) clears only
+    /// the MODF flag and IFCR.SUSPC (bit 11) only SUSP (RM0433/SVD) —
+    /// neither may clear CFG2.MASTER or CR1.SPE. The pre-fix bit11 arm
+    /// cleared both, so MASTER stayed 0, TXDR writes took the slave
+    /// preload path, and the FRAM RDID read back zeros ("Unknown
+    /// RAMTRON device" panic on real ArduPilot Pixhawk6X firmware).
+    #[test]
+    fn h7_ifcr_all_ones_after_cfg2_keeps_master_and_clocks() {
+        let sys = sys_with_flash();
+        let ext_devs = crate::system::get_ext_devices();
+        let mut ext = ext_devs.lock().unwrap();
+        let mut boxed = Spi::new_layout("SPI3", &ext, true).expect("SPI3");
+        drop(ext);
+        let spi = boxed.as_any_mut().downcast_mut::<Spi>().unwrap();
+        assert!(spi.h7);
+        // ChibiOS SPIv3 spi_lld_start order: CR1=MASRX, CFG1, CFG2 with
+        // MASTER|SSOE (MODE3 CPOL|CPHA here), IER, IFCR=0xFFFFFFFF,
+        // then CR1|=SPE.
+        spi.write(&sys, 0x00, 1 << 8); // CR1.MASRX
+        spi.write(&sys, 0x08, 7 | (1 << 14) | (1 << 15)); // CFG1 DSIZE=8 + DMAEN
+        spi.write(&sys, 0x0C, (1 << 22) | (1 << 29) | (1 << 25) | (1 << 24)); // CFG2 MASTER|SSOE|CPOL|CPHA
+        spi.write(&sys, 0x10, 1 << 6); // IER.OVRIE
+        spi.write(&sys, 0x18, 0xFFFF_FFFF); // IFCR all-ones
+        let cr1 = spi.read(&sys, 0x00);
+        spi.write(&sys, 0x00, cr1 | 1); // CR1 |= SPE (guest RMW)
+        assert_ne!(spi.read(&sys, 0x0C) & (1 << 22), 0,
+            "IFCR must not clear CFG2.MASTER: {:#x}", spi.read(&sys, 0x0C));
+        assert_ne!(spi.read(&sys, 0x00) & 1, 0, "CR1.SPE set after configure");
+        // MODFC (bit 9) clears the MODF latch only.
+        spi.fault_modf();
+        assert_ne!(spi.read(&sys, 0x14) & (1 << 9), 0, "SR.MODF latched");
+        spi.write(&sys, 0x18, 1 << 9); // IFCR.MODFC
+        assert_eq!(spi.read(&sys, 0x14) & (1 << 9), 0, "MODFC cleared MODF");
+        assert_ne!(spi.read(&sys, 0x0C) & (1 << 22), 0, "MODFC keeps CFG2.MASTER");
+        // Master clocking still reaches the registered flash peer.
+        w(&sys, 0x40020400, (1u32 << 24) | (2 << 26) | (2 << 28) | (2 << 30));
+        w(&sys, 0x40020414, 1 << 12);
+        w(&sys, 0x40020414, 1 << (12 + 16)); // CS low (PB12)
+        let txdr = |s: &mut Spi, v: u32| s.write(&sys, 0x20, v);
+        let rxdr = |s: &mut Spi| s.read(&sys, 0x30);
+        txdr(spi, 0x9F);
+        let _dummy = rxdr(spi);
+        txdr(spi, 0);
+        let j0 = rxdr(spi);
+        txdr(spi, 0);
+        let j1 = rxdr(spi);
+        txdr(spi, 0);
+        let j2 = rxdr(spi);
+        w(&sys, 0x40020414, 1 << 12);
+        assert_eq!((j0 & 0xFF, j1 & 0xFF, j2 & 0xFF), (0xEF, 0x40, 0x15),
+            "JEDEC clocks after IFCR-all-ones configure");
     }
 
     /// H7 SR.SUSP (bit 11): asserts after a CR1.CSUSP write (the HAL/

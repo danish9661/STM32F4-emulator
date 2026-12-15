@@ -166,6 +166,22 @@ function t_dbgmcu_idcode() {
     // (DBG spelling + SAI1 collision class, same as F767).
     init_svd_chip(svdOf('stm32f765'), 'stm32f765ii');
     ok((R(0xE0042000) & 0xFFF) === 0x451, 'dbgmcu: F765II DEV_ID 0x451 (SAI1-collision pin)');
+    // Variants round-5 pins (2026-12-14): F756ZG shares the F746
+    // DEV_ID 0x449 (own SVD map, census-identical to F746); F415OG
+    // shares the F405/F407 0x413 (own SVD, census-identical to
+    // F405); F405VG runs the shared stm32f405.svd map (package-only
+    // difference from F405RG).
+    init_svd_chip(svdOf('stm32f756'), 'stm32f756zg');
+    ok((R(0xE0042000) & 0xFFF) === 0x449, 'dbgmcu: F756ZG DEV_ID 0x449');
+    init_svd_chip(svdOf('stm32f415'), 'stm32f415og');
+    ok((R(0xE0042000) >>> 0) === 0x10016413, 'dbgmcu: F415OG DEV_ID 0x413 full word');
+    init_svd_chip(svdOf('stm32f405'), 'stm32f405vg');
+    ok((R(0xE0042000) >>> 0) === 0x10016413, 'dbgmcu: F405VG DEV_ID 0x413 full word');
+    // STM32N657X0 (2026-12-15): DEV_ID 0x486 sourced from the SVD's
+    // own DBGMCU_IDCODE.DEV_ID enum (B_0x486); the DBGMCU seat is
+    // the APB block @0x44001000 on this map (not 0xE0042000).
+    init_svd_chip(svdOf('stm32n657'), 'stm32n657x0');
+    ok((R(0x44001000) & 0xFFF) === 0x486, 'dbgmcu: N657X0 DEV_ID 0x486 at APB seat 0x44001000');
     // Restore the F407 map for later sections.
     init_svd_chip(svd407, 'stm32f407');
 }
@@ -1634,14 +1650,15 @@ const tests = [
 // alarm gate; USART mute mode (RWU drops, WAKE=0 idle exit, WAKE=1 mark
 // exit with delivery).
 function t_gap9() {
-    // ADC injected: JL=1 two-channel sequence with JOFR offset.
+    // ADC injected: JL=1 two-channel sequence (JSQ3,JSQ4 per RM0090
+    // §13.13.12) with JOFR offset SUBTRACTED + sign-extended (§13.4).
     adc_set_channel_value('ADC1', 7, 0xABC);
     adc_set_channel_value('ADC1', 8, 0x123);
-    W(ADC1 + 0x38, (1 << 20) | (8 << 5) | 7); // JL=1: JSQ2=8, JSQ1=7
-    W(ADC1 + 0x14, 16); // JOFR1 = +16
+    W(ADC1 + 0x38, (1 << 20) | (8 << 15) | (7 << 10)); // JL=1: JSQ3=7, JSQ4=8
+    W(ADC1 + 0x14, 16); // JOFR1 = 16 subtracted
     W(ADC1 + 0x08, (1 << 22) | 1); // JSWSTART edge
     tick_n(500); void R(ADC1 + 0x08); tick_n(500);
-    ok(R(ADC1 + 0x3C) === 0xACC, 'adc: JDR1 = sample + JOFR offset');
+    ok(R(ADC1 + 0x3C) === 0xFAAC, 'adc: JDR1 = sext12(sample - JOFR offset)');
     ok(R(ADC1 + 0x40) === 0x123, 'adc: JDR2 = second sequence channel');
     adc_clear_channel_value('ADC1', 7);
     adc_clear_channel_value('ADC1', 8);

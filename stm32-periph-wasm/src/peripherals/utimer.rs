@@ -23,10 +23,9 @@
 //!   handler read-modify-writes its own bit back), +0x11c IMR
 //!   (1 = masked; reset all-masked 0xFF; guests unmask per use).
 //! - IRQ lines (N6 vector table, HP image): CMP0 = 467, CMP1 = 469,
-//!   overflow = 472. The NVIC model covers IRQ < 160, so pends for
-//!   these lines are range-guarded no-ops for now (SR bits are exact;
-//!   polling guests — the AE3 tick loop — never wait on the line.
-//!   Widening the NVIC to 512 is the follow-up if a WFE wait stalls.)
+//!   overflow = 472. The NVIC model is widened to 512 lines (the AE3
+//!   boot's mp_hal_delay_ms WFE-timeout wake depends on the CMP0 line
+//!   firing — with the old 160 cap the guest slept forever).
 //!
 //! Counting law: 1 tick per virtual instruction (the model's clock
 //! domain, same as TIM CNT live reads), which matches AE3 silicon
@@ -58,9 +57,9 @@ const SR_OVF: u32 = 1 << 7;
 const IRQ_CMP0: i32 = 467;
 const IRQ_CMP1: i32 = 469;
 const IRQ_OVF: i32 = 472;
-/// NVIC model capacity (IRQ_COUNT in nvic.rs): pends at/above this are
-/// dropped until the NVIC widens to the N6's 480+ lines.
-const NVIC_IRQ_CAP: i32 = 160;
+/// NVIC model capacity (IRQ_COUNT in nvic.rs, widened to 512 for the
+/// N6's 480+ lines): pends at/above this are dropped.
+const NVIC_IRQ_CAP: i32 = 512;
 
 #[derive(Clone)]
 struct Page {

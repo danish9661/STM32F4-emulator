@@ -1280,7 +1280,9 @@ fn dp_to_f32(w0: u64, fpscr: u32) -> (u32, u32) {
     }
     let (s, e, m) = dp_norm(w);
     let (bits, fl) = pack_exact(s, m as u128, e - 52, false, fpu_rmode(fpscr), &FMT_SP);
-    (bits as u32, fl)
+    // pack_exact puts the sign at bit 63 (DP layout); the SP result
+    // must carry it at bit 31 (latent scalar vcvt.f32.f64 sign loss).
+    ((bits & 0x7FFF_FFFF) as u32 | (s << 31), fl)
 }
 /// VFPExpandImm for 64-bit (GAS-pinned, docs/encodings/fpdp.s:
 /// 0x70->1.0, 0x00->2.0, 0xE0->-0.5, 0x1B->6.75): exponent field is
@@ -1350,12 +1352,28 @@ fn stkof_fault(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory) -> bool {
 
 /// ARMv8-M acquire/release alignment: mandatory whatever
 /// CCR.UNALIGN_TRP says. Latch UFSR.UNALIGNED (CFSR bit 24) and raise;
-/// PC advances first, matching the div-by-zero trap's precise-at-next
-/// convention in this decoder.
+/// the stacked PC is the faulting instruction (rsemu `check_alignment`
+/// trap, S6 class 2: the old `adv` stacked pc+4 — one wide instruction
+/// too far, and a returning handler then skipped the LDA entirely).
+/// Callers check alignment before any register write and before `adv`,
+/// so r15 still holds `pc|1` here and the take is precise. (The
+/// div-by-zero trap above keeps its own precise-at-next convention —
+/// a different architectural case with its own pins.)
+/// Multi-access abort check (DDI 0403E.b B1.5.10 partial bind): true when
+/// a deferred fault latched since `seq` (snapshot `system::fault_seq()`
+/// before the element loop). Aborting arms stop after the faulting
+/// element WITHOUT writing its destination, skip writeback, and return
+/// with r15 still at the instruction — the loop-top raise then stacks
+/// exactly that partial state (rsemu `correct_block_load` boundary).
+#[inline]
+fn fault_since(seq: u32) -> bool {
+    crate::system::fault_seq() != seq
+}
+
 fn acqrel_align_fault(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32) -> bool {
+    let _ = pc;
     let cfsr = sys.p.read(sys, 0xE000ED28, 4);
     sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
-    adv(cpu, pc, 4);
     cpu.raise_sync(sys, mem, Cpu::usage_target(sys));
     cpu.fault.is_none()
 }
@@ -1389,13 +1407,59 @@ impl Drop for UnprivAccess {
         crate::system::set_mpu_force_unpriv(false);
     }
 }
+/// PC-write kinds (DDI 0403 A2.3.1) for `branch_k`'s even-target arm:
+/// `BR_NORMAL` = immediate branches (callers force `|1`; never even) and
+/// the wide data-processing-to-PC arms (historic decoder-fault behavior);
+/// `BR_BX` = BXWritePC forms (BX/BLX-reg, LDR pc, POP/LDM pc), where an
+/// even target clears EPSR.T and the *fetch* faults INVSTATE;
+/// `BR_ALU` = ALUWritePC (16-bit hi-reg ADD/MOV to PC), where an even
+/// result just drops bit 0 and execution stays in Thumb state.
+const BR_NORMAL: u8 = 0;
+const BR_BX: u8 = 1;
+const BR_ALU: u8 = 2;
+
+/// INVSTATE: a BXWritePC branch to an even target asks for ARM state,
+/// which Cortex-M does not have — the fetch at the target faults
+/// (rsemu `bx_write_pc`/`execute_one`, MIT; DDI 0403 FetchInstr). The
+/// stacked PC is the even target and the stacked xPSR carries T=0, so
+/// PC/T are set before the raise (the entry stacks live xPSR verbatim).
+/// INVSTATE is a *defined* architectural fault (UFSR bit 17, ARMv7-M
+/// and ARMv8-M alike), so it takes the UsageFault ladder on every
+/// profile instead of the decoder-gap loud halt; ARMv6-M strict has
+/// no UsageFault vector, so it escalates straight to HardFault. With
+/// delivery off `raise_sync` still loud-halts (polling firmware), with
+/// the sticky latched. Under TrustZone an NS branch into Secure
+/// non-NSC memory is INVEP (SecureFault) first (rsemu FetchInstr).
+fn invstate_fault(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, t: u32) -> bool {
+    c.regs.r[15] = t & !1;
+    c.regs.xpsr &= !0x0100_0000;
+    if c.tz && c.v8m && !c.secure {
+        if let Some(a) = sys.p.tz_attribution(t & !1) {
+            if !a.ns {
+                c.raise_secure(sys, mem, 1 << 0, None);
+                return c.fault.is_none();
+            }
+        }
+    }
+    if c.m0_strict {
+        c.raise_sync(sys, mem, -13);
+        return c.fault.is_none();
+    }
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 17));
+    c.raise_sync(sys, mem, Cpu::usage_target(sys));
+    c.fault.is_none()
+}
+
 /// Interworking branch. An EXC_RETURN value performs an exception return
 /// through the stacked context instead. The mask ignores bit 4 (FType):
 /// FP-extended returns (0xFFFFFFE9/0xFFFFFFED) must route here exactly like
 /// F9/FD — masking with 0x0FFFFFF0 strands them (bx lr then "branches" to
-/// wilderness with bit0 set). Branching to ARM state (bit0
-/// clear, non-EXC_RETURN) is a fault on Cortex-M (no ARM state); halting
-/// loudly beats silently running garbage.
+/// wilderness with bit0 set). An even non-EXC_RETURN target is handled
+/// per PC-write kind (see `BR_*`): BXWritePC forms fault INVSTATE
+/// (defined architectural fault, not a decoder gap), ALUWritePC forms
+/// stay in Thumb state, and everything else keeps the historic
+/// decoder-fault arm.
 fn branch(
     c: &mut Cpu,
     sys: &WasmSystem,
@@ -1406,6 +1470,21 @@ fn branch(
     op2: u16,
     l: u8,
 ) -> bool {
+    branch_k(c, sys, mem, t, pc, op1, op2, l, BR_NORMAL)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn branch_k(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    t: u32,
+    pc: u32,
+    op1: u16,
+    op2: u16,
+    l: u8,
+    kind: u8,
+) -> bool {
     // S4: FNC_RETURN (0xFEFFFFFF, Thumb bit either way) routes to
     // function_return under the TrustZone tier — checked FIRST because
     // it also matches the EXC_RETURN mask below (rsemu FunctionReturn).
@@ -1414,12 +1493,27 @@ fn branch(
     }
     // v8-M EXC_RETURNs (0xFFFFFFBx) fail the v7-M mask above; under
     // v8m any 0xFF-prefixed branch target routes to exception_return,
-    // which validates it (illegal = INVPC).
-    if (t & 0x0FFFFFE0) == 0x0FFFFFE0 || (c.v8m && t & 0xFF00_0000 == 0xFF00_0000) {
+    // which validates it (illegal = INVPC). EXC_RETURN recognition is
+    // a HANDLER-mode act only (rsemu `bx_write_pc`: `in_handler() &&
+    // is_magic`; DDI 0403 B1.5.8): a Thread-mode branch to an
+    // 0xFFFFFFxx value is an ordinary BXWritePC branch (odd fetches
+    // there, even faults INVSTATE below). S6 §229 class C variant
+    // (rand927 thread BX to even 0xFFB40000: ours INVPC vs rsemu
+    // INVSTATE at fetch).
+    if c.ipsr != 0
+        && ((t & 0x0FFFFFE0) == 0x0FFFFFE0 || (c.v8m && t & 0xFF00_0000 == 0xFF00_0000))
+    {
         return c.exception_return(sys, mem, t, pc);
     }
     if t & 1 == 0 {
-        return fault(c, sys, mem, pc, op1, op2, l);
+        return match kind {
+            BR_BX => invstate_fault(c, sys, mem, t),
+            BR_ALU => {
+                c.regs.r[15] = t & !1;
+                true
+            }
+            _ => fault(c, sys, mem, pc, op1, op2, l),
+        };
     }
     c.regs.r[15] = t;
     true
@@ -2805,7 +2899,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
             0 => {
                 let r = rr(cpu, rd, pc).wrapping_add(rr(cpu, rs, pc));
                 if rd == 15 {
-                    return branch(cpu, sys, mem, r, pc, op, 0, 2);
+                    return branch_k(cpu, sys, mem, r, pc, op, 0, 2, BR_ALU);
                 }
                 cpu.regs.r[rd] = r;
             }
@@ -2815,7 +2909,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
             2 => {
                 let v = rr(cpu, rs, pc);
                 if rd == 15 {
-                    return branch(cpu, sys, mem, v, pc, op, 0, 2);
+                    return branch_k(cpu, sys, mem, v, pc, op, 0, 2, BR_ALU);
                 }
                 cpu.regs.r[rd] = v;
             }
@@ -2834,10 +2928,11 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
                 }
                 let t = rr(cpu, rs, pc);
                 if o & 0x80 != 0 {
-                    // BLX reg: LR = next addr; target must stay Thumb
+                    // BLX reg: LR = next addr; even target faults
+                    // INVSTATE at fetch (BXWritePC), LR already set.
                     cpu.regs.r[14] = (pc + 2) | 1;
                 }
-                return branch(cpu, sys, mem, t, pc, op, 0, 2);
+                return branch_k(cpu, sys, mem, t, pc, op, 0, 2, BR_BX);
             }
         }
         adv(cpu, pc, 2);
@@ -3000,15 +3095,26 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         if cpu.sp_violates(sys, sp) {
             return stkof_fault(cpu, sys, mem);
         }
+        let orig_sp = cpu.regs.r[13];
+        let fseq = crate::system::fault_seq();
         cpu.regs.r[13] = sp;
         for i in 0..8 {
             if (list >> i) & 1 == 1 {
                 mem.write32(sp, cpu.regs.r[i as usize]);
+                if fault_since(fseq) {
+                    // Partial push: committed stores stand, SP restored.
+                    cpu.regs.r[13] = orig_sp;
+                    return true;
+                }
                 sp += 4;
             }
         }
         if o & 0x100 != 0 {
             mem.write32(sp, cpu.regs.r[14]);
+            if fault_since(fseq) {
+                cpu.regs.r[13] = orig_sp;
+                return true;
+            }
         }
         adv(cpu, pc, 2);
         return true;
@@ -3017,16 +3123,26 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         let list = o & 0xFF;
         let topc = o & 0x100 != 0;
         let mut sp = cpu.regs.r[13];
+        let orig_sp = sp;
+        let fseq = crate::system::fault_seq();
         for i in 0..8 {
             if (list >> i) & 1 == 1 {
-                cpu.regs.r[i as usize] = mem.read32(sp);
+                let v = mem.read32(sp);
+                if fault_since(fseq) {
+                    return true; // faulting Rd unwritten, SP untouched
+                }
+                cpu.regs.r[i as usize] = v;
                 sp += 4;
             }
         }
         cpu.regs.r[13] = sp.wrapping_add(if topc { 4 } else { 0 });
         if topc {
             let t = mem.read32(sp);
-            return branch(cpu, sys, mem, t, pc, op, 0, 2);
+            if fault_since(fseq) {
+                cpu.regs.r[13] = orig_sp; // base restored (B1.5.10)
+                return true;
+            }
+            return branch_k(cpu, sys, mem, t, pc, op, 0, 2, BR_BX);
         }
         adv(cpu, pc, 2);
         return true;
@@ -3166,9 +3282,13 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         let rn = ((o >> 8) & 7) as usize;
         let list = o & 0xFF;
         let mut a = rr(cpu, rn, pc);
+        let fseq = crate::system::fault_seq();
         for i in 0..8 {
             if (list >> i) & 1 == 1 {
                 mem.write32(a, cpu.regs.r[i as usize]);
+                if fault_since(fseq) {
+                    return true; // committed stores stand, no writeback
+                }
                 a += 4;
             }
         }
@@ -3181,9 +3301,14 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, op: u16, pc
         let rn = ((o >> 8) & 7) as usize;
         let list = o & 0xFF;
         let mut a = cpu.regs.r[rn];
+        let fseq = crate::system::fault_seq();
         for i in 0..8 {
             if (list >> i) & 1 == 1 {
-                cpu.regs.r[i as usize] = mem.read32(a);
+                let v = mem.read32(a);
+                if fault_since(fseq) {
+                    return true; // faulting Rd unwritten, no writeback
+                }
+                cpu.regs.r[i as usize] = v;
                 a += 4;
             }
         }
@@ -3370,9 +3495,12 @@ fn m3_unsupported(o1: u32, o2: u32) -> bool {
 // fate bit-identically. The claim is exact-shape and runs ahead
 // of the FPU arm (MVE shares the EC/ED/EE/EF coprocessor space;
 // §25 lesson). Deferred until the AE3 trace reaches them (loud
-// fault via fallthrough): FP-vector ops, long/widening arith,
-// immediate-shift narrowing family, gather/scatter, deinterleave,
-// horizontal reductions, VMOV (register).
+// fault via fallthrough): gather/scatter, deinterleave, horizontal
+// reductions. Phase 2 (2026-12-14) landed: immediate-shift
+// narrowing/widening (VSHRN/VQSHRN/VRSHRN/VQRSHRN/VSHRUN/VQSHRUN/
+// VRHUN-forms + VMOVLB/LT/VSHLLB/T), VSLI/VSRI insert shifts,
+// VMULLB/T long multiply, VFMA.f32 vector, VCVT vector (f32<->int),
+// VMOV lane<-GP. VMOV register (q,q) was already the Logic ORR alias.
 const FPSCR_QC: u32 = 1 << 27;
 
 fn mve_elem_mask(cpu: &Cpu) -> u16 {
@@ -3496,6 +3624,38 @@ enum MveKind {
     VmsrP0 { rt: usize },
     VmsrVpr { rt: usize },
     Misc1 { op: u8, sz: usize, qd: usize, qm: usize },
+    // Phase 2: imm6 = bits21:16, shift already decoded (see decode).
+    NarrowImm { mode: u8, top: bool, shift: u32, srcbits: u32, qd: usize, qm: usize },
+    WidenImm { unsigned: bool, top: bool, shift: u32, srcbits: u32, qd: usize, qm: usize },
+    ShiftIns { left: bool, esize: usize, shift: u32, qd: usize, qm: usize },
+    Vmull { unsigned: bool, top: bool, sz: usize, qd: usize, qn: usize, qm: usize },
+    VfmaVec { qd: usize, qn: usize, qm: usize },
+    VcvtVec { to_f32: bool, unsigned: bool, qd: usize, qm: usize },
+    VmovLane { to_gp: bool, qd: usize, rt: usize, esize: usize, idx: usize },
+    // Phase 3 (2026-12-14): reductions, structure/gather load-store,
+    // complex FP, narrowing moves, VIDUP/VSHLC, FP vector arith.
+    StructLdSt { load: bool, n: usize, lane: usize, w: bool, rn: usize, qd: usize, esize: usize },
+    Gather { load: bool, rn: usize, qd: usize, qm: usize, esize: usize, msize: usize, signed: bool, uxtw: bool },
+    // Vector-base immediate scatter/gather (VLDRW/VSTRW/VLDRD/VSTRD
+    // sg_imm): addr[e] = Qm[e] + offset; w writes addr back per lane.
+    SgImm { load: bool, w: bool, qd: usize, qm: usize, offset: i32, esize: usize },
+    // FP scalar-by-GP (.F32 only): op 0 mul, 1 fma, 2 fmas, 3 add, 4 sub.
+    FpScalar { op: u8, qd: usize, qn: usize, rm: usize },
+    FpCmpScalar { cond: u32, qn: usize, rm: usize, mask: u32 },
+    ShlScalar { sat: bool, round: bool, signed: bool, sz: usize, qda: usize, rm: usize },
+    Reduce { acc: bool, mul: bool, minmax: i8, unsigned: bool, esize: usize, rd: usize, qa: usize, qb: usize },
+    ComplexFp { op: u8, rot: u8, qd: usize, qn: usize, qm: usize },
+    FpArith { op: u8, qd: usize, qn: usize, qm: usize },
+    NarrowMove { mode: u8, top: bool, dst_esize: usize, qd: usize, qm: usize },
+    Vidup { dec: bool, qd: usize, rt: usize, esize: usize, code: u32 },
+    Viwdup { dec: bool, qd: usize, rn: usize, rm: usize, esize: usize, code: u32 },
+    Vshlc { qd: usize, rt: usize, imm: u32 },
+    ImmShift { left: bool, round: bool, signed: bool, esize: usize, amt: u32, qd: usize, qm: usize },
+    FpMaxNm { min: bool, qd: usize, qn: usize, qm: usize },
+    FpNeg { qd: usize, qm: usize },
+    // VRINTA/N/P/M/Z/X.F32 vector (mode: 0=A ties-away, 1=N ties-even,
+    // 2=P +inf, 3=M -inf, 4=Z trunc, 5=X FPSCR-mode+IXC).
+    VrintVec { mode: u8, qd: usize, qm: usize },
 }
 
 fn mve_decode(i: u32) -> Option<MveKind> {
@@ -3545,10 +3705,96 @@ fn mve_decode(i: u32) -> Option<MveKind> {
             }
             (b(12) << 2) | (b(7) << 1) | b(0)
         };
-        if qn >= 8 || b(4) != 0 {
+        // Qn is bits19:17 only (3 bits, q0-q7): bit7 is cond[1] in
+        // both forms, NOT Qn[3] — folding it in rejected every cond
+        // with bit7=1 (AE3: vcmp.i32 ne FE23 0FC3, vcmp.s16 lt
+        // FE17 1F80, GAS-verified .pw-scratch/mvetail/gas/probe1.s).
+        let qn3 = ((i >> 17) & 7) as usize;
+        if b(4) != 0 {
             return None;
         }
-        return Some(MveKind::Vcmp { cond, sz, scalar, qn, qm_rm: if scalar { i & 0xF } else { qm as u32 }, mask });
+        return Some(MveKind::Vcmp { cond, sz, scalar, qn: qn3, qm_rm: if scalar { i & 0xF } else { qm as u32 }, mask });
+    }
+    // ---- Phase 3: structure + gather (clang grids p2/p3/p4 in
+    // .pw-scratch/helium3; DDI0553 VLD2/VLD4/VLDRB pseudocode) ----
+    // VLD2/VLD4/VST2/VST4 beat slices: 1111110 0 1 D W L Rn Qd 1 111
+    // sz(8:7) lane(6:5) 000 ncode(1:0). lane selects the per-register
+    // element slice (n=2 halves, n=4 quarters); the memory column
+    // starts at Rn + lane*slice*n*esize. Only plain/post-index forms
+    // exist (clang rejects imm offsets). Placed before the LdSt arms:
+    // their (p||w) inner gates return None on these P=0,W=0 forms.
+    if (i >> 25) == 0x7E && b(24) == 0 && b(23) == 1 && b(12) == 1 && ((i >> 9) & 7) == 7 && ((i >> 2) & 7) == 0 {
+        let scode = ((i >> 7) & 3) as usize;
+        let (n, lane) = match i & 3 {
+            0 => (2usize, ((i >> 5) & 1) as usize),
+            1 => (4usize, ((i >> 5) & 3) as usize),
+            _ => (0, 0),
+        };
+        let rn_s = ((i >> 16) & 0xF) as usize;
+        if n != 0 && scode != 3 && rn_s != 15 && qd + n <= 8 {
+            return Some(MveKind::StructLdSt {
+                load: b(20) == 1, n, lane, w: b(21) == 1, rn: rn_s, qd, esize: 1 << scode,
+            });
+        }
+        // fall through: invalid slices keep their old fate.
+    }
+    // Vector-indexed gather/scatter: load 1111110 0 1 D 0 1 Rn Qd 0
+    // 111 sz(8:7) Qm uxtw; store 1110110 0 1 D 0 0 Rn Qd 0 111 sz Qm
+    // uxtw. uxtw shifts the index by log2(esize). The P=0,W=0 form is
+    // what separates gather from the widening LdSt space.
+    // Transfer size (bits6,4 = msize code) can differ from the element
+    // size (bits8:7): widening gathers load msize bytes sign/zero-
+    // extended to esize lanes, stores write the low msize bytes, and
+    // os (bit0) scales the index by msize (QEMU trans_VLDR_S_sg /
+    // trans_VLDR_U_sg / trans_VSTR_sg tables; GAS grid
+    // .pw-scratch/mvetail2/gas/grid.s). Signed loads are the EC/L=1
+    // space (AE3 vldrbt.s32 EC90 6F02, previously loud here).
+    if b(24) == 0 && b(23) == 1 && b(21) == 0 && b(12) == 0 && ((i >> 9) & 7) == 7 {
+        let load_u = (i >> 25) == 0x7E && b(20) == 1;
+        let load_s = (i >> 25) == 0x76 && b(20) == 1;
+        let store_g = (i >> 25) == 0x76 && b(20) == 0;
+        if load_u || load_s || store_g {
+            let scode = ((i >> 7) & 3) as usize;
+            let mcode = ((((i >> 6) & 1) << 1) | ((i >> 4) & 1)) as usize;
+            let (esize, msize) = (1usize << scode, 1usize << mcode);
+            let os = b(0) == 1;
+            let valid = if load_s {
+                (!os && matches!((msize, esize), (1, 2) | (1, 4) | (2, 4)))
+                    || (os && msize == 2 && esize == 4)
+            } else if os {
+                matches!((msize, esize), (2, 2) | (2, 4) | (4, 4) | (8, 8))
+            } else {
+                matches!((msize, esize), (1, 1) | (1, 2) | (1, 4) | (2, 2) | (2, 4) | (4, 4) | (8, 8))
+            };
+            let rn_g = ((i >> 16) & 0xF) as usize;
+            if valid && rn_g != 15 && qd < 8 && qm < 8 {
+                return Some(MveKind::Gather {
+                    load: load_u || load_s, rn: rn_g, qd, qm, esize, msize,
+                    signed: load_s, uxtw: os,
+                });
+            }
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
+    // Vector-base immediate scatter/gather (QEMU VLDRW_sg_imm /
+    // VLDRD_sg_imm / VSTRW_sg_imm / VSTRD_sg_imm):
+    // 111 1 1101 a D w L Qn 0 Qd 1 111x imm7, x=0 word / 1 dword.
+    // addr[e] = Qm[e] + (a ? +imm : -imm) with imm = imm7 << log2(esize);
+    // the w form writes addr[e] back into Qm[e] (per-lane writeback,
+    // QEMU DO_VLDR_SG WB / DO_VLDR64_SG WB). GAS grid FD90 5E04 /
+    // FD00 9E0A / FDB0 3E10 / FD90 5F02 (AE3 arm_cfft shapes).
+    // Placed before the widening LdSt gate, whose size==0 arm would
+    // otherwise hard-return None on this space (bit12=1 here vs the
+    // widening template's bit12=0 keeps them disjoint).
+    if ((i >> 29) & 7) == 7 && b(28) == 1 && ((i >> 24) & 0xF) == 0xD && b(16) == 0
+        && b(12) == 1 && ((i >> 9) & 7) == 7 && qd < 8 && qn < 8
+    {
+        let esize: usize = if b(8) == 1 { 8 } else { 4 };
+        let off = ((i & 0x7F) << esize.trailing_zeros()) as i32;
+        let offset = if b(23) == 1 { off } else { -off };
+        return Some(MveKind::SgImm {
+            load: b(20) == 1, w: b(21) == 1, qd, qm: qn, offset, esize,
+        });
     }
     // VLDR/VSTR non-widening: 1110110 P a D 1 W L Rn Qd 1111 sz imm7.
     if (i >> 25) == 0x76 && ((i >> 9) & 0xF) == 0xF && ((i >> 7) & 3) != 3 {
@@ -3672,6 +3918,351 @@ fn mve_decode(i: u32) -> Option<MveKind> {
     {
         return Some(MveKind::Arith { op: if b(12) == 1 { 14 } else { 13 }, unsigned: u28, sz, qd, qn, qm });
     }
+    // ---- Phase 3: VIDUP / VSHLC (before Phase 2: their EE prefix
+    // would otherwise enter the NarrowImm gate space) ----
+    // VIDUP: EE 00 ss Rt1 1 Qd 1111 110 imm1 111 imm0, Rt even
+    // (bits19:17 = Rt[3:1], bit16=1 opcode). imm code (bit7,bit0):
+    // step = 1<<code (assembly #1/#2/#4/#8 only, clang-verified).
+    // Semantics (DDI0553 VIDUP): Elem[i] = Rt + i*step, truncated.
+    // bit12 splits VIDUP (0, increment) from VDDUP (1, decrement);
+    // bits3:1=111 selects the no-wrap forms. VIWDUP/VDWDUP share the
+    // template with bits3:1 = Rm[3:1] (Rm odd; Rm=13 UNDEFINED,
+    // Rm=15 unreachable — claimed by VIDUP above): Elem[i] = offset,
+    // offset += step wrapping to 0 at Rm (VIWDUP) / offset -= step
+    // wrapping to Rm at 0 (VDWDUP), Rn written back (QEMU
+    // do_viwdup oracle). AE3 vdebayer: viwdup.u8 EE03 2F62.
+    if (i >> 24) == 0xEE && b(23) == 0 && b(22) == 0 && b(16) == 1 && sz != 3
+        && ((i >> 8) & 0xF) == 0xF && ((i >> 4) & 0x7) == 6 && qd < 8
+    {
+        let rt = ((((i >> 17) & 7) as usize) << 1);
+        let code = ((b(7) as u32) << 1) | b(0);
+        if ((i >> 1) & 7) == 7 {
+            return Some(MveKind::Vidup { dec: b(12) == 1, qd, rt, esize: 1usize << sz, code });
+        }
+        let rm = ((((i >> 1) & 7) as usize) << 1) | 1;
+        if rm == 13 {
+            return None; // UNDEFINED (SP as wrap register)
+        }
+        return Some(MveKind::Viwdup { dec: b(12) == 1, qd, rn: rt, rm, esize: 1usize << sz, code });
+    }
+    // VSHLC: EE 10 imm6 Qd 1111 1100 Rt. imm6>=32; imm = imm6-32 with
+    // 0 meaning 32 (clang range [1,32]). 32-bit lanes; the Rt carry
+    // word feeds imm bits into successive active lanes (DDI0553).
+    if (i >> 24) == 0xEE && b(23) == 1 && b(22) == 0 && ((i >> 8) & 0xF) == 0xF
+        && ((i >> 4) & 0xF) == 0xC && qd < 8 && b(21) == 1
+    {
+        let imm6 = (i >> 16) & 0x3F;
+        let imm = if imm6 == 32 { 32 } else { imm6 - 32 };
+        return Some(MveKind::Vshlc { qd, rt: (i & 0xF) as usize, imm });
+    }
+    // ---- Phase 2 families (clang-verified grids in
+    // .pw-scratch/helium2/probes g/h.s; DDI0553 MVE chapter) ----
+    // Narrowing/widening immediate shifts + VMOVLB/LT + VSHLLB/T:
+    // 111 U 1110 1 D imm6 Qd 0 1111 0 top 1 op1 op2 0 Vm 0.
+    // imm6>=32 widens (srcbits 8 if imm6<48 else 16, shift =
+    // imm6-32-srcbits); imm6<32 narrows (srcbits 16 if imm6<16
+    // else 32, shift = srcbits-imm6, must be <= dstbits).
+    // Narrow mode from (U,b7,b0): (0,1,1) plain, (1,1,1) plain-round,
+    // (0,0,0) sat s->s, (1,0,0) sat u->u, (0,1,0) sat s->u,
+    // (1,1,0) sat-round s->u, (0,0,1) sat-round s->s.
+    if ((i >> 29) & 7) == 7 && ((i >> 24) & 0xF) == 0xE && b(23) == 1 && ((i >> 8) & 0xF) == 0xF && b(6) == 1 && b(4) == 0 && qd < 8 && qm < 8 {
+        let imm6 = ((i >> 16) & 0x3F) as i64;
+        let top = b(12) == 1;
+        if imm6 >= 32 {
+            if b(7) == 0 && b(0) == 0 {
+                let srcbits = if imm6 < 48 { 8 } else { 16 };
+                let shift = (imm6 - 32 - srcbits) as u32;
+                if shift < srcbits as u32 {
+                    return Some(MveKind::WidenImm { unsigned: u28, top, shift, srcbits: srcbits as u32, qd, qm });
+                }
+            }
+            // fall through: unclaimed shapes keep their old fate.
+        } else {
+            let srcbits: i64 = if imm6 < 16 { 16 } else { 32 };
+            let shift = srcbits - imm6;
+            let mode = match (u28, b(7) == 1, b(0) == 1) {
+                (false, true, true) => 0u8,
+                (true, true, true) => 1,
+                (false, false, false) => 2,
+                (true, false, false) => 3,
+                (false, true, false) => 4,
+                (true, true, false) => 5,
+                (false, false, true) => 6,
+                _ => 255,
+            };
+            if mode != 255 && shift >= 1 && shift <= srcbits / 2 {
+                return Some(MveKind::NarrowImm { mode, top, shift: shift as u32, srcbits: srcbits as u32, qd, qm });
+            }
+            // fall through: unclaimed shapes keep their old fate.
+        }
+    }
+    // VSLI/VSRI (shift-and-insert immediate): FF space, opc 5/4.
+    // imm6 = bits21:16; esize from imm6>>4 (0->1B, 1->2B, else 4B),
+    // shift = imm6 - esize_bits (clang grid h.s: .32 #16 sz=3 fits).
+    if ((i >> 24) & 0xFF) == 0xFF && b(23) == 1 && b(12) == 0 && b(6) == 1 && b(4) == 1 && b(0) == 0 && qd < 8 && qm < 8 {
+        let opc = (i >> 8) & 0xF;
+        if opc == 4 || opc == 5 {
+            let imm6 = ((i >> 16) & 0x3F) as i64;
+            let esize: usize = match imm6 >> 4 {
+                0 => 1,
+                1 => 2,
+                _ => 4,
+            };
+            let shift = imm6 - (esize * 8) as i64;
+            if shift >= 0 && shift < (esize * 8) as i64 {
+                return Some(MveKind::ShiftIns { left: opc == 5, esize, shift: shift as u32, qd, qm });
+            }
+            // fall through: unclaimed shapes keep their old fate.
+        }
+    }
+    // VMULLB/T (long multiply): EE/FE b23=0 b16=1 opc=E b6=0 b4=0 b0=0
+    // (b0 separates it from VMULH above; sz = src size code).
+    if ((i >> 29) & 7) == 7 && ((i >> 24) & 0xF) == 0xE && b(23) == 0 && b(16) == 1
+        && ((i >> 8) & 0xF) == 0xE && b(6) == 0 && b(4) == 0 && b(0) == 0 && sz <= 2 && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::Vmull { unsigned: u28, top: b(12) == 1, sz, qd, qn, qm });
+    }
+    // ---- Phase 3: FP vector arith + complex FP (clang grids p2/p3;
+    // DDI0553 VCADD/VCMUL/VCMLA + VADD/VSUB/VMUL/VFMS .F32) ----
+    // VADD.F32 (EF, opc D, sz=0), VSUB.F32 (EF, opc D, sz=2),
+    // VMUL.F32 (FF, opc D, sz=0), VFMS.F32 (EF, opc C, sz=2).
+    // VFMA (EF, opc C, sz=0) stays with VfmaVec below.
+    if ((i >> 24) & 0xFF) == 0xEF || ((i >> 24) & 0xFF) == 0xFF {
+        let top8 = (i >> 24) & 0xFF;
+        let opc = (i >> 8) & 0xF;
+        if b(23) == 0 && b(16) == 0 && b(6) == 1 && b(0) == 0 && qd < 8 && qn < 8 && qm < 8 {
+            if opc == 0xD && top8 == 0xEF && sz == 0 {
+                return Some(MveKind::FpArith { op: 0, qd, qn, qm });
+            }
+            if opc == 0xD && top8 == 0xEF && sz == 2 {
+                return Some(MveKind::FpArith { op: 1, qd, qn, qm });
+            }
+            if opc == 0xD && top8 == 0xFF && sz == 0 {
+                return Some(MveKind::FpArith { op: 2, qd, qn, qm });
+            }
+            if opc == 0xC && top8 == 0xEF && sz == 2 {
+                return Some(MveKind::FpArith { op: 3, qd, qn, qm });
+            }
+            // fall through: other EF/FF shapes keep their old fate.
+        }
+    }
+    // VCADD.F32: FC/FD 10010 Vn Qd 1000 0100 Qm 0; rot90 (FC) / rot270 (FD).
+    if ((i >> 24) & 0xFE) == 0xFC && b(23) == 1 && b(21) == 0 && ((i >> 8) & 0xF) == 8
+        && ((i >> 4) & 0xF) == 4 && b(0) == 0 && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::ComplexFp { op: 0, rot: if b(24) == 1 { 3 } else { 1 }, qd, qn, qm });
+    }
+    // VCMLA.F32: FC/FD 00110 Vn Qd 1000 0100 Qm 0; rot = bits24:23.
+    if ((i >> 24) & 0xFE) == 0xFC && ((i >> 8) & 0xF) == 8 && ((i >> 4) & 0xF) == 4
+        && b(21) == 1 && b(22) == 0 && b(20) == 1 && b(0) == 0 && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::ComplexFp { op: 2, rot: ((b(24) as u8) << 1) | b(23) as u8, qd, qn, qm });
+    }
+    // VCMUL.F32: FE 00110 Vn Qd 1110 0000 Qm rot0 (bit0: 0=#0, 1=#90).
+    if (i >> 24) == 0xFE && b(23) == 0 && b(20) == 1 && ((i >> 8) & 0xF) == 0xE
+        && ((i >> 4) & 0xF) == 0 && b(16) == 0 && b(12) == 0 && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::ComplexFp { op: 1, rot: b(0) as u8, qd, qn, qm });
+    }
+    // VRINTA/N/P/M/Z/X.F32 vector: FF 10 11 1010 Qd opc . 01 00 Qm 0
+    // (bits19:17=101 is template — without it VMVN-reg FFB0 05C4,
+    // opc5/b7=1, misdecodes as VRINTZ; GAS pin mve_tail_* + Misc1 pin).
+    // (GAS grid .pw-scratch/mvetail/gas/vr.s: vrinta FFBA 0542,
+    // vrintn FFBA 0442, vrintp FFBA 07C2, vrintm FFBA 06C2,
+    // vrintx FFBA 04C2, vrintz FFBA 05C2; (opc,b7) selects the mode,
+    // (6,0)/(7,0) unallocated — there is no vector VRINTR). Placed
+    // before VNEG/Misc1: the FF-prefix @1op gate would otherwise
+    // claim/hard-None this whole space.
+    if (i >> 24) == 0xFF && b(23) == 1 && b(22) == 0 && sz == 3 && ((i >> 17) & 7) == 5 && b(16) == 0
+        && b(12) == 0 && b(6) == 1 && b(4) == 0 && b(0) == 0 && qd < 8 && qm < 8
+    {
+        let mode = match ((i >> 8) & 0xF, b(7) == 1) {
+            (5, false) => Some(0u8), // VRINTA
+            (4, false) => Some(1),   // VRINTN
+            (7, true) => Some(2),    // VRINTP
+            (6, true) => Some(3),    // VRINTM
+            (5, true) => Some(4),    // VRINTZ
+            (4, true) => Some(5),    // VRINTX
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            return Some(MveKind::VrintVec { mode, qd, qm });
+        }
+        // fall through: unallocated modes keep their old fate.
+    }
+    // VNEG.F32 vector: FF 10 11 1111 Qd 0111 1100 Qm 0 (bits7:4=1100
+    // separates it from the imm-shift opc space below).
+    if matches!((i >> 24) & 0xFF, 0xEF | 0xFF) && b(23) == 1 && b(22) == 0 && sz == 3 && b(16) == 1
+        && ((i >> 8) & 0xF) == 7 && ((i >> 4) & 0xF) == 0xC && b(0) == 0 && qd < 8 && qm < 8
+    {
+        return Some(MveKind::FpNeg { qd, qm });
+    }
+    // VFMA.f32 vector: EF b23=0 b16=0 b12=0 opc=C b6=1 b4=1 b0=0 sz=0.
+    if ((i >> 24) & 0xFF) == 0xEF && b(23) == 0 && b(16) == 0 && b(12) == 0 && ((i >> 8) & 0xF) == 0xC
+        && b(6) == 1 && b(4) == 1 && b(0) == 0 && sz == 0 && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::VfmaVec { qd, qn, qm });
+    }
+    // VCVT vector f32<->int (32-bit lanes): FF b23=1 sz=3 b16=1
+    // opc 6 (to f32) / 7 (to int), b7 = unsigned (src or dst).
+    // Placed before Misc1, whose loose gate would otherwise claim it.
+    if ((i >> 24) & 0xFF) == 0xFF && b(23) == 1 && sz == 3 && b(16) == 1 && b(12) == 0 && b(6) == 1 && b(4) == 0 && b(0) == 0 && qd < 8 && qm < 8 {
+        let opc = (i >> 8) & 0xF;
+        if opc == 6 || opc == 7 {
+            return Some(MveKind::VcvtVec { to_f32: opc == 6, unsigned: b(7) == 1, qd, qm });
+        }
+        // fall through: Misc1 shares this space (VABS/VREV...).
+    }
+    // VMOV lane <-> GP register (both directions): EE ss Qn 0 Rt
+    // 1011 idxlo 1 0000, Rt=bits15:12, Qd in the Qn field. Size:
+    // bit22=1 ->8, bit5=1 ->16, else 32. Direction lane->GP: .8 by
+    // bit23, .16/.32 by bit20. Index: .8 bit16<<3|bit21<<2|
+    // bits6:5, .16 bit16<<2|bit21<<1|bit6, .32 bit21 (clang grids
+    // pmv.s/pmv2.s; AE3 vdebayer_load_rows_inner: vmov.u8 r0,d0[1]
+    // EED0 0B30, vmov.8 d1[7],r0 EE61 0B70). The phase-2 GP->lane
+    // gate ((i>>16)&0xF)==6 only claimed Qd=3 forms and took size16
+    // from Rt bit0 (b12) — grid forms EE40 (q0) / EE20 (.16)
+    // faulted or misdecoded on AE3.
+    if ((i >> 24) & 0xFF) == 0xEE && ((i >> 8) & 0xF) == 0xB && b(4) == 1 && b(0) == 0
+        && (i & 0xF) == 0 && qn < 8
+    {
+        let rt = ((i >> 12) & 0xF) as usize;
+        if rt != 13 && rt != 15 {
+            let esize = if b(22) == 1 { 1 } else if b(5) == 1 { 2 } else { 4 };
+            let to_gp = if esize == 1 { b(23) == 1 } else { b(20) == 1 };
+            let idx = match esize {
+                1 => ((b(16) as usize) << 3) | ((b(21) as usize) << 2) | ((i >> 5) & 3) as usize,
+                2 => ((b(16) as usize) << 2) | ((b(21) as usize) << 1) | (b(6) as usize),
+                _ => b(21) as usize,
+            };
+            return Some(MveKind::VmovLane { to_gp, qd: qn, rt, esize, idx });
+        }
+        // fall through: Rt=13/15 keeps its old fate.
+    }
+    // ---- Phase 3: horizontal reductions + narrowing moves ----
+    // VADDVA/VADDV: 111 U 1111 1 rsz D 1111 0 acc 0 Qm 0 (rsz =
+    // bits19:18: 0=.8,1=.16,2=.32; acc=bit5; src = bits3:1).
+    // VMLAVA/VMLAV: same prefix, size from (bit16,bit8):
+    // (0,1)=.8 (0,0)=.16 (1,0)=.32; Qn = standard field, Qm = bits3:1.
+    // VMAXV/VMINV: 111 U 1110 0 rsz D 1111 min 000 Qm 0 (min=bit7).
+    // Rd = bits15:12 (GP dest, never PC). DDI0553 reduction pseudocode.
+    if ((i >> 29) & 7) == 7 && ((i >> 24) & 0xF) == 0xE && b(6) == 0 && b(4) == 0 && b(0) == 0 {
+        let rd = ((i >> 12) & 0xF) as usize;
+        let src = ((i >> 1) & 7) as usize;
+        let acc = b(5) == 1;
+        let rsz = ((i >> 18) & 3) as usize;
+        if ((i >> 20) & 0xF) == 0xF && b(16) == 1 && b(7) == 0 && ((i >> 8) & 0xF) == 0xF && rsz != 3 && rd != 15 {
+            return Some(MveKind::Reduce {
+                acc, mul: false, minmax: -1, unsigned: u28, esize: 1usize << rsz, rd, qa: src, qb: 0,
+            });
+        }
+        // bits11:9=111 is part of the MLAVA template (GAS grid:
+        // vmlava.s8 EEF2 2F28 / .s16 EEF2 2E28 / .s32 EEF3 2E28) —
+        // without it the arm claimed VFP VMOV-imm EEF7 7A00
+        // (vmov.f32 s15,#1.0, bits11:9=101) and zeroed GP Rd.
+        if ((i >> 20) & 0xF) == 0xF && b(7) == 0 && ((i >> 9) & 7) == 7 && qn < 8 {
+            let msz = match (b(16), b(8)) {
+                (0, 1) => Some(1usize),
+                (0, 0) => Some(2),
+                (1, 0) => Some(4),
+                _ => None,
+            };
+            if let Some(esize) = msz {
+                if rd != 15 {
+                    return Some(MveKind::Reduce {
+                        acc, mul: true, minmax: -1, unsigned: u28, esize, rd, qa: qn, qb: src,
+                    });
+                }
+            }
+        }
+        if ((i >> 20) & 0xF) == 0xE && b(16) == 0 && ((i >> 8) & 0xF) == 0xF && rsz != 3 && rd != 15 {
+            return Some(MveKind::Reduce {
+                acc: false, mul: false, minmax: if b(7) == 1 { 1 } else { 0 },
+                unsigned: u28, esize: 1usize << rsz, rd, qa: src, qb: 0,
+            });
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
+    // Narrowing moves VMOVNB/T + VQMOVNB/T/U: 111 U 1110 0 11 szhi
+    // Vn1 Qd(top=bit12) 1110 fam Qm 1. mode: 0 plain (U=1,17=0,7=1),
+    // 1 sat signed (U=0,17=1,7=0), 2 sat signed->unsigned (0,0,1),
+    // 3 sat unsigned->signed (1,1,0). dst = src/2 lanes (DDI0553).
+    if ((i >> 29) & 7) == 7 && ((i >> 24) & 0xF) == 0xE && b(23) == 0 && b(22) == 0 && sz == 3
+        && b(16) == 1 && ((i >> 8) & 0xF) == 0xE && ((i >> 4) & 7) == 0 && b(0) == 1 && qd < 8 && qm < 8
+    {
+        let mode = match (u28, b(17) == 1, b(7) == 1) {
+            (true, false, true) => Some(0u8),
+            (false, true, false) => Some(1),
+            (false, false, true) => Some(2),
+            (true, true, false) => Some(3),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            let dst_esize = if mode == 0 {
+                if b(18) == 1 { 4 } else { 2 }
+            } else if b(18) == 1 { 2 } else { 1 };
+            return Some(MveKind::NarrowMove { mode, top: b(12) == 1, dst_esize, qd, qm });
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
+    // FP scalar-by-GP (@2op_fp_scalar, .F32 only: bits21:20=11,
+    // bit28=0; QEMU VMUL_fp_scalar/VFMA_scalar/VFMAS_scalar/
+    // VADD_fp_scalar/VSUB_fp_scalar; GAS grid EE35 4E68 ee35 0e41
+    // EE35 1E41 EE34 0F41 EE34 1F41). The integer Scalar arm below
+    // excludes sz==3, which is exactly this FP space. Rm=13/15
+    // UNPREDICTABLE (QEMU do_2op_scalar) -> fall through loud.
+    if b(23) == 0 && ((i >> 24) & 0xF) == 0xE && sz == 3 && !u28 && b(6) == 1 && qd < 8 && qn < 8 {
+        let rm = (i & 0xF) as usize;
+        let opc = (i >> 8) & 0xF;
+        let tail = (i >> 4) & 7;
+        if rm != 13 && rm != 15 {
+            let op = match (opc, b(16), b(12), tail) {
+                (0xE, 1, 0, 6) => Some(0u8), // VMUL.F32 scalar
+                (0xE, 1, 0, 4) => Some(1),   // VFMA.F32 scalar
+                (0xE, 1, 1, 4) => Some(2),   // VFMAS.F32 scalar
+                (0xF, 0, 0, 4) => Some(3),   // VADD.F32 scalar (GAS EE34 0F41)
+                (0xF, 0, 1, 4) => Some(4),   // VSUB.F32 scalar (GAS EE34 1F41; b16=0 — the b16=1,F form is VCMPGE)
+                _ => None,
+            };
+            if let Some(op) = op {
+                return Some(MveKind::FpScalar { op, qd, qn, rm });
+            }
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
+    // FP scalar compare (@vcmp_fp_scalar .F32 set, bit28=0; GAS grid
+    // EE3B 1FCF lt / 0F41 eq / 0FC1 ne / 1F41 ge / 1F61 gt / 1FE1 le).
+    // Cond bits are (b12,b7,b5) as in the integer VCMP; Rm=15 is the
+    // zero operand (AE3 vcmp.f32 lt,q5,zr). Mask field = bits22,15:13
+    // (fused VPST, applied like the integer Vcmp arm).
+    if b(23) == 0 && ((i >> 24) & 0xF) == 0xE && sz == 3 && !u28 && b(16) == 1
+        && ((i >> 8) & 0xF) == 0xF && b(6) == 1 && b(4) == 0
+    {
+        let cond = (b(12) << 2) | (b(7) << 1) | b(5);
+        if matches!(cond, 0 | 2 | 4 | 5 | 6 | 7) {
+            let qn3 = ((i >> 17) & 7) as usize;
+            let mask = ((b(22) << 3) | ((i >> 13) & 7)) as u32;
+            return Some(MveKind::FpCmpScalar { cond, qn: qn3, rm: (i & 0xF) as usize, mask });
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
+    // Scalar shift-by-GP (@shl_scalar, QEMU VSHL/VRSHL/VQSHL/VQRSHL
+    // _scalar): in-place Qd shift by Rm. Size code is bits19:18
+    // (bits21:20=11 fixed); bits17:16 = 01 plain / 11 rounding;
+    // bit7 saturate; bit28 signed (0) / unsigned (1). GAS grid
+    // EE39 5E64 / EE3B 5E64 / EE39 5EE4 / EE35 5E64 / FE39 5E64.
+    if b(23) == 0 && ((i >> 24) & 0xF) == 0xE && b(21) == 1 && b(20) == 1 && b(12) == 1
+        && ((i >> 8) & 0xF) == 0xE && b(6) == 1 && b(5) == 1 && b(4) == 0 && b(16) == 1 && qd < 8
+    {
+        let scode = ((i >> 18) & 3) as usize;
+        let rm = (i & 0xF) as usize;
+        if scode != 3 && rm != 13 && rm != 15 {
+            return Some(MveKind::ShlScalar {
+                sat: b(7) == 1, round: b(17) == 1, signed: !u28, sz: scode, qda: qd, rm,
+            });
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
     // Scalar arith (@2scalar, Rm = bits3:0): b16 split accumulate
     // forms (MLA/MLAHS) from plain (VMLA/VMLAS/VQDMULH...), b12 the
     // subtract/shifted-accumulate variants, bits5:4 the op tail.
@@ -3697,6 +4288,57 @@ fn mve_decode(i: u32) -> Option<MveKind> {
             _ => return None,
         };
         return Some(MveKind::Scalar { op, sz, qd, qn, rm });
+    }
+    // ---- Phase 3 ext: immediate shifts + VMAXNM/VMINNM + VNEG.F32
+    // (must precede Misc1, whose sz1==3 arm hard-returns None here).
+    // imm6 (bits21:16) jointly encodes esize+amount (DDI0553):
+    // right: amt = 2*esizebits-imm6; left: amt = imm6-esizebits.
+    // opc (bits11:8): 0=shr, 2=vrshr (bit9 round), 5=shl, 7=vneg.f32.
+    // NOTE: no b16 gate — imm6 bit0 is amount parity, and requiring it
+    // (the phase-3 grid used only odd amounts) left every even-amount
+    // shift loud (AE3 census §188-lane: vshr.u16 #2 FF9E 0050 et al.).
+    // VNEG/Vcvt stay disjoint via opc 7/6-7 + b7/b4.
+    if matches!((i >> 24) & 0xFF, 0xEF | 0xFF) && b(23) == 1 && b(22) == 0
+        && b(6) == 1 && b(4) == 1 && b(7) == 0 && b(0) == 0 && qd < 8 && qm < 8
+    {
+        let opc = (i >> 8) & 0xF;
+        let imm6 = ((i >> 16) & 0x3F) as i64;
+        if opc == 0 || opc == 2 {
+            let (esize, amt) = if imm6 <= 16 {
+                (1usize, 16 - imm6)
+            } else if imm6 <= 32 {
+                (2, 32 - imm6)
+            } else {
+                (4, 64 - imm6)
+            };
+            if amt >= 1 {
+                return Some(MveKind::ImmShift {
+                    left: false, round: opc == 2, signed: !u28, esize, amt: amt as u32, qd, qm,
+                });
+            }
+        } else if opc == 5 {
+            let (esize, amt) = if imm6 >= 32 {
+                (4usize, imm6 - 32)
+            } else if imm6 >= 16 {
+                (2, imm6 - 16)
+            } else {
+                (1, imm6 - 8)
+            };
+            if amt >= 0 {
+                return Some(MveKind::ImmShift {
+                    left: true, round: false, signed: false, esize, amt: amt as u32, qd, qm,
+                });
+            }
+        }
+        // fall through: unclaimed shapes keep their old fate.
+    }
+    // VMAXNM/VMINNM.F32 vector: FF 00/10 Vn Qd 1111 0101 Qm 0.
+    // sz (bits21:20) selects: 00=max, 10=min — b21 is sz[1], so no
+    // b21==0 gate (it made VMINNM undecodable; AE3 FF20 0F5A).
+    if (i >> 24) == 0xFF && b(23) == 0 && b(22) == 0 && ((i >> 8) & 0xF) == 0xF
+        && ((i >> 4) & 0xF) == 5 && b(0) == 0 && (sz == 0 || sz == 2) && qd < 8 && qn < 8 && qm < 8
+    {
+        return Some(MveKind::FpMaxNm { min: sz == 2, qd, qn, qm });
     }
     // 1-operand misc (VREV/VCLS/VCLZ/VMVN/VABS/VNEG/VQABS/VQNEG):
     // 111111111 D 11 ss CC Qd 0 op1 op2 . 0 Vm 0 — size is bits19:18
@@ -4311,6 +4953,880 @@ fn exec_mve(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1:
             if qc {
                 cpu.regs.fpscr |= FPSCR_QC;
             }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        // ---- Phase 2 exec arms ----
+        MveKind::NarrowImm { mode, top, shift, srcbits, qd, qm } => {
+            // mode: 0 plain s, 1 plain-round, 2 sat s->s, 3 sat u->u,
+            // 4 sat s->u, 5 sat-round s->u, 6 sat-round s->s.
+            let src_signed = mode != 3;
+            let dst_unsigned = matches!(mode, 3 | 4 | 5);
+            let sat = mode >= 2;
+            let round = matches!(mode, 1 | 5 | 6);
+            let srcbytes = (srcbits / 8) as usize;
+            let dstbytes = srcbytes / 2;
+            let dstbits = srcbits / 2;
+            let srccount = 16 / srcbytes;
+            let dstcount = 16 / dstbytes;
+            let dstmask = if dstbits >= 32 { 0xFFFF_FFFF } else { ((1u64 << dstbits) - 1) as u32 };
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut qc = false;
+            for e in 0..dstcount {
+                let inhalf = if top { e >= srccount } else { e < srccount };
+                if !inhalf || !mve_active(mask, dstbytes, e) {
+                    continue;
+                }
+                let vraw = crate::cpu::regs::q_elem(&src, srcbytes, e % srccount);
+                let (shifted, _) = mve_shift_elem(vraw, srcbits, -(shift as i64), src_signed, false, round);
+                let r = if !sat {
+                    shifted & dstmask
+                } else if dst_unsigned {
+                    let v = if src_signed { crate::cpu::regs::sx_bits(shifted, srcbits) } else { shifted as i64 };
+                    if v < 0 {
+                        qc = true;
+                        0
+                    } else if v as u64 > dstmask as u64 {
+                        qc = true;
+                        dstmask
+                    } else {
+                        v as u32
+                    }
+                } else {
+                    let v = crate::cpu::regs::sx_bits(shifted, srcbits);
+                    let (r, q) = mve_sat_s(v, dstbits);
+                    qc |= q;
+                    r
+                };
+                crate::cpu::regs::q_set_elem(&mut out, dstbytes, e, r & dstmask);
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::WidenImm { unsigned, top, shift, srcbits, qd, qm } => {
+            let srcbytes = (srcbits / 8) as usize;
+            let dstbytes = srcbytes * 2;
+            let dstcount = 16 / dstbytes;
+            let dstmask = if srcbits * 2 >= 32 { 0xFFFF_FFFF } else { ((1u64 << (srcbits * 2)) - 1) as u32 };
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            for e in 0..dstcount {
+                if !mve_active(mask, dstbytes, e) {
+                    continue;
+                }
+                let si = e + if top { dstcount } else { 0 };
+                let vraw = crate::cpu::regs::q_elem(&src, srcbytes, si);
+                let v = if unsigned { vraw as i64 } else { crate::cpu::regs::sx_bits(vraw, srcbits) };
+                let r = ((v << shift) as u32) & dstmask;
+                crate::cpu::regs::q_set_elem(&mut out, dstbytes, e, r);
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::ShiftIns { left, esize, shift, qd, qm } => {
+            let bits = (esize * 8) as u32;
+            let emask: u32 = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let sv = crate::cpu::regs::q_elem(&src, esize, e);
+                let dv = crate::cpu::regs::q_elem(&out, esize, e);
+                let r = if shift == 0 {
+                    sv
+                } else if left {
+                    ((sv << shift) & emask) | (dv & ((1u64 << shift) - 1) as u32)
+                } else {
+                    (sv >> shift) | (dv & (((emask as u64) << (bits - shift)) as u32 & emask))
+                };
+                crate::cpu::regs::q_set_elem(&mut out, esize, e, r & emask);
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vmull { unsigned, top, sz, qd, qn, qm } => {
+            let srcbytes = 1usize << sz;
+            let srcbits = (srcbytes * 8) as u32;
+            let dstbytes = srcbytes * 2;
+            let dstcount = 16 / dstbytes;
+            let dstmask: u32 = if srcbits * 2 >= 32 { 0xFFFF_FFFF } else { ((1u64 << (srcbits * 2)) - 1) as u32 };
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            for e in 0..dstcount {
+                if !mve_active(mask, dstbytes, e) {
+                    continue;
+                }
+                let si = e + if top { dstcount } else { 0 };
+                let av = crate::cpu::regs::q_elem(&n, srcbytes, si);
+                let bv = crate::cpu::regs::q_elem(&m, srcbytes, si);
+                let p = if unsigned {
+                    (av as u64) * (bv as u64)
+                } else {
+                    (crate::cpu::regs::sx_bits(av, srcbits) * crate::cpu::regs::sx_bits(bv, srcbits)) as u64
+                };
+                if dstbytes >= 8 {
+                    // 64-bit dst lanes: q_elem/q_set_elem masks overflow
+                    // at esize 8; write the u64 page directly.
+                    out[2 * e] = p as u32;
+                    out[2 * e + 1] = (p >> 32) as u32;
+                } else {
+                    crate::cpu::regs::q_set_elem(&mut out, dstbytes, e, (p as u32) & dstmask);
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::VfmaVec { qd, qn, qm } => {
+            let fpscr0 = cpu.regs.fpscr;
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let (r, fl) = fpu_fma(fpscr0, crate::cpu::regs::q_elem(&out, 4, e), crate::cpu::regs::q_elem(&n, 4, e), crate::cpu::regs::q_elem(&m, 4, e), false, false);
+                flags |= fl;
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::VcvtVec { to_f32, unsigned, qd, qm } => {
+            let fpscr0 = cpu.regs.fpscr;
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let sv = crate::cpu::regs::q_elem(&src, 4, e);
+                let (r, fl) = if to_f32 {
+                    let v = if unsigned { sv as f64 } else { (sv as i32) as f64 };
+                    dp_to_f32(v.to_bits(), fpscr0)
+                } else {
+                    let (dpbits, _) = f32_to_dp(sv, fpscr0);
+                    dp_to_int(dpbits, fpscr0, !unsigned, 0)
+                };
+                flags |= fl;
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::VmovLane { to_gp, qd, rt, esize, idx } => {
+            if to_gp {
+                let out = cpu.regs.q_read(qd);
+                cpu.regs.r[rt] = crate::cpu::regs::q_elem(&out, esize, idx);
+            } else {
+                let emask: u32 = if esize >= 4 { 0xFFFF_FFFF } else { ((1u32 << (esize * 8)) - 1) };
+                let v = rr(cpu, rt, pc) & emask;
+                let mut out = cpu.regs.q_read(qd);
+                crate::cpu::regs::q_set_elem(&mut out, esize, idx, v);
+                cpu.regs.q_write(qd, out);
+            }
+        }
+        // ---- Phase 3 exec arms ----
+        MveKind::StructLdSt { load, n, lane, w, rn, qd, esize } => {
+            // Beat-slice deinterleave (DDI0553 VLD2/VLD4): lane L covers
+            // per-register element slice [L*slice,(L+1)*slice); memory
+            // column offset = L*slice*n*esize. Inactive load lanes zero,
+            // inactive store lanes skip (VLDR/VSTR law).
+            let vlmax = 16 / esize;
+            let slice = vlmax / n;
+            let base = rr(cpu, rn, pc);
+            let mut col = base.wrapping_add((lane * slice * n * esize) as u32);
+            let mut outs: Vec<[u32; 4]> = (0..n).map(|r| cpu.regs.q_read(qd + r)).collect();
+            for jj in 0..slice {
+                let j = lane * slice + jj;
+                for r in 0..n {
+                    if mve_active(mask, esize, j) {
+                        if load {
+                            let mut raw = 0u32;
+                            for k in 0..esize {
+                                raw |= (mem.read8(col.wrapping_add(k as u32)) as u32) << (8 * k);
+                            }
+                            crate::cpu::regs::q_set_elem(&mut outs[r], esize, j, raw);
+                        } else {
+                            let v = crate::cpu::regs::q_elem(&outs[r], esize, j);
+                            for k in 0..esize {
+                                mem.write8(col.wrapping_add(k as u32), ((v >> (8 * k)) & 0xFF) as u8);
+                            }
+                        }
+                    } else if load {
+                        crate::cpu::regs::q_set_elem(&mut outs[r], esize, j, 0);
+                    }
+                    col = col.wrapping_add(esize as u32);
+                }
+            }
+            if load {
+                for r in 0..n {
+                    let o = outs[r];
+                    cpu.regs.q_write(qd + r, o);
+                }
+            }
+            if w {
+                cpu.regs.r[rn] = base.wrapping_add((vlmax * n * esize) as u32);
+            }
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Gather { load, rn, qd, qm, esize, msize, signed, uxtw } => {
+            // VLDRB/H/W + VSTRB/H/W (DDI0553): address per active lane
+            // = Rn + (Qm[i] << (uxtw ? log2(msize) : 0)). Transfers are
+            // msize bytes; loads extend (sign when signed) to esize
+            // lanes, stores write the low msize bytes. Inactive load
+            // lanes zero, inactive store lanes skip.
+            let base = rr(cpu, rn, pc);
+            let idxv = cpu.regs.q_read(qm);
+            let sh = if uxtw { msize.trailing_zeros() } else { 0 };
+            let mut out = cpu.regs.q_read(qd);
+            if esize >= 8 {
+                // VLDRD/VSTRD gather (.64 lanes): full 64-bit indices,
+                // 8-byte transfers through the word pair directly.
+                for e in 0..2 {
+                    let ix = (idxv[2 * e] as u64) | ((idxv[2 * e + 1] as u64) << 32);
+                    let addr = base.wrapping_add((ix << sh) as u32);
+                    if mve_active(mask, 8, e) {
+                        if load {
+                            for k in 0..8 {
+                                let byte = mem.read8(addr.wrapping_add(k as u32));
+                                let wi = 2 * e + (k >> 2) as usize;
+                                let bs = (k & 3) * 8;
+                                out[wi] = (out[wi] & !(0xFFu32 << bs)) | ((byte as u32) << bs);
+                            }
+                        } else {
+                            for k in 0..8 {
+                                let wi = 2 * e + (k >> 2) as usize;
+                                let byte = ((out[wi] >> ((k & 3) * 8)) & 0xFF) as u8;
+                                mem.write8(addr.wrapping_add(k as u32), byte);
+                            }
+                        }
+                    } else if load {
+                        out[2 * e] = 0;
+                        out[2 * e + 1] = 0;
+                    }
+                }
+                if load {
+                    cpu.regs.q_write(qd, out);
+                }
+                mve_advance_vpt(cpu);
+                adv(cpu, pc, 4);
+                return true;
+            }
+            for e in 0..(16 / esize) {
+                let ix = crate::cpu::regs::q_elem(&idxv, esize, e);
+                let addr = base.wrapping_add(ix << sh);
+                if mve_active(mask, esize, e) {
+                    if load {
+                        let mut raw = 0u32;
+                        for k in 0..msize {
+                            raw |= (mem.read8(addr.wrapping_add(k as u32)) as u32) << (8 * k);
+                        }
+                        let v = if signed {
+                            crate::cpu::regs::sx_bits(raw, (msize * 8) as u32) as u32
+                        } else {
+                            raw
+                        };
+                        crate::cpu::regs::q_set_elem(&mut out, esize, e, v);
+                    } else {
+                        let v = crate::cpu::regs::q_elem(&out, esize, e);
+                        for k in 0..msize {
+                            mem.write8(addr.wrapping_add(k as u32), ((v >> (8 * k)) & 0xFF) as u8);
+                        }
+                    }
+                } else if load {
+                    crate::cpu::regs::q_set_elem(&mut out, esize, e, 0);
+                }
+            }
+            if load {
+                cpu.regs.q_write(qd, out);
+            }
+            mve_advance_vpt(cpu);
+        }
+        MveKind::SgImm { load, w, qd, qm, offset, esize } => {
+            // Vector-base immediate (QEMU DO_VLDR_SG/DO_VSTR_SG with
+            // ADDR_ADD, base=offset): addr[e] = Qm[e] + offset; the
+            // wb form stores addr back into Qm[e] for every lane.
+            // .64 lanes pair up on the even .32 word of Qm (DO_*64_SG).
+            let base = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut base_out = base;
+            if esize >= 8 {
+                for pair in 0..2usize {
+                    let paddr = base[2 * pair].wrapping_add(offset as u32);
+                    if w {
+                        base_out[2 * pair] = paddr;
+                    }
+                    for hk in 0..2usize {
+                        let e = 2 * pair + hk;
+                        let addr = paddr.wrapping_add((4 * hk) as u32);
+                        let wi = e;
+                        if mve_active(mask, 8, pair) {
+                            if load {
+                                for k in 0..4usize {
+                                    let byte = mem.read8(addr.wrapping_add(k as u32));
+                                    let bs = k * 8;
+                                    out[wi] = (out[wi] & !(0xFFu32 << bs)) | ((byte as u32) << bs);
+                                }
+                            } else {
+                                for k in 0..4usize {
+                                    let byte = ((out[wi] >> (k * 8)) & 0xFF) as u8;
+                                    mem.write8(addr.wrapping_add(k as u32), byte);
+                                }
+                            }
+                        } else if load {
+                            out[wi] = 0;
+                        }
+                    }
+                }
+            } else {
+                for e in 0..(16 / esize) {
+                    let addr = crate::cpu::regs::q_elem(&base, esize, e).wrapping_add(offset as u32);
+                    if w {
+                        crate::cpu::regs::q_set_elem(&mut base_out, esize, e, addr);
+                    }
+                    if mve_active(mask, esize, e) {
+                        if load {
+                            let mut raw = 0u32;
+                            for k in 0..esize {
+                                raw |= (mem.read8(addr.wrapping_add(k as u32)) as u32) << (8 * k);
+                            }
+                            crate::cpu::regs::q_set_elem(&mut out, esize, e, raw);
+                        } else {
+                            let v = crate::cpu::regs::q_elem(&out, esize, e);
+                            for k in 0..esize {
+                                mem.write8(addr.wrapping_add(k as u32), ((v >> (8 * k)) & 0xFF) as u8);
+                            }
+                        }
+                    } else if load {
+                        crate::cpu::regs::q_set_elem(&mut out, esize, e, 0);
+                    }
+                }
+            }
+            if load {
+                cpu.regs.q_write(qd, out);
+            }
+            if w {
+                cpu.regs.q_write(qm, base_out);
+            }
+            mve_advance_vpt(cpu);
+        }
+        MveKind::FpScalar { op, qd, qn, rm } => {
+            // FP scalar-by-GP (.F32): Rm broadcasts to every lane.
+            // VFMA = Qn*Rm+Qd, VFMAS = Qn*Qd+Rm, both fused.
+            let fpscr0 = cpu.regs.fpscr;
+            let n = cpu.regs.q_read(qn);
+            let mut out = cpu.regs.q_read(qd);
+            let rmv = rr(cpu, rm, pc);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let nv = crate::cpu::regs::q_elem(&n, 4, e);
+                let dv = crate::cpu::regs::q_elem(&out, 4, e);
+                let (r, fl) = match op {
+                    0 => fpu_mul(fpscr0, nv, rmv, false),
+                    1 => fpu_fma(fpscr0, dv, nv, rmv, false, false),
+                    2 => fpu_fma(fpscr0, rmv, nv, dv, false, false),
+                    3 => fpu_add(fpscr0, nv, rmv, false),
+                    _ => fpu_add(fpscr0, nv, rmv, true),
+                };
+                flags |= fl;
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::FpCmpScalar { cond, qn, rm, mask: vmask } => {
+            // FP scalar compare (.F32): Qn lanes vs Rm broadcast
+            // (Rm=15 is +0.0). Exact compare via the f32->f64 dp
+            // round-trip (FpMaxNm precedent); unordered lanes make
+            // NE true and every other condition false (IEEE).
+            let fpscr0 = cpu.regs.fpscr;
+            let n = cpu.regs.q_read(qn);
+            let rmv = if rm == 15 { 0 } else { rr(cpu, rm, pc) };
+            let mut beat: u32 = 0;
+            for e in 0..4 {
+                let av = fpu_flush(crate::cpu::regs::q_elem(&n, 4, e), fpscr0);
+                let bv = fpu_flush(rmv, fpscr0);
+                let (ad, _) = f32_to_dp(av, fpscr0);
+                let (bd, _) = f32_to_dp(bv, fpscr0);
+                let (x, y) = (f64::from_bits(ad), f64::from_bits(bd));
+                let r = match cond {
+                    0 => x == y,
+                    2 => x != y,
+                    4 => x >= y,
+                    5 => x > y,
+                    6 => x < y,
+                    _ => x <= y,
+                };
+                if r {
+                    beat |= 0xF << (e * 4);
+                }
+            }
+            let p0 = (beat as u16) & mask;
+            cpu.regs.vpr = (cpu.regs.vpr & !0xFFFF) | p0 as u32;
+            mve_advance_vpt(cpu);
+            if vmask != 0 {
+                cpu.regs.vpr = (cpu.regs.vpr & 0xFFFF) | (vmask << 16) | (vmask << 20);
+            }
+        }
+        MveKind::ShlScalar { sat, round, signed, sz, qda, rm } => {
+            // In-place scalar shift: Qd lanes shifted by the GP Rm
+            // amount (masked + sign-extended at element size).
+            let esize = 1usize << sz;
+            let bits = (esize * 8) as u32;
+            let emask: u32 = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+            let amt = crate::cpu::regs::sx_bits(rr(cpu, rm, pc) & emask, bits);
+            let mut out = cpu.regs.q_read(qda);
+            let mut qc = false;
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let (r, q) = mve_shift_elem(crate::cpu::regs::q_elem(&out, esize, e), bits, amt, signed, sat, round);
+                qc |= q;
+                crate::cpu::regs::q_set_elem(&mut out, esize, e, r);
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qda, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Reduce { acc, mul, minmax, unsigned, esize, rd, qa, qb } => {
+            // Horizontal reductions (DDI0553): only active lanes fold.
+            // Add/mul accumulate in 64-bit, truncated to 32-bit Rd.
+            // Max/min with no active lane yields 0 (DDI-undefined case;
+            // compiler code never observes it under a live VPT).
+            let bits = (esize * 8) as u32;
+            let a = cpu.regs.q_read(qa);
+            let bsrc = if mul { cpu.regs.q_read(qb) } else { a };
+            let mut result: u32 = if acc && minmax < 0 { rr(cpu, rd, pc) } else { 0 };
+            let mut acc_s: i64 = result as i32 as i64;
+            let mut acc_u: u64 = result as u64;
+            let mut best_s: i64 = 0;
+            let mut best_u: u32 = 0;
+            let mut seen = false;
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let av = crate::cpu::regs::q_elem(&a, esize, e);
+                let bv = crate::cpu::regs::q_elem(&bsrc, esize, e);
+                if minmax >= 0 {
+                    if unsigned {
+                        if !seen || (minmax == 0 && av > best_u) || (minmax == 1 && av < best_u) {
+                            best_u = av;
+                            seen = true;
+                        }
+                    } else {
+                        let sx = crate::cpu::regs::sx_bits(av, bits);
+                        if !seen || (minmax == 0 && sx > best_s) || (minmax == 1 && sx < best_s) {
+                            best_s = sx;
+                            seen = true;
+                        }
+                    }
+                } else if mul {
+                    if unsigned {
+                        acc_u = acc_u.wrapping_add((av as u64) * (bv as u64));
+                    } else {
+                        acc_s = acc_s.wrapping_add(crate::cpu::regs::sx_bits(av, bits) * crate::cpu::regs::sx_bits(bv, bits));
+                    }
+                } else if unsigned {
+                    acc_u = acc_u.wrapping_add(av as u64);
+                } else {
+                    acc_s = acc_s.wrapping_add(crate::cpu::regs::sx_bits(av, bits));
+                }
+            }
+            result = if minmax >= 0 {
+                if !seen {
+                    0
+                } else if unsigned {
+                    best_u
+                } else {
+                    best_s as u32
+                }
+            } else if unsigned {
+                acc_u as u32
+            } else {
+                acc_s as u32
+            };
+            cpu.regs.r[rd] = result;
+            mve_advance_vpt(cpu);
+        }
+        MveKind::ComplexFp { op, rot, qd, qn, qm } => {
+            // VCADD/VCMUL/VCMLA.F32 (DDI0553): complex pairs are
+            // (even,odd) .32 lanes; rot rotates the Qm operand by
+            // rot*90 degrees CCW first. Unfused mul-then-add rounding
+            // (VCMLA is NOT single-rounding FMA on silicon).
+            let fpscr0 = cpu.regs.fpscr;
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut flags = 0u32;
+            let rot_pair = |re: u32, im: u32| -> (u32, u32) {
+                match rot {
+                    1 => (im ^ 0x8000_0000, re),
+                    2 => (re ^ 0x8000_0000, im ^ 0x8000_0000),
+                    3 => (im, re ^ 0x8000_0000),
+                    _ => (re, im),
+                }
+            };
+            for p in 0..2 {
+                if !mve_active(mask, 4, 2 * p) || !mve_active(mask, 4, 2 * p + 1) {
+                    continue;
+                }
+                let (an_re, an_im) = (
+                    crate::cpu::regs::q_elem(&n, 4, 2 * p),
+                    crate::cpu::regs::q_elem(&n, 4, 2 * p + 1),
+                );
+                let (bm_re0, bm_im0) = (
+                    crate::cpu::regs::q_elem(&m, 4, 2 * p),
+                    crate::cpu::regs::q_elem(&m, 4, 2 * p + 1),
+                );
+                let (bm_re, bm_im) = rot_pair(bm_re0, bm_im0);
+                let (r_re, r_im) = match op {
+                    0 => {
+                        let (a, f1) = fpu_add(fpscr0, an_re, bm_re, false);
+                        let (b, f2) = fpu_add(fpscr0, an_im, bm_im, false);
+                        flags |= f1 | f2;
+                        (a, b)
+                    }
+                    1 => {
+                        let (p1, f1) = fpu_mul(fpscr0, an_re, bm_re, false);
+                        let (p2, f2) = fpu_mul(fpscr0, an_im, bm_im, false);
+                        let (q1, f3) = fpu_mul(fpscr0, an_re, bm_im, false);
+                        let (q2, f4) = fpu_mul(fpscr0, an_im, bm_re, false);
+                        let (a, f5) = fpu_add(fpscr0, p1, p2, true);
+                        let (b, f6) = fpu_add(fpscr0, q1, q2, false);
+                        flags |= f1 | f2 | f3 | f4 | f5 | f6;
+                        (a, b)
+                    }
+                    _ => {
+                        let acc_re = crate::cpu::regs::q_elem(&out, 4, 2 * p);
+                        let acc_im = crate::cpu::regs::q_elem(&out, 4, 2 * p + 1);
+                        let (p1, f1) = fpu_mul(fpscr0, an_re, bm_re, false);
+                        let (p2, f2) = fpu_mul(fpscr0, an_im, bm_im, false);
+                        let (q1, f3) = fpu_mul(fpscr0, an_re, bm_im, false);
+                        let (q2, f4) = fpu_mul(fpscr0, an_im, bm_re, false);
+                        let (t1, f5) = fpu_add(fpscr0, p1, p2, true);
+                        let (t2, f6) = fpu_add(fpscr0, q1, q2, false);
+                        let (a, f7) = fpu_add(fpscr0, acc_re, t1, false);
+                        let (b, f8) = fpu_add(fpscr0, acc_im, t2, false);
+                        flags |= f1 | f2 | f3 | f4 | f5 | f6 | f7 | f8;
+                        (a, b)
+                    }
+                };
+                crate::cpu::regs::q_set_elem(&mut out, 4, 2 * p, r_re);
+                crate::cpu::regs::q_set_elem(&mut out, 4, 2 * p + 1, r_im);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::FpArith { op, qd, qn, qm } => {
+            let fpscr0 = cpu.regs.fpscr;
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let (r, f) = match op {
+                    0 => fpu_add(fpscr0, crate::cpu::regs::q_elem(&n, 4, e), crate::cpu::regs::q_elem(&m, 4, e), false),
+                    1 => fpu_add(fpscr0, crate::cpu::regs::q_elem(&n, 4, e), crate::cpu::regs::q_elem(&m, 4, e), true),
+                    2 => fpu_mul(fpscr0, crate::cpu::regs::q_elem(&n, 4, e), crate::cpu::regs::q_elem(&m, 4, e), false),
+                    _ => fpu_fma(fpscr0, crate::cpu::regs::q_elem(&out, 4, e), crate::cpu::regs::q_elem(&n, 4, e), crate::cpu::regs::q_elem(&m, 4, e), true, false),
+                };
+                flags |= f;
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::NarrowMove { mode, top, dst_esize, qd, qm } => {
+            // VMOVNB/T + VQMOVNB/T/U (DDI0553): dst lanes (bottom or
+            // top half) = narrow(src lanes 0..half) from 2x-sized src
+            // elements. mode 0 plain truncate, 1 sat s->s, 2 sat s->u,
+            // 3 sat u->s. Saturation sets FPSCR.QC.
+            let src_esize = dst_esize * 2;
+            let dstbits = (dst_esize * 8) as u32;
+            let dstcount = 16 / dst_esize;
+            let half = dstcount / 2;
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut qc = false;
+            for k in 0..half {
+                let di = k + if top { half } else { 0 };
+                if !mve_active(mask, dst_esize, di) {
+                    continue;
+                }
+                let sval: u32 = if src_esize >= 8 {
+                    // .64 src lane: narrow takes its low 32 bits.
+                    src[2 * k]
+                } else {
+                    crate::cpu::regs::q_elem(&src, src_esize, k)
+                };
+                let srcbits = (src_esize * 8) as u32;
+                let r = match mode {
+                    0 => sval & ((1u64 << dstbits) - 1) as u32,
+                    1 => {
+                        let (v, q) = mve_sat_s(crate::cpu::regs::sx_bits(sval, srcbits), dstbits);
+                        qc |= q;
+                        v
+                    }
+                    2 => {
+                        let v = crate::cpu::regs::sx_bits(sval, srcbits);
+                        let dmax = ((1u64 << dstbits) - 1) as i64;
+                        if v < 0 {
+                            qc = true;
+                            0
+                        } else if v > dmax {
+                            qc = true;
+                            dmax as u32
+                        } else {
+                            v as u32
+                        }
+                    }
+                    _ => {
+                        let v = sval as i64;
+                        let dmax: i64 = if dstbits >= 32 { i32::MAX as i64 } else { (1i64 << (dstbits - 1)) - 1 };
+                        if v > dmax {
+                            qc = true;
+                            dmax as u32
+                        } else {
+                            v as u32
+                        }
+                    }
+                };
+                crate::cpu::regs::q_set_elem(&mut out, dst_esize, di, r);
+            }
+            if qc {
+                cpu.regs.fpscr |= FPSCR_QC;
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vidup { dec, qd, rt, esize, code } => {
+            // Elem[i] = Rt +/- i*(1<<code), truncated to esize (DDI0553).
+            let bits = (esize * 8) as u32;
+            let emask: u32 = if bits >= 32 { 0xFFFF_FFFF } else { ((1u64 << bits) - 1) as u32 };
+            let start = rr(cpu, rt, pc) & emask;
+            let step = 1u32 << code;
+            let mut out = cpu.regs.q_read(qd);
+            for e in 0..(16 / esize) {
+                if mve_active(mask, esize, e) {
+                    let d = (e as u32).wrapping_mul(step);
+                    let v = if dec { start.wrapping_sub(d) } else { start.wrapping_add(d) } & emask;
+                    crate::cpu::regs::q_set_elem(&mut out, esize, e, v);
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Viwdup { dec, qd, rn, rm, esize, code } => {
+            // offset=Rn; per element: store offset, then advance with
+            // wrap at Rm (VIWDUP: +step, ==Rm -> 0; VDWDUP: at 0 ->
+            // Rm first, then -step). Rn written back after all
+            // elements (advance is unconditional, QEMU do_viwdup).
+            let step = 1u32 << code;
+            let wrap = rr(cpu, rm, pc);
+            let mut offset = rr(cpu, rn, pc);
+            let mut out = cpu.regs.q_read(qd);
+            for e in 0..(16 / esize) {
+                if mve_active(mask, esize, e) {
+                    crate::cpu::regs::q_set_elem(&mut out, esize, e, offset);
+                }
+                offset = if dec {
+                    let o = if offset == 0 { wrap } else { offset };
+                    o.wrapping_sub(step)
+                } else {
+                    let o = offset.wrapping_add(step);
+                    if o == wrap { 0 } else { o }
+                };
+            }
+            cpu.regs.q_write(qd, out);
+            cpu.regs.r[rn] = offset;
+            mve_advance_vpt(cpu);
+        }
+        MveKind::Vshlc { qd, rt, imm } => {
+            // 32-bit lanes: lane = (old << imm) | next imm bits of the
+            // Rt carry word; carry shifts right per active lane.
+            let mut carry: u64 = rr(cpu, rt, pc) as u64;
+            let mut out = cpu.regs.q_read(qd);
+            let cmask: u32 = if imm >= 32 { 0xFFFF_FFFF } else { ((1u64 << imm) - 1) as u32 };
+            for e in 0..4 {
+                if mve_active(mask, 4, e) {
+                    let old = crate::cpu::regs::q_elem(&out, 4, e);
+                    let shifted = if imm >= 32 { 0 } else { old << imm };
+                    crate::cpu::regs::q_set_elem(&mut out, 4, e, shifted | (carry as u32 & cmask));
+                    carry >>= imm.min(63);
+                }
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::ImmShift { left, round, signed, esize, amt, qd, qm } => {
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let bits = (esize * 8) as u32;
+            for e in 0..(16 / esize) {
+                if !mve_active(mask, esize, e) {
+                    continue;
+                }
+                let a = if left { amt as i64 } else { -(amt as i64) };
+                let (r, _) = mve_shift_elem(crate::cpu::regs::q_elem(&src, esize, e), bits, a, signed, false, round);
+                crate::cpu::regs::q_set_elem(&mut out, esize, e, r);
+            }
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::FpMaxNm { min, qd, qn, qm } => {
+            // VMAXNM/VMINNM.F32 (DDI0553; rsemu FPMaxNum): only a QUIET
+            // NaN yields the other operand unchanged; an SNaN propagates
+            // quieted + IOC even against a number; two quiet NaNs
+            // propagate the first, quieted.
+            let fpscr0 = cpu.regs.fpscr;
+            let n = cpu.regs.q_read(qn);
+            let m = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let av = fpu_flush(crate::cpu::regs::q_elem(&n, 4, e), fpscr0);
+                let bv = fpu_flush(crate::cpu::regs::q_elem(&m, 4, e), fpscr0);
+                let a_nan = av & 0x7F80_0000 == 0x7F80_0000 && av & 0x7FFF_FF != 0;
+                let b_nan = bv & 0x7F80_0000 == 0x7F80_0000 && bv & 0x7FFF_FF != 0;
+                let a_snan = a_nan && av & 0x0040_0000 == 0;
+                let b_snan = b_nan && bv & 0x0040_0000 == 0;
+                let r = if a_snan || b_snan {
+                    flags |= FPSCR_IOC;
+                    if a_snan { av | 0x0040_0000 } else { bv | 0x0040_0000 }
+                } else if a_nan && b_nan {
+                    av | 0x0040_0000
+                } else if a_nan {
+                    bv
+                } else if b_nan {
+                    av
+                } else {
+                    // Exact compare via f64 round-trip (f32 values are
+                    // exact in f64); +/-0 sign law for equal zeros.
+                    let (ad, _) = f32_to_dp(av, fpscr0);
+                    let (bd, _) = f32_to_dp(bv, fpscr0);
+                    let (x, y) = (f64::from_bits(ad), f64::from_bits(bd));
+                    if x == y {
+                        if x == 0.0 {
+                            if min {
+                                av | bv
+                            } else {
+                                av & bv
+                            }
+                        } else {
+                            av
+                        }
+                    } else if (x > y) != min {
+                        av
+                    } else {
+                        bv
+                    }
+                };
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::FpNeg { qd, qm } => {
+            let mut out = cpu.regs.q_read(qd);
+            let src = cpu.regs.q_read(qm);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let v = crate::cpu::regs::q_elem(&src, 4, e);
+                let snan = v & 0x7F80_0000 == 0x7F80_0000 && v & 0x7FFF_FF != 0 && v & 0x0040_0000 == 0;
+                let r = if snan {
+                    flags |= FPSCR_IOC;
+                    v ^ 0x8000_0000 | 0x0040_0000
+                } else {
+                    v ^ 0x8000_0000
+                };
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
+            cpu.regs.q_write(qd, out);
+            mve_advance_vpt(cpu);
+        }
+        MveKind::VrintVec { mode, qd, qm } => {
+            // VRINTA/N/P/M/Z/X.F32 vector (DDI0553): lane-wise mirror
+            // of the scalar FE/plain arms — A ties-away, N ties-even,
+            // P ceil, M floor, Z trunc (none signal IXC); X rounds by
+            // FPSCR.RMode and signals IXC on inexact. SNaN quiets +
+            // IOC; QNaN/Inf pass through. Rounding via f64 is exact:
+            // |x|>=2^23 is already integral in f32.
+            let fpscr0 = cpu.regs.fpscr;
+            let src = cpu.regs.q_read(qm);
+            let mut out = cpu.regs.q_read(qd);
+            let mut flags = 0u32;
+            for e in 0..4 {
+                if !mve_active(mask, 4, e) {
+                    continue;
+                }
+                let v = fpu_flush(crate::cpu::regs::q_elem(&src, 4, e), fpscr0);
+                let r = if f32_nan(v) {
+                    if f32_snan(v) {
+                        flags |= FPSCR_IOC;
+                    }
+                    v | 0x0040_0000
+                } else if f32_inf(v) {
+                    v
+                } else {
+                    let x = f64::from_bits(f32_to_dp(v, fpscr0).0);
+                    let y = if x.abs() >= 8388608.0 {
+                        x
+                    } else {
+                        match mode {
+                            0 => if x >= 0.0 { (x + 0.5).floor() } else { (x - 0.5).ceil() },
+                            1 => x.round_ties_even(),
+                            2 => x.ceil(),
+                            3 => x.floor(),
+                            4 => x.trunc(),
+                            _ => match fpu_rmode(fpscr0) {
+                                0 => x.round_ties_even(),
+                                1 => x.ceil(),
+                                2 => x.floor(),
+                                _ => x.trunc(),
+                            },
+                        }
+                    };
+                    if mode == 5 && y != x {
+                        flags |= FPSCR_IXC;
+                    }
+                    (y as f32).to_bits()
+                };
+                crate::cpu::regs::q_set_elem(&mut out, 4, e, r);
+            }
+            cpu.regs.fpscr |= flags;
             cpu.regs.q_write(qd, out);
             mve_advance_vpt(cpu);
         }
@@ -5035,7 +6551,7 @@ pub fn exec32(
                 if size == 4 && !signed {
                     let v = mem.read32(addr);
                     cpu.regs.r[15] = v;
-                    return branch(cpu, sys, mem, v, pc, op1, op2, 4);
+                    return branch_k(cpu, sys, mem, v, pc, op1, op2, 4, BR_BX);
                 }
                 adv(cpu, pc, 4); // PLD/PLI literal: hint, writes nothing
                 return true;
@@ -5061,7 +6577,7 @@ pub fn exec32(
                     let addr = rr(cpu, rn, pc).wrapping_add(imm12);
                     let v = mem.read32(addr);
                     cpu.regs.r[15] = v;
-                    return branch(cpu, sys, mem, v, pc, op1, op2, 4);
+                    return branch_k(cpu, sys, mem, v, pc, op1, op2, 4, BR_BX);
                 }
                 if is_load {
                     adv(cpu, pc, 4); // PLD/PLI (byte/half/signed spaces)
@@ -5118,11 +6634,17 @@ pub fn exec32(
             if is_load {
                 if rt == 15 {
                     if size != 4 {
-                        return fault(cpu, sys, mem, pc, op1, op2, 4);
+                        // Rt=PC on a non-word register-offset load is a
+                        // preload hint, not a load (DDI 0403 LDRB
+                        // (register): Rt == '1111' SEE PLD; LDRH/LDRSB/
+                        // LDRSH register: PLI / unallocated hints). Hints
+                        // generate no exceptions and touch no memory.
+                        adv(cpu, pc, 4);
+                        return true;
                     }
                     cpu.regs.r[15] = mem.read32(addr);
                     let t = cpu.regs.r[15];
-                    return branch(cpu, sys, mem, t, pc, op1, op2, 4);
+                    return branch_k(cpu, sys, mem, t, pc, op1, op2, 4, BR_BX);
                 }
                 cpu.regs.r[rt] = match (size, signed) {
                     (1, false) => mem.read8(addr) as u32,
@@ -5159,6 +6681,24 @@ pub fn exec32(
         let addr = if p == 1 { base.wrapping_add(off) } else { base };
         let _unpriv = if (o2 & 0xF00) == 0xE00 { Some(UnprivAccess::arm()) } else { None };
         if is_load {
+            // Non-word Rt=PC hints must be claimed BEFORE any load: a
+            // hint touches no memory, so reading first would latch a
+            // bad-access/BusFault for a preload to an unmapped (or
+            // FIFO) address that silicon silently discards.
+            if rt == 15 && (size != 4 || signed) {
+                // Non-word Rt=PC in imm8-PUW form: only P=1,U=0,W=0 is
+                // a defined encoding (PLD (immediate) T2 for LDRB,
+                // PLI for LDRSB, unallocated hint for LDRH/LDRSH —
+                // DDI 0403 A7.7.93; hints touch no memory and never
+                // write back). Every other PUW pattern with Rt=PC is
+                // UNPREDICTABLE (`t == 15 && (P == '0' || U == '1' ||
+                // W == '1')`) and stays a loud decoder fault.
+                if p == 1 && u == 0 && w == 0 {
+                    adv(cpu, pc, 4);
+                    return true;
+                }
+                return fault(cpu, sys, mem, pc, op1, op2, 4);
+            }
             let v = match size {
                 1 => mem.read8(addr) as u32,
                 2 => mem.read16(addr) as u32,
@@ -5166,14 +6706,11 @@ pub fn exec32(
             };
             let v = if signed { sx(v, size * 8) } else { v };
             if rt == 15 {
-                if size != 4 || signed {
-                    return fault(cpu, sys, mem, pc, op1, op2, 4);
-                }
                 cpu.regs.r[15] = v;
                 if w == 1 || p == 0 {
                     cpu.regs.r[rn] = base.wrapping_add(off);
                 }
-                return branch(cpu, sys, mem, v, pc, op1, op2, 4);
+                return branch_k(cpu, sys, mem, v, pc, op1, op2, 4, BR_BX);
             }
             // Writeback BEFORE the register write (silicon order): when
             // Rt == Rn (pre-indexed `ldrb.w r0, [r2, #1]!` — mcmp's
@@ -6125,6 +7662,35 @@ pub fn exec32(
             }
             _ => return fault(cpu, sys, mem, pc, op1, op2, 4),
         }
+        // ---- ARMv8.1-M conditional select (CSEL/CSINC/CSINV/CSNEG) ----
+        // T32: 1110101 0010 1 Rn | 10 op Rd fcond Rm. v8m-gated (AE3 M55
+        // MicroPython's `cinc r11,r11,ne` = EA5B 9B0B); Rm=13 is the
+        // related MVE-shift space and stays with the arm below. Reg 15
+        // reads as zero (not PC); flags untouched.
+    } else if cpu.v8m
+        && (o1 & 0xFFF0) == 0xEA50
+        && (o2 & 0xC000) == 0x8000
+        && (o2 & 0xF) != 13
+    {
+        let rn = (o1 & 0xF) as usize;
+        let op = (o2 >> 12) & 3;
+        let rd = ((o2 >> 8) & 0xF) as usize;
+        let fcond = (o2 >> 4) & 0xF;
+        let rm = (o2 & 0xF) as usize;
+        if rd == 13 || rd == 15 || rn == 13 || fcond >= 14 {
+            return fault(cpu, sys, mem, pc, op1, op2, 4);
+        }
+        let rn_v = if rn == 15 { 0 } else { rr(cpu, rn, pc) };
+        let rm_raw = if rm == 15 { 0 } else { rr(cpu, rm, pc) };
+        let rm_v = match op {
+            0 => rm_raw,
+            1 => rm_raw.wrapping_add(1),
+            2 => !rm_raw,
+            _ => 0u32.wrapping_sub(rm_raw),
+        };
+        cpu.regs.r[rd] = if cond_ok(cpu, fcond as u32) { rn_v } else { rm_v };
+        adv(cpu, pc, 4);
+        return true;
         // ---- EA/EB: shifted-register data processing ----
     } else if o1 & 0xFF00 == 0xEA00 || o1 & 0xFF00 == 0xEB00 {
         let b8 = (o1 >> 8) & 1;
@@ -6331,10 +7897,15 @@ pub fn exec32(
             // TT/TTT/TTA/TTAT share this space: Rt==15 && o2[5:0]==0
             // (an STREX with Rt==PC is UNPREDICTABLE in both arches).
             // TTA* (alt bit7) is UNDEFINED without the Security
-            // Extension; under TrustZone it asks the other state's MPU
-            // (rsemu tt_response_tz, MIT).
+            // Extension, and also from Non-secure state on a TrustZone
+            // part (rsemu `test_target`: `alt && ns` -> UNDEFINED,
+            // exec/tz.rs:761); from Secure state under TrustZone it
+            // asks the other state's MPU (rsemu tt_response_tz, MIT).
+            // S6 rand054 family: NS TTA executed here while rsemu
+            // faulted UNDEFINED (escalating to Secure HardFault with
+            // the NS USG enable clear), splitting every later insn.
             if cpu.v8m && rt == 15 && o2 & 0x3F == 0 {
-                if o2 & 0x80 != 0 && !cpu.tz {
+                if o2 & 0x80 != 0 && (!cpu.tz || !cpu.secure) {
                     return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let resp = cpu.tt_response(sys, rr(cpu, rn, pc), o2 & 0x40 != 0, o2 & 0x80 != 0);
@@ -6425,10 +7996,30 @@ pub fn exec32(
                 }
             }
             let mut newpc: Option<u32> = None;
+            // Partial-bind abort (B1.5.10): on a latched fault stop after
+            // the faulting element — earlier loads stay bound, the
+            // faulting/later registers keep pre-load values, base restored
+            // (unless Rn itself already loaded: the loaded value wins).
+            let orig_base = cpu.regs.r[rn];
+            let mut rn_loaded = false;
+            let fseq = crate::system::fault_seq();
             for i in 0..16 {
                 if (list >> i) & 1 == 1 {
                     if l {
                         let v = mem.read32(a);
+                        if fault_since(fseq) {
+                            if w && rn_loaded {
+                                // loaded Rn value stands (no restore)
+                            } else if w && ia {
+                                // IA writeback happens at the end; nothing written yet
+                            } else if w {
+                                cpu.regs.r[rn] = orig_base;
+                            }
+                            return true;
+                        }
+                        if i == rn {
+                            rn_loaded = true;
+                        }
                         if i == 15 {
                             newpc = Some(v);
                         } else {
@@ -6439,6 +8030,12 @@ pub fn exec32(
                     } else {
                         let v = if i == 15 { (pc + 4) & !3 } else { cpu.regs.r[i as usize] };
                         mem.write32(a, v);
+                        if fault_since(fseq) {
+                            if w && !ia {
+                                cpu.regs.r[rn] = orig_base;
+                            }
+                            return true;
+                        }
                     }
                     a += 4;
                 }
@@ -6447,7 +8044,7 @@ pub fn exec32(
                 cpu.regs.r[rn] = a;
             }
             if let Some(t) = newpc {
-                return branch(cpu, sys, mem, t, pc, op1, op2, 4);
+                return branch_k(cpu, sys, mem, t, pc, op1, op2, 4, BR_BX);
             }
             adv(cpu, pc, 4);
             return true;
@@ -6480,12 +8077,29 @@ pub fn exec32(
             } else {
                 base
             };
+            // Partial-bind abort per element (B1.5.10): a fault on word1
+            // binds Rt only; on word2 Rt stands, Rt2/writeback skipped.
+            let fseq = crate::system::fault_seq();
             if l {
-                cpu.regs.r[rt] = mem.read32(addr);
-                cpu.regs.r[rt2] = mem.read32(addr.wrapping_add(4));
+                let v1 = mem.read32(addr);
+                if fault_since(fseq) {
+                    return true;
+                }
+                cpu.regs.r[rt] = v1;
+                let v2 = mem.read32(addr.wrapping_add(4));
+                if fault_since(fseq) {
+                    return true;
+                }
+                cpu.regs.r[rt2] = v2;
             } else {
                 mem.write32(addr, rr(cpu, rt, pc));
+                if fault_since(fseq) {
+                    return true;
+                }
                 mem.write32(addr.wrapping_add(4), rr(cpu, rt2, pc));
+                if fault_since(fseq) {
+                    return true;
+                }
             }
             if w {
                 cpu.regs.r[rn] = if p {
@@ -6603,6 +8217,121 @@ pub fn exec32(
         let sd = (vd4 << 1) | dbit;
         let sn = (((o1 & 0xF) as usize) << 1) | nbit;
         let sm = (((o2 & 0xF) as usize) << 1) | mbit;
+        // ---- FE-space scalar VMAXNM/VMINNM.F32 ----
+        // GAS-verified shape: 1111 1110 1 D 00 Vn / Vd 1010 N op M 0 Vm
+        // (op = o2 bit6: 1=min, 0=max; vminnm s13,s13,s14 = FEC6 6AC7,
+        // hit by Betaflight F722 unified). Claimed BEFORE the rounding-
+        // VCVT arm below: Vn>=13 forms carry opc2>=0xD and were silently
+        // misdecoded as VCVT there (VCVT has o1 bits5:4=11, disjoint).
+        // NaN law mirrors the MVE vector arm (NaN yields the other
+        // operand quieted, IOC on SNaN; equal zeros -> av|bv / av&bv).
+        if (o1 & 0xFF00) == 0xFE00 && (o1 >> 7) & 1 == 1 && (o1 >> 5) & 1 == 0
+            && (o1 >> 4) & 1 == 0 && (o2 >> 8) & 1 == 0 && (o2 >> 4) & 1 == 0
+        {
+            let min = (o2 >> 6) & 1 == 1;
+            let fpscr0 = cpu.regs.fpscr;
+            let av = fpu_flush(cpu.regs.s[sn], fpscr0);
+            let bv = fpu_flush(cpu.regs.s[sm], fpscr0);
+            let a_nan = av & 0x7F80_0000 == 0x7F80_0000 && av & 0x7FFF_FF != 0;
+            let b_nan = bv & 0x7F80_0000 == 0x7F80_0000 && bv & 0x7FFF_FF != 0;
+            let a_snan = a_nan && av & 0x0040_0000 == 0;
+            let b_snan = b_nan && bv & 0x0040_0000 == 0;
+            // rsemu FPMaxNum law: only a QUIET NaN is substituted by
+            // the other operand (unchanged); a signaling NaN propagates
+            // (quieted) + IOC even against a number.
+            let r = if a_snan || b_snan {
+                cpu.regs.fpscr |= FPSCR_IOC;
+                if a_snan { av | 0x0040_0000 } else { bv | 0x0040_0000 }
+            } else if a_nan && b_nan {
+                av | 0x0040_0000
+            } else if a_nan {
+                bv
+            } else if b_nan {
+                av
+            } else {
+                let (ad, _) = f32_to_dp(av, fpscr0);
+                let (bd, _) = f32_to_dp(bv, fpscr0);
+                let x = f64::from_bits(ad);
+                let y = f64::from_bits(bd);
+                if x == y {
+                    if x == 0.0 {
+                        if min { av | bv } else { av & bv }
+                    } else {
+                        av
+                    }
+                } else if (x > y) != min {
+                    av
+                } else {
+                    bv
+                }
+            };
+            cpu.regs.s[sd] = r;
+            cpu.regs.control |= 4;
+            adv(cpu, pc, 4);
+            return true;
+        }
+        // ---- FE-space scalar VSEL<cc>.F32 (FPv5) ----
+        // rsemu fpisa decode_v5: bit23=0, o2 bits6:4 gate 0, cc = bits21:20
+        // (00 EQ, 01 VS, 10 GE, 11 GT) tested against the INTEGER APSR
+        // NZCV; Sd = cond ? Sn : Sm as a bit move. BF F722 hit
+        // vseleq s13,s13,s14 = FE46 6A87. SP only (sz bit8 = 0).
+        if (o1 & 0xFF00) == 0xFE00 && (o1 >> 7) & 1 == 0 && (o2 >> 6) & 1 == 0
+            && (o2 >> 4) & 1 == 0 && (o2 >> 8) & 1 == 0
+        {
+            let xpsr = cpu.regs.xpsr;
+            let n = (xpsr >> 31) & 1 == 1;
+            let z = (xpsr >> 30) & 1 == 1;
+            let v = (xpsr >> 28) & 1 == 1;
+            let take_n = match (o1 >> 4) & 3 {
+                0 => z,
+                1 => v,
+                2 => n == v,
+                _ => !z && n == v,
+            };
+            cpu.regs.s[sd] = if take_n { cpu.regs.s[sn] } else { cpu.regs.s[sm] };
+            cpu.regs.control |= 4;
+            adv(cpu, pc, 4);
+            return true;
+        }
+        // ---- FE-space VRINTA/N/P/M.F32 (FPv5) ----
+        // rsemu fpisa decode_v5: bit23=1, cc=11, bits19:18=10,
+        // o2 bits7:6=01, mode=o1 bits1:0 (00 ties-away, 01 ties-even,
+        // 10 +inf, 11 -inf). BF F722: vrinta s14,s0 = FEB8 7A40.
+        // SP only. Rounding via f64 is exact here: |x|>=2^23 is already
+        // integral in f32; below that the integer result is exact in
+        // f64 and representable in f32 on the way back.
+        if (o1 & 0xFF00) == 0xFE00 && (o1 >> 7) & 1 == 1 && ((o1 >> 4) & 3) == 3
+            && ((o1 >> 2) & 3) == 2 && ((o2 >> 6) & 3) == 1 && (o2 >> 8) & 1 == 0
+        {
+            let fpscr0 = cpu.regs.fpscr;
+            let src = fpu_flush(cpu.regs.s[sm], fpscr0);
+            let r = if src & 0x7F80_0000 == 0x7F80_0000 && src & 0x7FFF_FF != 0 {
+                if src & 0x0040_0000 == 0 {
+                    cpu.regs.fpscr |= FPSCR_IOC;
+                }
+                src | 0x0040_0000
+            } else if src & 0x7F80_0000 == 0x7F80_0000 {
+                src
+            } else {
+                let x = f64::from_bits(f32_to_dp(src, fpscr0).0);
+                let y = if x.abs() >= 8388608.0 {
+                    x
+                } else {
+                    match o1 & 3 {
+                        0 => if x >= 0.0 { (x + 0.5).floor() } else { (x - 0.5).ceil() },
+                        1 => x.round_ties_even(),
+                        2 => x.ceil(),
+                        _ => x.floor(),
+                    }
+                };
+                // rsemu rint_mode: VRINTA/N/P/M signal=false — no IXC.
+                (y as f32).to_bits()
+            };
+            cpu.regs.s[sd] = r;
+            cpu.regs.control |= 4;
+            adv(cpu, pc, 4);
+            return true;
+        }
         // ---- FE-space rounding VCVT (vcvtp/m/n.<dt>.f32/f64) ----
         // GAS (.pw-scratch/vcvtprobe*.s): FEF[x] with opc2[1:0] = 01=N
         // (nearest, ties away), 10=P (+inf), 11=M (-inf); opc2==0xC (mode
@@ -6778,6 +8507,56 @@ pub fn exec32(
             adv(cpu, pc, 4);
             return true;
         }
+        // ---- Plain VRINTR/Z/X.F32 (rsemu data-other) ----
+        // opc1 1x11, opc2=o1&0xF, opc3_high=o2 bit7: opc2=6,bit7=1 ->
+        // RintZ (BF F722: vrintz s15,s15 = EEF6 7AE7); opc2=6,bit7=0 ->
+        // RintR (FPSCR mode, no IXC); opc2=7,bit7=0 -> RintX (FPSCR
+        // mode, IXC on inexact). SP only (sz bit8=0), o2 bit6=1 fixed.
+        // Claimed ahead of the DP selector (opc=15 there for EEF6):
+        // the bit23=1 term is load-bearing — without it, VSUB forms
+        // with Vn=7 (EE77, bit23=0, DP opc=7) matched opc2=7 and
+        // executed as VRINTX (copy of Vm), found by the fpu_g4 guest
+        // (2.25-1.5 -> 2.0). Genuine VRINT forms are EEF6/EEF7 (bit23=1).
+        if ((o1 >> 7) & 1) == 1 && ((o1 >> 4) & 3) == 3
+            && ((o1 & 0xF) == 6 || ((o1 & 0xF) == 7 && (o2 >> 7) & 1 == 0))
+            && (o2 >> 6) & 1 == 1 && (o2 >> 8) & 1 == 0 && (o2 >> 4) & 1 == 0
+        {
+            let fpscr0 = cpu.regs.fpscr;
+            let src = fpu_flush(cpu.regs.s[sm], fpscr0);
+            let r = if f32_nan(src) {
+                if f32_snan(src) {
+                    cpu.regs.fpscr |= FPSCR_IOC;
+                }
+                src | 0x0040_0000
+            } else if f32_inf(src) {
+                src
+            } else {
+                let x = f64::from_bits(f32_to_dp(src, fpscr0).0);
+                let mode = if (o1 & 0xF) == 6 && (o2 >> 7) & 1 == 1 {
+                    3u32 // RintZ: toward zero
+                } else {
+                    fpu_rmode(fpscr0)
+                };
+                let y = if x.abs() >= 8388608.0 {
+                    x
+                } else {
+                    match mode {
+                        0 => x.round_ties_even(),
+                        1 => x.ceil(),
+                        2 => x.floor(),
+                        _ => x.trunc(),
+                    }
+                };
+                if (o1 & 0xF) == 7 && y != x {
+                    cpu.regs.fpscr |= FPSCR_IXC;
+                }
+                (y as f32).to_bits()
+            };
+            cpu.regs.s[sd] = r;
+            cpu.regs.control |= 4;
+            adv(cpu, pc, 4);
+            return true;
+        }
         // ---- (c) EE data-processing op selector ----
         // The D bit (o1[6]) is NOT part of the opcode: opc = bit23 :
         // bits21:20 : op2[6] (4 bits). The old (o1>>4)&0xF form included
@@ -6933,11 +8712,14 @@ pub fn exec32(
                             let signed = dp_opb3 == 6;
                             cpu.regs.d_write(dd, dp_from_int(cpu.regs.s[sm], signed));
                         }
-                        (0xC, 6) | (0xD, 6) => {
-                            // vcvt.s32/u32.f64: int dest is the S reg
-                            // named by the Sd field (SP numbering).
+                        (0xC, 6) | (0xD, 6) | (0xC, 2) | (0xD, 2) => {
+                            // vcvt.s32/u32.f64 (opb3=6, FPSCR RMode) /
+                            // vcvtr.s32/u32.f64 (opb3=2, forced ties-away,
+                            // rmode 4; GAS EEBD/EEBC 0B40): int dest is
+                            // the S reg named by the Sd field (SP numbering).
                             let signed = dp_opc2 == 0xD;
-                            let (r, fl) = dp_to_int(cpu.regs.d_read(mm), fpscr0, signed, 0);
+                            let rm = if dp_opb3 == 6 { fpu_rmode(fpscr0) } else { 4 };
+                            let (r, fl) = dp_to_int_r(cpu.regs.d_read(mm), fpscr0, signed, 0, rm);
                             cpu.regs.s[sd] = r;
                             cpu.regs.fpscr |= fl;
                         }
@@ -7055,13 +8837,17 @@ pub fn exec32(
                         cpu.regs.fpscr |= FPSCR_IXC;
                     }
                 }
-                (0xC, 6) | (0xD, 6) => {
+                (0xC, 6) | (0xD, 6) | (0xC, 2) | (0xD, 2) => {
                     // VCVT.s32/u32.f32 (opc2[0] = signed; opb3==6 already
                     // gates bit7=1,bit6=1,bit4=0 while M:Vm stay data).
                     // RMode rounding, saturate + IOC on invalid/overflow.
+                    // opb3==2 is VCVTR (GAS EEFD/EEFC 7A67): forced
+                    // nearest-ties-away (rmode 4), FPSCR RMode ignored —
+                    // AE3 imlib_get_histogram faulted here.
                     let signed = opc2 == 0xD;
                     let x = f32::from_bits(fpu_flush(cpu.regs.s[sm], fpscr0)) as f64;
-                    let (r, invalid) = fpu_round_int(x, signed, fpu_rmode(fpscr0));
+                    let rm = if opb3 == 6 { fpu_rmode(fpscr0) } else { 4 };
+                    let (r, invalid) = fpu_round_int(x, signed, rm);
                     if invalid {
                         let sat = if x.is_nan() {
                             0
@@ -7273,13 +9059,27 @@ pub fn exec32(
             };
             let base = rr(cpu, rn, pc);
             let addr = if p == 0 { base } else { base.wrapping_sub(4 * nslots as u32) };
+            // Partial-bind abort per element (rsemu VLDM part-way law):
+            // bound elements stand, faulting/later slots untouched, no
+            // writeback. FPCA is still set (ExecuteFPCheck precedes the
+            // access fault in the pseudocode).
+            let fseq = crate::system::fault_seq();
             if single {
                 for i in 0..nslots {
                     let a = addr.wrapping_add(4 * i as u32);
                     if l == 1 {
-                        cpu.regs.s[s0slot + i] = mem.read32(a);
+                        let v = mem.read32(a);
+                        if fault_since(fseq) {
+                            cpu.regs.control |= 4;
+                            return true;
+                        }
+                        cpu.regs.s[s0slot + i] = v;
                     } else {
                         mem.write32(a, cpu.regs.s[s0slot + i]);
+                        if fault_since(fseq) {
+                            cpu.regs.control |= 4;
+                            return true;
+                        }
                     }
                 }
             } else {
@@ -7288,12 +9088,28 @@ pub fn exec32(
                     let a = addr.wrapping_add(8 * i as u32);
                     if l == 1 {
                         let lo = mem.read32(a) as u64;
+                        if fault_since(fseq) {
+                            cpu.regs.control |= 4;
+                            return true;
+                        }
                         let hi = mem.read32(a.wrapping_add(4)) as u64;
+                        if fault_since(fseq) {
+                            cpu.regs.control |= 4;
+                            return true;
+                        }
                         cpu.regs.d_write(d0 + i, lo | hi << 32);
                     } else {
                         let v = cpu.regs.d_read(d0 + i);
                         mem.write32(a, v as u32);
+                        if fault_since(fseq) {
+                            cpu.regs.control |= 4;
+                            return true;
+                        }
                         mem.write32(a.wrapping_add(4), (v >> 32) as u32);
+                        if fault_since(fseq) {
+                            cpu.regs.control |= 4;
+                            return true;
+                        }
                     }
                 }
             }
@@ -7319,4 +9135,6 @@ pub fn exec32(
 fn rm_of(o2: u32) -> u32 {
     o2 & 0xF
 }
+
+
 

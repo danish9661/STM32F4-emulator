@@ -171,12 +171,16 @@ dependency — works headless):
 
 ## Debug, power, memory
 
-- SWD/JTAG are an **honest shim** (no DP/MEM-AP on the F4 model):
-  `swdHalted()` false, `swdHalt/Resume` no-ops, `swdStep()` steps once,
-  `swdAddWatch` records, `swdTakeTrip()` empty, DP/AP reads 0,
-  `swdRegRead(0-16)` reads the live register file, `jtagIdcode()` reads
-  the live DBGMCU IDCODE. Call points exist for platform code; behavior
-  is documented, not silicon.
+- SWD/JTAG are a **live debugger fabric** behind the `debug` object:
+  halt freezes the core at an instruction boundary (PC/regs readable,
+  DBGMCU freeze bits engage), `step()` executes exactly one
+  instruction, breakpoints (host-set or guest FPB comparators) halt
+  before the instruction, watchpoints halt after the accessing
+  instruction — trips drain via `takeTrip()`. The DP register file
+  (DPIDR live from `jtagIdcode`, CTRL/STAT ACKs, SELECT, RDBUFF) and
+  AP0 DRW-through-memory are host-facing wasm exports, not MMIO (the
+  DP has no address on silicon); AP1+ reads 0 — AP0-only subset,
+  documented. Flat `swd*`/`jtag*` delegate to the same fabric.
 - `addJsPeripheral(base, size, read, write)` records a JS region (no
   model-side MMIO hook table exists — documented shim, not silicon).
 - `pwrMode()` → 0 RUN / 2 STOP / 3 STANDBY from PWR_CR; `pwrEstimate()`

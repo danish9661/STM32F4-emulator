@@ -117,6 +117,8 @@ impl Bdma {
         } else {
             (DmaDir::Read, true, ch.par, ch.m0ar)
         };
+        // Seatless engine (H7 BDMA, geom 0): inherit CPU context.
+        let (src_secure, dst_secure, privileged) = crate::system::inherit_dma_attrs();
         sys.queue_dma_transfer(DmaTransfer {
             direction,
             stream_idx: SLOT + c,
@@ -129,6 +131,10 @@ impl Bdma {
             pinc: ch.cr & (1 << 6) != 0,
             p_size: psize,
             d_size: 0, pack_mode: 0, // BDMA has no packet packing
+            src_stride: 0, dst_stride: 0, strided_flags: 0, endian_mask: 0, endian_width: 0,
+            exch_mode: 0, src_burst: 0, dst_burst: 0, sao: 0, dao: 0, brsao: 0, brdao: 0,
+            block_src: 0, nblocks: 0, sinc: false, dinc: false,
+            src_secure, dst_secure, privileged,
         });
         let flags = (((ch.cr >> 1) & 1) as u8)
             | (((ch.cr >> 2) & 1) as u8) << 1

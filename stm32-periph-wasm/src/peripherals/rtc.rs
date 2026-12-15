@@ -93,7 +93,12 @@ pub struct Rtc {
     tr: u32, dr: u32, cr: u32, isr: u32, prer: u32, wutr: u32,
     calibr: u32, alrmar: u32, alrmbr: u32, wpr: u32, ssr: u32,
     shiftr: u32, tstr: u32, tsdr: u32, tsssr: u32, calr: u32,
-    tafcr: u32, alrmassr: u32, alrmbssr: u32, bkp: [u32; 20],
+    tafcr: u32, alrmassr: u32, alrmbssr: u32,
+    /// Backup registers @+0x50.. (20 on F4/WB, 32 on L432/L476/F303/F7,
+    /// 5 on F0 — per-map count from the SVD register census, mod.rs;
+    /// storage sized for the widest silicon, gated by bkp_count).
+    bkp: [u32; 32],
+    bkp_count: usize,
     last_inst: u64,
     /// Sub-second phase: prescaled RTCCLK ticks elapsed within the
     /// current second (0..PREDIV_S). SSR counts down (PREDIV_S - phase)
@@ -118,6 +123,22 @@ pub struct Rtc {
     /// count (see `tamper_pin`). Reset values: pull-up idle high.
     tamp_level: bool,
     tamp_filter: u32,
+    /// New-family RTC reseating (G0/G4/L5/U5 ICSR silicon; SVD-content
+    /// detection in mod.rs: RTC block defining ICSR+CR, no ISR).
+    /// Seats vs canonical: TR@0x00, DR@0x04, SSR@0x08, ICSR@0x0C
+    /// (same bit law as canonical ISR), PRER@0x10, WUTR@0x14,
+    /// CR@0x18, WPR@0x24, CALR@0x28, SHIFTR@0x2C, TSTR/TSDR/TSSSR
+    /// @0x30-0x38, ALRMAR@0x40, ALRMASSR@0x44, ALRMBR@0x48,
+    /// ALRMBSSR@0x4C, SR@0x50/MISR@0x54 (flags translated to the
+    /// new 0-5 bit positions), SCR@0x5C (write-clear). NO BKP
+    /// registers and no CALIBR/TAFCR on this silicon — the bkp[]
+    /// array and calibr/tafcr fields stay unreachable here.
+    /// alarm_irq/wakeup_irq come from the SVD interrupt census
+    /// (G071: RTC_STAMP=2 for both; G4: RTC_ALARM=41/RTC_WKUP=3;
+    /// U5/L5: RTC=2). Off = canonical F4/F0/F3/L4/WB seat map.
+    g0_layout: bool,
+    alarm_irq: u32,
+    wakeup_irq: u32,
 }
 
 impl Default for Rtc {
@@ -134,9 +155,91 @@ impl Rtc {
                 tr: 0x0000_2100, dr: 0x0000_2101,
                 last_inst: INSTRUCTION_COUNT.load(Ordering::Relaxed),
                 tamp_level: true,
+                alarm_irq: 41, wakeup_irq: 2,
+                bkp_count: 20,
                 ..Default::default()
             }))
         } else { None }
+    }
+
+    /// New-family (ICSR) reseating flip (SVD-content detection in
+    /// `from_svd`: RTC defines ICSR + CR). `alarm`/`wakeup` are the
+    /// SVD interrupt values for the alarm and wakeup vectors.
+    pub fn set_g0_layout(&mut self, v: bool, alarm_irq: u32, wakeup_irq: u32) {
+        self.g0_layout = v;
+        self.alarm_irq = alarm_irq;
+        self.wakeup_irq = wakeup_irq;
+    }
+    pub fn g0_layout(&self) -> bool { self.g0_layout }
+
+    /// BKPR census injection (mod.rs from_svd: BKPnR registers in the
+    /// RTC SVD block — 32 on L432/L476/F303/F746-class, 20 on F4/WB,
+    /// 5 on F0). Registers beyond the census read 0 and drop writes.
+    pub fn set_bkp_count(&mut self, n: usize) { self.bkp_count = n.min(32); }
+    pub fn bkp_count(&self) -> usize {
+        if self.bkp_count == 0 { 20 } else { self.bkp_count }
+    }
+
+    /// Canonical ISR read composition (RSF bit5 re-latches on read
+    /// outside init mode — see the canonical read arm's comment).
+    /// Shared by the canonical ISR seat and the G0 ICSR seat (the
+    /// ICSR control/status bits INIT/INITF/INITS/RSF/SHPF/RECALPF
+    /// sit at the same positions, stm32g071.svd ICSR fields).
+    fn isr_read(&mut self) -> u32 {
+        if self.isr & (1 << 7) == 0 { self.isr |= 1 << 5; }
+        self.isr
+    }
+
+    /// Canonical ISR write semantics (INIT is the only plain RW bit;
+    /// INITF/INITS mirror it; flag bits clear on write-0; ALRAWF/
+    /// ALRBWF/WUTWF/SHPF hardware-managed). Shared with the G0 ICSR
+    /// seat. No alarm re-check here (see canonical arm comment).
+    fn isr_write(&mut self, value: u32) {
+        let mut v = self.isr;
+        if value & (1 << 7) != 0 { v |= 1 << 7; } else { v &= !(1 << 7); }
+        const FLAG_BITS: u32 = (1 << 5) | (0x7F << 8) | (1 << 16);
+        v &= !(FLAG_BITS & !value);
+        v = (v & !((1 << 6) | (1 << 4)))
+            | if v & (1 << 7) != 0 { (1 << 6) | (1 << 4) } else { 0 };
+        self.isr = v;
+    }
+
+    /// PRER write: prescaler change restarts SSR at PREDIV_S.
+    fn prer_write(&mut self, value: u32) {
+        self.prer = value;
+        let sync = (value & 0x7FFF) as u64 + 1;
+        self.ssr_phase = 0;
+        self.ssr = ((sync - 1) & 0x7FFF) as u32;
+        self.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed);
+    }
+
+    /// SSR write: resync the down-counter phase from the value.
+    fn ssr_write(&mut self, value: u32) {
+        self.ssr = value;
+        let sync = (self.prer & 0x7FFF) as u64 + 1;
+        let v = (value & 0x7FFF) as u64;
+        self.ssr_phase = if v < sync { sync - 1 - v } else { 0 };
+    }
+
+    /// WUTR write: arm the wakeup countdown from the written value.
+    fn wutr_write(&mut self, value: u32) {
+        self.wutr = value & 0xFFFF;
+        self.wut_reload = (value & 0xFFFF) as u16;
+        self.wut_armed = false; // re-arm on next tick
+    }
+
+    /// New-family SR flag translation: canonical ISR flag bits
+    /// (ALRAF8/ALRBF9/WUTF10/TSF11/TSOVF12/TAMP1F13) land at SR
+    /// bits 0-5 (stm32g071.svd SR fields). ITSF (bit5) mirrors the
+    /// internal-timestamp flag — the model's tamper-edge flag is
+    /// the closest inhabitant (documented approximation).
+    fn sr_translate(&self) -> u32 {
+        ((self.isr >> 8) & 1)
+            | (((self.isr >> 9) & 1) << 1)
+            | (((self.isr >> 10) & 1) << 2)
+            | (((self.isr >> 11) & 1) << 3)
+            | (((self.isr >> 12) & 1) << 4)
+            | (((self.isr >> 13) & 1) << 5)
     }
 
     fn check_alarm(&mut self, sys: &System) {
@@ -220,7 +323,7 @@ impl Rtc {
     /// (0/2/4/8); TAMPPRCH (bits 14:13) + TAMPFREQ (bits 10:8) model the
     /// precharge/filter clock without timing it (the count of matching
     /// samples is the contract, not the RTCCLK cycles). A firing event
-    /// clears all 20 backup registers (silicon erases secrets on tamper)
+    /// clears all backup registers (silicon erases secrets on tamper)
     /// and, with TAMPTS (bit 7), captures a timestamp first (TSF path —
     /// TSOVF if a stamp was already pending).
     pub fn tamper_pin(&mut self, sys: &System, level: bool) {
@@ -260,7 +363,7 @@ impl Rtc {
             if self.tafcr & (1 << 7) != 0 {
                 self.timestamp(sys);
             }
-            self.bkp = [0; 20];
+            self.bkp = [0; 32];
             self.tamper_edge(sys);
         }
     }
@@ -298,7 +401,11 @@ impl Rtc {
         let alrb_enabled = self.cr & (1 << 9) != 0; // ALRBE
         if !alra_enabled && !alrb_enabled { return; }
 
-        let irq = 41; // RTC_Alarm (ALRAF, ALRBF) — F407 NVIC IRQ 41
+        // RTC_Alarm (ALRAF, ALRBF): canonical IRQ 41; the G0 flip
+        // carries the SVD census value (G071 RTC_STAMP=2, U5/L5
+        // RTC=2, G4 RTC_ALARM=41) — alarm_irq defaults to 41 in
+        // `new`, so the canonical path is unchanged.
+        let irq = if self.alarm_irq != 0 { self.alarm_irq as i32 } else { 41 };
 
         if alra_enabled && self.isr & (1 << 8) != 0 { // ALRAF already set
             if self.cr & (1 << 12) != 0 { // ALRAIE
@@ -434,7 +541,10 @@ impl Rtc {
                 self.isr |= 1 << 10; // WUTF
                 self.wut_count = self.wut_reload;
                 if self.cr & (1 << 14) != 0 {
-                    sys.p.nvic.borrow_mut().set_intr_pending(2);
+                    // RTC_WKUP: canonical IRQ 2 (wakeup_irq default);
+                    // G4 census value 3 arrives via the G0 flip.
+                    let wirq = if self.wakeup_irq != 0 { self.wakeup_irq as i32 } else { 2 };
+                    sys.p.nvic.borrow_mut().set_intr_pending(wirq);
                 }
             }
         } else {
@@ -471,6 +581,35 @@ impl Peripheral for Rtc {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn read(&mut self, sys: &System, offset: u32) -> u32 {
         self.advance_time(sys);
+        if self.g0_layout {
+            // New-family seats (see the field doc). MISR is SR
+            // masked by the CR interrupt enables (ALRAIE12/ALRBIE13/
+            // WUTIE14/TSIE15; TSOVF/ITSF gated by TSIE — documented
+            // approximation). SCR reads 0 (clear-only). PRIVCR/
+            // SECCFGR/SMCR/SMISR seats (U5/L5) read 0 — stores.
+            return match offset {
+                0x00 => self.tr, 0x04 => self.dr, 0x08 => self.ssr,
+                0x0C => self.isr_read(),
+                0x10 => self.prer, 0x14 => self.wutr, 0x18 => self.cr,
+                0x24 => self.wpr, 0x28 => self.calr, 0x2C => self.shiftr,
+                0x30 => self.tstr, 0x34 => self.tsdr, 0x38 => self.tsssr,
+                0x40 => self.alrmar, 0x44 => self.alrmassr,
+                0x48 => self.alrmbr, 0x4C => self.alrmbssr,
+                0x50 => self.sr_translate(),
+                0x54 => {
+                    let sr = self.sr_translate();
+                    let cr = self.cr;
+                    let en = ((cr >> 12) & 1)
+                        | (((cr >> 13) & 1) << 1)
+                        | (((cr >> 14) & 1) << 2)
+                        | (((cr >> 15) & 1) << 3)
+                        | (((cr >> 15) & 1) << 4)
+                        | (((cr >> 15) & 1) << 5);
+                    sr & en
+                }
+                _ => 0,
+            };
+        }
         match offset {
             0x00 => self.tr, 0x04 => self.dr, 0x08 => self.cr,
             0x0C => {
@@ -480,23 +619,69 @@ impl Peripheral for Rtc {
                 // software clear), so a HAL_RTC_WaitForSynchro clear
                 // re-latches on the next read. In init mode the
                 // shadow registers are not updated and RSF stays 0.
-                if self.isr & (1 << 7) == 0 { self.isr |= 1 << 5; }
-                self.isr
+                self.isr_read()
             }
             0x10 => self.prer, 0x14 => self.wutr, 0x18 => self.calibr,
             0x1C => self.alrmar, 0x20 => self.alrmbr, 0x24 => self.wpr,
             0x28 => self.ssr, 0x2C => self.shiftr, 0x30 => self.tstr,
             0x34 => self.tsdr, 0x38 => self.tsssr, 0x3C => self.calr,
             0x40 => self.tafcr, 0x44 => self.alrmassr, 0x48 => self.alrmbssr,
-            0x50..=0x9C => {
+            0x50..=0xCC => {
                 let idx = ((offset - 0x50) / 4) as usize;
-                if idx < 20 { self.bkp[idx] } else { 0 }
+                if idx < self.bkp_count() { self.bkp[idx] } else { 0 }
             }
             _ => 0,
         }
     }
 
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        if self.g0_layout {
+            // New-family seats (see the field doc). SR/MISR are
+            // read-only; SCR write-1 clears the translated flags
+            // (bit0 ALRAF ... bit5 ITSF). No BKP/CALIBR/TAFCR seats
+            // exist here — writes at 0x1C/0x20 (PRIVCR/SECCFGR/SMCR
+            // on U5/L5) are documented stores (ignored).
+            match offset {
+                0x00 => self.tr = value,
+                0x04 => self.dr = value,
+                0x08 => self.ssr_write(value),
+                0x0C => {
+                    self.isr_write(value);
+                    // No alarm re-check (canonical ISR arm comment):
+                    // flags clear here and stay clear until the
+                    // next calendar tick.
+                }
+                0x10 => self.prer_write(value),
+                0x14 => self.wutr_write(value),
+                0x18 => { self.cr = value; }
+                0x24 => self.wpr = value,
+                0x28 => self.calr = value,
+                0x2C => self.apply_shiftr(sys, value),
+                0x30 => self.tstr = value,
+                0x34 => self.tsdr = value,
+                0x38 => self.tsssr = value,
+                0x40 => { self.alrmar = value; }
+                0x44 => {
+                    self.alrmassr = value;
+                    self.ssa_set = true;
+                }
+                0x48 => { self.alrmbr = value; }
+                0x4C => {
+                    self.alrmbssr = value;
+                    self.ssb_set = true;
+                }
+                0x5C => {
+                    if value & (1 << 0) != 0 { self.isr &= !(1 << 8); }
+                    if value & (1 << 1) != 0 { self.isr &= !(1 << 9); }
+                    if value & (1 << 2) != 0 { self.isr &= !(1 << 10); }
+                    if value & (1 << 3) != 0 { self.isr &= !(1 << 11); }
+                    if value & (1 << 4) != 0 { self.isr &= !(1 << 12); }
+                    if value & (1 << 5) != 0 { self.isr &= !(1 << 13); }
+                }
+                _ => {}
+            }
+            return;
+        }
         match offset {
             0x00 => self.tr = value,
             0x04 => self.dr = value,
@@ -524,13 +709,7 @@ impl Peripheral for Rtc {
                 //   RECALPF 16) clear on writing 0, preserve on 1.
                 // - ALRAWF/ALRBWF/WUTWF (2:0) and SHPF (3) are
                 //   hardware managed; writes are ignored.
-                let mut v = self.isr;
-                if value & (1 << 7) != 0 { v |= 1 << 7; } else { v &= !(1 << 7); }
-                const FLAG_BITS: u32 = (1 << 5) | (0x7F << 8) | (1 << 16);
-                v &= !(FLAG_BITS & !value);
-                v = (v & !((1 << 6) | (1 << 4)))
-                    | if v & (1 << 7) != 0 { (1 << 6) | (1 << 4) } else { 0 };
-                self.isr = v;
+                self.isr_write(value);
                 // No alarm re-check here: clearing ALRAF/ALRBF must not
                 // combinationally re-latch them in the same write just
                 // because TR still equals a masked alarm. Silicon latches
@@ -546,23 +725,11 @@ impl Peripheral for Rtc {
                 // CR=0x1123, masked ALRMAR — handler/wrapper PCs dominated
                 // every sample; see cpyrtc probe.)
             }
-            0x10 => {
-                self.prer = value;
-                // Prescaler change restarts the sub-second counter at
-                // the top of a second (SSR reloads PREDIV_S).
-                let sync = (value & 0x7FFF) as u64 + 1;
-                self.ssr_phase = 0;
-                self.ssr = ((sync - 1) & 0x7FFF) as u32;
-                self.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed);
-            }
-            0x14 => {
-                self.wutr = value & 0xFFFF;
-                // Arming: reload the countdown from the written value
-                // (firmware writes WUTR then sets WUTE; the count starts
-                // at the programmed value on the next second).
-                self.wut_reload = (value & 0xFFFF) as u16;
-                self.wut_armed = false; // re-arm on next tick
-            }
+            0x10 => self.prer_write(value),
+            // Arming: reload the countdown from the written value
+            // (firmware writes WUTR then sets WUTE; the count starts
+            // at the programmed value on the next second).
+            0x14 => self.wutr_write(value),
             0x18 => self.calibr = value,
             0x1C => {
                 // No combinational re-check (see CR write): the new
@@ -573,14 +740,9 @@ impl Peripheral for Rtc {
                 self.alrmbr = value;
             }
             0x24 => self.wpr = value,
-            0x28 => {
-                self.ssr = value;
-                // Guest-programmed SSR: resync the down-counter phase
-                // so advance_time continues counting down from it.
-                let sync = (self.prer & 0x7FFF) as u64 + 1;
-                let v = (value & 0x7FFF) as u64;
-                self.ssr_phase = if v < sync { sync - 1 - v } else { 0 };
-            }
+            // Guest-programmed SSR: resync the down-counter phase
+            // so advance_time continues counting down from it.
+            0x28 => self.ssr_write(value),
             0x2C => self.apply_shiftr(sys, value),
             0x30 => self.tstr = value,
             0x34 => self.tsdr = value,
@@ -595,9 +757,9 @@ impl Peripheral for Rtc {
                 self.alrmbssr = value;
                 self.ssb_set = true;
             }
-            0x50..=0x9C => {
+            0x50..=0xCC => {
                 let idx = ((offset - 0x50) / 4) as usize;
-                if idx < 20 { self.bkp[idx] = value; }
+                if idx < self.bkp_count() { self.bkp[idx] = value; }
             }
             _ => {}
         }
@@ -785,6 +947,56 @@ mod tests {
         assert_eq!(tr, 0x0000_0100, "10 ticks: 00:01:00");
         for _ in 0..50 { tr = bcd_inc_tr(tr); }
         assert_eq!(tr, 0x0000_0150, "60 ticks: 00:01:50");
+    }
+
+    // G0 (ICSR) seats: SSR@0x08 (not CR), CR@0x18, CALR@0x28,
+    // ALRMAR@0x40, SR@0x50 translated flags + SCR@0x5C clear, no
+    // BKP storage. Alarm pends the census IRQ (2), not 41.
+    #[test]
+    fn g0_seats_are_reseated() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Rtc::new("RTC").unwrap();
+        let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
+        r.set_g0_layout(true, 2, 2);
+        assert!(r.g0_layout());
+        r.write(&sys, 0x0C, 1 << 7); // ICSR INIT (calendar frozen)
+        let v = r.read(&sys, 0x0C);
+        assert_ne!(v & (1 << 7), 0, "ICSR INIT set");
+        assert_ne!(v & (1 << 6), 0, "ICSR INITF mirrors INIT");
+        r.write(&sys, 0x08, 0x123); // SSR G0 seat
+        assert_eq!(r.read(&sys, 0x08), 0x123, "SSR@0x08 readback");
+        r.write(&sys, 0x18, 0x1F3); // CR G0 seat
+        assert_eq!(r.read(&sys, 0x18), 0x1F3, "CR@0x18 readback");
+        assert_eq!(r.read(&sys, 0x08), 0x123, "SSR untouched by CR write");
+        r.write(&sys, 0x00, 0x0012_3050); // TR
+        r.write(&sys, 0x04, 0x0021_0903); // DR
+        assert_eq!(r.read(&sys, 0x00), 0x0012_3050, "TR readback");
+        assert_eq!(r.read(&sys, 0x04), 0x0021_0903, "DR readback");
+        r.write(&sys, 0x28, 0x8005); // CALR G0 seat
+        assert_eq!(r.read(&sys, 0x28), 0x8005, "CALR@0x28 readback");
+        // SR translation: canonical ALRAF (isr bit8) -> SR bit0.
+        r.isr |= 1 << 8;
+        assert_eq!(r.read(&sys, 0x50), 1, "SR ALRAF translated to bit0");
+        // MISR masks by ALRAIE (CR bit12, set in 0x1F3? bit12=0 -> 0).
+        assert_eq!(r.read(&sys, 0x54), 0, "MISR masked without ALRAIE");
+        r.write(&sys, 0x18, 0x1F3 | (1 << 12)); // CR + ALRAIE
+        assert_eq!(r.read(&sys, 0x54), 1, "MISR ALRAMF with ALRAIE");
+        // SCR bit0 clears ALRAF.
+        r.write(&sys, 0x5C, 1);
+        assert_eq!(r.read(&sys, 0x50), 0, "SCR clears ALRAF");
+        // No BKP storage on G0 silicon: canonical BKP4 seat inert.
+        r.write(&sys, 0x60, 0xDEAD_BEEF);
+        assert_eq!(r.read(&sys, 0x60), 0, "no BKP storage at 0x60");
+        // Alarm tick pends the census IRQ 2, never 41.
+        r.write(&sys, 0x0C, 0); // exit init
+        r.write(&sys, 0x10, 999); // PRER via G0 seat
+        r.write(&sys, 0x40, (1 << 31) | (1 << 23) | (1 << 15) | (1 << 7)); // ALRMAR masked
+        r.write(&sys, 0x18, (1 << 8) | (1 << 12)); // CR: ALRAE|ALRAIE
+        r.last_inst = INSTRUCTION_COUNT.load(Ordering::Relaxed).wrapping_sub(2000);
+        let _ = r.read(&sys, 0x00); // calendar tick
+        assert_ne!(r.isr & (1 << 8), 0, "ALRAF latched at tick");
+        assert!(sys.p.nvic.borrow().irq_pending(2), "alarm pends IRQ2 (RTC_STAMP)");
+        assert!(!sys.p.nvic.borrow().irq_pending(41), "canonical IRQ41 not pended");
     }
 
     // Clearing ALRAF via an ISR write must not re-latch it in the same

@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 // EXPECT_SP values are the Arduino _estack tops (nm-verified on the built
 // arduino_board ELFs): f446 0x20020000, f412 0x20040000, f417 0x20020000.
-const EXPECT_SP = { f401: '0x20010000', f411: '0x20020000', f429: '0x20040000', f746: '0x20050000', f446: '0x20020000', f412: '0x20040000', f417: '0x20020000', f469: '0x20050000', f769: '0x20060000', h742: '0x24080000', h750: '0x24080000', g491: '0x2001c000', f767: '0x20080000', f413: '0x20050000', f405: '0x20020000' };
+const EXPECT_SP = { f401: '0x20010000', f411: '0x20020000', f429: '0x20040000', f746: '0x20050000', f446: '0x20020000', f412: '0x20040000', f417: '0x20020000', f469: '0x20050000', f769: '0x20060000', h742: '0x24080000', h750: '0x24080000', g491: '0x2001c000', f767: '0x20080000', f413: '0x20050000', f405: '0x20020000', f756: '0x20050000', f405vg: '0x20020000', f415: '0x20020000', f765: '0x20080000' };
 const TC = process.env.TOOLCHAIN || (process.env.HOME + '/.arduino15/packages/STMicroelectronics/tools/xpack-arm-none-eabi-gcc/14.2.1-1.1/bin/arm-none-eabi-');
 
 const FAMS = {
@@ -50,27 +50,39 @@ const FAMS = {
     f767: { flash: '2M', ram: '512K', sp: '0x20080000' },
     f413: { flash: '1536K', ram: '320K', sp: '0x20050000' },
     f405: { flash: '1M', ram: '128K', sp: '0x20020000' },
+    // Round-5 (2026-12-14): f756 = F746-class M7 (eth trio only,
+    // like f746 — bare F4-layout demos hang on the new-layout
+    // USART); f405vg/f415 = F405-seat M4F (full portable set).
+    f756: { flash: '1M', ram: '320K', sp: '0x20050000' },
+    f405vg: { flash: '1M', ram: '128K', sp: '0x20020000' },
+    f415: { flash: '1M', ram: '128K', sp: '0x20020000' },
+    // STM32F765II (PX4 FMU-v5): F767 sibling minus JPEG/DSI, 2M/512K,
+    // SP at silicon top 0x20080000 (boards.js record).
+    f765: { flash: '2M', ram: '512K', sp: '0x20080000' },
 };
 // demo -> { fams, flags }  (flags: soft | hard | O0 | freertos)
 const DEMOS = {
     adc_demo: {}, pwm_demo: {}, oled_test: {}, tft_test: {}, buzzer_test: {},
     rtc_test: {}, audio_test: {}, audio_play_test: {}, watchdog_demo: {},
     wwdg_demo: {}, wwdg_window_demo: {}, tim_capture_demo: {}, tim_deadtime_test: {},
-    spi_flash_test: {}, flash_test: {}, exti_test: {}, rx_interrupt_test: {}, freertos_test: { flags: 'freertos', fams: ['f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405'] }, // .testvars pinned at 0x2001E000 needs 128K+ RAM — no F401
+    spi_flash_test: {}, flash_test: {}, exti_test: {}, rx_interrupt_test: {}, blinky: {},
+    freertos_test: { flags: 'freertos', fams: ['f401', 'f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405', 'f405vg', 'f415'] }, // .testvars now at RAM top-8K (link.ld), so F401's 64K link RAM works
     comprehensive_test: {}, crypto_deep_test: {}, rx_crypto_test: {},
     fpu_test: { flags: 'hard' }, fpu_irq_test: { flags: 'hard' }, mpu_test: {},
     test_firmware: {}, i2s_sai_test: { flags: 'O0' }, spi_tft_test: { flags: 'O0' },
-    can_demo: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405'] }, can_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405'] }, can_host_rx: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405'] },
-    dac_demo: { fams: ['f429', 'f469', 'f446', 'f417', 'f767', 'f413', 'f405'] }, usb_cdc_test: { fams: ['f401', 'f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405'] },
+    can_demo: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, can_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, can_host_rx: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] },
+    dac_demo: { fams: ['f429', 'f469', 'f446', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, usb_cdc_test: { fams: ['f401', 'f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] },
+    usb_hid_test: { fams: ['f401', 'f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] },
+    usb_msc_test: { fams: ['f401', 'f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] },
     dma2d_test: { fams: ['f429', 'f469', 'f767'] },
     gpio_k_test: { fams: ['f429', 'f469', 'f417', 'f767'] },
     eth_pins_test: { fams: ['f429', 'f469', 'f417', 'f767', 'f405'] },
-    fsmc_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405'] }, dcmi_test: { fams: ['f429', 'f469', 'f446', 'f417', 'f767', 'f405'] },
-    qspi_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f767', 'f413', 'f405'] }, deep_sleep_demo: {}, standby_demo: {}, ltdc_test: { fams: ['f429', 'f469', 'f767'] },
+    fsmc_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, dcmi_test: { fams: ['f429', 'f469', 'f446', 'f417', 'f767', 'f405', 'f405vg', 'f415'] },
+    qspi_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, deep_sleep_demo: {}, standby_demo: {}, ltdc_test: { fams: ['f429', 'f469', 'f767'] },
     gap10_sdio: {}, gap10_qspi: {}, gap10_ltdc: {}, gap10_i2c: {}, gap10_dma: {}, gap10_dac: {},
-    eth_http: { fams: ['f429', 'f469', 'f746', 'f769', 'f417', 'f767', 'f405'], srcs: ['startup.c', 'eth_http.ino'] },
-    eth_dhcp: { fams: ['f429', 'f469', 'f746', 'f769', 'f417', 'f767', 'f405'], srcs: ['startup.c', 'eth_dhcp.ino'] },
-    eth_test: { fams: ['f429', 'f469', 'f746', 'f769', 'f417', 'f767', 'f405'] },
+    eth_http: { fams: ['f429', 'f469', 'f746', 'f769', 'f756', 'f417', 'f767', 'f405', 'f405vg', 'f415', 'h742', 'h750', 'f765'], srcs: ['startup.c', 'eth_http.ino'] },
+    eth_dhcp: { fams: ['f429', 'f469', 'f746', 'f769', 'f756', 'f417', 'f767', 'f405', 'f405vg', 'f415', 'h742', 'h750', 'f765'], srcs: ['startup.c', 'eth_dhcp.ino'] },
+    eth_test: { fams: ['f429', 'f469', 'f746', 'f769', 'f756', 'f417', 'f767', 'f405', 'f405vg', 'f415', 'h742', 'h750', 'f765'] },
     eth_adv: { fams: ['f429', 'f469', 'f417', 'f767', 'f405'] },
     eth_feat_test: { fams: ['f429', 'f469', 'f417', 'f767', 'f405'] },
     lwip_demo: { fams: ['f429', 'f469', 'f417', 'f767', 'f405'], srcs: ['startup.c', 'main.c', 'netif_f4.c', 'lwip_sock.c', 'arch/sys_arch.c',
@@ -110,7 +122,7 @@ let fail = 0;
 for (const [demo, cfg] of Object.entries(DEMOS)) {
     if (only.size && !only.has(demo)) continue;
     const flags = cfg.flags || 'soft';
-    const fams = (cfg.fams || ['f401', 'f411', 'f429', 'f446', 'f412', 'f417', 'f469', 'f767', 'f413', 'f405']).filter((f) => !famOnly || famOnly.has(f));
+    const fams = (cfg.fams || ['f401', 'f411', 'f429', 'f446', 'f412', 'f417', 'f469', 'f767', 'f413', 'f405', 'f405vg', 'f415']).filter((f) => !famOnly || famOnly.has(f));
     // Demos live under firmware/ since the repo restructure; fall back
     // to the historical root-level layout when present.
     const dir = existsSync(`${root}/${demo}/link.ld`) ? `${root}/${demo}` : `${root}/firmware/${demo}`;
@@ -128,7 +140,7 @@ for (const [demo, cfg] of Object.entries(DEMOS)) {
         writeFileSync(`${dir}/link_${fam}.ld`, link);
         const out = `${demo}_${fam}`;
         try {
-            execFileSync(`${TC}gcc`, [...BASEFLAGS[flags].split(' '), ...(cfg.incs || []), `-DSTACK_TOP=${F.sp}`, `-DEXPECT_SP=${EXPECT_SP[fam]}`, ...(fam === 'f746' || fam === 'f769' ? ['-DUSART_NEW_LAYOUT'] : []),
+            execFileSync(`${TC}gcc`, [...BASEFLAGS[flags].split(' '), ...(cfg.incs || []), `-DSTACK_TOP=${F.sp}`, `-DEXPECT_SP=${EXPECT_SP[fam]}`, ...(fam === 'f746' || fam === 'f769' || fam === 'f756' || fam === 'f767' || fam === 'h742' || fam === 'h750' || fam === 'f765' ? ['-DUSART_NEW_LAYOUT'] : []),
                 '-x', 'c', ...srcs, '-x', 'none', ...BASELD[flags].split(' '), '-T', `link_${fam}.ld`, '-o', `${out}.elf`],
                 { cwd: dir, stdio: 'pipe' });
             execFileSync(`${TC}objcopy`, ['-O', 'binary', `${out}.elf`, `${out}.bin`], { cwd: dir });

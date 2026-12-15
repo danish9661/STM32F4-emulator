@@ -98,6 +98,9 @@ pub struct Tsc {
     counters: [u32; GROUPS],
     /// Harness-injected per-group counts (electrode model).
     injected: [u32; GROUPS],
+    /// IRQ vector (default TSC_IRQ=39, the WB55 seat; mod.rs
+    /// re-seats from the SVD census — F0 TSC=8, L4 TSC=77).
+    irq: i32,
 }
 
 impl Default for Tsc {
@@ -114,6 +117,7 @@ impl Default for Tsc {
             gxs: 0,
             counters: [0; GROUPS],
             injected: [0; GROUPS],
+            irq: TSC_IRQ,
         }
     }
 }
@@ -132,15 +136,19 @@ impl Tsc {
         }
     }
 
-    /// Level-evaluate IRQ 39 from flag/enable state.
+    /// SVD-vector override (mod.rs from_svd, CEC pattern).
+    pub fn set_irq(&mut self, irq: i32) { self.irq = irq; }
+    pub fn irq(&self) -> i32 { self.irq }
+
+    /// Level-evaluate the TSC IRQ from flag/enable state.
     fn evaluate(&self, sys: &System) {
         let asserted = (self.isr & FLAG_EOAF != 0 && self.ier & FLAG_EOAF != 0)
             || (self.isr & FLAG_MCEF != 0 && self.ier & FLAG_MCEF != 0);
         let mut nvic = sys.p.nvic.borrow_mut();
         if asserted {
-            nvic.set_intr_pending(TSC_IRQ);
+            nvic.set_intr_pending(self.irq);
         } else {
-            nvic.clear_pending(TSC_IRQ);
+            nvic.clear_pending(self.irq);
         }
     }
 

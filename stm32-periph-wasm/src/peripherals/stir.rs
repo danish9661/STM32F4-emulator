@@ -2,9 +2,12 @@ use crate::system::System;
 use super::Peripheral;
 
 /// STIR — software trigger interrupt register (0xE000EF00, write-only).
-/// A write pends the external IRQ in the low 9 bits (out-of-range values
-/// are ignored, deny-closed); reads return 0. Like the ICSR pend bits,
-/// unprivileged writes are ignored unless CCR.USERSETMPEND is set.
+/// A write pends the external IRQ in the low 9 bits iff that line is
+/// implemented on this map (per-map `Nvic::irq_count`, SVD-derived:
+/// F407 = 90 lines, so STIR 500 pends nothing there; AE3-class maps
+/// keep the 512 capacity so UTIMER 467 can pend); reads return 0.
+/// Like the ICSR pend bits, unprivileged writes are ignored unless
+/// CCR.USERSETMPEND is set.
 pub struct Stir;
 
 impl Stir {
@@ -24,7 +27,7 @@ impl Peripheral for Stir {
     }
     fn write(&mut self, sys: &System, _offset: u32, value: u32) {
         let irq = (value & 0x1FF) as i32;
-        if irq >= super::nvic::NVIC_IRQ_COUNT as i32 {
+        if !sys.p.nvic.borrow().irq_implemented(irq) {
             return;
         }
         if !crate::system::current_privileged() {

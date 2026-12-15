@@ -7,6 +7,8 @@ pub const SAI1_IRQ: i32 = 87;
 /// SVD `derivedFrom="SAI1"` peripheral at 0x40015C00 — identical register
 /// offsets (GCR + A/B blocks), only the base and IRQ differ.
 pub const SAI2_IRQ: i32 = 91;
+pub const SAI3_IRQ: i32 = 114; // H743 SVD SAI3 interrupt
+pub const SAI4_IRQ: i32 = 146; // H743 SVD SAI4 interrupt
 
 #[derive(Clone, Copy, Default)]
 struct SaiBlock {
@@ -98,9 +100,19 @@ impl Sai {
             "SAI1" | "SAI" => Some(Box::new(Self::with_irq(SAI1_IRQ))),
             // F746 SAI2: derivedFrom SAI1 in the SVD (same offsets).
             "SAI2" => Some(Box::new(Self::with_irq(SAI2_IRQ))),
+            // H7 SAI3 (derivedFrom SAI1) / SAI4 (own block, same map).
+            "SAI3" => Some(Box::new(Self::with_irq(SAI3_IRQ))),
+            "SAI4" => Some(Box::new(Self::with_irq(SAI4_IRQ))),
             _ => None,
         }
     }
+
+    /// SVD-vector override (mod.rs from_svd, CEC pattern): the SAI
+    /// vectors differ per family (F4 SAI1=87/SAI2=91, G4 SAI=76,
+    /// L4 SAI1=74 per their SVDs), so the name-keyed defaults are
+    /// re-seated from the map's own interrupt census.
+    pub fn set_irq(&mut self, irq: i32) { self.irq = irq; }
+    pub fn irq(&self) -> i32 { self.irq }
 }
 
 impl Peripheral for Sai {
@@ -165,7 +177,9 @@ mod tests {
         assert!(!sys1.p.nvic.borrow().irq_pending(SAI2_IRQ), "SAI1 never pends IRQ91");
         // F429 alias name still claims the 87 instance.
         assert!(Sai::new("SAI").is_some());
-        assert!(Sai::new("SAI3").is_none(), "exact-name claim");
+        // H7 SAI3/SAI4 claim the same block model (SAI3_IRQ/SAI4_IRQ).
+        assert!(Sai::new("SAI3").is_some(), "SAI3 H7 claim");
+        assert!(Sai::new("SAI4").is_some(), "SAI4 H7 claim");
         assert!(Sai::new("SAI2ext").is_none(), "exact-name claim");
     }
 }

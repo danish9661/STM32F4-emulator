@@ -26,7 +26,7 @@ for (const [key, svd, bin] of CHIPS) {
     const emu = await createEmulator({
         firmware, bindings, svdXml, wasmInit: wasmBytes, svdFile: svd,
         flash_size: board.flash_size, ram_size: board.ram_size,
-        v8m: true, tz: true,
+        v8m: true, tz: true, tzen: false, // direct-NS demo (no secure boot): MPCBB reset clear (§5.4.6 TZEN=0 lane)
     });
     const uart = [];
     let prev = -1, toggles = 0;

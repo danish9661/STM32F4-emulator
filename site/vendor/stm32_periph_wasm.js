@@ -129,6 +129,101 @@ export class WasmCpu {
         wasm.wasmcpu_cpu2_write32(this.__wbg_ptr, addr, v);
     }
     /**
+     * Breakpoints or watchpoints armed (translated-block stand-down
+     * predicate for the JS driver; halted is checked separately).
+     * @returns {boolean}
+     */
+    debug_armed() {
+        const ret = wasm.wasmcpu_debug_armed(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @param {number} slot
+     * @returns {boolean}
+     */
+    debug_clear_breakpoint(slot) {
+        const ret = wasm.wasmcpu_debug_clear_breakpoint(this.__wbg_ptr, slot);
+        return ret !== 0;
+    }
+    /**
+     * @param {number} slot
+     * @returns {boolean}
+     */
+    debug_clear_watchpoint(slot) {
+        const ret = wasm.wasmcpu_debug_clear_watchpoint(this.__wbg_ptr, slot);
+        return ret !== 0;
+    }
+    /**
+     * Halt the core at the next instruction boundary (the run loop
+     * stops before executing the instruction at the live PC; guest
+     * registers stay readable). Also drives the DBGMCU halt flag, so
+     * freeze-bit clocks actually hold while halted.
+     */
+    debug_halt() {
+        wasm.wasmcpu_debug_halt(this.__wbg_ptr);
+    }
+    /**
+     * @returns {boolean}
+     */
+    debug_halted() {
+        const ret = wasm.wasmcpu_debug_halted(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Resume execution, stepping over a breakpoint at the resume PC.
+     */
+    debug_run() {
+        wasm.wasmcpu_debug_run(this.__wbg_ptr);
+    }
+    /**
+     * Host breakpoint at `addr` (halfword-exact). Returns the slot id.
+     * @param {number} addr
+     * @returns {number}
+     */
+    debug_set_breakpoint(addr) {
+        const ret = wasm.wasmcpu_debug_set_breakpoint(this.__wbg_ptr, addr);
+        return ret >>> 0;
+    }
+    /**
+     * Watchpoint over `[addr, addr+len)`; kind mask 1=read, 2=write,
+     * 3=both (0 maps to both). Returns the slot id.
+     * @param {number} kind
+     * @param {number} addr
+     * @param {number} len
+     * @returns {number}
+     */
+    debug_set_watchpoint(kind, addr, len) {
+        const ret = wasm.wasmcpu_debug_set_watchpoint(this.__wbg_ptr, kind, addr, len);
+        return ret >>> 0;
+    }
+    /**
+     * Execute exactly one instruction (fusions stand down), stepping
+     * over a breakpoint at the current PC. Returns instructions run.
+     * @returns {number}
+     */
+    debug_step() {
+        const ret = wasm.wasmcpu_debug_step(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Drain the trip log: flat `[code, addr, pc]` triples (codes in
+     * debug_fabric.rs: 1 host-BP, 2 FPB-BP, 3 watch-R, 4 watch-W).
+     * @returns {Uint32Array}
+     */
+    debug_take_trips() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.wasmcpu_debug_take_trips(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU32FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export(r0, r1 * 4, 4);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @returns {number}
      */
     fault_len() {
@@ -167,6 +262,15 @@ export class WasmCpu {
      */
     flash_fill_erase(start, len) {
         wasm.wasmcpu_flash_fill_erase(this.__wbg_ptr, start, len);
+    }
+    /**
+     * Program one word into mapped flash with NOR semantics (applied by
+     * the JS flash driver after `flash_take_program`; clamped).
+     * @param {number} addr
+     * @param {number} word
+     */
+    flash_program_word(addr, word) {
+        wasm.wasmcpu_flash_program_word(this.__wbg_ptr, addr, word);
     }
     /**
      * ART-lite buffered/prefetched flash line ids (pc>>4;
@@ -832,6 +936,17 @@ export class WasmCpu {
         wasm.wasmcpu_set_tz(this.__wbg_ptr, v);
     }
     /**
+     * GTZC TZEN option-bit state (RM0456 §5.4.6): true (default) is
+     * the TF-M target — MPCBB SEC/PRIV reset to all-set and the
+     * security half of the §5.4.2 judge live; false clears the
+     * MPCBB reset fill (direct-NS demo lane: privilege half only).
+     * Re-seeds the MPCBB fills when called after init_svd.
+     * @param {boolean} v
+     */
+    set_tzen(v) {
+        wasm.wasmcpu_set_tzen(this.__wbg_ptr, v);
+    }
+    /**
      * Cortex-M33 (ARMv8-M Mainline, NS subset) mode: SG/TT/TTT,
      * LDAx/STLx (+exclusive forms), MSPLIM/PSPLIM + STKOF, v8-M
      * EXC_RETURN format. Default false (ARMv7-M profile). Survives
@@ -873,6 +988,69 @@ export class WasmCpu {
      */
     step(budget) {
         const ret = wasm.wasmcpu_step(this.__wbg_ptr, budget);
+        return ret >>> 0;
+    }
+    /**
+     * AP read for the selected AP (DP SELECT APSEL). Only AP0 exists:
+     * bank 0 CSW(0x00)/TAR(0x04)/DRW(0x08)/BASE(0xF8)/IDR(0xFC); DRW
+     * reads guest memory at TAR (32-bit, CSW AddrInc single steps
+     * TAR by 4) and mirrors into DP RDBUFF like every AP read. Other
+     * APs/banks read 0 (no AP fabric — documented subset).
+     * @param {number} bank
+     * @param {number} reg
+     * @returns {number}
+     */
+    swd_ap_read(bank, reg) {
+        const ret = wasm.wasmcpu_swd_ap_read(this.__wbg_ptr, bank, reg);
+        return ret >>> 0;
+    }
+    /**
+     * AP write (subset mirror of `swd_ap_read`; DRW writes guest
+     * memory at TAR with the same AddrInc rule).
+     * @param {number} bank
+     * @param {number} reg
+     * @param {number} v
+     */
+    swd_ap_write(bank, reg, v) {
+        wasm.wasmcpu_swd_ap_write(this.__wbg_ptr, bank, reg, v);
+    }
+    /**
+     * DP register read (byte offset: 0x00 DPIDR (= live DBGMCU
+     * IDCODE), 0x04 ABORT, 0x08 CTRL/STAT, 0x0C RDBUFF, 0x10 SELECT
+     * readback — see debug_fabric::dp_read).
+     * @param {number} addr
+     * @returns {number}
+     */
+    swd_dp_read(addr) {
+        const ret = wasm.wasmcpu_swd_dp_read(this.__wbg_ptr, addr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {number} addr
+     * @param {number} v
+     */
+    swd_dp_write(addr, v) {
+        wasm.wasmcpu_swd_dp_write(this.__wbg_ptr, addr, v);
+    }
+    /**
+     * DCRSR-style core register write (0-12, 13 SP, 14 LR, 15 PC,
+     * 16 xPSR). Like silicon, writes land only while the core is
+     * halted; returns true when applied.
+     * @param {number} idx
+     * @param {number} v
+     * @returns {boolean}
+     */
+    swd_reg_write(idx, v) {
+        const ret = wasm.wasmcpu_swd_reg_write(this.__wbg_ptr, idx, v);
+        return ret !== 0;
+    }
+    /**
+     * Stored DP SELECT word (host convenience; silicon reads RDBUFF
+     * at the SELECT address instead).
+     * @returns {number}
+     */
+    swd_select() {
+        const ret = wasm.wasmcpu_swd_select(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**
@@ -1351,6 +1529,25 @@ export function clear_watchdog_reset_flags() {
 export function clock_ppm() {
     const ret = wasm.clock_ppm();
     return ret;
+}
+
+/**
+ * Forget any fed CSI frame (model falls back to its gradient).
+ */
+export function csi_clear() {
+    wasm.csi_clear();
+}
+
+/**
+ * Provide frame bytes to the Alif CSI capture model (raw pixel bytes,
+ * tiled/truncated to the programmed frame size at each CR start).
+ * AE3 stand-in maps only (peripherals/alif_csi.rs).
+ * @param {Uint8Array} pixels
+ */
+export function csi_feed_frame(pixels) {
+    const ptr0 = passArray8ToWasm0(pixels, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.csi_feed_frame(ptr0, len0);
 }
 
 /**
@@ -2139,6 +2336,14 @@ export function flash_is_programming() {
 }
 
 /**
+ * Called by the JS driver after it applied the queued program words to
+ * guest memory; completes the WB0 command (CMDDONE) for the poller.
+ */
+export function flash_program_applied() {
+    wasm.flash_program_applied();
+}
+
+/**
  * FLASH readout-protection level from OPTCR RDP (0/1/2).
  * @returns {number}
  */
@@ -2165,6 +2370,26 @@ export function flash_take_erase() {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
         wasm.flash_take_erase(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU32FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 4, 4);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * Consume a queued WB0 FLASH_CTRL program request the JS driver must apply
+ * to guest memory with NOR semantics: [addr, count, w0, w1, w2, w3].
+ * Empty vec = nothing pending.
+ * @returns {Uint32Array}
+ */
+export function flash_take_program() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.flash_take_program(retptr);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         var v1 = getArrayU32FromWasm0(r0, r1).slice();
@@ -2301,6 +2526,24 @@ export function gpio_read_output(port, pin) {
  */
 export function gpio_set_input(port, pin, value) {
     wasm.gpio_set_input(port, pin, value);
+}
+
+/**
+ * DMA-master GTZC judge for one transfer side (JS drain mirror of
+ * the Rust sync drain in cpu/mem.rs `service_sync_dma`): judges with
+ * the stage-time snapshot attrs and raises the TZIC flag on denial.
+ * Returns 0 = pass, 1 = silent (RAZ/WI), 2 = denied (flag raised).
+ * Fast-paths to 0 when enforcement is off.
+ * @param {number} addr
+ * @param {number} len
+ * @param {boolean} write
+ * @param {boolean} secure
+ * @param {boolean} privileged
+ * @returns {number}
+ */
+export function gtzc_judge_dma(addr, len, write, secure, privileged) {
+    const ret = wasm.gtzc_judge_dma(addr, len, write, secure, privileged);
+    return ret >>> 0;
 }
 
 /**
@@ -2452,21 +2695,24 @@ export function i2c_register_regfile(peripheral, address, size, init) {
 
 /**
  * Like `i2c_register_regfile`, plus per-register clear-on-read masks
- * (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01).
+ * (self-clearing bits, e.g. LSM6DS3TR-C CTRL3 SW_RESET at 0x12 mask 0x01)
+ * and the register-pointer width (`ptr_bytes`: 1 = DS3231 style,
+ * 2 = SCCB camera sensors with 16-bit BE register addresses).
  * @param {string} peripheral
  * @param {number} address
  * @param {number} size
  * @param {Uint8Array} init
  * @param {Uint8Array} clear_on_read
+ * @param {number} ptr_bytes
  */
-export function i2c_register_regfile_ex(peripheral, address, size, init, clear_on_read) {
+export function i2c_register_regfile_ex(peripheral, address, size, init, clear_on_read, ptr_bytes) {
     const ptr0 = passStringToWasm0(peripheral, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passArray8ToWasm0(init, wasm.__wbindgen_export2);
     const len1 = WASM_VECTOR_LEN;
     const ptr2 = passArray8ToWasm0(clear_on_read, wasm.__wbindgen_export2);
     const len2 = WASM_VECTOR_LEN;
-    wasm.i2c_register_regfile_ex(ptr0, len0, address, size, ptr1, len1, ptr2, len2);
+    wasm.i2c_register_regfile_ex(ptr0, len0, address, size, ptr1, len1, ptr2, len2, ptr_bytes);
 }
 
 /**
@@ -3102,6 +3348,27 @@ export function spi_push_miso(peripheral, bytes) {
     const ptr1 = passArray8ToWasm0(bytes, wasm.__wbindgen_export2);
     const len1 = WASM_VECTOR_LEN;
     wasm.spi_push_miso(ptr0, len0, ptr1, len1);
+}
+
+/**
+ * Attempt over-air transmission of queued NRF24 TX payloads on the
+ * regfile registered on `peripheral` (optionally narrowed by `cs`,
+ * for two NRF24s sharing one SPI bus): the modeled CE pulse. The
+ * commit-time attempt already runs at W_TX_PAYLOAD CS-deassert;
+ * this re-attempts a MAX_RT-retained head after the peer joined
+ * the channel. Returns true if any payload left the TX FIFO.
+ * Works before or after init() — mutates the registered device.
+ * @param {string} peripheral
+ * @param {string | null} [cs]
+ * @returns {boolean}
+ */
+export function spi_regfile_air_flush(peripheral, cs) {
+    const ptr0 = passStringToWasm0(peripheral, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    const len0 = WASM_VECTOR_LEN;
+    var ptr1 = isLikeNone(cs) ? 0 : passStringToWasm0(cs, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
+    var len1 = WASM_VECTOR_LEN;
+    const ret = wasm.spi_regfile_air_flush(ptr0, len0, ptr1, len1);
+    return ret !== 0;
 }
 
 /**
@@ -3816,6 +4083,19 @@ export function uart_muted(base) {
 export function uart_rx_available(base) {
     const ret = wasm.uart_rx_available(base);
     return ret >>> 0;
+}
+
+/**
+ * Queued RX bytes iff `addr` is a USART RX data seat on this map
+ * (DR+0x04 F4-layout, RDR+0x24 wb-layout), else -1. The JS DMA
+ * drain's UART RX gate keys on this so wb-layout RX DMA cannot
+ * phantom-complete (see Peripherals::uart_rx_available_at).
+ * @param {number} addr
+ * @returns {number}
+ */
+export function uart_rx_available_at(addr) {
+    const ret = wasm.uart_rx_available_at(addr);
+    return ret;
 }
 
 /**

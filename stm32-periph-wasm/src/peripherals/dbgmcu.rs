@@ -45,6 +45,8 @@ pub fn dbgmcu_halted() -> bool {
 
 // Freeze-bit positions (RM0090 §38.16). APB1_FZ covers TIM2-7/12-14,
 // WWDG, IWDG, I2C1-3 SMBUS timeouts, CAN1/2. APB2_FZ covers TIM1/8-11.
+// CAN3's bit is family-positioned (F413: 27, F765/767/769: 13) and is
+// resolved by SVD seat in dbgmcu_frozen below, not by this table.
 // I2C entries name the SMBUS-timeout freeze each I2C's clock is subject
 // to (the model also honors these in the I2C state machine: a frozen bus
 // clock holds START/ADDR sequencing while halted).
@@ -68,6 +70,22 @@ fn apb2_freeze_bit(name: &str) -> Option<u32> {
     }
 }
 
+/// Live DBGMCU IDCODE word of the installed system (the per-chip
+/// identity `init_svd_chip` pinned; F407 default when no DBGMCU slot
+/// answers). The SWD DPIDR model reports this word (see
+/// `debug_fabric::dp_read`).
+pub fn live_idcode(sys: &System) -> u32 {
+    for slot in &sys.p.peripherals {
+        if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 || slot.start == 0x4400_1000 {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(d) = b.as_any_mut().downcast_mut::<Dbgmcu>() {
+                return d.idcode_word();
+            }
+        }
+    }
+    0x1001_6413
+}
+
 /// Would `name`'s clock be frozen right now: halted AND its freeze bit set.
 pub fn dbgmcu_frozen(sys: &System, name: &str) -> bool {
     if !dbgmcu_halted() {
@@ -78,6 +96,22 @@ pub fn dbgmcu_frozen(sys: &System, name: &str) -> bool {
         if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 {
             let mut b = slot.peripheral.borrow_mut();
             if let Some(d) = b.as_any_mut().downcast_mut::<Dbgmcu>() {
+                if name == "CAN3" {
+                    // Family-positioned bit (see dbgmcu_frozen_can3):
+                    // resolve this map's CAN3 instance base by a
+                    // try_borrow scan (the caller here — a test/harness
+                    // query — holds no CAN slot; Can-internal queries use
+                    // dbgmcu_frozen_can3 with the instance base instead).
+                    let mut base = 0u32;
+                    for s in &sys.p.peripherals {
+                        if let Ok(mut b) = s.peripheral.try_borrow_mut() {
+                            if let Some(c) = b.as_any_mut().downcast_mut::<crate::peripherals::can::Can>() {
+                                if c.node() == 3 { base = s.start; break; }
+                            }
+                        }
+                    }
+                    return d.apb1_fz & (1 << can3_freeze_bit(base)) != 0;
+                }
                 if let Some(bit) = apb1_freeze_bit(name) {
                     if d.apb1_fz & (1 << bit) != 0 {
                         return true;
@@ -92,6 +126,37 @@ pub fn dbgmcu_frozen(sys: &System, name: &str) -> bool {
             }
             // Not a Dbgmcu (the minimal F4 map seats SAI1 at
             // 0x40015800, sorted before E0042000): keep scanning.
+        }
+    }
+    false
+}
+
+/// APB1_FZ freeze-bit position for CAN3 at the given SVD seat: F413
+/// CAN3 @0x40006C00 -> bit 27; F765/F767/F769 CAN3 @0x40003400 -> bit 13
+/// (ST CMSIS headers: DBGMCU_APB1_FZ_DBG_CAN3_STOP_Pos 27 on
+/// stm32f413xx.h, 13 on stm32f765/767/769xx.h; §165 residual named the
+/// F4 register APB1FZ2 — the header/struct law is a single APB1FZ
+/// @0x08, bit position is what differs). Any other base (0 = unset on
+/// a dummy map, where no CAN3 node exists to query) takes the F4 law.
+fn can3_freeze_bit(base: u32) -> u32 {
+    if base == 0x4000_3400 { 13 } else { 27 }
+}
+
+/// Would a CAN3 instance seated at `base` be frozen right now? The
+/// instance-base form of the CAN3 query: Can passes its own MMIO base
+/// (set by mod.rs at map construction, like set_irq_seats), because
+/// inside stage/receive/tick the CAN3 slot itself is borrowed and a
+/// slot scan cannot downcast it.
+pub fn dbgmcu_frozen_can3(sys: &System, base: u32) -> bool {
+    if !dbgmcu_halted() {
+        return false;
+    }
+    for slot in &sys.p.peripherals {
+        if slot.start == 0xE004_2000 || slot.start == 0x4001_5800 {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(d) = b.as_any_mut().downcast_mut::<Dbgmcu>() {
+                return d.apb1_fz & (1 << can3_freeze_bit(base)) != 0;
+            }
         }
     }
     false
@@ -116,6 +181,8 @@ impl Dbgmcu {
     /// ORing 0x413 corrupts the 0x6_ middle nibble the shipped firmware
     /// probes). The whole IDCODE word is therefore reconstructed from
     /// the known silicon words, not masked in place.
+    pub fn idcode_word(&self) -> u32 { self.idcode }
+
     pub fn set_idcode(&mut self, dev_id: u16) {
         self.idcode = match dev_id & 0xFFF {
             0x413 => 0x1001_6413,
@@ -214,6 +281,61 @@ mod tests {
         let c1 = sys.p.peripherals[tim].peripheral.borrow_mut().read(&sys, 0x24);
         assert!(c1 > 0 && c1 < 50_000, "resume advances fresh ticks only, got {c1}");
         dbgmcu_set_halt(false);
+    }
+}
+
+#[cfg(test)]
+mod can3_freeze_tests {
+    use super::*;
+
+    fn system_for_svd(svd: &'static str) -> std::rc::Rc<System> {
+        use crate::ext_devices::ExtDevices;
+        let ext = ExtDevices::default();
+        let p = crate::peripherals::Peripherals::from_svd(
+            svd, crate::system::dummy_gpio(), &ext,
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn apb1fz_write(sys: &System, value: u32) {
+        for slot in &sys.p.peripherals {
+            if slot.start == 0xE004_2000 {
+                slot.peripheral.borrow_mut().write(sys, 0x08, value);
+                return;
+            }
+        }
+        panic!("no DBGMCU slot at 0xE0042000");
+    }
+
+    // CAN3 freeze bit position is family-law (ST CMSIS headers):
+    // STM32F413 DBGMCU_APB1_FZ_DBG_CAN3_STOP = bit 27; STM32F767
+    // (and F765/F769) = bit 13. Detection in dbgmcu_frozen is by SVD
+    // seat (CAN3 @0x40006C00 F413 vs @0x40003400 F7).
+    #[test]
+    fn can3_freeze_bit_position_is_family_law() {
+        // F413: bit27 freezes CAN3, bit13 does not.
+        let f413 = system_for_svd(include_str!("../../../site/vendor/stm32f413.svd"));
+        apb1fz_write(&f413, 1 << 27);
+        dbgmcu_set_halt(true);
+        let f413_b27 = dbgmcu_frozen(&f413, "CAN3");
+        apb1fz_write(&f413, 1 << 13);
+        let f413_b13 = dbgmcu_frozen(&f413, "CAN3");
+        // F767: bit13 freezes CAN3, bit27 does not.
+        let f767 = system_for_svd(include_str!("../../../site/vendor/stm32f767.svd"));
+        apb1fz_write(&f767, 1 << 13);
+        let f767_b13 = dbgmcu_frozen(&f767, "CAN3");
+        apb1fz_write(&f767, 1 << 27);
+        let f767_b27 = dbgmcu_frozen(&f767, "CAN3");
+        // No halt -> never frozen (freeze is halt-AND-bit, like TIM3).
+        apb1fz_write(&f767, 1 << 13);
+        dbgmcu_set_halt(false);
+        let f767_nohalt = dbgmcu_frozen(&f767, "CAN3");
+        dbgmcu_set_halt(false);
+        assert!(f413_b27, "F413 APB1_FZ bit27 + halt freezes CAN3");
+        assert!(!f413_b13, "F413 bit13 (the F7 position) must not freeze CAN3");
+        assert!(f767_b13, "F767 APB1_FZ bit13 + halt freezes CAN3");
+        assert!(!f767_b27, "F767 bit27 (the F413 position) must not freeze CAN3");
+        assert!(!f767_nohalt, "CAN3 freeze bit without halt does not freeze");
     }
 }
 

@@ -133,7 +133,10 @@ impl Peripheral for SysTick {
                 self.csr = value & 0x7;
                 let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
                 nvic.systick_tickint = value & (1 << 1) != 0;
-                if enabled && self.rvr != 0 {
+                if enabled {
+                    // LOAD=0 included: silicon loads 0 and fires every
+                    // cycle — arming period 0 (not None) is the faithful
+                    // posture (see the RVR arm and the LOAD=0 pins).
                     nvic.systick_period = Some(self.rvr);
                     if !was_enabled {
                         // 0->1 enable: silicon loads the counter from
@@ -164,14 +167,34 @@ impl Peripheral for SysTick {
                     // model cannot represent VAL > LOAD; silicon counts
                     // down from VAL_live without reloading first.
                     let mut nvic = Self::nvic_cell(sys, self.core2).borrow_mut();
-                    nvic.systick_period = if self.rvr != 0 { Some(self.rvr) } else { None };
                     let now = Self::now();
                     let val_live = val_at(old_rvr, nvic.last_systick_trigger, now);
-                    nvic.last_systick_trigger = if val_live <= self.rvr {
-                        now.wrapping_sub((self.rvr - val_live) as u64)
+                    if self.rvr == 0 {
+                        // LOAD is only the reload value: the running
+                        // counter continues from val_live to 0, fires,
+                        // then reloads 0 and fires every cycle until
+                        // reprogrammed. Klipper's timer_set_diff relies
+                        // on this (LOAD=diff; VAL=0; LOAD=0) — setting
+                        // period None here left SysTick dead forever,
+                        // turning a guest lost-wake window into a
+                        // permanent wedge (Klipper identify, 2026-12-15).
+                        // Stamp model: period 0 with the stamp pushed
+                        // val_live into the future, so the saturating
+                        // delta stays 0 until the preserved countdown
+                        // expires, then fires every cycle. (VAL reads 0
+                        // during the transient via val_at(0) — a
+                        // pre-existing simplification; no known guest
+                        // reads VAL in this window.)
+                        nvic.systick_period = Some(0);
+                        nvic.last_systick_trigger = now.wrapping_add(val_live as u64);
                     } else {
-                        now
-                    };
+                        nvic.systick_period = Some(self.rvr);
+                        nvic.last_systick_trigger = if val_live <= self.rvr {
+                            now.wrapping_sub((self.rvr - val_live) as u64)
+                        } else {
+                            now
+                        };
+                    }
                 }
             }
             0x08 => {
@@ -320,6 +343,59 @@ mod tests {
         // VAL restarts from LOAD, not from the stale phase.
         sys.p.write(&sys, 0xE000_E010, 4, 0x7);
         assert_eq!(sys.p.read(&sys, 0xE000_E018, 4), 999);
+    }
+
+    /// Klipper timer_set_diff law (found by the Klipper identify wedge,
+    /// 2026-12-15): LOAD=diff; VAL=0; LOAD=0. Silicon: LOAD is only the
+    /// reload value — the running counter continues from VAL (diff) to
+    /// 0, fires, then reloads 0 and fires every cycle until the handler
+    /// reprograms. Pre-fix the LOAD=0 write set systick_period=None, so
+    /// SysTick could never fire again; a guest RX wakeup landing in the
+    /// cpsie->WFI window then slept forever (no SysTick wake) instead of
+    /// the silicon-bounded delay to the next timer fire.
+    #[test]
+    fn load_zero_continues_countdown_then_fires_every_cycle() {
+        let sys = setup(999);
+        sys.p.write(&sys, 0xE000_E014, 4, 5000); // LOAD=diff (live rebase)
+        sys.p.write(&sys, 0xE000_E018, 4, 0); // VAL=0: reloads diff, restamps
+        advance(100); // counter at 4900
+        sys.p.write(&sys, 0xE000_E014, 4, 0); // LOAD=0 (Klipper's third store)
+        {
+            let n = sys.p.nvic.borrow();
+            assert_eq!(n.systick_period, Some(0), "LOAD=0 arms reload-0, not unarmed");
+            assert_eq!(n.systick_next_delta(), Some(4901), "first fire at VAL point");
+        }
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(!sys.p.nvic.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "no early fire while counting down");
+        advance(4900); // counter reaches 0 (VAL territory, fire next cycle)
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(!sys.p.nvic.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "no fire at exactly VAL==0 delta");
+        advance(1);
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(sys.p.nvic.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "fires when the preserved countdown expires");
+        // Reload 0: fires again on the very next cycle (silicon).
+        sys.p.nvic.borrow_mut().clear_pending(crate::peripherals::nvic::irq::SYSTICK);
+        advance(1);
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(sys.p.nvic.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "reload-0 fires every cycle");
+    }
+
+    /// Enabling SysTick with LOAD=0: silicon loads 0 and fires every
+    /// cycle (COUNTFLAG + pend with TICKINT) — it must not leave the
+    /// timer unarmed (period None) forever.
+    #[test]
+    fn enable_with_load_zero_fires_every_cycle() {
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0xE000_E010, 4, 0x7); // CSR: ENABLE|TICKINT|CLKSOURCE, RVR=0
+        assert_eq!(sys.p.nvic.borrow().systick_period, Some(0), "enable+LOAD0 arms period 0");
+        advance(1);
+        sys.p.nvic.borrow_mut().maybe_set_systick_intr_pending();
+        assert!(sys.p.nvic.borrow().irq_pending(crate::peripherals::nvic::irq::SYSTICK),
+            "LOAD=0 pends after one cycle");
     }
 
     /// Dual-core phase 2 pin: CPU2's SysTick register file + fire state
