@@ -87,10 +87,8 @@ jobs:
   publish-gpr:
     name: Publish to GitHub Packages
     needs: test
-    # GPR needs a linked repository before the first scoped publish or the
-    # registry answers 403 permission_denied: write_package. Skip it (never
-    # block npm + release) until the package page exists.
-    if: false
+    # Enabled: the @<owner>/stm32-emu package namespace is linked to this
+    # repository, so scoped publishing to GitHub Packages is permitted.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
