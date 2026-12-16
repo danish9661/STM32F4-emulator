@@ -342,16 +342,21 @@ pub fn is_mpu_enabled() -> bool {
 }
 
 /// Translated-block memory-clean predicate for drivers: no enforced
-/// memory layer — MPU off (either security state) AND GTZC enforcement
-/// off. Translated bodies bypass per-access MPU/SAU/GTZC judging (they
-/// address guest memory / the device service directly), so the driver
-/// declines every submit while this is false. This is the v8m/TrustZone
-/// TB gate (§306): with TZEN=0 direct-NS configs no layer is enforced
-/// and v8m-specific encodings still decline in the translator's
-/// classify(), while TF-M (TZEN=1) or MPU-on guests stay interpreted.
+/// memory layer — MPU off (either security state) AND no GTZC denials
+/// possible (enforcement off, or TZEN=0 whose judge arms are all
+/// pass-through per RM0456 §5.4.6). Translated bodies bypass per-access
+/// MPU/SAU/GTZC judging (they address guest memory / the device service
+/// directly), so the driver declines every submit while this is false.
+/// This is the v8m/TrustZone TB gate (§306): with TZEN=0 direct-NS
+/// configs no layer can deny and v8m-specific encodings still decline
+/// in the translator's classify(), while TF-M (TZEN=1) or MPU-on
+/// guests stay interpreted. (Enforcement alone is NOT the dirty term:
+/// TZ_ACTIVE×GTZC_PRESENT is true in TZEN=0 demos where the judge
+/// passes everything — measured hits=0 with the stricter form.)
 #[wasm_bindgen]
 pub fn tb_mem_clean() -> bool {
-    !crate::system::is_mpu_enabled() && !crate::system::gtzc_enforcement()
+    !crate::system::is_mpu_enabled()
+        && !(crate::system::gtzc_enforcement() && crate::system::gtzc_tzen())
 }
 
 /// Run one peripheral-model tick WITHOUT advancing the instruction clock.
@@ -3236,7 +3241,9 @@ impl WasmCpu {
     ) -> Vec<u8> {
         let callees = build_callees(&self.mem, ops, base_pc);
         let refs: Vec<(u32, &[u16])> = callees.iter().map(|(t, v)| (*t, &v[..])).collect();
-        tb_xlate::translate_leaf(ops, segs, base_pc, entry_pc, direct, &refs).bytes
+        // strict16 follows the executing core's own m0_strict state
+        // (instance-correct: WB55 CPU1 is M4F, its CPU2 never submits).
+        tb_xlate::translate_leaf(ops, segs, base_pc, entry_pc, direct, &refs, self.cpu.m0_strict).bytes
     }
     /// Packed region shape for tb_translate_leaf (bit0 = is_loop,
     /// exit_off << 1). Must agree with tb_translate_leaf (same peek).
@@ -3250,7 +3257,7 @@ impl WasmCpu {
     ) -> u32 {
         let callees = build_callees(&self.mem, ops, base_pc);
         let refs: Vec<(u32, &[u16])> = callees.iter().map(|(t, v)| (*t, &v[..])).collect();
-        tb_xlate::region_meta_leaf(ops, segs, base_pc, entry_pc, direct, &refs)
+        tb_xlate::region_meta_leaf(ops, segs, base_pc, entry_pc, direct, &refs, self.cpu.m0_strict)
     }
     /// PC-trace control for differential debugging (see cpu::trace_*).
     pub fn trace_start(&mut self) { cpu::trace_start(); }

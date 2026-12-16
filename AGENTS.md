@@ -82,6 +82,11 @@ and missing models are itemised per chip below).
 | LCD glass controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅|
 | TSC touch-sense controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅|
 | CRS clock-recovery (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅|
+| Speed @1× throttle (realtime achieved) | 136.6 (0.81×) | 33.9 (0.40×) | 33.6 (0.34×) | 168.0 (1.00×) | 100.0 (1.00×) | 168.8 (1.00×) | 168.0 (1.00×) | 168.2 (1.00×) | 31.1 (0.31×) | 168.6 (1.00×) | 30.7 (0.17×) | 201.9 (1.12×) | 180.7 (1.00×) | 217.1 (1.01×) | 216.0 (1.00×) | 218.2 (1.01×) | 216.0 (1.00×) | 232.0 (1.07×) | 64.0 (1.00×) | 614.6 (9.60×) | 709.0 (11.08×) | 170.1 (1.00×) | 170.0 (1.00×) | 169.9 (1.00×) | 120.0 (1.00×) | 80.0 (1.00×) | 80.0 (1.00×) | 72.0 (1.00×) | 479.5 (1.00×) | 480.0 (1.00×) | 612.4 (1.28×) | 72.0 (1.00×) | 48.0 (1.00×) | 48.0 (1.00×) | 277.6 (5.78×) | 708.9 (11.08×) | 19.6 (0.04×) | 160.1 (1.00×) | 160.0 (1.00×) | 348.8 (1.40×) | 250.0 (1.00×) | 109.9 (1.00×) | 110.0 (1.00×) | 794.9 (0.99×) | 180.0 (1.00×) | 180.1 (1.00×) | 100.0 (1.00×) | 64.0 (1.00×) | 64.0 (1.00×) | 32.1 (1.00×) | 37.7 (0.67×) | 32.5 (0.68×) | 72.0 (1.00×) | 80.0 (1.00×) |
+| Speed @2× throttle (realtime achieved) | 150.8 (0.45×) | 34.1 (0.20×) | 35.4 (0.18×) | 336.0 (1.00×) | 200.0 (1.00×) | 269.1 (0.80×) | 285.4 (0.85×) | 282.3 (0.84×) | 30.6 (0.15×) | 302.4 (0.90×) | 28.5 (0.08×) | 238.7 (0.66×) | 344.0 (0.96×) | 323.6 (0.75×) | 432.0 (1.00×) | 326.6 (0.76×) | 432.0 (1.00×) | 240.9 (0.56×) | 128.0 (1.00×) | 128.0 (1.00×) | 128.0 (1.00×) | 340.1 (1.00×) | 340.0 (1.00×) | 340.0 (1.00×) | 240.0 (1.00×) | 160.2 (1.00×) | 160.0 (1.00×) | 144.0 (1.00×) | 883.3 (0.92×) | 914.2 (0.95×) | 749.7 (0.78×) | 144.0 (1.00×) | 96.0 (1.00×) | 96.0 (1.00×) | 96.0 (1.00×) | 128.0 (1.00×) | 21.3 (0.02×) | 313.6 (0.98×) | 317.7 (0.99×) | 309.8 (0.62×) | 330.8 (0.66×) | 220.0 (1.00×) | 219.9 (1.00×) | 1066.0 (0.67×) | 360.1 (1.00×) | 360.1 (1.00×) | 199.9 (1.00×) | 128.1 (1.00×) | 128.1 (1.00×) | 42.1 (0.66×) | 22.6 (0.20×) | 28.5 (0.30×) | 144.0 (1.00×) | 160.1 (1.00×) |
+| Speed uncapped (flat-out capability) | 235.6 (1.40×) | 26.9 (0.32×) | 29.8 (0.30×) | 2256.6 (13.43×) | 2683.4 (26.83×) | 224.3 (1.34×) | 212.2 (1.26×) | 256.6 (1.53×) | 24.7 (0.25×) | 219.1 (1.30×) | 33.9 (0.19×) | 311.5 (1.73×) | 292.3 (1.62×) | 244.1 (1.13×) | 2774.9 (12.85×) | 296.8 (1.37×) | 2462.5 (11.40×) | 287.4 (1.33×) | 921.0 (14.39×) | 603.7 (9.43×) | 751.0 (11.73×) | 939.6 (5.53×) | 810.6 (4.77×) | 2965.9 (17.45×) | 938.7 (7.82×) | 877.7 (10.97×) | 19620.8 (245.26×) | 1000.8 (13.90×) | 950.8 (1.98×) | 908.2 (1.89×) | 903.2 (1.88×) | 306.1 (4.25×) | 714.4 (14.88×) | 720.5 (15.01×) | 653.0 (13.60×) | 701.3 (10.96×) | 35.8 (0.07×) | 621.8 (3.89×) | 518.2 (3.24×) | 768.5 (3.07×) | 878.2 (3.51×) | 944.8 (8.59×) | 405.6 (3.69×) | 548.4 (0.69×) | 914.3 (5.08×) | 934.2 (5.19×) | 951.4 (9.51×) | 2773.3 (43.33×) | 3003.2 (46.92×) | 41.8 (1.31×) | 26.1 (0.47×) | 36.6 (0.76×) | 158.5 (2.20×) | 628.0 (7.85×) |
+| Busy MIPS @1× (delivered, busy workload) | 165.2 (0.98×) | 56.2 (0.67×) | 72.7 (0.73×) | 64.7 (0.39×) | 59.5 (0.59×) | 165.3 (0.98×) | 159.0 (0.95×) | 137.9 (0.82×) | 74.0 (0.74×) | 167.9 (1.00×) | 73.3 (0.41×) | 180.8 (1.00×) | 180.6 (1.00×) | 212.2 (0.98×) | 216.1 (1.00×) | 207.8 (0.96×) | 216.0 (1.00×) | 214.4 (0.99×) | 64.0 (1.00×) | 60.3 (0.94×) | 61.2 (0.96×) | 170.0 (1.00×) | 170.1 (1.00×) | 170.0 (1.00×) | 120.0 (1.00×) | 80.0 (1.00×) | 80.0 (1.00×) | 72.0 (1.00×) | 480.0 (1.00×) | 481.4 (1.00×) | 479.0 (1.00×) | 72.0 (1.00×) | 48.0 (1.00×) | 48.0 (1.00×) | 48.0 (1.00×) | 64.0 (1.00×) | 45.3 (0.09×) | 160.1 (1.00×) | 160.0 (1.00×) | 250.0 (1.00×) | 250.1 (1.00×) | 110.0 (1.00×) | 110.0 (1.00×) | 802.5 (1.00×) | 180.0 (1.00×) | … | … | … | … | … | … | … | … | … |
+| Busy MIPS uncapped (host peak) | 296.5 (1.76×) | 44.9 (0.53×) | 74.8 (0.75×) | 65.6 (0.39×) | 69.6 (0.70×) | 242.4 (1.44×) | 189.4 (1.13×) | 172.8 (1.03×) | 77.3 (0.77×) | 314.6 (1.87×) | 72.8 (0.40×) | 322.2 (1.79×) | 321.6 (1.79×) | 314.4 (1.46×) | 2762.8 (12.79×) | 317.4 (1.47×) | 2671.3 (12.37×) | 230.1 (1.07×) | 436.8 (6.83×) | 9622.6 (150.35×) | 2093.2 (32.71×) | 633.3 (3.73×) | 824.0 (4.85×) | 2744.8 (16.15×) | 957.5 (7.98×) | 920.0 (11.50×) | 21631.5 (270.39×) | 1012.4 (14.06×) | 933.2 (1.94×) | 829.4 (1.73×) | 817.2 (1.70×) | 310.8 (4.32×) | 2611.5 (54.41×) | 3039.1 (63.31×) | 3079.9 (64.16×) | 3055.6 (47.74×) | 46.0 (0.10×) | 1012.4 (6.33×) | 1000.8 (6.25×) | 897.0 (3.59×) | 884.8 (3.54×) | 964.2 (8.77×) | 964.7 (8.77×) | 1165.6 (1.46×) | 3004.2 (16.69×) | … | … | … | … | … | … | … | … | … |
 <!-- chip-matrix:end -->
 
 - The F401/F411 have no CAN, no Ethernet MAC, no LTDC and no RNG in
@@ -7154,3 +7159,801 @@ test_versions PASS re-checked — no separate bump by this lane);
 (is_mapped+fetch16), fast_plain gate loads per access, periph
 dispatch thread-local width — micro-shape deltas recorded above
 for a follow-up lane. Nothing committed (ban).
+
+## 306. UART paint deferral landed: eth pace starvation fixed; §304 H7 page confirm (2026-12-16)
+
+Scratch `.pw-scratch/pacefix/` (page_probe.mjs system-Chrome recipe,
+diag site copy with step/burst timers, frozen site-clean/site-base/
+site-paintfix copies on wasm 1e9a35be… = §304+§305 shipped bytes;
+product vendor wasm was being swapped baseline↔1e9a by sibling A/B
+lanes, so verdicts ran on frozen copies with sha recorded). JS-only
+fix, no Rust touched, no rebuild; vendor v315 at start → v316 at
+close (sibling bump; app.js ?v=157→158 re-checked, test_versions
+PASS @v316).
+
+Shortfall table (pacematrix 90 visits, wasm 2ab7750c…, load1 6.9–27.3
+storm; sweep tail F439/F410/G030/G070/L496 unmeasured — terminated
+at F427ZG boot-timeout wedge @load 23, probe resumes from log):
+gate-exact PASS (pace1≈1.00× ∧ pace2≈1.00×) WB55RG/G474RE/G491RE/
+F207VE/L476RG/F303RE/F103CB; H7 blinky engine-ceiling (pace1
+0.56–0.78×, pace2 0.22–0.35× pre-§304); heavy guests throughput-
+capped at both paces (eth 27–200 MIPS, audio 11–23, comprehensive
+9–16, Arduino 9–32); NEW systematic class m33_blinky×6 + n657_blinky
+at 2.5–7 MIPS both paces (busy-delay shape, no sleep — diag below
+puts 99.8% of step wall in exec at 3.2 MIPS: v8m interp fetch path,
+interpperf territory, not driver).
+
+§304 PAGE CONFIRM (clean=1e9a vs base=pre-§304 6699d7e3, adjacent
+pairs, load1 10.5–17.3): pace1 clean 470.1 (0.979×)/318.4 (0.663×)
+vs base 344.1 (0.717×)/263.3 (0.549×) = +37%/+21%; max window
++28%/+19%; pace2 usable pair +46% (314 vs 215; r1 base pace2 window
+97.5 MIPS is an outlier vs its own 548 max window). H742II clean
+pace1 372.8 (0.777×, 1 round @load 17.9) vs pre-§304 0.689/0.678×;
+H750VB clean 0.565× @load ~20 ≈ pre 0.56/0.592×. The node ~1.9×
+does not transfer 1:1 page-side under storm: diag (load ~21) shows
+worker step-loop 98.7% busy at max (exec 93% of wall, device
+service 5.6%, gather/post ~2%, startGap ≤2% at pace1/max, 15% at
+pace2), and r2 sustains a ~315 MIPS plateau at every pace — page
+sustained is burst-wall + tick-roundtrip bound once the engine
+passes ~500 MIPS, so translator gains surface mainly as pace1
+ratio recovery (0.979× in the fast pair), not pace2. BURST_STEPS
+128→256 interleaved A/B @load 23–27: medians within noise (max
+258 vs 255, pace1 253 vs 290) — no ≥10% gain, NOT landed; the
+128-step cap only binds in fast windows (wall budget breaks first
+under storm, 93–111 steps/burst).
+
+Driver defect fixed (the one ≥10% page win): `onWorkerMessage`
+painted the full UART buffer (`paintUart`: textContent rewrite of
+≤200k chars + scrollHeight layout) on EVERY burst, while the loop
+already had a 500 ms paint ceiling. Diag mechanism (eth_http F407):
+pace1 worker startGap 3515 ms/5 s (70% idle waiting ticks; rAF
+8.2fps) → 936 ms (19%; rAF 47.4fps) post-fix, liveMips 26.2→119 in
+the same diag recipe. Fix: burst-branch `appendUart(m.uart, false)`
+only (boot banner paint unchanged; DOM still paints via the loop
+ceiling — uartLen reaches the 200k cap in fix arms). Interleaved
+page A/Bs (load1 recorded per window): F407 eth 2 pairs — pace1
+medians 118.9 vs 60.6 MIPS (+96%), pace2 163.6 vs 73.6 (+122%),
+r2 pace1 164.8 (0.981×) vs 54.2 (0.323×); F429 eth pair pace1
+101.9 (0.566×) vs 35.4 (0.197×), pace2 181.6 vs 29.9, rAF 45.8 vs
+8.8. Other heavy guests are NOT driver-bound page-side (diag exec
+fractions: audio_play 97.8% [speaker/dev 1.2%], comprehensive_test
+99.3%, arduino_f767zi ~99%, m33 99.8%) — their pacematrix caps are
+engine shapes, no driver change claimed for them. eth in-step
+device service residual ~6–8% of step wall (wProcessEth polls).
+
+Gates: test_versions PASS @v316 (app v158); node test_blinky_f407g
+PASS; test_stm32f4_api PASS; board matrix eth_http filtered 13/0.
+Residuals: pace2 tick starvation under storm remains (diag gaps
+741 ms/5 s H7, 692 ms eth post-fix — main-thread work beyond
+depth-2 absorption; depth-3 candidate unmeasured, not landed);
+paintUart full-rewrite on its 500 ms cadence is still the largest
+periodic main-thread cost; H7 480 sustained bar remains translator
+territory (§304 residual 220/28e declines = driver short-gate/
+cache phase; page TB counters need the tbdiag flag, not censused
+here beyond exec fraction). Nothing committed (ban).
+
+## 307. TB enabled on v8m/TZ behind per-submit memory-clean gate: M33/N6 page pace1 gate-exact (§§303-305 execution-strategy lane) (2026-12-16)
+
+Scratch `.pw-scratch/jitspeed/` (bench_m33.mjs, emu_forced.js,
+page_probe.mjs, research.md, forced_*.log, page_*.log, cargo_full.log,
+build logs, svdbak). Execute-first census per brief (method a/b/c),
+research mapping in research.md.
+
+CENSUS (node diagnostics, labeled — verdicts are page-side below):
+interp m33_blinky sustained 2.82 MIPS (U585/H563) / 4.27 (N657) vs
+F407 interp ~190 (§303): the v8m interp tax is per-insn attribution/
+judging, not flags (identical eager-APSR path runs 190 MIPS on F4).
+Forced-TB (blanket gate relaxed in scratch copy): U585 363.4 MIPS
+(execMs 7136/interpMs 1092 per 8 s window, 15 entries, direct mode),
+H563 300.1, N657 646.1 — all banner/tick exact, fault-null;
+test_m33_tz veneer + test_m33fpu exact-bits PASS under forced TB.
+(b) pre-decode cache: unnecessary — (a) suffices by ~100x; interp
+fallback share collapses to ~1-15% once TB engages. (c) fetch15/32
+duplication (§305 residual): not >=10% anywhere measured once TB is
+the path (translated bodies never fetch); declined shapes stay
+interp-by-design. Research mapping (QEMU-wasm hot-TB JIT / v86 page
+hotness+lazy-flags / Flycast inline-fast-path+page-generations /
+qemujs knobs): (a) land = ours already compiles only classify-proven
+shapes, decline-cache + run-length admission is the hotness analog
+(§303 page A/B: min60 page-negative, stays); (b) page-granular compile
+rejected (sub-page STM32 loops, admission not the binder, no
+page-invalidation machinery); (c) inline memory fast path already
+exists both paths (fast_plain + TB direct import; JS crossings are
+per-step servicing = pacefix lane, deviceCalls ~1/24k inst §303);
+(d) lazy flags rejected (shared eager path is 190-MIPS-fast on F4 —
+cannot explain the 68x v8m delta); (e) async compile rejected
+(buildMs ~0.001 s/30 s §303); (f) generation invalidation already
+equivalent (tbFast 160B byte-identity compare per submit + layout
+clear). Stretch shapes (eth RX 0x8000902 mid-entry, fpu wide-ALU/VFP
+classify) not attempted — separate verdicts per brief.
+
+LANDED:
+(1) `tb_mem_clean()` export (lib.rs): clean = MPU off (either state)
+AND NOT (GTZC enforcement AND TZEN). First form (enforcement alone)
+measured hits=0 node (TZ_ACTIVE×GTZC_PRESENT true under TZEN=0 where
+judge arms are pass-through, RM0456 §5.4.6) — corrected before ship;
+both forms' rebuilds recorded in scratch logs.
+(2) emulator.js: blanket `!v8m && !tz` deleted; per-submit gate at
+tbTryLoop + tbTryEntry entries (covers fast/cache paths — a guest
+enabling MPU/TZEN mid-run stops translating immediately; this
+closes the pre-existing v7 fast-path no-recheck hole too). Older
+wasm without the export keeps the blanket v8m/TZ block. secureOnly
+stays excluded (no proven shape); flat keeps its v8m/TZ exclusion.
+v8m-specific encodings (TT/BXNS/SG/MVE/FP/sysm) remain classify-Stop.
+(3) PAGE DEFECT FIXED en route: app.js/emu-worker never forwarded
+board `tzen` (records declare tzen:false for all six v8m boards) —
+page booted GTZC_TZEN at engine-default true, which also made the
+new gate decline everything page-side (first page probe: 5.6 MIPS
+tb-on = notb). Forwarding added (app cfg `tzen: board.tzen`, worker
+`tzen: c.tzen`; undefined elsewhere = engine default untouched).
+(4) Durable pin: test_m33.mjs TB arm (hits>0 fail-pre verified on
+pre-land bytes: hits=0 all 6 chips, output still correct via interp).
+Parent squash 6054562 swept the mid-lane edits; predicate correction
++ rebuilt bytes are the remaining tree delta.
+
+PAGE VERDICT (system Chrome 154, real pace gate, product site v317,
+interleaved tb-on vs ?notb pairs on identical bytes; pacematrix
+pre-fix baseline class 2.5-7 MIPS corroborates the notb arm):
+U585AI (160 MHz): tb max 822.8/730.7 MIPS, pace1 159.9 (0.999x) /
+159.5 (0.997x), pace2 320.0 (1.000x) / 319.7 (0.999x) vs notb
+5.5-5.7 MIPS at every pace (0.036x/0.018x); uart ticks sequential
+exact (…1289/1290/1291/1292 alternating). H563ZI (250 MHz): tb pace1
+250.0 (1.000x), pace2 499.6 (0.999x), max 725.4 vs notb 3.6 MIPS
+(0.014x). N657X0 (800 MHz): tb pace1 799.8 (1.000x), max 902.1 vs
+notb 4.9-7.0 MIPS; pace2 slope 158.3 (0.099x) is capacity+artifact:
+1600 MIPS target exceeds the ~900 MIPS page max window, and uart
+growth implies ~400 MIPS in-window — reported as measured, pace2
+not claimed at 800 MHz. H743 regression spot on v317 bytes: pace1
+484.1 (1.009x @load 10.2), pace2 670.5 (0.698x) — §306 class, no
+per-submit-gate overhead regression. Loads 7.8-10.5 during pairs.
+
+Gates: cargo full lib single-threaded flock JOBS=1 1457 pass / 1 fail
+(adc_dr_completion solo-green = §291 documented flake class, zero in
+lib.rs path); both wasm targets rebuilt (flock, LTO=off, wasm-opt
+-O4, identical sha 48d17f8b…), 50 SVDs backup/restore cmp-identical,
+vendor ?v=316->317 re-checked at bump (9 refs; concurrent §306 lane
+had taken 315->316 + app 158 mid-lane; this lane app 158->159,
+emu-worker 93->94), test_versions PASS @v317. Node: test_m33 PASS
+(interp + TB arms x6), test_tb_xlate 245 / test_tb_fetch 17 /
+test_tb_flat 28 PASS, test_mpu / test_m33_tz / test_blinky_f407g
+PASS, board matrix filtered (blinky/eth/fpu/mpu) TB=1 and TB=0
+60/0 each, mock consumer 394 PASS, test_stm32f4_api PASS,
+test_tfm_e2e PASS (ARM A/S markers — TZEN=1 gate declines TB,
+TF-M boot unchanged). No cpu/ paths touched (S6 not re-run).
+Residuals: secureOnly + flat-on-v8m stay excluded (no proven shape);
+is_mpu_enabled atomic is global (one-state MPU disable clears it
+while the other state may still enforce — pre-existing semantics,
+gate inherits it); AE3 stand-in clean-config loops would now
+translate (MPU-off phases) — unmeasured there, declines stay loud
+in TB_DIAG; N6 pace2 needs >1600 MIPS page capacity (translator
+exec-rate territory, §303 shape list). Nothing committed by this
+lane beyond the parent squash noted above (ban stands for the rest).
+
+## 308. TB runInst 2^31 wrap fixed: sustained-collapse root cause; N657 pace2 ceiling proven; burst levers no-land (2026-12-16)
+
+Scratch `.pw-scratch/pace2cap/` (probe2.mjs triple-counter page probe:
+in-page recorder + host-polled stInst + worker diag stepDiag.inst +
+uart tick counts; site-diag/ = frozen v317 copy + pacefix diag patch,
+wasm sha 48d17f8b… = product; bench_n657_long.mjs node intervals).
+Resume audit after the app OOM crash: no baselines had completed, no
+product edits from this lane, test_versions PASS @v317 on return.
+
+Diagnosis (page, system Chrome 154, real pace gate; load 2.6–2.8 in
+the grabbed quiet window, 5–7.7 storm-labeled after): the N657
+"pace2" shortfall is a sustained-rate COLLAPSE that follows elapsed
+execution, not pace. Order permutations prove it: forward
+(max/pace1/pace2) diag rates 847→660→461; reversed (pace2/max/pace1)
+937→965→189 reproduced x2 (pace1-third 158–161, tick-confirmed);
+1,2,max order: pace1-first 799.7 gate-exact, pace2-second 906,
+third-window 167. Node bench (TB_DIAG, labeled diagnostic only)
+reproduces identically: intervals 864–925 MIPS to ~12 s/10.07B inst,
+then 692/324/133…110 MIPS. §307's N657 pace2 slope 158 was this
+collapse landing in its third window (uart ~400 avg incl. the
+pre-collapse settle portion). Root cause: `site/emulator.js:3221`
+and `:3728` accumulated per-entry executed instructions as
+`e.runInst = ((e.runInst | 0) + insts) | 0` — i32 wrap at 2^31
+cumulative inst per block makes `runInst/run` negative, tbShort
+short-gates the block, and after 256 probes `e.declined = true`
+permanently. Diag corroboration: hitInstTop stalls at
+≈2,147,xxx,xxx (≈2^31) on exactly the declinePcTop blocks
+(0x7000013e/12e/124…); eth's top block crosses the same point
+mid-run on any >30 s run (post-fix 40 s node run: 3.18B hitInst
+still hitting, 175–206 MIPS sustained intervals, no collapse).
+
+Fix (JS-only, landed): plain-number accumulation at both sites
+with wrap comments; emulator.js ?v=73→74 (app.js, emu-worker.js,
+doom-worker.js). Durable pin `site/test_tb_runinst.mjs` (wired into
+test + test:unit after test_tb_flat): N657 own-map TB run to 16B
+inst, final-3s rate >300 MIPS required — fail-pre (lines reverted)
+91.2 MIPS/51.3 s FAIL, post-fix 958.7 MIPS/16.8 s PASS. (A 12B
+target was tried first and passes mid-collapse at 640 MIPS — the
+decline is progressive per block; pin comment records this.)
+
+Page verdicts post-fix (all counters agree ≤2%): N657 diag-site
+reversed — pace2 1139 (0.711×1600), max 1126, pace1-third 799.2
+gate-exact (pre-fix 158); product-bytes spot pace1-third 819/794.
+H743 quiet r1 (pre-fix bytes, sub-threshold blocks) pace2 918
+(0.956×960); long fixed run at load ~7.3: pace2 678→pace1-w3 480.2
+exact→pace2-w4 717 (no collapse; storm exec-bound). Eth: pace1
+gate-exact in both orders; reversed pace2-first 263 diag vs
+max-next 277 (pace2 ≈95% of same-visit capacity).
+Honest ceiling (N657 pace2): exec-only rate 1201 MIPS (5.696B inst
+/ 4743 ms diag exec) is <1600 by 25% before any service/gap —
+1600 MIPS page pace2 is unreachable on this host/shape without
+exec-rate gains; achievable ≈0.71× quiet (1139 sustained), less
+under storm. Not weakened to claim 2×.
+
+Brief B (burst/pipeline levers) NO-LAND: depth-3 eth adjacent pair
+260 vs base 294 diag (base re-run 224 — host noise ±25% at load
+~6.5 swamps ≤10%); decisive arithmetic from diag busy fractions —
+eth worker busy 96.6% of wall (startGap 4.2% = max recoverable),
+N657 busy ~99% (startGap 0.1%), H743 quiet startGap 2.7% — no
+steps/wall/depth lever can reach the ≥10% bar, and wall-raising
+would double the latency class. Product constants unchanged
+(128 steps / 40 ms / depth 2). Brief C deferred with fresh census:
+eth RX mid-body decline remains the dominant TB surface node-side
+post-fix (40 s TB_DIAG: execMs 18459 vs interpMs 16836,
+cacheDecl 534803, declinePc 0x8000902 ×383996 — admission is a
+tb_xlate plan_span lane with own pins + both-target rebuild, not
+rushed under storm per §303/§304 precedent); fpu wide-ALU/VFP
+classify (§303 shape 3) unchanged-open. Brief D no-land: binder
+is TB exec rate itself (exec-only counters above); fetch15/32
+duplication already measured <10% (§307).
+
+Gates: test_versions PASS (emulator v74, vendor v317);
+test_tb_runinst fail-pre/post above; test_tb_xlate PASS 245 /
+test_tb_fetch 17 / test_tb_flat 28; test_m33 PASS (TB arm ×6);
+board matrix TB=1 filtered (blinky/eth_http/fpu_test) pass=49
+fail=0; test_blinky_f407g PASS. No Rust touched (no cargo run, no
+wasm rebuild — vendor sha 48d17f8b… unchanged). Disclosure: one
+sibling FE-lane Chrome tree (02pLeo) was killed by a mistaken
+orphan-cleanup at lane close (its renderer was misread as this
+probe's orphan; probe chromes had exited cleanly) — their harness
+relaunches; esp lanes unaffected. Scratch site-diag/ copy (172 MB)
+left in .pw-scratch/pace2cap/ for parent cleanup. Nothing
+committed (ban).
+
+## 309. Speed rows landed: achieved MIPS at 1x/2x pace, all 54 chips, heavy guests (2026-12-16)
+
+Scratch `.pw-scratch/pacematrix/` (page_probe.mjs + node_probe.mjs,
+page_results.jsonl / node_results.jsonl, aggregate.py + surgery.py
+idempotent re-derivation, rows.txt; blinky-era sweeps segregated as
+`*_blinky_superseded.*`, pre-v317 heavy era as `*_pre317.*`). Matrix
+surgery: `Speed at 1× pace` + `Speed at 2× pace` rows appended after
+CRS in BOTH blocks (assert-guarded, incremental fills landed
+37->44->54 during the storm; final state: no pending markers, checker
+52 rows/0 bad, FEATURES==AGENTS blocks byte-identical, sha256
+22cb755e...; test_versions PASS @v317). Footnote in FEATURES after the
+block defines MIPS, guest groups, `n`, dual-core primary clock.
+
+Method (steering-amended): page-side system Chrome 154 (pacefinal
+recipe + `?board=` own-map pin + u32-unwrap analyze), 2 adjacent
+rounds x 5 s windows at pace 1/2, median (=mean of 2), ONE heavy
+process sequential, >=4 GiB MemAvailable gate per chip (in-driver
+poll), loadavg recorded per visit, children killed per run.
+Bytes: wasm 48d17f8b... (v317, §307) + app 3ecd88b5... /
+emu-worker 6e52ee64... for the whole final sweep — the first heavy
+era (sha 2ab7750c, pre-§304/306/307, archived `*_pre317`) was
+DISCARDED for the rows per the current-bytes rule (§306 cites it as
+pre-fix evidence). Guests: eth_http x10 / comprehensive x2 /
+audio_play x4 (bundle-heavy tier-A); blinky-class fallback x34
+(blinky/m33_blinky/n657_blinky/Arduino/h745_dual where no heavier
+bundle guest boots on the own map — board-matrix fam bins exist
+on disk for several (eth_http_f767/h742/h750...) but the page
+deep-link compat-gates non-preset firmware to stm32f407
+(boardForSelection), so they are not page-bootable; disclosed).
+Node tier `n` x10 (unpaced inst/s, both rows identical, no pace
+gate node-side): L052/U031/C031/F103C8 (no bundle guest at all;
+own-record blinkies) + F427ZG/F439ZI/F410RB/G030C8/G070RB/L496
+(page boot impossible: deterministic waitForFunction timeouts,
+>=2 rounds each across eras even at load 1.3-3.6 — finalboards
+presets never boot via ?fw=; node fpu_test fam bins for the F4
+trio (heavier than blinky, §281 node-proven), own blinkies for
+G030/G070/L496). Conditions: powersave governor throughout;
+load1 1.66-22.96 across visits (storm mid-sweep, quiet tail
+1.7-3.3 for the node tier); two app OOM crashes + repeated
+Chrome deaths under external pressure (relaunch-loop resume from
+page_results.jsonl; crash-resilience: incremental surgery kept
+the matrix filled from 37 chips onward).
+
+Reading the rows (achieved MIPS, round medians in the table):
+gate-exact blinky class pace1≈pace2≈clock (G474/G491 170,
+F207 120, L476 80, F303/F103CB 72, WB55 64/128, M33 quintet +
+L562 110-250 post-§307 TB, N657 pace1 794.9); H7 blinky pace1
+479.5/480.0 at clock (H750VB 612.4 = slope-overshoot artifact
+class §234t, pace2 749.7 < 960 target); heavy guests are
+throughput-capped at both paces (eth 136.6-232.0 pace1 post-§306
+paint fix, comprehensive 26.6-27.1, audio 30.7-33.9, Arduino
+9.3-39.5 class); N657 pace2 1066.0 (0.67x1600, §308 ceiling —
+exec-only ~1201 < 1600, not claimed at 2x). H745 dual-test is a
+two-core handshake shape (19.6/21.3). Per-chip (guest [class]
+pace1/pace2 MIPS medians; rounds pace1/pace2; visit loads):
+
+F407VG eth_http [eth] 136.6/150.8 MIPS (r 158.9,114.2 / 189.6,112.0; load 5.23,19.81)
+F401CE audio_play_test_f401 [audio] 33.9/34.1 MIPS (r 32.0,35.7 / 32.9,35.3; load 16.41,14.25)
+F411CE audio_play_test_f411 [audio] 33.6/35.4 MIPS (r 34.2,33.0 / 35.8,35.0; load 5.23,5.36)
+F407VE comprehensive_test [comprehensive] 26.6/23.3 MIPS (r 27.2,26.0 / 25.8,20.8; load 4.78,4.74)
+F413ZH comprehensive_test_f413 [comprehensive] 27.1/26.4 MIPS (r 27.0,27.1 / 27.2,25.6; load 5.2,5.25)
+F405RG eth_http_f405 [eth] 168.8/269.1 MIPS (r 169.6,168.0 / 277.2,261.0; load 4.9,5.07)
+F405VG eth_http_f405vg [eth] 168.0/285.4 MIPS (r 168.0,168.0 / 245.8,324.9; load 5.61,6.23)
+F415OG eth_http_f415og [eth] 168.2/282.3 MIPS (r 168.4,168.0 / 284.5,280.1; load 5.73,5.43)
+F412CE audio_play_test_f412 [audio] 31.1/30.6 MIPS (r 32.6,29.6 / 31.2,30.0; load 5.33,5.12)
+F417IG eth_http_f417 [eth] 168.6/302.4 MIPS (r 168.0,169.1 / 297.7,307.0; load 5.24,5.45)
+F446RE audio_play_test_f446 [audio] 30.7/28.5 MIPS (r 31.1,30.3 / 31.3,25.7; load 5.82,5.64)
+F429ZI eth_http_f429 [eth] 201.9/238.7 MIPS (r 181.3,222.6 / 224.3,253.1; load 5.96,6.11)
+F469II eth_http_f469 [eth] 180.7/344.0 MIPS (r 179.9,181.4 / 346.4,341.6; load 6.09,5.56)
+F746ZI eth_http_f746 [eth] 217.1/323.6 MIPS (r 216.0,218.1 / 319.5,327.8; load 5.32,5.03)
+F767ZI arduino_nucleo_f767zi [arduino] 39.2/39.5 MIPS (r 38.7,39.6 / 39.6,39.5; load 4.87,4.85)
+F756ZG eth_http_f756 [eth] 218.2/326.6 MIPS (r 218.5,218.0 / 326.3,327.0; load 5.1,4.92)
+F765II arduino_generic_f765ii [arduino] 32.2/33.5 MIPS (r 35.0,29.5 / 34.8,32.2; load 5.69,5.88)
+F769II eth_http_f769 [eth] 232.0/240.9 MIPS (r 252.6,211.4 / 244.8,236.9; load 6.33,6.39)
+WB55RG blinky_wb55 [blinky] 64.0/128.0 MIPS (r 64.0,64.0 / 128.0,128.0; load 6.38,6.45)
+WB09KE arduino_nucleo_wb09ke [arduino] 35.2/35.2 MIPS (r 35.6,34.9 / 34.6,35.7; load 6.19,6.09)
+WB05KZ arduino_generic_wb05kz [arduino] 36.0/36.0 MIPS (r 34.7,37.3 / 34.9,37.2; load 5.92,6.09)
+G474RE blinky_g474 [blinky] 170.1/340.1 MIPS (r 170.1,170.0 / 340.0,340.2; load 5.85,5.96)
+G491RE blinky_g491 [blinky] 170.0/340.0 MIPS (r 170.0,170.0 / 340.0,340.0; load 6.04,6.19)
+G431KB arduino_nucleo_g431kb [arduino] 35.0/37.3 MIPS (r 34.5,35.6 / 35.2,39.4; load 6.16,6.1)
+F207VE blinky_f207 [blinky] 120.0/240.0 MIPS (r 120.0,120.0 / 240.0,240.0; load 5.78,5.54)
+L476RG blinky_l476 [blinky] 80.0/160.2 MIPS (r 80.0,80.0 / 160.3,160.0; load 5.5,6.06)
+L432KC arduino_nucleo_l432kc [arduino] 25.9/32.8 MIPS (r 21.7,30.1 / 30.4,35.2; load 6.35,6.6)
+F303RE blinky_f303 [blinky] 72.0/144.0 MIPS (r 72.0,72.0 / 144.0,144.0; load 7.5,7.99)
+H743ZI blinky_h743 [blinky] 479.5/883.3 MIPS (r 479.1,479.9 / 876.7,889.9; load 7.65,7.22)
+H742II blinky_h742 [blinky] 480.0/914.2 MIPS (r 480.0,480.0 / 900.9,927.6; load 7.02,7.41)
+H750VB blinky_h750 [blinky] 612.4/749.7 MIPS (r 744.5,480.2 / 719.2,780.2; load 7.49,7.16)
+F103CB blinky_f103 [blinky] 72.0/144.0 MIPS (r 72.0,72.0 / 144.0,144.0; load 6.98,6.99)
+F042F6 arduino_cantact_f042f6 [arduino] 37.5/36.6 MIPS (r 35.3,39.7 / 33.8,39.5; load 6.72,6.68)
+F072RB arduino_nucleo_f072rb [arduino] 35.4/26.0 MIPS (r 36.4,34.4 / 33.8,18.3; load 6.43,6.13)
+F030R8 arduino_nucleo_f030r8 [arduino] 32.2/35.0 MIPS (r 32.7,31.7 / 37.1,33.0; load 6.62,6.33)
+G071RB arduino_nucleo_g071rb [arduino] 37.4/24.9 MIPS (r 37.4,37.4 / 37.3,12.6; load 5.94,5.8)
+H745ZI h745_dual_test [dual] 19.6/21.3 MIPS (r 15.1,24.1 / 22.1,20.5; load 7.54,9.92)
+U585AI m33_blinky_u585ai [m33-blinky] 160.1/313.6 MIPS (r 160.1,160.2 / 312.2,315.1; load 11.8,13.31)
+U575ZI m33_blinky_u575zi [m33-blinky] 160.0/317.7 MIPS (r 160.0,160.0 / 316.0,319.4; load 14.49,16.4)
+H563ZI m33_blinky_h563zi [m33-blinky] 348.8/309.8 MIPS (r 326.1,371.4 / 388.5,231.0; load 17.01,20.25)
+H573 m33_blinky_h573 [m33-blinky] 250.0/330.8 MIPS (r 249.8,250.2 / 296.5,365.0; load 22.96,21.36)
+L552ZE m33_blinky_l552ze [m33-blinky] 109.9/220.0 MIPS (r 109.8,110.1 / 220.0,220.0; load 20.54,19.75)
+L562 m33_blinky_l562 [m33-blinky] 110.0/219.9 MIPS (r 110.0,110.0 / 219.9,220.0; load 17.21,15.33)
+N657X0 n657_blinky [n657-blinky] 794.9/1066.0 MIPS (r 800.2,789.5 / 1047.1,1085.0; load 13.64,11.93)
+F427ZG fpu_test_f427.bin [node-fpu] 41.1n/41.1n MIPS node-unpaced ×2 (r 41.6,40.6; load 2.77,2.63)
+F439ZI fpu_test_f439.bin [node-fpu] 40.4n/40.4n MIPS node-unpaced ×2 (r 41.0,39.7; load 2.5,2.38)
+F410RB fpu_test_f410.bin [node-fpu] 40.2n/40.2n MIPS node-unpaced ×2 (r 41.1,39.4; load 2.75,2.69)
+G030C8 blinky_g030.bin [node-blinky] 40.5n/40.5n MIPS node-unpaced ×2 (r 41.6,39.4; load 2.79,2.73)
+G070RB blinky_g070.bin [node-blinky] 39.4n/39.4n MIPS node-unpaced ×2 (r 38.5,40.2; load 2.59,2.62)
+L052 blinky_l052.bin [node-blinky] 37.5n/37.5n MIPS node-unpaced ×2 (r 37.3,37.7; load 1.78,1.72)
+U031 blinky_u031.bin [node-blinky] 37.8n/37.8n MIPS node-unpaced ×2 (r 37.8,37.8; load 1.66,1.69)
+C031 blinky_c031.bin [node-blinky] 36.8n/36.8n MIPS node-unpaced ×2 (r 37.9,35.8; load 2.03,1.95)
+F103C8 blinky_f103.bin [node-blinky] 290.1n/290.1n MIPS node-unpaced ×2 (r 288.5,291.7; load 2.91,2.84)
+L496 blinky_l496.bin [node-blinky] 281.4n/281.4n MIPS node-unpaced ×2 (r 285.4,277.4; load 3.06,2.97)
+Nothing committed (ban).
+
+## 310. Page-boot lane: §309 node-tier 10 chips now boot page-side; pace cells measured (2026-12-16)
+
+Scratch `.pw-scratch/pageboot/` (census.txt, probe_boot.mjs,
+prefix_g070.log, pace_probe.mjs + pace_results.jsonl/pace_run.log,
+boot_banner.mjs + banner_results.jsonl/banner_run.log, binder.mjs +
+binder_run.log). Vendor v317 (test_versions PASS at start/close;
+wasm 48d17f8b… unchanged — no Rust touched, no rebuild).
+
+Root cause (one chip end-to-end, G070RB, reproduced pre-fix on system
+Chrome: status `unknown preset ?fw=blinky_g070 (not in dropdown)`,
+stFw `—`, inst 0, boardSelect correctly stm32g070rb): census over all
+10 chips showed board records + BOARD_OF_FIRMWARE/BOARDS_OF_FIRMWARE +
+clock fields were already correct for F427ZG/F439ZI/F410RB/G030C8/
+G070RB/L496, and firmware.js already carried their blinkies — the
+hole was `site/console.html`'s static fwSelect `<option>` list (and
+custom-dropdown entries), which predates the finalboards presets:
+app.js's deep-link path sets `$('fwSelect').value = preset`, fails,
+and never boots (the §309 waitForFunction timeouts). L052/U031/C031
+additionally had no bundle key, no make_firmware entry, and no
+BOARD_OF/BOARDS_OF mapping (bins existed in
+firmware/blinky_finalboards2/); F103C8 had a board record but no own
+preset (blinky_f103 maps to stm32f103cb only).
+
+Fix (minimal, defaults for existing presets unchanged):
+- tools/make_firmware.mjs +7 entries (blinky_l052/u031/c031 from
+  blinky_finalboards2, blinky_f103c8 = blinky_f103.bin clone,
+  fpu_test_f427/f439/f410 fam bins); regenerated site/firmware.js
+  598->605 keys, diff = exactly the 7 inserted lines (verified vs
+  pre-edit copy; firmware-doom.js unchanged).
+- site/boards.js: BOARD_OF_FIRMWARE + BOARDS_OF_FIRMWARE entries for
+  the 7 new keys (blinky_f103c8->stm32f103c8 etc).
+- site/console.html: hidden fwSelect options + custom-dropdown
+  entries for the 10 blinkies + 3 fpu presets.
+- site/app.js: ?v= bumps boards 22->23, firmware 54->55 (re-checked;
+  test_versions PASS @v317, 22 refs/11 groups).
+
+Proof (system Chrome 154, ?fw=&board=&pace=max, RAM >=4GiB gate per
+chip, load recorded): banner sweep 13/13 (all 10 blinkies reach guest
+UART banner/tick lines — === Blinky G070/L052/U031/C031/G030 ===
+tails captured verbatim; F427/F439/F410/L496/F103C8 tick lines at
+capture; fpu trio prints FPU all PASS). Pace sweep (pacematrix recipe,
+2 rounds x pace1/pace2 5s windows), medians for parent merge into the
+Speed @1x/@2x rows (cells NOT edited here):
+
+| Chip | Guest | pace1 MIPS (×) | pace2 MIPS (×) | rounds pace1/pace2 | loads |
+|---|---|---|---|---|---|
+| F427ZG | blinky_f427 | 180.0 (1.00x) | 360.1 (1.00x) | 180.0,180.0 / 360.1,360.0 | 4.1,4.5 |
+| F439ZI | blinky_f439 | 180.1 (1.00x) | 360.1 (1.00x) | 180.0,180.1 / 360.0,360.2 | 4.7,5.0 |
+| F410RB | blinky_f410 | 100.0 (1.00x) | 199.9 (1.00x) | 100,100 / 199.9,200 | 4.8,5.4 |
+| L496 | blinky_l496 | 80.0 (1.00x) | 160.1 (1.00x) | 80,80 / 160.1,160 | 7.1,7.1 |
+| F103C8 | blinky_f103c8 | 72.0 (1.00x) | 144.0 (1.00x) | 72,72 / 144,144 | 5.2,5.8 |
+| L052 | blinky_l052 | 30.6 (0.96x) | 33.8 (0.53x) | 29.2,32.0 / 30.6,36.9 | 7.0,7.0 |
+| C031 | blinky_c031 | 40.0 (0.83x) | 40.1 (0.42x) | 39.6,40.3 / 39.9,40.3 | 6.8,6.1 |
+| U031 | blinky_u031 | 33.8 (0.60x) | 34.2 (0.31x) | 31.2,36.3 / 29.1,39.3 | 10.1,10.6 |
+| G070RB | blinky_g070 | 36.2 (0.57x) | 34.3 (0.27x) | 34.0,38.5 / 34.8,33.8 | 5.7,6.4 |
+| G030C8 | blinky_g030 | 35.3 (0.55x) | 33.4 (0.26x) | 36.8,33.9 / 35.9,30.8 | 5.5,5.4 |
+
+Gate-exact 1.00x at both paces on F427/F439/F410/L496/F103C8 (TB
+exec >> clock). The M0+ five are pace-invariant ~33-40 MIPS =
+exec-bound (binder census below); their uncapped cells remain with
+the pacematrix uncapped lane (this probe windowed pace1/2 only).
+
+Binder census (node TB_DIAG diagnostic, binder.mjs): G070RB and L052
+tb=true vs tb=false sustained identical (39.8 vs 40.5 / 35.6 vs 35.2
+MIPS) with tbDiag attempts=0 — TB never engages: emulator.js:2346
+`tbEnabled = ... && !strictCm3 && !strictCm0 && ...` excludes the
+whole strict_cm0 class (G030/G070/L052/U031/C031 boards all carry
+strict_cm0:true; F103C8 strict_cm3 is likewise excluded but its
+interp shape fusions sustain 290 MIPS node-tier, hence gate-exact).
+Shape for the translator lane: either admit proven-16-bit shapes
+under strict_cm0 per-submit (classify already declines wide forms)
+or accept interp ~35-40 MIPS as the M0+ ceiling (pace1 <1.0x at
+56-64 MHz clocks is then structural). NOT fixed here per brief.
+Regression spot F407VG-reg (blinky_f407g, 1 round): pace1 29.3 /
+pace2 32.8 MIPS at load 6.2 — TB engages (attempts 36 warmup) but
+execFail=134 + cacheDecl dominate, interpNs >> execNs, sustained
+31-33 MIPS both arms (node diag): the blinky_f407g uart_puts/delay
+nested-loop shape (§303/§304 decline family, topDecl PCs in the
+0x08000180 uart_puts area) — distinct from the pacematrix F407VG
+eth_http cell (136.6/150.8), which is unaffected. Routed to the TB
+shape lane with the strict_cm0 gate question.
+
+Gates: test_versions PASS @v317 (boards v23, firmware v55);
+board-matrix filtered `blinky` pass=25 fail=0; test_finalboards1
+PASS; test_blinky_f407g PASS; test_stm32f4_api PASS (exit 0). No
+matrix cells edited (§310 proposes the 10x2 cells above for parent
+surgery). Orphan chromes from probes killed (sibling-lane chromes
+untouched). Nothing committed (ban).
+
+## 311. Heavy-guest exec census + interp self-branch fusion landed: comprehensive/Arduino spin guests gate-exact at both paces (2026-12-16)
+
+Scratch `.pw-scratch/heavyexec/` (census_node.mjs, page_probe.mjs diag
+site copy with pacefix patch + forced TB_DIAG, node_*/page_* logs,
+cargo_full_r*.log). Vendor v317 start -> v318 close (test_versions
+PASS at both; wasm web 9fe97ddb..., pkg 968ef247...; 50 SVDs
+backup/restore cmp-identical).
+
+Census (page diag site, frozen 48d17f8b... bytes; node TB_DIAG
+diagnostic arms; load1 3.3-7.4, powersave):
+
+| guest | pace max | pace1 | pace2 | step wall split | binder |
+|---|---|---|---|---|---|
+| comprehensive_test_f413 | 20.7 MIPS | 0.197x | 0.102x | exec 99.5%, tb interpNs=all, execCalls=0 | 100% PC at `b .` 0x800122c (main end spin) |
+| arduino_nucleo_f767zi | 33.2 MIPS | 0.151x | 0.071x | exec ~99.5% | 100% PC at `b .` 0x800030e (loop() tail) |
+| audio_play_test_f401 | 22.9-29.2 | 0.348x | 0.167x | exec 97-98%, dev ~0.9%, TB execCalls~0 | interp sample loop 0x8000136-14a (TB cacheDecl/shortDecl decline; fused_poll covers poll triple only) — sibling TB lane owns admission |
+| eth_http F407 | 224.4 | 1.005x | 0.657x | exec 88% (TB execNs~interpNs), eth svc 7.1% | TB decline 0x8000902 RX poll (cacheDecl 61,711/5s) — sibling-owned; interp fallback half of exec |
+
+Landed (interp scope only; tb_xlate.rs untouched — sibling lane's
+entry-top self-branch TB admission in the same tree is complementary):
+`fused_selfbranch` (thumb.rs) + gate arms (mod.rs): taken B.n/B.cond/
+B.W to own address bulk-charges min(budget,32768) with pc/flags/regs/
+cycles exact, ART via art_fetch_seq (memcntdn class). Two defects
+found by the existing suite and fixed in-lane: (1) delivery starvation
+— 12 cpu pins red (basepri/faultmask/fp/irq handlers never entered
+within budget because the spin charge ate the budget before delivery);
+fix: bail when `pending_ready` (deliverable IRQ now), bulk only while
+nothing can deliver. (2) UDF alias — 0xDEFE (udf #254) decodes as
+B.cond-AL self-target; fix: cc>=14 never fuses (m3_strict_
+undef_usagefault pin). Pins (5, `fused_selfbranch_*`): b-spin bulk
+exact (pc/flags/cycles + fire counter), B.cond taken/fallthrough,
+B.W spin (F7FF BFFE — BFFF targets pc+2, caught by pin), delivery
+yield (bulk while BASEPRI-masked, handler within budget after
+unmask), ART stalls exact (n+5 through art_run).
+Gates (flock, LTO=off, JOBS=1, single-threaded): fused_selfbranch
+5/5; basepri 6/6; full lib 1463 pass / 1 fail (adc_dr_completion
+solo-green = §291 documented flake) / 1 ign. Both wasm targets
+rebuilt (wasm-opt -O4), vendor ?v=317->318 (9 refs/4 files,
+re-checked), test_versions PASS; board matrix filtered
+(comprehensive_test+blinky) 37/0 on v318 bytes.
+
+Post-fix verdicts (page diag, v318 bytes copied into scratch site;
+node TB-off arms isolate the interp fusion): comprehensive_f413
+interp 24.4 -> 5847.5 MIPS node, page pace1 100.0 (1.000x) / pace2
+200.0 (1.000x), max window 2684.6 (TB path engaged via sibling
+admission; interpNs=0 in pace windows); arduino_f767zi interp
+37.9 -> 6750.5 MIPS node, page pace1 216.0 (1.000x) / pace2 432.1
+(1.000x). Audio spot unchanged (0.332x/0.192x, load noise); eth spot
+single-window (pace1 0.985x, pace2 0.303x vs 0.657x base — pace2
+window variance class, no claim; sibling AB logs in tbstretch/).
+Matrix values for parent surgery (cells NOT edited here): F413ZH
+comprehensive pace1 100.0 (1.00x), pace2 200.0 (1.00x); F767ZI
+arduino pace1 216.0 (1.00x), pace2 432.1 (1.00x) — other
+comprehensive/arduino boards share the `b .` tail shape and likely
+flip identically, but only these two were page-measured; pacematrix
+re-run owns the rest. Residuals: audio sample-loop + eth RX-poll
+interp/TB admission = sibling TB-stretch lane (their tb_xlate diff
+in tree at close); generic straight-line backedge interp fusion
+considered and NOT landed (delivery semantics + sibling overlap).
+Nothing committed (ban).
+
+## 312. Speed uncapped row filled 54/54: uniform pace=max sweep (2026-12-16)
+
+Scratch `.pw-scratch/pacematrix/` (uncapped_probe.mjs, uncapped_results.jsonl
+110 lines, run_uncapped{,2,3}.sh + uncapped_run.log, aggregate.py/surgery.py
+updated in-lane, bak-uncapped/ pre-edit copies). Fill path: §309's pending
+`Speed uncapped (flat-out capability)` row (`…` x54) -> measured -> 54/54
+filled page cells in BOTH FEATURES+AGENTS blocks (byte-identical), checker
+55 rows/0 bad at close. No product code touched; no Rust, no rebuild by
+this lane (sibling lanes swapped site wasm mid-sweep, see eras below).
+
+Method (mirrors §309 page recipe via page_probe shapes): system Chrome 154,
+`?fw=<same guest per chip as §309>&board=<own map>&pace=max`, #stInst
+recorder, setPace(max) settle 1.6 s, one 5 s window discarding 0.8 s,
+u32-unwrap slope analysis, 2 adjacent rounds, median (= mean of 2 rounds).
+Sequential single heavy process (probe browser+server killed per chip in
+its finally), MemAvailable >=4 GiB gate sleep-polled per chip, loadavg
+recorded per visit. Cell format `MIPS (multiple×)`, multiple = displayed
+(1dp) MIPS / clock; throttle ratios likewise from displayed MIPS — fixing
+aggregate.py to that law first reproduced the then-current throttle rows
+byte-identically (raw-median ratios differed at F746ZI/WB09KE/F030R8/G070RB
+half-way cases; verified 0 diffs before any measurement). Surgery after
+EACH chip (aggregate -> surgery -> verify.py 0 bad + block cmp), crash-safe
+from uncapped_results.jsonl (resume-aware: skip chips with both pacemax
+rounds). Steering mid-sweep (§310): the 10 ex-node-tier chips boot
+page-side after the pageboot lane, and parent had imported their §310 pace
+visits into page_results.jsonl; re-derivation then yields PAGE throttle
+cells for them (180.0/360.1 etc, no `n` — confirmed in matrix) and their
+uncapped cells were page-measured here (blinky_f427/f439/f410/g030/g070/
+l052/u031/c031/f103c8/l496), replacing the initial node-copy fills. A
+sibling lane also appended the two Busy MIPS rows mid-sweep (loop1
+SURGFAIL at WB05KZ on the end-marker assertion); surgery.py fixed to
+replace only the 3 Speed rows and preserve Busy rows verbatim. Loop2/
+loop3 resumed cleanly; app-crash resume audited the live loop (PID
+1190168) and let it continue. Two error rounds re-measured: F756ZG
+browser-closed (loop2 retry) and H745ZI boot waitForFunction timeout
+(loop3 retry of round 0 only; its median therefore spans two wasm eras,
+flagged below).
+
+Wasm eras (per-visit sha256-12 recorded in every visit; sibling rebuilds
+swapped site bytes mid-sweep — noted, not chased, per brief): v317
+48d17f8b9324 x75 visits (F407VG..G071RB + H745ZI round1), intermediate
+79fbcf57186b x7 (U585AI/U575ZI/H563ZI + H573 round0), v318-era 9fe97ddb
+x16 (H745ZI round0, H573 round1, L552ZE/L562/N657X0/F427ZG/F439ZI/
+F410RB/G030C8), intermediate 1425e65e x4 (G070RB/L052), 968ef247af65 x8
+(U031/C031/F103C8/L496; also the site/vendor sha at close, vendor v318,
+test_versions PASS). ERA CONSEQUENCE (disclosed, parent owns refresh):
+the §311 fused_selfbranch landing falls mid-sweep, so spin-tail guests
+measured pre-fusion keep pre-fusion uncapped values (comprehensive
+F407VE 22.1 / F413ZH 20.1, arduino F767ZI 30.8 / F765II 35.3, WB09KE
+38.9 / WB05KZ 41.7, G431KB 36.0, L432KC 36.3, F042F6/F072RB/F030R8/
+G071RB 34.8-39.5 class) while post-fusion spin-tail blinkies read
+thousands (G030C8 3110.4, G070RB 2062.2). Blinky delay loops already
+read ~900-1000 MIPS on v317 bytes (TB path). No old-era numbers were
+mixed into cells; every cell is this sweep's measurement on the bytes
+noted per chip below. PARENT WARNING: do not re-run pacematrix
+aggregate/surgery until the §311 throttle merges are reconciled into
+page_results.jsonl — aggregate takes the first-2 pace visits per chip
+(only §309 visits present for F413ZH/F767ZI), so a re-run would revert
+parent's merged §311 throttle cells (F413ZH 100.0/200.0, F767ZI
+216.0/432.1); the uncapped row itself is complete and needs no re-run.
+FEATURES footnote `n`/`…` clauses are superseded for the Speed rows
+(no `n` cells remain; uncapped complete) — footnote left to parent/
+busy-lane sync per brief (format unchanged).
+
+Per-chip uncapped (guest [class] cell; rounds MIPS; loads; wasm era):
+
+F407VG eth_http [eth] 235.6 (1.40×) (255.6,215.7; 4.86,4.95; 48d17f8b)
+F401CE audio_play_test_f401 [audio] 26.9 (0.32×) (26.6,27.2; 4.75,5.03; 48d17f8b)
+F411CE audio_play_test_f411 [audio] 29.8 (0.30×) (29.9,29.6; 5.63,5.50; 48d17f8b)
+F407VE comprehensive_test [comprehensive] 22.1 (0.13×) (22.6,21.6; 5.50,5.54; 48d17f8b)
+F413ZH comprehensive_test_f413 [comprehensive] 20.1 (0.20×) (21.0,19.3; 5.46,5.70; 48d17f8b)
+F405RG eth_http_f405 [eth] 224.3 (1.34×) (212.8,235.8; 6.04,6.49; 48d17f8b)
+F405VG eth_http_f405vg [eth] 212.2 (1.26×) (214.1,210.3; 6.45,7.13; 48d17f8b)
+F415OG eth_http_f415og [eth] 256.6 (1.53×) (271.0,242.3; 7.12,7.03; 48d17f8b)
+F412CE audio_play_test_f412 [audio] 24.7 (0.25×) (24.5,24.9; 7.02,6.87; 48d17f8b)
+F417IG eth_http_f417 [eth] 219.1 (1.30×) (234.7,203.5; 10.73,9.86; 48d17f8b)
+F446RE audio_play_test_f446 [audio] 33.9 (0.19×) (33.3,34.5; 7.60,7.23; 48d17f8b)
+F429ZI eth_http_f429 [eth] 311.5 (1.73×) (314.0,309.0; 6.43,6.31; 48d17f8b)
+F469II eth_http_f469 [eth] 292.3 (1.62×) (298.7,285.9; 5.16,4.99; 48d17f8b)
+F746ZI eth_http_f746 [eth] 244.1 (1.13×) (276.0,212.2; 5.80,5.92; 48d17f8b)
+F767ZI arduino_nucleo_f767zi [arduino] 30.8 (0.14×) (30.1,31.5; 6.22,6.71; 48d17f8b)
+F756ZG eth_http_f756 [eth] 296.8 (1.37×) (310.3,283.3; 6.43,4.63; 48d17f8b)
+F765II arduino_generic_f765ii [arduino] 35.3 (0.16×) (39.1,31.5; 6.47,6.35; 48d17f8b)
+F769II eth_http_f769 [eth] 287.4 (1.33×) (294.7,280.1; 4.98,4.82; 48d17f8b)
+WB55RG blinky_wb55 [blinky] 921.0 (14.39×) (939.8,902.1; 4.78,4.43; 48d17f8b)
+WB09KE arduino_nucleo_wb09ke [arduino] 38.9 (0.61×) (39.0,38.8; 5.04,6.90; 48d17f8b)
+WB05KZ arduino_generic_wb05kz [arduino] 41.7 (0.65×) (41.7,41.6; 4.39,4.44; 48d17f8b)
+G474RE blinky_g474 [blinky] 939.6 (5.53×) (988.3,891.0; 4.13,4.35; 48d17f8b)
+G491RE blinky_g491 [blinky] 810.6 (4.77×) (755.8,865.5; 5.15,5.62; 48d17f8b)
+G431KB arduino_nucleo_g431kb [arduino] 36.0 (0.21×) (35.4,36.5; 5.24,5.14; 48d17f8b)
+F207VE blinky_f207 [blinky] 938.7 (7.82×) (938.7,938.6; 4.89,4.82; 48d17f8b)
+L476RG blinky_l476 [blinky] 877.7 (10.97×) (853.3,902.1; 4.68,5.36; 48d17f8b)
+L432KC arduino_nucleo_l432kc [arduino] 36.3 (0.45×) (37.6,35.0; 5.41,4.97; 48d17f8b)
+F303RE blinky_f303 [blinky] 1000.8 (13.90×) (975.2,1026.4; 4.75,4.93; 48d17f8b)
+H743ZI blinky_h743 [blinky] 950.8 (1.98×) (987.4,914.3; 5.22,4.96; 48d17f8b)
+H742II blinky_h742 [blinky] 908.2 (1.89×) (926.5,889.9; 4.88,4.89; 48d17f8b)
+H750VB blinky_h750 [blinky] 903.2 (1.88×) (891.0,915.5; 5.20,5.75; 48d17f8b)
+F103CB blinky_f103 [blinky] 306.1 (4.25×) (307.6,304.7; 5.78,5.79; 48d17f8b)
+F042F6 arduino_cantact_f042f6 [arduino] 39.5 (0.82×) (38.9,40.1; 4.38,4.94; 48d17f8b)
+F072RB arduino_nucleo_f072rb [arduino] 36.3 (0.76×) (34.1,38.5; 4.41,4.54; 48d17f8b)
+F030R8 arduino_nucleo_f030r8 [arduino] 34.8 (0.72×) (35.5,34.0; 4.54,4.90; 48d17f8b)
+G071RB arduino_nucleo_g071rb [arduino] 38.0 (0.59×) (40.0,35.9; 5.57,5.48; 48d17f8b)
+H745ZI h745_dual_test [dual] 35.8 (0.07×) (42.8,28.9; 10.30,4.17; 9fe97ddb/48d17f8b split-era)
+U585AI m33_blinky_u585ai [m33-blinky] 621.8 (3.89×) (463.7,779.9; 4.71,7.96; 79fbcf57)
+U575ZI m33_blinky_u575zi [m33-blinky] 518.2 (3.24×) (463.2,573.2; 8.61,9.36; 79fbcf57)
+H563ZI m33_blinky_h563zi [m33-blinky] 768.5 (3.07×) (707.1,829.9; 10.69,12.42; 79fbcf57)
+H573 m33_blinky_h573 [m33-blinky] 878.2 (3.51×) (889.9,866.6; 11.34,10.68; 79fbcf57/9fe97ddb split-era)
+L552ZE m33_blinky_l552ze [m33-blinky] 944.8 (8.59×) (938.7,950.9; 8.97,8.58; 9fe97ddb)
+L562 m33_blinky_l562 [m33-blinky] 405.6 (3.69×) (373.4,437.8; 7.96,10.47; 9fe97ddb)
+N657X0 n657_blinky [n657-blinky] 548.4 (0.69×) (536.9,559.9; 14.26,14.72; 9fe97ddb)
+F427ZG blinky_f427 [blinky] 914.3 (5.08×) (914.3,914.3; 10.36,9.45; 9fe97ddb)
+F439ZI blinky_f439 [blinky] 934.2 (5.19×) (939.8,928.7; 5.58,5.38; 9fe97ddb)
+F410RB blinky_f410 [blinky] 951.4 (9.51×) (963.0,939.8; 5.01,4.85; 9fe97ddb)
+G030C8 blinky_g030 [blinky] 3110.4 (48.60×) (3096.3,3124.5; 4.87,5.04; 9fe97ddb)
+G070RB blinky_g070 [blinky] 2062.2 (32.22×) (1733.1,2391.4; 5.64,7.98; 1425e65e)
+L052 blinky_l052 [blinky] 22.0 (0.69×) (21.2,22.8; 8.95,9.75; 1425e65e)
+U031 blinky_u031 [blinky] 35.9 (0.64×) (36.3,35.5; 12.20,10.94; 968ef247)
+C031 blinky_c031 [blinky] 19.6 (0.41×) (19.5,19.8; 10.95,12.50; 968ef247)
+F103C8 blinky_f103c8 [blinky] 158.5 (2.20×) (184.0,133.0; 13.66,13.29; 968ef247)
+L496 blinky_l496 [blinky] 628.0 (7.85×) (597.3,658.6; 14.45,15.06; 968ef247)
+
+Gates at close: verify.py data rows 55 / bad rows 0 (Busy rows still
+`…` pending in the sibling lane); FEATURES==AGENTS chip-matrix blocks
+byte-identical; uncapped row 54/54 filled (0 `…`), no `n` cells remain
+in any Speed row; test_versions PASS (vendor v318, __doomVer 256).
+Spot re-derivation check (pre-steering results): throttle rows matched
+the then-current matrix byte-identically with zero diffs except
+uncapped fills. Loads ranged 4.1-15.1 (loaded box throughout; sibling
+sweeps concurrent — RAM gate held >=4 GiB per chip start, gate waits
+logged in uncapped_run.log). Nothing committed (ban).
+
+## 313. TB stretch (§§303/308 shapes 2+3): eth enclosing assist reverted on page evidence; self-branch + strict16 admitted
+
+Scratch `.pw-scratch/tbstretch/` (probe_rx/probe_eth/probe_blinky/
+probe_strict{,2}, census/ab_eth_*/page_eth_*/page_g070_*/page_l052_*/
+page_fpu_fix logs, cargo_full{,2}.log, emulator_fix*.js backups,
+svdbak/). Vendor v317 at resume -> v319 at close (sibling §311 lane
+took v318 mid-lane; this lane bumped 318->319 re-checked, 9 refs;
+emulator.js v74->75 for the strict gate; test_versions PASS @v319,
+wasm sha256 968ef247... both targets). Loads 4.4-7.1 during benches
+(storm-class, recorded per run); RAM >=4 GiB gate sleep-polled.
+
+Shape 1 (eth RX 0x8000902) — REVERTED CLEAN, census only. The §303
+"plan_span declines" framing does not survive probing: the translator
+already admits BOTH shapes (meta_at_direct at top 0x8f8 exit65, at
+0x902 exit13, node-verified on v317 bytes). The decline is driver-side
+precedence: tbTryLoop at 0x902 takes the short inner loop (beq@0x91a
+latch, ~4-10 insts/hit via bmi/cbnz true exits), tbShort declines it
+permanently (cacheDecl 267,884/20s census), and the enclosing outer
+shape (top 0x8f8, entry 0x902, ~8000 insts/hit via the 0x972 entry
+already hitting 2.2B insts) is never tried — tbMidLatch returns the
+first latch candidate and its 64B forward window cannot even see the
+outer latch at +118B. An enclosing-candidate assist (skip tried tops,
+widen TB_FWD to a full body) measured NODE +15% interleaved (fix
+280.2/266.6 vs base 235.5/238.9 MIPS, cacheDecl 230k->69k, hitInst@902
+515M) but PAGE NEGATIVE in three interleaved pairs (pace2 medians
+fix 245.0 vs base 290.6; uncapped fix 278.1/251.1 vs base 313.1 MIPS —
+the wider discovery reads tax every declined submit on the page
+worker path). Brief bar is >=10% page gains: NOT met -> assist +
+TB_FWD widening reverted byte-clean (emulator.js back to lane-start
+form, ?v= restored then re-bumped only for shape 3). Reopen with a
+cheaper discovery (memoized enclosing top per pc, no wider reads).
+
+Shape 2 (fpu sustained) — LANDED. Census correction: fpu_test's
+sustained window is not wide-ALU/VFP loop work (the guest runs once,
+~100k insts) but the done-spin `b .` at 0x800055a (and _start
+0x800004c, Default_Handler 0x8000040). The flat scan now latches an
+entry-top (hw==0) unconditional self-branch as an empty-body loop —
+sound only there (fuel-out resume at the top re-executes nothing);
+deeper/conditional self-branches still decline. Pins: Rust
+self_branch_top_is_empty_loop (mirror+direct, deep/cond guards) +
+loop_shapes updated to the new law; node section 7 (meta, run(100000)
+kind-2 exact count, regs/flags untouched). Fail-pre: node 2 FAIL +
+Rust assert red pre-fix. Post: node fpu_f401 sustained 28.6 ->
+2295 MIPS (272,947 TB hits at 0x800055a, interpMs 7ms); page
+fpu_test_f410 gate-exact pace1 100.0/100.1, pace2 200.0 (confounded
+honestly: §311's interp fused_selfbranch lands the same shape — the
+node TB_DIAG hit census is the isolating evidence for TB admission).
+
+Shape 3 (strict_cm0 admission, §310 binder steering) — LANDED.
+classify gains strict16: every >=0xE800 prefix and CBZ/CBNZ Stops
+(interpreter faults them under m0_strict per thumb.rs exec32/CBZ
+gates; MRS/MSR/BL/barrier carve-outs are never translator-emitted).
+Threaded explicit through layout_scan/build_tree/try_expand_leaf/
+translate_at_impl; WasmCpu leaf methods pass self.cpu.m0_strict
+(instance-correct). JS gate: blanket !strictCm0 lifted ONLY when the
+leaf methods exist (free-fn fallback keeps the block); flat stays
+excluded. Pins: Rust strict16_classify_and_leaf_shapes (wide Stop,
+CBZ Stop, 16-bit loop forms, wide-first declines, hole-pass-through
+shape); node section 8 emulator-level on stm32g070 strict board
+(16-bit countdown translates hits>0 + exact RAM=10; wide ADD.W in a
+loop faults in-interpreter: stopped, R0=4/R1=0/RAM untouched).
+Fail-pre: E0061 (new API) + node strict16-loop-translates red
+pre-rebuild. Page: G070RB fix pace1 64.0 (1.000x) / pace2 128.0
+(1.000x) x2 rounds vs base-gate 38.9-42.3 (0.61-0.66x) / 41.6-42.8
+(0.33x) same bytes — gate-exact both paces. L052 neutral (fix
+0.984/0.963 + 0.517/0.469 vs base 0.959/0.938 + 0.533/0.486: guest
+shape-bound elsewhere, no regression). Matrix cells NOT edited
+(parent merges): G070RB proposed pace1 64.0 (1.00x), pace2 128.0
+(1.00x); G030C8/U031/C031 share the gate/record shape (not
+page-measured here); L052 unchanged.
+
+§310 blinky_f407g spot censused on the reverted tree: guest completes
+("Blinky F407G done"), hits=544, execFail=134 persists pre-existing
+(zero-prefix hole exits in the uart_puts family; firstErr empty) —
+not caused by this lane's deltas, no action.
+
+Gates (flock, LTO=off, JOBS=1, single-threaded): tb_ filter green
+(33+strict pin); full lib 1464 pass / 1 fail / 1 ign — sole fail
+adc_dr_completion_paces_on_staged_samples solo-green (§291 flake
+class; the 13 cpu::tests reds seen mid-lane were the sibling §311
+lane's in-flight cpu edits, settled by close). Node on v319 bytes:
+test_tb_xlate PASS 252, test_tb_fetch PASS 17, test_tb_flat PASS 28,
+test_tb_runinst PASS, test_finalboards1 PASS; board matrix filtered
+fpu_test TB=1 pass=11, eth_http TB=1 pass=13. Both wasm targets
+rebuilt (flock, wasm-opt -O4), 50 SVDs backup/restore byte-identical
+(aggregate 33d130c3...), test_versions PASS @v319. Nothing committed
+(ban).
+
+## 314. Audio sample-loop fusion landed: poll+body bulk in one dispatch, ~3x interp (2026-12-16)
+
+Scratch `.pw-scratch/audioloop/` (census_prefix/postfix_node.log,
+page_f401_{prefix,postfix}_r{1,2}.log, page_f446_*.log, svdbak/,
+site-prefix/ pre-fix site copy). Vendor v319 at start -> v320 by
+this lane (concurrent lane then bumped literals to v321 on the
+merged tree; test_versions PASS @v321 at close, wasm sha still
+228669a0... both targets). Conditions flagged storm throughout
+(load1 4.3-19.3, powersave; RAM >=4GiB gate polled — early polls
+2.0-3.5GiB under sibling FE lanes, proceeded flagged per §303
+precedent with one heavy process at a time; cargo flock JOBS=1).
+
+Census (guest bytes objdump F401 @0x08000136): per sample =
+poll triple (LDR r3,[r4,#8] / LSLS#30 / BPL, ~1.5 attempts/sample
+from the classic I2S SR ready_toggle) + CMP r0,r2 / UXTB r3,r2 /
+STR r1,[r4,#12] / BEQ exit / LDRH.W r1,[r12,r3,lsl#1] / ADDS r2,#1 /
+B poll-top = ~11.5 insns. fused_poll covered only the triple; the
+other ~7 insns paid full run-loop dispatch each (node interp
+29.7 MIPS, TB identical 29.4 — declined, exec ~97-98% per §311).
+
+Landed (`fused_audioloop`, thumb.rs + mod.rs 0x6800 gate arm ahead
+of fused_poll; tb_xlate.rs untouched): up to 256 samples per
+dispatch executed arm-for-arm via mem.read32/write32/read16 with
+shift_op/sub_flags/add_flags/cond_ok identical to the decoder arms
+(SR toggle/DR capture-push/table-load side effects exact). Yields:
+entry bail when an IRQ is deliverable + re-check every 32 samples
+(§311 selfbranch law), deferred-fault stop after the faulting
+access, self-modify guards (data addr in body range stops at the
+exact insn boundary), ART charged per executed fetch (wide LDRH.W
+at first halfword). Pins (3, fail-pre: E0382/E0308 compiles + the
+budget assertions red on the first run via a pin-side SR-cell
+offset bug, then green): fused_audioloop_bulk_exit_poll_exact
+(regs/xpsr/cycles/DR-cell vs STEP_ONE-unfused oracle in bulk,
+exit-beq and poll-never phases), fused_audioloop_yields_to_ready_irq,
+art_fused_audioloop_matches_unfused (flash LATENCY=5 + 0 deltas equal).
+
+Gates (flock, LTO=off, JOBS=1, single-threaded): audioloop 3/3;
+full lib 1470 pass / 3 fail — fused_backedge_deferred_fault_*
++ fused_backedge_yields_* (sibling backedge lane pins, solo-green
+5/5 = full-order flake class) + adc_dr_completion (solo PASS,
+§291 documented flake); zero failures in audioloop paths. Both
+wasm targets rebuilt (wasm-opt -O4; identical sha 228669a0...),
+50 SVDs backup/restore byte-identical (33d130c3...), vendor
+?v=319->320 re-checked (9 refs/4 files), test_versions PASS;
+node test_audio_play PASS (69064 samples, sine shape exact) +
+test_audio PASS (0x93C40) + test_blinky_f407g PASS; board matrix
+filtered `audio` pass=22 fail=0 on shipped bytes.
+
+Verdicts (node TB_DIAG diagnostic + page system Chrome 154,
+interleaved pre-fix site-prefix vs product bytes, loads recorded):
+node interp 29.7 -> 89.8 MIPS (3.0x, at heavier load 11-14).
+F401CE (84 MHz) page medians of 2 rounds under storm (load
+12-19): prefix pace1 22.5 MIPS (0.27x) / pace2 22.9 (0.14x) ->
+postfix pace1 60.3 (0.72x) / pace2 68.7 (0.41x); node ceiling
+89.8 > the 84 pace1 target, so quiet-host pace1 gate-exact is
+expected (not claimed from storm windows). F446RE (180 MHz) spot
+pair: prefix 25.4 (0.141x) / 25.0 (0.069x) -> postfix 59.7
+(0.332x) / 66.1 (0.184x) at load ~10 — same ~2.5x shape, still
+exec-bound below the 180/360 targets (honest ceiling, not pace2
+at 2x). Matrix cells NOT edited (busyrows lane owns surgery):
+proposed F401CE pace1 ~84-class quiet / storm 60.3 measured,
+pace2 storm 68.7; F446RE pace1 59.7 / pace2 66.1 storm-measured.
+Nothing committed (ban).

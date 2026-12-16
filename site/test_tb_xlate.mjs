@@ -307,6 +307,92 @@ const DOOM_SEGS = new Uint32Array([0x08000000, 0x100000, 0]);
     }
 }
 
-if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3, nest 5)`);
+// ── 7. Entry-top self-branch `b .` (fpu_test done-spin) ─────────────────
+// fpu_test finishes its checks then spins forever on `b .` at
+// 0x800055a; pre-fix the flat scan stopped at self-edges, so TB hits
+// were 0 and the sustained window ran at interpreter branch rate
+// (~30 MIPS node). Only the hw0 (entry-top, empty-body) form latches:
+// a fuel-out resume at the top re-executes nothing. Oracle (native
+// semantics): the branch touches no register/flag, so run(1000)
+// retires exactly 1000 instructions kind-2 (fuel) with tb_addr at the
+// top and all state unchanged. Deep/conditional self-branches decline.
+{
+    const SEGS_S = new Uint32Array([0x20000000, 65536]);
+    const SELF = new Uint16Array([0xE7FE]);
+    const metaS = bindings.tb_translate_meta(SELF, SEGS_S, 0x1000);
+    check('selfbranch-is-loop', (metaS & 1) === 1 && (metaS >> 1) === 1,
+        `meta=0x${metaS.toString(16)}`);
+    try {
+        const inst = await translate([0xE7FE], 0x1000);
+        inst.exports.r3.value = 0x12345678 | 0;
+        inst.exports.xpsr.value = 0x60000000 | 0; // N=0,Z=1,C=1,V=0 seed
+        const ret = inst.exports.run(100000);
+        check('selfbranch-exec-fuel',
+            Number(ret & 0xFFFFFFFFn) === 100000 && Number(ret >> 32n) === 2
+            && (inst.exports.tb_addr.value >>> 0) === 0x1000
+            && (inst.exports.r3.value >>> 0) === 0x12345678
+            && (inst.exports.xpsr.value >>> 0) === 0x60000000,
+            `ret=0x${ret.toString(16)} addr=0x${(inst.exports.tb_addr.value >>> 0).toString(16)}`);
+    } catch (e) {
+        check('selfbranch-exec-valid', false, String(e && e.message || e));
+    }
+    const deepMeta = bindings.tb_translate_meta(new Uint16Array([0x2001, 0xE7FE]), SEGS_S, 0x1000);
+    check('deep-selfbranch-declines', (deepMeta & 1) === 0, `meta=0x${deepMeta.toString(16)}`);
+    const condMeta = bindings.tb_translate_meta(new Uint16Array([0xD1FE]), SEGS_S, 0x1000);
+    check('cond-selfbranch-declines', (condMeta & 1) === 0, `meta=0x${condMeta.toString(16)}`);
+}
+
+// ── 8. strict_cm0 admission (G070-class, §310 binder) ───────────────────
+// The M0+ five ran TB-off entirely (blanket !strictCm0 gate): pace1
+// ~0.55-0.96x exec-bound at interp rates. Admission is now per-submit
+// through the leaf methods (strict16 classify Stops every 32-bit/CBZ
+// form; the core's own m0_strict travels with the call). Pins:
+//  A: a 16-bit countdown loop TRANSLATES (tbStats hits > 0) and lands
+//     the exact count in RAM under strict_cm0+TB;
+//  B: a wide ADD.W inside a loop NEVER executes translated — the
+//     strict interpreter faults it (step stopped, R1 untouched).
+// Pre-fix both fail A (hits=0, blanket gate) — B also passes pre-fix
+// (semantics guard: TB must not change the fault).
+{
+    const { createEmulator } = await import('./emulator.js');
+    const g070Svd = readFileSync(new URL('./vendor/stm32g070.svd', import.meta.url), 'utf8');
+    const mkFw = (words) => {
+        const fw = new Uint8Array(0x400);
+        const dv = new DataView(fw.buffer);
+        dv.setUint32(0, 0x20001000, true);   // SP
+        dv.setUint32(4, 0x08000041, true);   // reset @0x40
+        words.forEach((w, i) => dv.setUint16(0x40 + i * 2, w, true));
+        return fw;
+    };
+    const mkEmu = (words) => createEmulator({
+        firmware: mkFw(words), bindings, svdXml: g070Svd, wasmInit: wasmBytes,
+        flash_size: 0x20000, ram_size: 0x9000, strictCm0: true, tb: true,
+    });
+    try {
+        // A: movs r0,#0; movs r1,#10; loop: adds r0,#1; str r0,[sp,#0];
+        //    subs r1,#1; bne loop; b .
+        const emuA = await mkEmu([0x2000, 0x210A, 0x3001, 0x9000, 0x3901, 0xD1FB, 0xE7FE]);
+        emuA.step(100000);
+        const stA = emuA.tbStats();
+        check('strict16-loop-translates', stA.hits > 0, `hits=${stA.hits}`);
+        check('strict16-loop-exact', (emuA.read32(0x20001000) >>> 0) === 10,
+            `ram=${emuA.read32(0x20001000) >>> 0}`);
+        emuA.close();
+        // B: movs r0,#5; loop: subs r0,#1; add.w r1,r0,#1 (wide: faults
+        //    under strict_cm0); str r1,[sp,#4]; bne loop; b .
+        const emuB = await mkEmu([0x2005, 0x3801, 0xF110, 0x0101, 0x9101, 0xD1FA, 0xE7FE]);
+        const rB = emuB.step(100000);
+        const regsB = emuB.getRegisters();
+        check('strict16-wide-faults-not-executed',
+            rB.stopped === true && regsB.R0 === 4 && regsB.R1 === 0
+            && (emuB.read32(0x20001004) >>> 0) === 0,
+            `stopped=${rB.stopped} R0=${regsB.R0} R1=${regsB.R1} ram4=${emuB.read32(0x20001004) >>> 0}`);
+        emuB.close();
+    } catch (e) {
+        check('strict16-emu-valid', false, String(e && e.message || e));
+    }
+}
+
+if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3, nest 5, selfbranch 4, strict16 3)`);
 else console.log(`TB-XLATE FAIL ${fail} of ${pass + fail}`);
 process.exit(fail === 0 ? 0 : 1);

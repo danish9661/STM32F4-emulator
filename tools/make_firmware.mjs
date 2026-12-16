@@ -75,6 +75,14 @@ const firmwares = [
     ['blinky_f410', 'firmware/blinky/blinky_f410.bin', 'blinky_f410.bin'],
     ['blinky_g030', 'firmware/blinky_g030/blinky_g030.bin', 'blinky_g030.bin'],
     ['blinky_g070', 'firmware/blinky_g070/blinky_g070.bin', 'blinky_g070.bin'],
+    // finalboards2 own-record blinkies (firmware/blinky_finalboards2) +
+    // F103C8 clone (same blinky_f103.bin, 64K window) — page-boot lane:
+    // these keys had no bundle/board entries, so ?fw= deep-links could
+    // not boot page-side (node-tier only in the §309 speed sweep).
+    ['blinky_l052', 'firmware/blinky_finalboards2/blinky_l052.bin', 'blinky_l052.bin'],
+    ['blinky_u031', 'firmware/blinky_finalboards2/blinky_u031.bin', 'blinky_u031.bin'],
+    ['blinky_c031', 'firmware/blinky_finalboards2/blinky_c031.bin', 'blinky_c031.bin'],
+    ['blinky_f103c8', 'firmware/blinky_f103/blinky_f103.bin', 'blinky_f103c8.bin'],
     // board variants (own link scripts/sizes/LEDs; VE/ZE share the stock bin)
     ['blinky_f401', 'firmware/blinky_f401/blinky_f401.bin', 'blinky_f401.bin'],
     ['blinky_f411', 'firmware/blinky_f411/blinky_f411.bin', 'blinky_f411.bin'],
@@ -411,6 +419,9 @@ const firmwares = [
     ['fpu_test_f413', 'firmware/fpu_test/fpu_test_f413.bin', 'fpu_test_f413.bin'],
     ['fpu_test_f405', 'firmware/fpu_test/fpu_test_f405.bin', 'fpu_test_f405.bin'],
     ['fpu_test_f446', 'firmware/fpu_test/fpu_test_f446.bin', 'fpu_test_f446.bin'],
+    ['fpu_test_f427', 'firmware/fpu_test/fpu_test_f427.bin', 'fpu_test_f427.bin'],
+    ['fpu_test_f439', 'firmware/fpu_test/fpu_test_f439.bin', 'fpu_test_f439.bin'],
+    ['fpu_test_f410', 'firmware/fpu_test/fpu_test_f410.bin', 'fpu_test_f410.bin'],
     ['fpu_test_f412', 'firmware/fpu_test/fpu_test_f412.bin', 'fpu_test_f412.bin'],
     ['fpu_test_f417', 'firmware/fpu_test/fpu_test_f417.bin', 'fpu_test_f417.bin'],
     ['fpu_irq_test_f401', 'firmware/fpu_irq_test/fpu_irq_test_f401.bin', 'fpu_irq_test_f401.bin'],

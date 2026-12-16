@@ -2328,8 +2328,12 @@ export async function createEmulator(opts) {
         // TB declines under strictCm3: the translator's shape subset is
         // M4-shaped and could emit M3-undefined forms (VFP/DSP-mul) the
         // strict gate must fault; F103-class firmware has ~0 TB hits.
-        // Same for strictCm0 (the whole 32-bit space is undefined on
-        // ARMv6-M except the MRS/MSR carve-out the decoder gates).
+        // strictCm0 (§310 binder): admitted ONLY through the leaf driver
+        // methods, which pass the executing core's own m0_strict into
+        // the translator (strict16 classify Stops every 32-bit/CBZ form,
+        // so a wide insn resumes in the interpreter and faults exactly
+        // as silicon does). The pure free-fn path has no strict notion,
+        // so bundles without the leaf methods keep the blanket block.
         // v8m/TZ (§306): no blanket exclusion anymore — per-submit memory
         // gate instead (tbMemDirty below). Translated bodies bypass
         // per-access MPU/SAU/GTZC judging, so submits decline while any
@@ -2343,7 +2347,8 @@ export async function createEmulator(opts) {
         const tbMemCleanFn = typeof bindings.tb_mem_clean === 'function' ? bindings.tb_mem_clean : null;
         const tbMemDirty = () => tbMemCleanFn !== null && !tbMemCleanFn();
         const tbV8mLegacyBlock = !tbMemCleanFn && (v8m || tz);
-        const tbEnabled = !!tb && !caches && !strictCm3 && !strictCm0 && !secureOnly && !tbV8mLegacyBlock && tbIrqGate && typeof bindings.tb_translate === 'function';
+        const tbEnabled = !!tb && !caches && !strictCm3 && !secureOnly && !tbV8mLegacyBlock && tbIrqGate && typeof bindings.tb_translate === 'function'
+            && (!strictCm0 || (typeof cpu.tb_translate_leaf === 'function' && typeof cpu.tb_translate_leaf_meta === 'function'));
         // TB-active fusion gate: with translation on, the interpreter's
         // stack-counter fusion stands down (see cpu TB_ACTIVE) so
         // submits land on loop boundaries. Old bundles lack the export.
@@ -3218,7 +3223,7 @@ export async function createEmulator(opts) {
                     // decline a shape that actually translates (Round 5).
                     if (kind !== 1 && kind !== 5) {
                         e.run = ((e.run | 0) + 1) | 0;
-                        e.runInst = ((e.runInst | 0) + insts) | 0;
+                        e.runInst = (e.runInst || 0) + insts; // plain number: |0 wraps at 2^31 cumulative inst -> hot blocks short-gate/decline
                     }
                 }
                 if (kind === 1 || kind === 5) {
@@ -3725,7 +3730,7 @@ export async function createEmulator(opts) {
                     tbHits++;
                     tbTranslated += insts;
                     e.run = ((e.run | 0) + 1) | 0;
-                    e.runInst = ((e.runInst | 0) + insts) | 0;
+                    e.runInst = (e.runInst || 0) + insts; // plain number (see tbShort 2^31 wrap)
                     if (kind === 3) tbKind3++;
                     if (kind === 0) {
                         // completed: advance past the region.

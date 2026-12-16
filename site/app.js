@@ -2,12 +2,12 @@
 // Preset + custom (.bin/.hex/.elf/.map) firmware loading, Run/Stop/Reset,
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=315';
-import { createEmulator } from './emulator.js?v=72';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=322';
+import { createEmulator } from './emulator.js?v=75';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
-import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=22';
-import { FIRMWARES } from './firmware.js?v=54';
+import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=23';
+import { FIRMWARES } from './firmware.js?v=55';
 import { parseIntelHex, parseElf, parseMap } from './loaders.js';
 import { createRemoteEmulator } from './remote-emu.js';
 
@@ -644,7 +644,13 @@ const onWorkerMessage = (e) => {
         if (burstResolve) { const r = burstResolve; burstResolve = null; r(m); }
     } else if (m.t === 'burst') {
         if (inflight > 0) inflight--;
-        if (m.uart) appendUart(m.uart, true);
+        // Paint deferred: the loop's 500 ms UART ceiling (and uiDue paints)
+        // flush the buffer; painting the full ≤200k text on EVERY burst
+        // forced a synchronous layout per burst and starved the worker's
+        // tick pipeline on UART-heavy guests (eth_http pace1: worker idle
+        // 70% of wall, rAF ~9fps → ~19% idle, rAF ~47fps post-fix at the
+        // same bytes; pace1 live 26→119 MIPS diag window). §306.
+        if (m.uart) appendUart(m.uart, false);
         for (const pkt of (m.tx || [])) {
             const buf = pkt instanceof Uint8Array ? pkt : new Uint8Array(pkt);
             addFrame('tx', buf);
@@ -763,7 +769,7 @@ const bootWorker = async (id) => {
     setStatus('booting (worker)…', 'stop');
     let svdXml = '';
     try {
-        svdXml = await fetch('vendor/' + board.svd + '?v=315').then((r) => r.text());
+        svdXml = await fetch('vendor/' + board.svd + '?v=322').then((r) => r.text());
     } catch (e) { setStatus('boot: SVD fetch failed', 'err'); return false; }
     if (id !== session) return false;
     try { if (emuWorker) emuWorker.terminate(); } catch {}
@@ -796,7 +802,7 @@ const bootWorker = async (id) => {
         fw: fwBuf, svdXml, svdFile: board.svd,
         flash_size: board.flash_size, ram_size: board.ram_size,
         flashBase: board.flash_base || null,
-        extraMem, extraRam: board.extra_ram || [], fpDp: !!board.fp_dp, strictCm3: !!board.strict_cm3, strictCm0: !!board.strict_cm0, v8m: !!board.v8m, tz: !!board.tz,
+        extraMem, extraRam: board.extra_ram || [], fpDp: !!board.fp_dp, strictCm3: !!board.strict_cm3, strictCm0: !!board.strict_cm0, v8m: !!board.v8m, tz: !!board.tz, tzen: board.tzen,
         uartAddr: image.uartAddr, name: image.name, core2,
         enable_irqs: IRQ_FIRMWARES.has(image.name),
         irq_eth: IRQ_ETH_FIRMWARES.has(image.name),
@@ -841,7 +847,7 @@ const bootWorker = async (id) => {
     try { for (const w of WATCH) cfg.probes.push(w.addr >>> 0); } catch {}
     try { for (const t of TRACES) cfg.probes.push(t.addr >>> 0); } catch {}
     try { for (const [, a] of PERIPH_REGS) cfg.probes.push(a >>> 0); } catch {}
-    emuWorker = new Worker('emu-worker.js?v=93', { type: 'module' });
+    emuWorker = new Worker('emu-worker.js?v=95', { type: 'module' });
     emuWorker.onmessage = onWorkerMessage;
     emu = workerAdapter;
     netsim = null; usbhost = null; featHooks = null;
@@ -939,7 +945,7 @@ const boot = async () => {
         // NOTE (VENDOR_V): vendor asset versions (?v=165) must be bumped together
         // after every wasm-pack rebuild, or browsers keep the stale model.
         const { key: boardKey, board } = boardForSelection(image.name, boardSelectEl ? boardSelectEl.value : 'all');
-        const svdXml = await fetch('vendor/' + board.svd + '?v=315').then((r) => r.text());
+        const svdXml = await fetch('vendor/' + board.svd + '?v=322').then((r) => r.text());
         if (id !== session) return;
 
         netsim = gw.connected ? null : createNetSim();
@@ -968,7 +974,7 @@ const boot = async () => {
             ram_size: board.ram_size,
             flash_base: board.flash_base || null,
             vector_table: board.flash_base || 0x08000000,
-            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=315',
+            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=322',
             extra_mem: image.extraMem,
             extra_ram: board.extra_ram || [],
             fpDp: !!board.fp_dp, strictCm3: !!board.strict_cm3, strictCm0: !!board.strict_cm0, v8m: !!board.v8m, tz: !!board.tz,
@@ -1091,7 +1097,7 @@ const loop = async (id) => {
             if (paceMult > 0) {
                 const fb = paceClockHz * paceMult / 60;
                 let allowed = legacyPaceI0 + (performance.now() - legacyPaceT0) / 1000 * paceClockHz * paceMult - legacyPaceInst;
-                if (allowed > fb * 8) { legacyPaceI0 += allowed - fb * 8; allowed = fb * 8; } // mirror emu-worker.js PACE_BACKLOG_FRAMES=8 (§294/§297)
+                if (allowed > fb * 8) { legacyPaceI0 -= allowed - fb * 8; allowed = fb * 8; } // mirror emu-worker.js PACE_BACKLOG_FRAMES=8 (§294/§297) + ardtail sign fix (drop excess, target := paceInst+cap)
                 paceCap = Math.max(0, Math.floor(allowed));
             }
             let res = null;

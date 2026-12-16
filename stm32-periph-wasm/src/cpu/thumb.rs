@@ -1926,6 +1926,410 @@ pub(crate) fn fused_poll(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc
 }
 
 #[cfg(test)]
+pub(crate) static FUSED_AUDIOLOOP_FIRES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Fused audio sample loop (audio_play_test inner body, objdump-verified
+/// @0x08000136 F401): [LDR Rt,[Rn,#simm] @P] [LSLS Rt,Rt,#n @P+2]
+/// [B.cond -> P @P+4] (flag poll; the classic SPI/I2S SR toggle makes it
+/// repeat ~1.5x/sample) [CMP Rn2,Rm2 @P+6] [UXTB Rt,Rm2 @P+8]
+/// [STR Rt2,[Rn,#simm+4] @P+10] (SR->DR stride) [B.cond -> exit @P+12]
+/// [LDRH.W Rt2,[Rn3,Rt,LSL#sh] @P+14] [ADDS Rm2,#imm @P+18] [B -> P @P+20].
+/// ~11.5 insns/sample at ~30 MIPS interp (page pace1 0.17-0.40x): the
+/// poll triple fused (fused_poll) but every body insn paid a full
+/// run-loop dispatch. This fusion executes up to 256 samples in one
+/// dispatch, arm-for-arm via mem.read32/write32/read16 (MMIO side
+/// effects exact: SR toggle/seen, DR capture push, table load) with
+/// shift_op/sub_flags/add_flags/cond_ok identical to the decoder arms
+/// (UXTB sets no flags). Exactness case as fused_poll (shape/mapped/
+/// MPU-fetch/IT/trace bails before any execution — the mod.rs gate
+/// covers IT/trace/fusions_off; r13/r15 anywhere and base/write aliasing
+/// bail so direct register reads and the bank-sync skip stay exact),
+/// plus: delivery yield (bail at entry when an IRQ is deliverable —
+/// §311 selfbranch law — and re-check every 32 samples, stopping at a
+/// sample boundary), a deferred-fault stop after the faulting access
+/// (fault_since; the loop-top raise then owns it, fused residual class),
+/// and self-modify guards (a data address inside the body range stops
+/// the bulk at that instruction boundary so the next dispatch re-decodes
+/// fresh bytes). ART: the entry poll fetch was charged at the run-loop
+/// top; every other fetch executed inside is charged via art_fetch at
+/// its execution point (wide LDRH.W at its first halfword only).
+/// Returns executed insns, else 0.
+pub(crate) fn fused_audioloop(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+) -> u32 {
+    if budget_left < 3 {
+        return 0;
+    }
+    if c.deliver_irqs && c.pending_ready(sys) {
+        return 0;
+    }
+    let rn = ((op >> 3) & 7) as usize;
+    let rt = (op & 7) as usize;
+    let imm_s = (((op >> 6) & 0x1F) as u32) * 4;
+    let p2 = pc.wrapping_add(2);
+    let p4 = pc.wrapping_add(4);
+    let p6 = pc.wrapping_add(6);
+    let p8 = pc.wrapping_add(8);
+    let p10 = pc.wrapping_add(10);
+    let p12 = pc.wrapping_add(12);
+    let p14 = pc.wrapping_add(14);
+    let p16 = pc.wrapping_add(16);
+    let p18 = pc.wrapping_add(18);
+    let p20 = pc.wrapping_add(20);
+    if !(mem.is_mapped(p2) && mem.is_mapped(p4) && mem.is_mapped(p6)
+        && mem.is_mapped(p8) && mem.is_mapped(p10) && mem.is_mapped(p12)
+        && mem.is_mapped(p14) && mem.is_mapped(p16) && mem.is_mapped(p18)
+        && mem.is_mapped(p20))
+    {
+        return 0;
+    }
+    // Poll triple (same shape law as fused_poll, plus Rd==Rs==Rt).
+    let o_lsls = mem.fetch16(p2);
+    if o_lsls & 0xF800 != 0x0000 {
+        return 0;
+    }
+    let rs_s = ((o_lsls >> 3) & 7) as usize;
+    let rd_s = (o_lsls & 7) as usize;
+    let im_s = ((o_lsls >> 6) & 0x1F) as u32;
+    if rd_s != rt || rs_s != rt {
+        return 0;
+    }
+    let o_bpl = mem.fetch16(p4);
+    if o_bpl & 0xF000 != 0xD000 {
+        return 0;
+    }
+    let cc_poll = ((o_bpl >> 8) & 0xF) as u32;
+    if cc_poll >= 14 {
+        return 0;
+    }
+    let target_poll = pc.wrapping_add(8).wrapping_add(sx(((o_bpl & 0xFF) << 1) as u32, 9));
+    if target_poll != pc {
+        return 0;
+    }
+    // CMP-reg T1 (sop 10): Rn = op&7, Rm = (op>>3)&7.
+    let o_cmp = mem.fetch16(p6);
+    if o_cmp & 0xFFC0 != 0x4280 {
+        return 0;
+    }
+    let rn_cmp = (o_cmp & 7) as usize;
+    let rm_cmp = ((o_cmp >> 3) & 7) as usize;
+    // UXTB T1 (sub-op 3): no flags in the decoder arm.
+    let o_uxtb = mem.fetch16(p8);
+    if o_uxtb & 0xFF00 != 0xB200 || ((o_uxtb >> 6) & 3) != 3 {
+        return 0;
+    }
+    let rs_u = ((o_uxtb >> 3) & 7) as usize;
+    let rd_u = (o_uxtb & 7) as usize;
+    // STR Rt2,[Rn,#imm] at the SR+4 stride.
+    let o_str = mem.fetch16(p10);
+    if o_str & 0xF800 != 0x6000 {
+        return 0;
+    }
+    let rn_str = ((o_str >> 3) & 7) as usize;
+    let rt_str = (o_str & 7) as usize;
+    let imm_d = (((o_str >> 6) & 0x1F) as u32) * 4;
+    if rn_str != rn || imm_d != imm_s.wrapping_add(4) {
+        return 0;
+    }
+    // Exit branch: forward, outside the body.
+    let o_beq = mem.fetch16(p12);
+    if o_beq & 0xF000 != 0xD000 {
+        return 0;
+    }
+    let cc_exit = ((o_beq >> 8) & 0xF) as u32;
+    if cc_exit >= 14 {
+        return 0;
+    }
+    let exit_t = pc.wrapping_add(16).wrapping_add(sx(((o_beq & 0xFF) << 1) as u32, 9));
+    let exit_diff = exit_t.wrapping_sub(pc);
+    if exit_diff < 22 || exit_diff >= 0x8000 {
+        return 0;
+    }
+    // LDRH.W T3 register-offset: c==3 (unsigned halfword load), Rn!=15.
+    let o1l = mem.fetch16(p14);
+    let o2l = mem.fetch16(p16);
+    if o1l & 0xF800 != 0xF800 || o1l >= 0xF900 || ((o1l >> 4) & 0xF) != 3 {
+        return 0;
+    }
+    if o2l & 0xC00 != 0 {
+        return 0;
+    }
+    let rn_l = (o1l & 0xF) as usize;
+    let rt_l = ((o2l >> 12) & 0xF) as usize;
+    let rm_l = (o2l & 0xF) as usize;
+    let sh_l = ((o2l >> 4) & 3) as u32;
+    // ADDS imm8 counter += imm; B.n -> P.
+    let o_adds = mem.fetch16(p18);
+    if o_adds & 0xF800 != 0x3000 {
+        return 0;
+    }
+    let rd_a = ((o_adds >> 8) & 7) as usize;
+    let imm_a = (o_adds & 0xFF) as u32;
+    let o_b = mem.fetch16(p20);
+    if o_b & 0xF800 != 0xE000 {
+        return 0;
+    }
+    let target_b = pc.wrapping_add(24).wrapping_add(sx(((o_b & 0x7FF) << 1) as u32, 12));
+    if target_b != pc {
+        return 0;
+    }
+    // Dataflow identities of the measured shape + register safety:
+    // uxtb consumes the cmp counter and produces the poll/index reg;
+    // ldrh loads the next sample into the stored reg from the uxtb index.
+    if rd_u != rt || rs_u != rm_cmp || rd_a != rs_u || rm_l != rd_u || rt_l != rt_str {
+        return 0;
+    }
+    for r in [rn, rn_l, rt, rt_str, rn_cmp, rm_cmp, rd_a] {
+        if r == 13 || r == 15 {
+            return 0;
+        }
+    }
+    // Writes (rt poll/index, rt_str sample, rd_a counter) must not move
+    // either base register, so SR/DR/table bases stay read-stable.
+    for w in [rt, rt_str, rd_a] {
+        if w == rn || w == rn_l {
+            return 0;
+        }
+    }
+    if crate::system::is_mpu_enabled() {
+        for off in [2u32, 4, 6, 8, 10, 12, 14, 16, 18, 20] {
+            if sys.p.mpu_check(pc.wrapping_add(off), 2, false, true).is_some() {
+                return 0;
+            }
+        }
+    }
+    let in_body = |addr: u32| addr.wrapping_sub(pc) < 22;
+    let seq = crate::system::fault_seq();
+    let mut count: u32 = 0;
+    let mut samples: u32 = 0;
+    'samples: loop {
+        if samples >= 256 {
+            break;
+        }
+        if samples > 0 && samples & 31 == 0 && c.deliver_irqs && c.pending_ready(sys) {
+            break;
+        }
+        // Poll sub-loop (exact repeats of the unfused triple).
+        loop {
+            if count + 3 > budget_left {
+                if count == 0 {
+                    return 0;
+                }
+                c.regs.r[15] = pc | 1;
+                #[cfg(test)]
+                FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return count;
+            }
+            let sr_addr = c.regs.r[rn].wrapping_add(imm_s);
+            if in_body(sr_addr) {
+                if count == 0 {
+                    return 0;
+                }
+                c.regs.r[15] = pc | 1;
+                #[cfg(test)]
+                FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return count;
+            }
+            if count > 0 {
+                c.art_fetch(pc);
+            }
+            c.regs.r[rt] = mem.read32(sr_addr);
+            count += 1;
+            if fault_since(seq) {
+                c.regs.r[15] = pc | 1;
+                #[cfg(test)]
+                FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return count;
+            }
+            c.art_fetch(p2);
+            let v = c.regs.r[rs_s];
+            let (r, co) = shift_op(v, 0, im_s, carry(c), false);
+            c.regs.r[rd_s] = r;
+            nz(c, r);
+            c.regs.xpsr = (c.regs.xpsr & !0x20000000) | (co << 29);
+            count += 1;
+            c.art_fetch(p4);
+            count += 1;
+            if !cond_ok(c, cc_poll) {
+                break;
+            }
+        }
+        if count + 4 > budget_left {
+            c.regs.r[15] = p6 | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        c.art_fetch(p6);
+        sub_flags(c, c.regs.r[rn_cmp], c.regs.r[rm_cmp], 1);
+        count += 1;
+        c.art_fetch(p8);
+        c.regs.r[rd_u] = c.regs.r[rs_u] & 0xFF;
+        count += 1;
+        let dr_addr = c.regs.r[rn].wrapping_add(imm_d);
+        if in_body(dr_addr) {
+            c.regs.r[15] = p10 | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        c.art_fetch(p10);
+        mem.write32(dr_addr, c.regs.r[rt_str]);
+        count += 1;
+        if fault_since(seq) {
+            c.regs.r[15] = p10 | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        c.art_fetch(p12);
+        count += 1;
+        if cond_ok(c, cc_exit) {
+            c.regs.r[15] = exit_t | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        if count + 3 > budget_left {
+            c.regs.r[15] = p14 | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        let t_addr = c.regs.r[rn_l].wrapping_add(c.regs.r[rm_l].wrapping_shl(sh_l));
+        if in_body(t_addr) || in_body(t_addr.wrapping_add(1)) {
+            c.regs.r[15] = p14 | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        c.art_fetch(p14);
+        c.regs.r[rt_l] = mem.read16(t_addr) as u32;
+        count += 1;
+        if fault_since(seq) {
+            c.regs.r[15] = p14 | 1;
+            #[cfg(test)]
+            FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return count;
+        }
+        c.art_fetch(p18);
+        let a = c.regs.r[rd_a];
+        c.regs.r[rd_a] = a.wrapping_add(imm_a);
+        let _ = add_flags(c, a, imm_a, 0);
+        count += 1;
+        c.art_fetch(p20);
+        count += 1; // unconditional B back to the poll top
+        samples += 1;
+        continue 'samples;
+    }
+    // Sample/delivery cap: resume at the poll top.
+    if count == 0 {
+        return 0;
+    }
+    c.regs.r[15] = pc | 1;
+    #[cfg(test)]
+    FUSED_AUDIOLOOP_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count
+}
+
+#[cfg(test)]
+pub(crate) static FUSED_SELFBRANCH_FIRES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Fused self-branch spin: [B.cond/B.n/B.W -> P @P] — the guest idle
+/// shape (`while (1);` / Arduino loop() tail = `b .`, measured 100% of
+/// comprehensive_test_f413 + arduino_nucleo_f767zi steady-state PCs at
+/// ~25-35 MIPS interp). A taken branch to its own address changes no
+/// register and no flag (branches never write flags), so N iterations
+/// are exactly the one-iteration state with done += N. Charges up to
+/// 32768 iterations per dispatch (delivery jitter class of
+/// fused_memcntdn, which bulk-charges far more); the entry fetch was
+/// charged at the run-loop top, iterations 2..n re-fetch pc (charged
+/// via art_fetch_seq, wide form included — the interpreter charges a
+/// wide fetch at its first halfword only). Bails (0) on any non-self
+/// target, unmapped/MPU-denied fetch, or a not-taken condition (the
+/// normal path then executes the single fallthrough exactly).
+pub(crate) fn fused_selfbranch(
+    c: &mut Cpu,
+    sys: &WasmSystem,
+    mem: &mut FlatMemory,
+    pc: u32,
+    op: u16,
+    budget_left: u32,
+) -> u32 {
+    if budget_left == 0 {
+        return 0;
+    }
+    // Delivery yield: bulk-charging would starve a ready IRQ until the
+    // charge ends (budget-stepped guests: the irq_test_image spin +
+    // BASEPRI tests measure handler entry within a 100-insn budget).
+    // Bail to the normal path whenever an interrupt is actually
+    // deliverable right now; masked/pending-but-gated IRQs still bulk.
+    if c.deliver_irqs && c.pending_ready(sys) {
+        return 0;
+    }
+    let (target, len): (u32, u32) = if (op & 0xF800) == 0xE000 {
+        // B.n unconditional (mirror of decode_tail / exec16 B arm).
+        (pc.wrapping_add(4).wrapping_add(sx(((op & 0x7FF) << 1) as u32, 12)), 2)
+    } else if (op & 0xF000) == 0xD000 {
+        // B.cond (mirror of the exec16 0xD000 arm): taken only while
+        // the condition holds — flags never change inside the spin,
+        // so one cond_ok evaluation decides every iteration. cond>=14
+        // is the UDF encoding space (0xDEFE = udf #254, pinned by
+        // m3_strict_undef_usagefault) — never fuse it.
+        let cc = ((op >> 8) & 0xF) as u32;
+        if cc >= 14 || !cond_ok(c, cc) {
+            return 0;
+        }
+        (pc.wrapping_add(4).wrapping_add(sx(((op & 0xFF) << 1) as u32, 9)), 2)
+    } else if (op & 0xF800) == 0xF000 {
+        // B.W wide (mirror of decode_tail / exec32 B.W arm). Never fuse
+        // under ARMv6-M strict: B.W is not a Thumb-1 encoding and the
+        // strict interpreter must fault it (mod.rs gate already skips
+        // this arm under strict — guard here keeps direct calls safe).
+        if c.m0_strict {
+            return 0;
+        }
+        let p2 = pc.wrapping_add(2);
+        if !mem.is_mapped(p2) {
+            return 0;
+        }
+        let o2 = mem.fetch16(p2);
+        if o2 & 0xC000 != 0x8000 || o2 & 0x1000 == 0 {
+            return 0;
+        }
+        let s = (op >> 10) & 1;
+        let j1 = (o2 >> 13) & 1;
+        let j2 = (o2 >> 11) & 1;
+        let off = sx(((s as u32) << 24) | (((j1 ^ s ^ 1) as u32) << 23) | (((j2 ^ s ^ 1) as u32) << 22)
+            | (((op & 0x3FF) as u32) << 12) | (((o2 & 0x7FF) as u32) << 1), 25);
+        (pc.wrapping_add(4).wrapping_add(off), 4)
+    } else {
+        return 0;
+    };
+    if target != pc || !mem.is_mapped(pc) {
+        return 0;
+    }
+    if crate::system::is_mpu_enabled() && sys.p.mpu_check(pc, len, false, true).is_some() {
+        return 0;
+    }
+    let n = budget_left.min(1 << 15);
+    c.regs.r[15] = pc | 1;
+    if n > 1 {
+        c.art_fetch_seq(&[pc], n - 1);
+    }
+    #[cfg(test)]
+    FUSED_SELFBRANCH_FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
+#[cfg(test)]
 pub(crate) static FUSED_DELAY_FIRES: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 

@@ -171,6 +171,7 @@ export const swpmi_inject_byte: (a: number, b: number, c: number) => void;
 export const swpmi_take_tx: (a: number, b: number, c: number) => void;
 export const systick_next_delta: () => bigint;
 export const tb_flat_build: (a: number, b: number, c: number, d: number) => number;
+export const tb_mem_clean: () => number;
 export const tb_mem_kind: (a: number) => number;
 export const tb_scratch_bytes: () => number;
 export const tb_translate: (a: number, b: number, c: number, d: number, e: number, f: number) => void;

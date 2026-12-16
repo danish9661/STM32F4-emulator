@@ -1678,6 +1678,22 @@ export function systick_next_delta(): bigint;
 export function tb_flat_build(image: Uint8Array, segs: Uint32Array): TbFlatOut | undefined;
 
 /**
+ * Translated-block memory-clean predicate for drivers: no enforced
+ * memory layer — MPU off (either security state) AND no GTZC denials
+ * possible (enforcement off, or TZEN=0 whose judge arms are all
+ * pass-through per RM0456 §5.4.6). Translated bodies bypass per-access
+ * MPU/SAU/GTZC judging (they address guest memory / the device service
+ * directly), so the driver declines every submit while this is false.
+ * This is the v8m/TrustZone TB gate (§306): with TZEN=0 direct-NS
+ * configs no layer can deny and v8m-specific encodings still decline
+ * in the translator's classify(), while TF-M (TZEN=1) or MPU-on
+ * guests stay interpreted. (Enforcement alone is NOT the dirty term:
+ * TZ_ACTIVE×GTZC_PRESENT is true in TZEN=0 demos where the judge
+ * passes everything — measured hits=0 with the stricter form.)
+ */
+export function tb_mem_clean(): boolean;
+
+/**
  * Classify an access for the translated-block device fallback.
  * 0 = not a peripheral/QSPI window (fall back to the interpreter, which
  *     either serves the mapped memory or raises the precise bus-fault),
@@ -2264,6 +2280,7 @@ export interface InitOutput {
     readonly swpmi_take_tx: (a: number, b: number, c: number) => void;
     readonly systick_next_delta: () => bigint;
     readonly tb_flat_build: (a: number, b: number, c: number, d: number) => number;
+    readonly tb_mem_clean: () => number;
     readonly tb_mem_kind: (a: number) => number;
     readonly tb_scratch_bytes: () => number;
     readonly tb_translate: (a: number, b: number, c: number, d: number, e: number, f: number) => void;

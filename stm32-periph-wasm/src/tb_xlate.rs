@@ -1439,12 +1439,20 @@ enum Class {
     BUn { size: usize }, // unconditional B(.N): latch or exit
     Stop(usize),
 }
-fn classify(ops: &[u16], i: usize) -> Class {
+fn classify(ops: &[u16], i: usize, strict16: bool) -> Class {
     let op = match ops.get(i) {
         Some(&o) => o,
         None => return Class::Stop(1),
     };
     let cls = op & 0xF800;
+    if strict16 && ((op & 0xF800) >= 0xE800 || is_cbz(op)) {
+        // ARMv6-M strict_cm0: every 32-bit encoding faults in the
+        // interpreter (MRS/MSR/BL/barrier carve-outs are never emitted
+        // here) and CBZ/CBNZ are ARMv7-M only (thumb.rs gates) — a
+        // wide insn must never execute translated; Stop resumes it in
+        // the interpreter, which faults it exactly as silicon does.
+        return Class::Stop(if (op & 0xF800) >= 0xE800 { 2 } else { 1 });
+    }
     if cls == 0x2000 || cls == 0x2800 || cls == 0x3000 || cls == 0x3800 || op == 0xBF00 {
         return Class::Emit(Item::Alu16(op), 1);
     }
@@ -1926,7 +1934,7 @@ pub fn static_cover(image: &[u8], flash_base: u32) -> CoverReport {
                 let is_dispatch = (op & 0xF800) == 0xF000
                     && li == 4
                     && ops.get(idx + 1).map(|&o2| (o2 & 0xC000) == 0x8000 || (o2 & 0xC000) == 0xC000).unwrap_or(false);
-                match classify(&ops, idx) {
+                match classify(&ops, idx, false) {
                     Class::Emit(..) | Class::BCond { .. } | Class::BUn { .. } => {
                         r.supported += 1;
                     }
@@ -2189,12 +2197,12 @@ struct Layout {
     edges: Vec<TEdge>,
     end_hw: usize, // first barrier / ops end
 }
-fn layout_scan(ops: &[u16], base_pc: u32) -> Layout {
+fn layout_scan(ops: &[u16], base_pc: u32, strict16: bool) -> Layout {
     let mut items = Vec::new();
     let mut edges = Vec::new();
     let mut hw = 0usize;
     while hw < ops.len() {
-        match classify(ops, hw) {
+        match classify(ops, hw, strict16) {
             Class::Emit(it, size) => {
                 items.push(TItem { hw, size, it });
                 hw += size;
@@ -2295,6 +2303,7 @@ fn build_tree(
     base_pc: u32,
     entry_pc: u32,
     direct: bool,
+    strict16: bool,
 ) -> Option<RegionTree> {
     // Entry hw (submit pc, entry-relative).
     let entry_hw = if entry_pc < base_pc || (entry_pc - base_pc) % 2 != 0 {
@@ -2302,7 +2311,7 @@ fn build_tree(
     } else {
         ((entry_pc - base_pc) / 2) as usize
     };
-    let lay = layout_scan(ops, base_pc);
+    let lay = layout_scan(ops, base_pc, strict16);
     let latches = all_latches(&lay, base_pc);
     // Top latch: target == base (submit pc is the loop top).
 
@@ -2744,7 +2753,7 @@ fn build_tree(
 }
 
 pub fn translate(ops: &[u16], segs_in: &[u32], base_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, base_pc, false, &[])
+    translate_at_impl(ops, segs_in, base_pc, base_pc, false, &[], false)
 }
 
 /// Direct (shared-memory) translation. `segs_in` is a flat table of
@@ -2757,7 +2766,7 @@ pub fn translate(ops: &[u16], segs_in: &[u32], base_pc: u32) -> Block {
 /// the faulting item, and the driver resumes interpretation there — all
 /// preceding stores are already committed, so nothing is re-executed.
 pub fn translate_direct(ops: &[u16], segs_in: &[u32], base_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, base_pc, true, &[])
+    translate_at_impl(ops, segs_in, base_pc, base_pc, true, &[], false)
 }
 
 /// Translate with an explicit entry point for mid-body submission
@@ -3715,12 +3724,12 @@ fn emit_tree(
 } // end emit_tree
 
 pub fn translate_at(ops: &[u16], segs_in: &[u32], base_pc: u32, entry_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, entry_pc, false, &[])
+    translate_at_impl(ops, segs_in, base_pc, entry_pc, false, &[], false)
 }
 
 /// Mid-body entry, direct (shared-memory) mode. See `translate_direct`.
 pub fn translate_at_direct(ops: &[u16], segs_in: &[u32], base_pc: u32, entry_pc: u32) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, entry_pc, true, &[])
+    translate_at_impl(ops, segs_in, base_pc, entry_pc, true, &[], false)
 }
 
 /// Leaf-inline variants (driver methods): `callees` maps guest addr ->
@@ -3734,8 +3743,9 @@ pub fn translate_leaf(
     entry_pc: u32,
     direct: bool,
     callees: &[(u32, &[u16])],
+    strict16: bool,
 ) -> Block {
-    translate_at_impl(ops, segs_in, base_pc, entry_pc, direct, callees)
+    translate_at_impl(ops, segs_in, base_pc, entry_pc, direct, callees, strict16)
 }
 
 /// Packed region shape for the leaf variants (bit0 = is_loop,
@@ -3747,8 +3757,9 @@ pub fn region_meta_leaf(
     entry_pc: u32,
     direct: bool,
     callees: &[(u32, &[u16])],
+    strict16: bool,
 ) -> u32 {
-    let b = translate_leaf(ops, segs_in, base_pc, entry_pc, direct, callees);
+    let b = translate_leaf(ops, segs_in, base_pc, entry_pc, direct, callees, strict16);
     (b.is_loop as u32) | ((b.exit_off as u32) << 1)
 }
 
@@ -4011,6 +4022,7 @@ fn try_expand_leaf(
     hw: usize,
     base_pc: u32,
     callees: &[(u32, &[u16])],
+    strict16: bool,
 ) -> Option<Vec<LeafEntry>> {
     let o1 = *ops.get(hw)?;
     if o1 & 0xF800 != 0xF000 {
@@ -4060,7 +4072,7 @@ fn try_expand_leaf(
                 continue;
             }
         }
-        match classify(slice, idx) {
+        match classify(slice, idx, strict16) {
             Class::Emit(it, sz) => {
                 if !leaf_item_writable_ok(&it) {
                     return None;
@@ -4082,6 +4094,7 @@ fn translate_at_impl(
     entry_pc: u32,
     direct: bool,
     callees: &[(u32, &[u16])],
+    strict16: bool,
 ) -> Block {
     // Segment table: flat [guest_base, size] pairs (SRAM + flash +
     // extra_ram, driver order). Mirror layout: scratch (dirty trailer
@@ -4136,8 +4149,8 @@ fn translate_at_impl(
     // mid-entry). Any decline (None) falls through to the flat legacy scan
     // below, which is untouched — tree emission can only ADD fused shapes,
     // never change flat behavior.
-    if let Some(tree) = build_tree(ops, base_pc, entry_pc, is_direct(&segs)) {
-        let lay = layout_scan(ops, base_pc);
+    if let Some(tree) = build_tree(ops, base_pc, entry_pc, is_direct(&segs), strict16) {
+        let lay = layout_scan(ops, base_pc, strict16);
         if let Some(block) = emit_tree(&tree, &lay, base_pc, &segs, mirror_bytes) {
             return block;
         }
@@ -4180,13 +4193,13 @@ fn translate_at_impl(
         // Leaf-inline expansion first (BL to a validated leaf inside a
         // loop body — the delay() shape): expands to ordinary entries
         // (BL tick + body + tail/bx ticks) and advances by the BL only.
-        if let Some(entries) = try_expand_leaf(ops, hw, base_pc, callees) {
+        if let Some(entries) = try_expand_leaf(ops, hw, base_pc, callees, strict16) {
             emitted.extend(entries);
             hw += 2;
             scan_hw = hw;
             continue;
         }
-        match classify(ops, hw) {
+        match classify(ops, hw, strict16) {
             Class::Emit(it, size) => {
                 emitted.push(LeafEntry { it, size, bytes: size * 2, pc: base_pc.wrapping_add((hw as u32) * 2) });
                 hw += size;
@@ -4284,6 +4297,17 @@ fn translate_at_impl(
                 }
                 let target = target_wide as u32;
                 let t = ((target - base_pc) / 2) as usize;
+                if t == hw && hw == 0 {
+                    // Entry-top self-branch (`b .`): an empty-body
+                    // unconditional loop (fpu_test's done-spin). Sound
+                    // only at hw 0 — the body executed per iteration is
+                    // empty, so a fuel-out resume at the top re-executes
+                    // nothing. Deeper self-edges stay stops below (a
+                    // resume there would double-apply the body).
+                    latch = Some((hw, None, t, size));
+                    hw += size;
+                    break;
+                }
                 if t < hw && scan_hw == hw {
                     // Unconditional backward latch (DOOM's memcpy/V_DrawPatch
                     // copy loops end in B.N, not Bcc). Only a top-closing
@@ -4510,7 +4534,11 @@ fn translate_at_impl(
                 }
                 n += 1;
             }
-            let body_ok = (n as usize) < starts_all.len() && starts_all[n as usize] == t;
+            // Empty-body latch (entry-top self-branch: t == li, no body
+            // items): the body trivially begins at t when every item is
+            // prefix. Only the hw0 self-branch forms this shape.
+            let body_ok = ((n as usize) < starts_all.len() && starts_all[n as usize] == t)
+                || ((n as usize) == starts_all.len() && t == li);
             if !ok || !body_ok {
                 (false, 0usize, 0usize, 0u32, EntryMode::Top)
             } else {
@@ -4848,14 +4876,14 @@ mod tests {
         // ends, prefix splits, exit offsets — shifts by one halfword.
         // Nothing faults; the region diverges silently.
         // doom.bin 0x08018a18 (the W_LumpNameHash seed): the boot bug.
-        assert!(matches!(classify(&[0xF241, 0x5005], 0), Class::Stop(2)));
+        assert!(matches!(classify(&[0xF241, 0x5005], 0, false), Class::Stop(2)));
         // ldr.w r0,[pc,#4]: F8 T2 with rn == 15 (PC-relative literal load;
         // PC-involved rn/rt are outside the register ABI).
-        assert!(matches!(classify(&[0xF8DF, 0x0004], 0), Class::Stop(2)));
+        assert!(matches!(classify(&[0xF8DF, 0x0004], 0, false), Class::Stop(2)));
         // The final fallthrough is sized by the Thumb-2 prefix rule: a
         // 32-bit prefix counts two halfwords, everything else one.
-        assert!(matches!(classify(&[0xE9CD], 0), Class::Stop(2))); // strd
-        assert!(matches!(classify(&[0x4770], 0), Class::Stop(1))); // bx lr
+        assert!(matches!(classify(&[0xE9CD], 0, false), Class::Stop(2))); // strd
+        assert!(matches!(classify(&[0x4770], 0, false), Class::Stop(1))); // bx lr
     }
 
     #[test]
@@ -4866,14 +4894,14 @@ mod tests {
         // could never form, which capped translated share at 22.7%.
         // TST.W r3,#2 (F013 0F02): flags only; the expansion is a plain
         // imm8, so C is kept (carry == None).
-        if let Class::Emit(Item::TstW { rn, imm, carry }, 2) = classify(&[0xF013, 0x0F02], 0) {
+        if let Class::Emit(Item::TstW { rn, imm, carry }, 2) = classify(&[0xF013, 0x0F02], 0, false) {
             assert_eq!((rn, imm), (3, 2));
             assert!(carry.is_none(), "plain imm8 keeps the incoming C");
         } else {
             panic!("TST.W r3,#2 not classified");
         }
         // UBFX r3, lr, #0, #10 (F3CE 0309).
-        if let Class::Emit(Item::Ubfx { rd, rn, lsb, width }, 2) = classify(&[0xF3CE, 0x0309], 0)
+        if let Class::Emit(Item::Ubfx { rd, rn, lsb, width }, 2) = classify(&[0xF3CE, 0x0309], 0, false)
         {
             assert_eq!((rd, rn, lsb, width), (3, 14, 0, 10));
         } else {
@@ -4881,7 +4909,7 @@ mod tests {
         }
         // CBNZ r3, 0x8000972 from 0x800090a (BB93): a register test, not
         // xPSR, and the CBZ immediate layout is i:imm5:'0' (not B.cond's).
-        if let Class::BCond { cc, wide, size } = classify(&[0xBB93], 0) {
+        if let Class::BCond { cc, wide, size } = classify(&[0xBB93], 0, false) {
             assert!(!wide);
             assert_eq!(size, 1);
             assert_eq!(cc, rtest_cc(3, true));
@@ -4893,7 +4921,7 @@ mod tests {
             panic!("CBNZ not classified");
         }
         // CBZ r2, +6 (B11A) is the zero polarity of the same encoding.
-        if let Class::BCond { cc, .. } = classify(&[0xB11A], 0) {
+        if let Class::BCond { cc, .. } = classify(&[0xB11A], 0, false) {
             assert_eq!(cc, rtest_cc(2, false));
             assert_eq!(
                 branch_target(&[0xB11A], 0, false, 0x1000),
@@ -4917,11 +4945,16 @@ mod tests {
         let b = translate(&[0x3B01, 0xD105], &[0x2000_0000, 65536], 0x1000);
         assert!(!b.is_loop);
         assert_eq!((b.consumed, b.exit_off), (2, 2));
-        // Self-branch `b .`: empty body, declined (hangs identically
-        // interpreted — never fuse a no-progress loop).
+        // Self-branch `b .` at the top: empty-body loop, fused since
+        // the fpu_test done-spin census (§303 shape 3): a sustained
+        // guest spends its whole window on this one branch, and the
+        // fuel-bounded run returns the exact count with nothing to
+        // double-apply (empty body). Supersedes the old decline pin
+        // here; deeper/conditional self-branches still decline
+        // (self_branch_top_is_empty_loop guards).
         let b = translate(&[0xE7FE], &[0x2000_0000, 65536], 0x1000);
-        assert!(!b.is_loop);
-        assert_eq!(b.consumed, 0);
+        assert!(b.is_loop);
+        assert_eq!((b.consumed, b.exit_off), (1, 1));
         // LDR-then-spin: the BNE targets below base (invalid latch), so
         // the region is straight LDR+SUBS (loads read the synced mirror).
         let b = translate(&[0x6813, 0x3B01, 0xD1FA], &[0x2000_0000, 65536], 0x1000);
@@ -5097,7 +5130,7 @@ mod tests {
         // BLT@4: origin 0x100C, off -8 -> 0xDBFC. B@5: origin 0x100E,
         // off -14 -> 0xE7F9.
         let ops = [0x3A01u16, 0x2000, 0x3001, 0x2805, 0xDBFC, 0xE7F9];
-        let t = build_tree(&ops, 0x1000, 0x1000, false).expect("nest tree must form");
+        let t = build_tree(&ops, 0x1000, 0x1000, false, false).expect("nest tree must form");
         assert_eq!((t.top.top, t.top.li), (0, 5));
         assert_eq!(t.top.nests.len(), 1);
         assert_eq!((t.top.nests[0].top, t.top.nests[0].li), (2, 4));
@@ -5106,11 +5139,11 @@ mod tests {
         // one): it stays a legacy kind-3 exit and the nest tree still
         // forms with zero calls.
         let opsc = [0x3A01u16, 0xD005, 0x2000, 0x3001, 0x2805, 0xDBFC, 0xE7F8];
-        let nc = build_tree(&opsc, 0x1000, 0x1000, false).expect("nest+exit tree must form");
+        let nc = build_tree(&opsc, 0x1000, 0x1000, false, false).expect("nest+exit tree must form");
         assert_eq!(nc.top.nests.len(), 1);
         assert!(nc.top.calls.is_empty());
         // Flat loop: no nests, no calls — tree still forms (single loop).
-        let f = build_tree(&[0x3B01u16, 0xD1FD], 0x1000, 0x1000, false).expect("flat tree must form");
+        let f = build_tree(&[0x3B01u16, 0xD1FD], 0x1000, 0x1000, false, false).expect("flat tree must form");
         assert_eq!((f.top.top, f.top.li), (0, 1));
         assert!(f.top.nests.is_empty() && f.top.calls.is_empty());
         // Call shape: outer SUBS/BEQ-exit/BCS(call)/MOVS/B-latch + NOP
@@ -5124,7 +5157,7 @@ mod tests {
             0x3A01u16, 0xD011, 0xD205, 0x2007, 0xE7FA, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0x2400,
             0x3D01u16, 0xD202, 0x3401, 0xE7FB, 0xBF00, 0x2600, 0xD1F7, 0xBF00, 0xE7EC, 0xBF00,
         ];
-        let c = build_tree(&opc, 0x1000, 0x1000, false).expect("call tree must form");
+        let c = build_tree(&opc, 0x1000, 0x1000, false, false).expect("call tree must form");
         assert_eq!((c.top.top, c.top.li), (0, 4));
         assert_eq!(c.top.calls.len(), 1);
         let c0 = &c.top.calls[0];
@@ -5134,10 +5167,10 @@ mod tests {
         assert_eq!((c0.callee.dup_src, c0.callee.dup_end), (15, 19));
         // Mid-entry into the top body now forms (partial + full loop);
         // branch positions still decline (checked in midentry test).
-        let me_ = build_tree(&ops, 0x1000, 0x1002, false).expect("mid-entry forms");
+        let me_ = build_tree(&ops, 0x1000, 0x1002, false, false).expect("mid-entry forms");
         assert_eq!(me_.entry, 1);
         // Straight code: no top latch -> None.
-        assert!(build_tree(&[0x3B01u16, 0xD105], 0x1000, 0x1000, false).is_none());
+        assert!(build_tree(&[0x3B01u16, 0xD105], 0x1000, 0x1000, false, false).is_none());
     }
 
     #[test]
@@ -5211,7 +5244,7 @@ mod tests {
         // BNE@1: origin 0x1006, off 0xFF0-0x1006=-22 -> 0xD1F5.
         // B@3: origin 0x100A, off -10 -> 0xE7FB.
         let ops = [0x3A01u16, 0xD1F5, 0x2007, 0xE7FB];
-        let lay = layout_scan(&ops, 0x1000);
+        let lay = layout_scan(&ops, 0x1000, false);
         assert_eq!(lay.end_hw, 4, "scan continues past below-base exit");
         let b = translate(&ops, &[0x2000_0000u32, 65536], 0x1000);
         assert!(b.is_loop);
@@ -5224,15 +5257,15 @@ mod tests {
         // in the top body (branch positions and nest/callee spans decline).
         // B@6->hw0 is 0xE7F8 (origin base+16, off -16).
         let ops = [0x3A01u16, 0xD005, 0x2000, 0x3001, 0x2805, 0xDBFC, 0xE7F8];
-        let t = build_tree(&ops, 0x1000, 0x1004, false).expect("mid-entry tree must form");
+        let t = build_tree(&ops, 0x1000, 0x1004, false, false).expect("mid-entry tree must form");
         assert_eq!(t.entry, 2);
         assert_eq!((t.top.top, t.top.li), (0, 6));
         // Entry on a branch position declines.
-        assert!(build_tree(&ops, 0x1000, 0x1002, false).is_none());
+        assert!(build_tree(&ops, 0x1000, 0x1002, false, false).is_none());
         // Entry inside the nested span declines (flat legacy owns it).
-        assert!(build_tree(&ops, 0x1000, 0x1008, false).is_none());
+        assert!(build_tree(&ops, 0x1000, 0x1008, false, false).is_none());
         // Entry past the latch declines.
-        assert!(build_tree(&ops, 0x1000, 0x100E, false).is_none());
+        assert!(build_tree(&ops, 0x1000, 0x100E, false, false).is_none());
         // Mid-entry emission takes the tree path (not flat fallback).
         let b = translate_at(&ops, &[0x2000_0000u32, 65536], 0x1000, 0x1004);
         assert!(b.is_loop, "mid-entry must emit loop");
@@ -5268,7 +5301,7 @@ mod tests {
             0x3A01u16, 0xE001, 0x3B01, 0xD003, 0x3401, 0x2C00, 0xD5FA, 0xBF00, 0x3901, 0x3A01,
             0xD1F4,
         ];
-        let t = build_tree(&ops, 0x1000, 0x1000, false).expect("mid-entry nest tree must form");
+        let t = build_tree(&ops, 0x1000, 0x1000, false, false).expect("mid-entry nest tree must form");
         assert_eq!(t.top.nests.len(), 1);
         assert_eq!(t.top.nests[0].entry_mid, Some(4), "unconditional B targets inner body hw4");
         assert_eq!(t.top.nests[0].entry_edge, Some(1));
@@ -5300,13 +5333,71 @@ mod tests {
         let ops = [
             0x2403u16, 0x3B01, 0x2905, 0xDA01, 0x3C01, 0xD1FD, 0xBF00, 0x3901, 0xD1F6,
         ];
-        let t = build_tree(&ops, 0x1000, 0x1000, false).expect("skip-over-nest tree must form");
+        let t = build_tree(&ops, 0x1000, 0x1000, false, false).expect("skip-over-nest tree must form");
         assert_eq!(t.top.nests.len(), 1);
         assert_eq!(t.top.nests[0].entry_mid, None);
         let b = translate(&ops, &[0x2000_0000u32, 65536], 0x1000);
         assert!(b.is_loop, "skip-over-nest shape must translate as a loop");
         assert_eq!((b.consumed, b.exit_off), (9, 9));
         assert_eq!(&b.bytes[0..4], &[0x00, 0x61, 0x73, 0x6D]);
+    }
+
+    #[test]
+    fn self_branch_top_is_empty_loop() {
+        // `b .` at the region top (fpu_test done-spin 0x800055a, §303
+        // shape 3 census): an empty-body unconditional loop. Pre-fix
+        // the flat scan stopped at self-edges and this never shaped
+        // (meta is_loop=0; the guest spent its whole sustained window
+        // interpreting one branch at ~30 MIPS). Sound only at hw 0:
+        // the per-iteration body is empty, so a fuel-out resume at
+        // the top re-executes nothing.
+        let b = translate(&[0xE7FE], &[0x2000_0000u32, 65536], 0x1000);
+        assert!(b.is_loop, "entry-top self-branch must shape as a loop");
+        assert_eq!((b.consumed, b.exit_off), (1, 1));
+        assert_eq!(&b.bytes[0..4], &[0x00, 0x61, 0x73, 0x6D]);
+        let bd = translate_direct(&[0xE7FE], &[0x2000_0000u32, 0, 0x2_0000], 0x1000);
+        assert!(bd.is_loop, "direct entry-top self-branch must shape");
+        assert_eq!((bd.consumed, bd.exit_off), (1, 1));
+        // A self-branch deeper in the region still declines (a resume
+        // there would double-apply the body on fuel-out).
+        let deep = translate(&[0x2001, 0xE7FE], &[0x2000_0000u32, 65536], 0x1000);
+        assert!(!deep.is_loop, "deep self-branch must not latch");
+        // A conditional self-branch at the top still declines.
+        let cond = translate(&[0xD1FE], &[0x2000_0000u32, 65536], 0x1000);
+        assert!(!cond.is_loop, "conditional self-branch must not latch");
+    }
+
+    #[test]
+    fn strict16_classify_and_leaf_shapes() {
+        // strict_cm0 (ARMv6-M) admission (§310 binder): the interpreter
+        // faults every 32-bit encoding except MRS/MSR/BL/barrier
+        // carve-outs (thumb.rs exec32 m0_strict gate) and CBZ/CBNZ —
+        // none of which the translator emits — so strict16 classify
+        // Stops all >=0xE800 prefixes and CBZ, admitting 16-bit forms
+        // only. A wide insn inside a strict block must never execute
+        // translated: it becomes a Stop (scan-stop in mirror mode, a
+        // resume hole in direct mode — the interpreter then faults it
+        // exactly as silicon does).
+        assert!(matches!(classify(&[0xF8DC, 0x3618], 0, true), Class::Stop(2)), "LDR.W must Stop under strict16");
+        assert!(matches!(classify(&[0xBB93], 0, true), Class::Stop(1)), "CBZ must Stop under strict16");
+        assert!(matches!(classify(&[0xD0FE], 0, true), Class::BCond { .. }), "B.cond is 16-bit: admitted under strict16");
+        assert!(matches!(classify(&[0x3B01], 0, true), Class::Emit(..)), "SUBS imm8 admitted under strict16");
+        assert!(matches!(classify(&[0xD1FD], 0, true), Class::BCond { .. }), "BNE admitted under strict16");
+        let segs_d: [u32; 3] = [0x2000_0000, 0, 0x2_0000];
+        // 16-bit countdown loop forms under strict.
+        let lp = translate_leaf(&[0x3B01, 0xD1FD], &segs_d, 0x1000, 0x1000, true, &[], true);
+        assert!(lp.is_loop && lp.consumed == 2, "strict16 16-bit loop must form");
+        // Wide-first loop declines entirely (hole at hw0: nothing emitted).
+        let wl = translate_leaf(&[0xF8DC, 0x3618, 0x3B01, 0xD1FB], &segs_d, 0x1000, 0x1000, true, &[], true);
+        assert!(!wl.is_loop, "strict16 wide-first region must not form a loop");
+        // Wide deeper in the body: loop forms only as hole-pass-through
+        // (direct) — the hole resume-exits before the wide insn, so it
+        // never executes translated. Consumed covers the latch.
+        let wm = translate_leaf(&[0x3B01, 0xF8DC, 0x3618, 0xD1FB], &segs_d, 0x1000, 0x1000, true, &[], true);
+        assert!(wm.is_loop && wm.consumed == 4, "strict16 hole-pass-through loop shape");
+        // Non-strict admission unchanged.
+        let lp2 = translate_leaf(&[0x3B01, 0xD1FD], &segs_d, 0x1000, 0x1000, true, &[], false);
+        assert!(lp2.is_loop);
     }
 
     #[test]
@@ -5527,7 +5618,7 @@ fn flat_decode(ops: &[u16], idx: usize, pc: u32) -> Vec<FlatDec> {
         let cc = rtest_cc(rn, nonzero);
         return vec![FlatDec::Term(FlatTerm::BrCond { cc, target, fall: pc + 2 })];
     }
-    match classify(ops, idx) {
+    match classify(ops, idx, false) {
         Class::Emit(item, hw) => vec![FlatDec::It(item, hw, true)],
         Class::BCond { cc, wide, size } => {
             let (target, fall) = if wide {
@@ -6514,7 +6605,7 @@ mod flat_tests {
         // BNE <top> (with the SP store at the top).
         let ops = [0x9101u16, 0x9a01, 0xf5b2, 0x6f7a, 0xdb10, 0x3b01, 0xd1f8];
         let base = 0x08000248u32;
-        assert!(matches!(classify(&ops, 2), Class::Emit(Item::CmpW { rn: 2, imm: 4000 }, 2)));
+        assert!(matches!(classify(&ops, 2, false), Class::Emit(Item::CmpW { rn: 2, imm: 4000 }, 2)));
         let segs = [0x08000000u32, 0x100000];
         let top = translate(&ops, &segs, base);
         assert!(top.is_loop, "counted loop must form at its top");
@@ -6577,7 +6668,7 @@ mod flat_tests {
         let has_slot = |slots: &[u32]| slots.windows(2).any(|w| w[0] == 0x23 && w[1] == 0);
         let plain = translate_direct(&ops, &segs, base);
         assert!(!has_slot(&plain.slots), "BLs must stay holes without callees");
-        let leaf = translate_leaf(&ops, &segs, base, base, true, &callees);
+        let leaf = translate_leaf(&ops, &segs, base, base, true, &callees, false);
         assert!(leaf.is_loop, "delay loop must form with leaves inlined");
         assert_eq!(leaf.consumed, 7, "region covers the 7 submitted halfwords");
         assert_eq!(leaf.exit_off, 7);
@@ -6589,7 +6680,7 @@ mod flat_tests {
             (0x08003110, &nested),
             (0x08003120, &hal_ops),
         ];
-        let bad = translate_leaf(&ops, &segs, base, base, true, &bad_callees);
+        let bad = translate_leaf(&ops, &segs, base, base, true, &bad_callees, false);
         assert!(!has_slot(&bad.slots), "nested-call leaf must not inline");
     }
 }

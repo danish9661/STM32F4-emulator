@@ -82,8 +82,14 @@ and missing models are itemised per chip below).
 | LCD glass controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅|
 | TSC touch-sense controller (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A | N/A | ✅|
 | CRS clock-recovery (WB55) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A | N/A | N/A | N/A | ✅ | N/A | N/A | N/A | ✅|
+| Speed @1× throttle (realtime achieved) | 136.6 (0.81×) | 33.9 (0.40×) | 33.6 (0.34×) | 168.0 (1.00×) | 100.0 (1.00×) | 168.8 (1.00×) | 168.0 (1.00×) | 168.2 (1.00×) | 31.1 (0.31×) | 168.6 (1.00×) | 30.7 (0.17×) | 201.9 (1.12×) | 180.7 (1.00×) | 217.1 (1.01×) | 216.0 (1.00×) | 218.2 (1.01×) | 216.0 (1.00×) | 232.0 (1.07×) | 64.0 (1.00×) | 614.6 (9.60×) | 709.0 (11.08×) | 170.1 (1.00×) | 170.0 (1.00×) | 169.9 (1.00×) | 120.0 (1.00×) | 80.0 (1.00×) | 80.0 (1.00×) | 72.0 (1.00×) | 479.5 (1.00×) | 480.0 (1.00×) | 612.4 (1.28×) | 72.0 (1.00×) | 48.0 (1.00×) | 48.0 (1.00×) | 277.6 (5.78×) | 708.9 (11.08×) | 19.6 (0.04×) | 160.1 (1.00×) | 160.0 (1.00×) | 348.8 (1.40×) | 250.0 (1.00×) | 109.9 (1.00×) | 110.0 (1.00×) | 794.9 (0.99×) | 180.0 (1.00×) | 180.1 (1.00×) | 100.0 (1.00×) | 64.0 (1.00×) | 64.0 (1.00×) | 32.1 (1.00×) | 37.7 (0.67×) | 32.5 (0.68×) | 72.0 (1.00×) | 80.0 (1.00×) |
+| Speed @2× throttle (realtime achieved) | 150.8 (0.45×) | 34.1 (0.20×) | 35.4 (0.18×) | 336.0 (1.00×) | 200.0 (1.00×) | 269.1 (0.80×) | 285.4 (0.85×) | 282.3 (0.84×) | 30.6 (0.15×) | 302.4 (0.90×) | 28.5 (0.08×) | 238.7 (0.66×) | 344.0 (0.96×) | 323.6 (0.75×) | 432.0 (1.00×) | 326.6 (0.76×) | 432.0 (1.00×) | 240.9 (0.56×) | 128.0 (1.00×) | 128.0 (1.00×) | 128.0 (1.00×) | 340.1 (1.00×) | 340.0 (1.00×) | 340.0 (1.00×) | 240.0 (1.00×) | 160.2 (1.00×) | 160.0 (1.00×) | 144.0 (1.00×) | 883.3 (0.92×) | 914.2 (0.95×) | 749.7 (0.78×) | 144.0 (1.00×) | 96.0 (1.00×) | 96.0 (1.00×) | 96.0 (1.00×) | 128.0 (1.00×) | 21.3 (0.02×) | 313.6 (0.98×) | 317.7 (0.99×) | 309.8 (0.62×) | 330.8 (0.66×) | 220.0 (1.00×) | 219.9 (1.00×) | 1066.0 (0.67×) | 360.1 (1.00×) | 360.1 (1.00×) | 199.9 (1.00×) | 128.1 (1.00×) | 128.1 (1.00×) | 42.1 (0.66×) | 22.6 (0.20×) | 28.5 (0.30×) | 144.0 (1.00×) | 160.1 (1.00×) |
+| Speed uncapped (flat-out capability) | 235.6 (1.40×) | 26.9 (0.32×) | 29.8 (0.30×) | 2256.6 (13.43×) | 2683.4 (26.83×) | 224.3 (1.34×) | 212.2 (1.26×) | 256.6 (1.53×) | 24.7 (0.25×) | 219.1 (1.30×) | 33.9 (0.19×) | 311.5 (1.73×) | 292.3 (1.62×) | 244.1 (1.13×) | 2774.9 (12.85×) | 296.8 (1.37×) | 2462.5 (11.40×) | 287.4 (1.33×) | 921.0 (14.39×) | 603.7 (9.43×) | 751.0 (11.73×) | 939.6 (5.53×) | 810.6 (4.77×) | 2965.9 (17.45×) | 938.7 (7.82×) | 877.7 (10.97×) | 19620.8 (245.26×) | 1000.8 (13.90×) | 950.8 (1.98×) | 908.2 (1.89×) | 903.2 (1.88×) | 306.1 (4.25×) | 714.4 (14.88×) | 720.5 (15.01×) | 653.0 (13.60×) | 701.3 (10.96×) | 35.8 (0.07×) | 621.8 (3.89×) | 518.2 (3.24×) | 768.5 (3.07×) | 878.2 (3.51×) | 944.8 (8.59×) | 405.6 (3.69×) | 548.4 (0.69×) | 914.3 (5.08×) | 934.2 (5.19×) | 951.4 (9.51×) | 2773.3 (43.33×) | 3003.2 (46.92×) | 41.8 (1.31×) | 26.1 (0.47×) | 36.6 (0.76×) | 158.5 (2.20×) | 628.0 (7.85×) |
+| Busy MIPS @1× (delivered, busy workload) | 165.2 (0.98×) | 56.2 (0.67×) | 72.7 (0.73×) | 64.7 (0.39×) | 59.5 (0.59×) | 165.3 (0.98×) | 159.0 (0.95×) | 137.9 (0.82×) | 74.0 (0.74×) | 167.9 (1.00×) | 73.3 (0.41×) | 180.8 (1.00×) | 180.6 (1.00×) | 212.2 (0.98×) | 216.1 (1.00×) | 207.8 (0.96×) | 216.0 (1.00×) | 214.4 (0.99×) | 64.0 (1.00×) | 60.3 (0.94×) | 61.2 (0.96×) | 170.0 (1.00×) | 170.1 (1.00×) | 170.0 (1.00×) | 120.0 (1.00×) | 80.0 (1.00×) | 80.0 (1.00×) | 72.0 (1.00×) | 480.0 (1.00×) | 481.4 (1.00×) | 479.0 (1.00×) | 72.0 (1.00×) | 48.0 (1.00×) | 48.0 (1.00×) | 48.0 (1.00×) | 64.0 (1.00×) | 45.3 (0.09×) | 160.1 (1.00×) | 160.0 (1.00×) | 250.0 (1.00×) | 250.1 (1.00×) | 110.0 (1.00×) | 110.0 (1.00×) | 802.5 (1.00×) | 180.0 (1.00×) | … | … | … | … | … | … | … | … | … |
+| Busy MIPS uncapped (host peak) | 296.5 (1.76×) | 44.9 (0.53×) | 74.8 (0.75×) | 65.6 (0.39×) | 69.6 (0.70×) | 242.4 (1.44×) | 189.4 (1.13×) | 172.8 (1.03×) | 77.3 (0.77×) | 314.6 (1.87×) | 72.8 (0.40×) | 322.2 (1.79×) | 321.6 (1.79×) | 314.4 (1.46×) | 2762.8 (12.79×) | 317.4 (1.47×) | 2671.3 (12.37×) | 230.1 (1.07×) | 436.8 (6.83×) | 9622.6 (150.35×) | 2093.2 (32.71×) | 633.3 (3.73×) | 824.0 (4.85×) | 2744.8 (16.15×) | 957.5 (7.98×) | 920.0 (11.50×) | 21631.5 (270.39×) | 1012.4 (14.06×) | 933.2 (1.94×) | 829.4 (1.73×) | 817.2 (1.70×) | 310.8 (4.32×) | 2611.5 (54.41×) | 3039.1 (63.31×) | 3079.9 (64.16×) | 3055.6 (47.74×) | 46.0 (0.10×) | 1012.4 (6.33×) | 1000.8 (6.25×) | 897.0 (3.59×) | 884.8 (3.54×) | 964.2 (8.77×) | 964.7 (8.77×) | 1165.6 (1.46×) | 3004.2 (16.69×) | … | … | … | … | … | … | … | … | … |
 <!-- chip-matrix:end -->
 
+- Speed rows: `Speed @1×/@2× throttle (realtime achieved)` = achieved MIPS at that pace, plus ratio in parentheses (achieved ÷ pace×clock: 1.00× = hitting that pace target exactly; pace-2 ratio divides by 2×clock). `Speed uncapped (flat-out capability)` = flat-out MIPS at pace=max (ratio = achieved ÷ clock, the realtime multiple the engine sustains unthrottled); `…` = measuring (filled incrementally from the sweep results file). `Busy MIPS @1× (delivered, busy workload)` = achieved MIPS at pace 1× under the chip's busiest page-bootable workload (ratio = achieved ÷ clock); `Busy MIPS uncapped (host peak)` = same workload flat-out at pace=max (ratio = achieved ÷ clock) (median of 2×5 s page windows, system Chrome, 2026-12-16 on vendor v317 bytes; loaded-box readings under varying host load — per-chip guest + loadavg in the AGENTS pacematrix record). Heavy guest per chip on its own map: eth_http where the bundle carries it (F407VG/F405RG/F405VG/F415OG/F417IG/F429ZI/F469II/F746ZI/F756ZG/F769II), comprehensive_test (F407VE/F413ZH), audio_play_test (F401CE/F411CE/F412CE/F446RE); blinky-class fallback (blinky/m33_blinky/n657_blinky/Arduino boot guests) where no heavier bundle guest boots on that map; `n` = node-derived unpaced MIPS (no pace gate node-side, both rows the same throughput; chips with no page-bundle guest or failed page boot). Dual-core chips use the primary-core clock. Eth-class windows are page-thread-bound/noisier under load.
 - The F401/F411 have no CAN, no Ethernet MAC, no LTDC and no RNG in
   silicon; cells that need them are N/A-BY-SILICON on those variants,
   not failures.
@@ -1466,6 +1472,37 @@ heap session PASS); pace quiet-window cells remain open (limitation
    contract (1.001/0.985 loaded), but loaded pace2 slopes stay
    host-bound (0.51–0.58 at load1 8–26, ceilings 365–538 MIPS) — the
    primary binder §294 identified, unchanged.
+   Update (2026-12-16, AGENTS §306): page-side discrimination of the
+   heavy-guest caps found a driver defect distinct from the pace
+   gate: the worker burst handler painted the full UART buffer
+   (≤200k-char textContent rewrite + layout) on every burst,
+   starving worker ticks on UART-heavy guests (eth pace1 worker
+   idle 70%, rAF ~9fps). Deferring that paint to the loop's existing
+   500 ms ceiling restores eth pace1 (F407 adjacent A/B medians
+   60.6→118.9 MIPS live, one pair at 0.981×; F429 35.4→101.9 MIPS).
+   §304's H7 nested-loop gain is confirmed page-side at +21–37%
+   pace1 (one pair at 0.979×) rather than the node ~1.9× — page
+   sustained is burst-wall/roundtrip-bound once the engine passes
+   ~500 MIPS. Audio/comprehensive/Arduino/M33 caps census as
+   engine shapes (exec ≥97% of step wall page-side), not driver.
+   Update (2026-12-16, AGENTS §308): sustained-rate collapse
+   root-caused to a JS i32 wrap in the TB driver's per-entry runInst
+   accumulator (`|0` at emulator.js:3221/3728): at 2^31 cumulative
+   instructions per hot block the average went negative, tbShort
+   short-gated then permanently declined the block — any guest
+   running >~10–20 s fell to interpreter rates (N657 pace1-third
+   158 MIPS vs 800 gate-exact post-fix; §307's N657 pace2 slope 158
+   was this collapse in the third window, not recorder artifact
+   alone). Plain-number accumulation landed (emulator.js v74; pin
+   `site/test_tb_runinst.mjs`: pre-fix 91 MIPS vs post-fix 959 MIPS
+   final-3s at 16B inst). Post-fix page ceilings (Chrome, triple
+   counters agree): N657 pace2 1139 MIPS = 0.71× of 1600 (exec-only
+   rate 1201 MIPS — target unreachable on this host without
+   exec-rate gains); H743 pace2 0.956× quiet / 0.72–0.76× at
+   load ~7 (exec-bound); eth pace2 ≈95% of same-visit max
+   capacity. Burst/pipeline levers (steps/wall/depth) no-land:
+   diag busy fractions cap recoverable idle at ≤4% (eth) / 0.1%
+   (N657), below the ≥10% bar.
 
 ## Debug, loaders and host API
 

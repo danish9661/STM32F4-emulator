@@ -6949,6 +6949,164 @@ fn fused_poll_fires() {
     );
 }
 
+/// Fused audio sample loop (audio_play_test body @poll top): poll triple
+/// + CMP/UXTB/STR/BEQ/LDRH.W/ADDS/B bulk-executed arm-for-arm. Oracle =
+/// the same shape unfused (debug STEP_ONE stands every fusion down);
+/// regs/xpsr/cycles/DR-cell must match exactly in the bulk, exit-beq and
+/// poll-never-ready phases. Encodings mirror the guest bytes verbatim
+/// (LDR r3,[r4,#8] / LSLS r3,r3,#30 / BPL P / CMP r0,r2 / UXTB r3,r2 /
+/// STR r1,[r4,#12] / BEQ exit / LDRH.W r1,[r12,r3,lsl#1] / ADDS r2,#1 / B P).
+#[test]
+fn fused_audioloop_bulk_exit_poll_exact() {
+    use crate::cpu::thumb::FUSED_AUDIOLOOP_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    const OPS: [u16; 11] = [0x68A3, 0x079B, 0xD5FC, 0x4290, 0xB2D3, 0x60E1, 0xD003, 0xF83C, 0x1013, 0x3201, 0xE7F4];
+    fn setup(cpu: &mut Cpu, mem: &mut FlatMemory, sr: u32, end: u32) {
+        for (i, w) in OPS.iter().enumerate() {
+            mem.write16(0x20002000 + (i as u32) * 2, *w);
+        }
+        mem.write32(0x20000108, sr);
+        mem.write32(0x2000010C, 0xDEAD);
+        for i in 0..256u32 {
+            mem.write16(0x20000200 + i * 2, (0x1000 + i) as u16);
+        }
+        cpu.regs.r[4] = 0x20000100;
+        cpu.regs.r[12] = 0x20000200;
+        cpu.regs.r[1] = 0x1111;
+        cpu.regs.r[2] = 0;
+        cpu.regs.r[0] = end;
+        cpu.regs.r[3] = 0xFFFF;
+        cpu.regs.r[15] = 0x20002001;
+    }
+    fn phase(fused: bool, budget: u32, sr: u32, end: u32) -> (Cpu, FlatMemory, u64) {
+        let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+        setup(&mut cpu, &mut mem, sr, end);
+        let sys = crate::sys();
+        let cyc0 = cpu.cycles;
+        if !fused {
+            crate::debug_fabric::set_step_one(true);
+        }
+        let done = cpu.run(sys, &mut mem, budget);
+        if !fused {
+            crate::debug_fabric::set_step_one(false);
+        }
+        assert_eq!(done, budget, "budget must execute fully");
+        no_fault(&cpu, &mem);
+        let d = cpu.cycles - cyc0;
+        (cpu, mem, d)
+    }
+    // Bulk: 200 insns = 20 samples (poll succeeds first try), one dispatch.
+    FUSED_AUDIOLOOP_FIRES.swap(0, Ordering::Relaxed);
+    let (cf, mf, cyf) = phase(true, 200, 2, 100000);
+    assert!(FUSED_AUDIOLOOP_FIRES.load(Ordering::Relaxed) >= 1, "audioloop fusion must fire");
+    assert_eq!(cf.regs.r[15] & !1, 0x20002000, "back at poll top after 20 samples");
+    assert_eq!(cf.regs.r[2], 20, "counter advanced per sample");
+    assert_eq!(cf.regs.r[1], 0x1013, "next sample loaded from table[19]");
+    assert_eq!(mf.read32(0x2000010C), 0x1012, "last stored sample is table[18]");
+    FUSED_AUDIOLOOP_FIRES.swap(0, Ordering::Relaxed);
+    let (cu, mu, cyu) = phase(false, 200, 2, 100000);
+    assert_eq!(FUSED_AUDIOLOOP_FIRES.load(Ordering::Relaxed), 0, "unfused oracle must not fuse");
+    assert_eq!(cf.regs.r, cu.regs.r, "regs exact vs unfused");
+    assert_eq!(cf.regs.xpsr, cu.regs.xpsr, "flags exact vs unfused");
+    assert_eq!(cyf, cyu, "cycles exact vs unfused");
+    assert_eq!(cyf, 200);
+    assert_eq!(mf.read32(0x2000010C), mu.read32(0x2000010C));
+    // Exit-beq: end=5 exits on the 6th sample (57 insns), sample not advanced.
+    let (cf, mf, cyf) = phase(true, 57, 2, 5);
+    assert_eq!(cf.regs.r[15] & !1, 0x20002016, "exit target reached");
+    assert_eq!(cf.regs.r[2], 5);
+    assert_eq!(cf.regs.r[1], 0x1004, "r1 holds the just-stored sample");
+    assert_eq!(mf.read32(0x2000010C), 0x1004);
+    let (cu, mu, cyu) = phase(false, 57, 2, 5);
+    assert_eq!(cf.regs.r, cu.regs.r, "exit regs exact vs unfused");
+    assert_eq!(cf.regs.xpsr, cu.regs.xpsr, "exit flags exact vs unfused");
+    assert_eq!(cyf, cyu);
+    assert_eq!(mf.read32(0x2000010C), mu.read32(0x2000010C));
+    // Poll never ready: 99 insns = 33 poll attempts, budget stops at top.
+    FUSED_AUDIOLOOP_FIRES.swap(0, Ordering::Relaxed);
+    let (cf, _mf, cyf) = phase(true, 99, 0, 100000);
+    assert!(FUSED_AUDIOLOOP_FIRES.load(Ordering::Relaxed) >= 1, "poll phase fused");
+    assert_eq!(cf.regs.r[15] & !1, 0x20002000, "still polling at budget end");
+    assert_eq!(cf.regs.r[3], 0, "last poll shift result");
+    let (cu, _mu, cyu) = phase(false, 99, 0, 100000);
+    assert_eq!(cf.regs.r, cu.regs.r, "poll regs exact vs unfused");
+    assert_eq!(cf.regs.xpsr, cu.regs.xpsr, "poll flags exact vs unfused");
+    assert_eq!(cyf, cyu);
+}
+
+/// Delivery yield: the bulk charges while the IRQ is BASEPRI-masked, but
+/// yields so the handler runs once unmasked (selfbranch pin shape).
+#[test]
+fn fused_audioloop_yields_to_ready_irq() {
+    use crate::cpu::thumb::FUSED_AUDIOLOOP_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let ops: [u16; 11] = [0x68A3, 0x079B, 0xD5FC, 0x4290, 0xB2D3, 0x60E1, 0xD003, 0xF83C, 0x1013, 0x3201, 0xE7F4];
+    for (i, w) in ops.iter().enumerate() {
+        mem.write16(0x20002000 + (i as u32) * 2, *w);
+    }
+    mem.write32(0x20000108, 2);
+    for i in 0..256u32 {
+        mem.write16(0x20000200 + i * 2, (0x1000 + i) as u16);
+    }
+    cpu.regs.r[4] = 0x20000100;
+    cpu.regs.r[12] = 0x20000200;
+    cpu.regs.r[1] = 0x1111;
+    cpu.regs.r[0] = 100000;
+    cpu.regs.r[15] = 0x20002001;
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 0x2); // ISER0: IRQ1 only
+    mem.write32(0xE000E400, 0x00004000); // IPR0: B=0x40
+    let sys = crate::sys();
+    sys.p.nvic.borrow_mut().set_intr_pending(1);
+    FUSED_AUDIOLOOP_FIRES.swap(0, Ordering::Relaxed);
+    cpu.regs.basepri = 0x40; // masked
+    cpu.run(sys, &mut mem, 5000);
+    assert_eq!(mem.read32(0x20001004), 0, "masked: handler must not run");
+    assert!(FUSED_AUDIOLOOP_FIRES.load(Ordering::Relaxed) >= 1, "masked loop bulk-charges");
+    cpu.regs.basepri = 0; // unmask
+    cpu.run(sys, &mut mem, 5000);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0x20001004), 1, "unmasked: handler runs within budget");
+}
+
+/// ART accounting through the bulk charge equals unfused execution
+/// (STEP_ONE oracle; strict mode would fault the wide LDRH.W).
+#[test]
+fn art_fused_audioloop_matches_unfused() {
+    use crate::cpu::thumb::FUSED_AUDIOLOOP_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    let ops: [u16; 11] = [0x68A3, 0x079B, 0xD5FC, 0x4290, 0xB2D3, 0x60E1, 0xD003, 0xF83C, 0x1013, 0x3201, 0xE7F4];
+    let code: Vec<(u32, u16)> = ops.iter().enumerate().map(|(i, w)| (0x08001000 + (i as u32) * 2, *w)).collect();
+    let setup = |cpu: &mut Cpu, mem: &mut FlatMemory| {
+        mem.write32(0x20000108, 2);
+        for i in 0..256u32 {
+            mem.write16(0x20000200 + i * 2, (0x1000 + i) as u16);
+        }
+        cpu.regs.r[4] = 0x20000100;
+        cpu.regs.r[12] = 0x20000200;
+        cpu.regs.r[1] = 0x1111;
+        cpu.regs.r[0] = 100000;
+    };
+    FUSED_AUDIOLOOP_FIRES.swap(0, Ordering::Relaxed);
+    let (df, pf) = art_run_ex(&code, 0x08001000, 100, 0x305, false, false, &setup);
+    assert!(FUSED_AUDIOLOOP_FIRES.load(Ordering::Relaxed) >= 1, "fused arm must fire");
+    assert_eq!(pf, (0x08001000 | 1) as u64, "back at poll top after 10 samples");
+    assert!(df > 100, "LATENCY=5 must charge stalls: {df}");
+    FUSED_AUDIOLOOP_FIRES.swap(0, Ordering::Relaxed);
+    crate::debug_fabric::set_step_one(true);
+    let (du, pu) = art_run_ex(&code, 0x08001000, 100, 0x305, false, false, &setup);
+    crate::debug_fabric::set_step_one(false);
+    assert_eq!(FUSED_AUDIOLOOP_FIRES.load(Ordering::Relaxed), 0, "unfused oracle must not fire");
+    assert_eq!(du, df, "unfused ART delta must equal fused");
+    assert_eq!(pu, pf);
+    let (df, _) = art_run_ex(&code, 0x08001000, 100, 0, false, false, &setup);
+    assert_eq!(df, 100, "latency 0: delta == insts");
+}
+
 /// Fused Arduino delay() tail: [BL yield][BL getCurrentMillis]
 /// [SUBS r3,r0,r5][CMP r3,r4][BCC -> top], with the REAL core encodings
 /// (yield = bx lr; getCurrentMillis = b.w HAL_GetTick; HAL_GetTick =
@@ -7137,6 +7295,233 @@ fn art_latency_prefetch_and_zero() {
     assert_eq!(d, n as u64, "latency 0: zero stalls");
 }
 
+/// Fused self-branch spin (`b .`): one dispatch bulk-charges the whole
+/// budget with pc/flags/registers/cycles exact (heavyexec census:
+/// comprehensive_test_f413 + arduino f767 steady state = 100% this PC).
+#[test]
+fn fused_selfbranch_b_spin_bulk_exact() {
+    use crate::cpu::thumb::FUSED_SELFBRANCH_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    mem.write16(0x20002000, 0xE7FE); // b .
+    cpu.regs.r[15] = 0x20002001;
+    cpu.regs.r[0] = 0xDEADBEEF;
+    cpu.regs.xpsr |= 0xF0000000; // N/Z/C/V all set — branch must not touch them
+    let xpsr0 = cpu.regs.xpsr;
+    let cyc0 = cpu.cycles;
+    let sys = crate::sys();
+    let done = cpu.run(sys, &mut mem, 100000);
+    assert_eq!(done, 100000, "budget fully charged");
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002000, "pc stays at the spin");
+    assert_eq!(cpu.regs.xpsr, xpsr0, "flags untouched by the spin");
+    assert_eq!(cpu.regs.r[0], 0xDEADBEEF, "registers untouched");
+    assert_eq!(cpu.cycles - cyc0, 100000, "cycle charge exact");
+    assert!(
+        FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed) >= 1,
+        "fused arm must fire (else this pin is vacuous)"
+    );
+}
+
+/// Taken B.cond self-branch spins bulk-charged; not-taken falls through
+/// exactly once through the normal path (no fusion fire).
+#[test]
+fn fused_selfbranch_bcond_taken_and_fallthrough() {
+    use crate::cpu::thumb::FUSED_SELFBRANCH_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    mem.write16(0x20002000, 0xD1FE); // bne .
+    mem.write16(0x20002002, 0xBF00); // nop (fallthrough target)
+    let sys = crate::sys();
+    // Z=0 -> BNE taken: spin.
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    cpu.regs.r[15] = 0x20002001;
+    cpu.regs.xpsr &= !0x40000000;
+    let done = cpu.run(sys, &mut mem, 50000);
+    assert_eq!(done, 50000);
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002000, "taken spin stays");
+    assert!(FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed) >= 1, "taken spin fused");
+    // Z=1 -> BNE not taken: one normal dispatch, pc = fallthrough.
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    cpu.regs.xpsr |= 0x40000000;
+    let done = cpu.run(sys, &mut mem, 1);
+    assert_eq!(done, 1);
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002002, "not-taken falls through");
+    assert_eq!(FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed), 0, "no fusion on fallthrough");
+}
+
+/// Wide B.W self-branch (F7FF BFFE = b.w ., offset -4) spins bulk-charged.
+#[test]
+fn fused_selfbranch_bw_spin() {
+    use crate::cpu::thumb::FUSED_SELFBRANCH_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    mem.write16(0x20002000, 0xF7FF);
+    mem.write16(0x20002002, 0xBFFE);
+    cpu.regs.r[15] = 0x20002001;
+    let sys = crate::sys();
+    let done = cpu.run(sys, &mut mem, 70000);
+    assert_eq!(done, 70000, "wide budget fully charged");
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002000, "wide spin stays");
+    assert!(
+        FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed) >= 1,
+        "wide fused arm must fire"
+    );
+}
+
+/// Delivery yield (basepri shape): the spin bulk-charges while the IRQ
+/// is masked, but must yield the dispatch the moment it becomes
+/// deliverable so the handler enters within the caller's budget.
+#[test]
+fn fused_selfbranch_yields_to_ready_irq() {
+    use crate::cpu::thumb::FUSED_SELFBRANCH_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 0x2); // ISER0: IRQ1 only
+    mem.write32(0xE000E400, 0x00004000); // IPR0: B=0x40
+    sys.p.nvic.borrow_mut().set_intr_pending(1);
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    cpu.regs.basepri = 0x40; // masked
+    cpu.run(sys, &mut mem, 5000);
+    assert_eq!(mem.read32(0x20001004), 0, "masked: handler must not run");
+    assert!(
+        FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed) >= 1,
+        "masked spin bulk-charges"
+    );
+    cpu.regs.basepri = 0; // unmask
+    cpu.run(sys, &mut mem, 5000);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(0x20001004), 1, "unmasked: handler runs within budget");
+}
+
+/// ART accounting through the bulk charge: spin fetches after the entry
+/// miss are line hits (prefetch on) — delta = budget + one miss, exactly
+/// as the unfused sled pin measures (art_latency_prefetch_and_zero).
+#[test]
+fn fused_selfbranch_art_stalls_exact() {
+    let _g = lock_boot();
+    let mut sled: Vec<(u32, u16)> = (0..64u32).map(|i| (0x0800_1000 + i * 2, 0xBF00u16)).collect();
+    sled.push((0x0800_1080, 0xE7FE)); // b .
+    let n = 5000u32;
+    let (d, cpu) = art_run(&sled, 0x0800_1000, n, 0x305, 0);
+    assert_eq!(d, n as u64 + 5, "prefetch on: one miss total across the bulk spin");
+    assert_eq!(cpu.regs.r[15] & !1, 0x0800_1080, "parked at the spin");
+}
+
+/// strict16 fusion admission (ardtail lane): under m0_strict the
+/// pure-16-bit fusions fire exactly as unfused-tight — selfbranch
+/// bulk (done/cycles/pc exact), the poll triple, and the countdown
+/// spin — mirroring the §313 strict16 TB classify law. Wide shapes
+/// (B.W self-branch here; memcntdn/memcpy/delay/audioloop/backedge by
+/// the same mod.rs gate) stay interpreted so strict faults stay loud.
+#[test]
+fn strict16_fusions_fire_selfbranch_poll_spin() {
+    use crate::cpu::thumb::{FUSED_POLL_FIRES, FUSED_SELFBRANCH_FIRES, FUSED_SPIN_FIRES};
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../firmware/blinky/blinky.bin"));
+    cpu.m0_strict = true;
+    let sys = crate::sys();
+    // Self-branch bulk under strict.
+    mem.write16(0x20002000, 0xE7FE); // b .
+    cpu.regs.r[15] = 0x20002001;
+    cpu.regs.r[0] = 0xDEADBEEF;
+    let cyc0 = cpu.cycles;
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    let done = cpu.run(sys, &mut mem, 50000);
+    assert_eq!(done, 50000, "strict selfbranch budget fully charged");
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002000, "pc stays at the spin");
+    assert_eq!(cpu.regs.r[0], 0xDEADBEEF, "registers untouched");
+    assert_eq!(cpu.cycles - cyc0, 50000, "cycle charge exact under strict");
+    assert!(
+        FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed) >= 1,
+        "strict16 selfbranch must fire (else this pin is vacuous)"
+    );
+    // Poll triple under strict (shape mirrors fused_poll_fires).
+    let ops: [u16; 3] = [0x6813, 0x061C, 0xD5FC];
+    for (i, w) in ops.iter().enumerate() {
+        mem.write16(0x20002010 + (i as u32) * 2, *w);
+    }
+    mem.write32(0x20000100, 0x00000000);
+    cpu.regs.r[2] = 0x20000100;
+    cpu.regs.r[15] = 0x20002011;
+    FUSED_POLL_FIRES.swap(0, Ordering::Relaxed);
+    cpu.run(sys, &mut mem, 6);
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002010, "strict poll still polling");
+    assert_eq!(
+        FUSED_POLL_FIRES.load(Ordering::Relaxed),
+        2,
+        "strict16 poll must fire both iters"
+    );
+    mem.write32(0x20000100, 0x00000080);
+    cpu.regs.r[15] = 0x20002011;
+    FUSED_POLL_FIRES.swap(0, Ordering::Relaxed);
+    cpu.run(sys, &mut mem, 3);
+    assert_eq!(cpu.regs.r[15] & !1, 0x20002016, "strict poll exit falls to P+6");
+    assert_eq!(cpu.regs.r[4], 0x80000000, "shifted bit31");
+    assert_eq!(FUSED_POLL_FIRES.load(Ordering::Relaxed), 1, "exit iter fused");
+    // Countdown spin under strict (shape mirrors fused_spin_fires).
+    let sops: [u16; 3] = [0xBF00, 0x3A01, 0xD1FC];
+    for (i, w) in sops.iter().enumerate() {
+        mem.write16(0x20002020 + (i as u32) * 2, *w);
+    }
+    cpu.regs.r[2] = 3;
+    cpu.regs.r[15] = 0x20002023; // SUBS@P
+    FUSED_SPIN_FIRES.swap(0, Ordering::Relaxed);
+    let mut n = 0u32;
+    loop {
+        let pc = cpu.regs.r[15] & !1;
+        if pc == 0x20002020 + 6 {
+            break;
+        }
+        assert!(n < 500, "runaway: pc={:#x}", pc);
+        cpu.run(sys, &mut mem, 1);
+        n += 1;
+    }
+    assert_eq!(n, 5, "strict fused spin dispatch count (unfused would be 8)");
+    assert_eq!(cpu.regs.r[2], 0, "countdown exhausted");
+    assert_ne!(cpu.regs.xpsr & 0x40000000, 0, "Z set at exit");
+    assert_eq!(
+        FUSED_SPIN_FIRES.load(Ordering::Relaxed),
+        3,
+        "strict16 spin must fire all 3 iters"
+    );
+}
+
+/// Wide B.W self-branch under m0_strict: never fused — the strict
+/// interpreter faults it to HardFault with the stacked PC at the B.W,
+/// exactly like MOVW (m0_strict_movw_hardfault law).
+#[test]
+fn strict16_wide_selfbranch_not_fused_hardfaults() {
+    use crate::cpu::thumb::FUSED_SELFBRANCH_FIRES;
+    use std::sync::atomic::Ordering;
+    let _g = lock_boot();
+    FUSED_SELFBRANCH_FIRES.swap(0, Ordering::Relaxed);
+    // b.w . (F7FF BFFE); b.n . (unreached fallthrough padding)
+    let main: [u16; 3] = [0xF7FF, 0xBFFE, 0xE7FE];
+    let (mut cpu, mut mem) = m0_boot(&main);
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 1);
+    assert_eq!(
+        FUSED_SELFBRANCH_FIRES.load(Ordering::Relaxed),
+        0,
+        "wide selfbranch fused under strict"
+    );
+    cpu.run(sys, &mut mem, 20);
+    no_fault(&cpu, &mem);
+    assert_eq!(mem.read32(M0_HF_CTR), 1, "HardFault handler did not run exactly once");
+    assert_eq!(cpu.ipsr, 3, "not in HardFault handler");
+    let (spc, _) = m0_stacked(&mem);
+    assert_eq!(spc, 0x0800_0100, "stacked PC is not the B.W address");
+}
+
 #[test]
 fn art_branch_miss_repeat_hit_free() {
     let _g = lock_boot();
@@ -7275,15 +7660,15 @@ fn art_fused_memcpy_bulk_stalls() {
 }
 
 #[test]
-fn art_fused_spin_poll_match_strict_unfused() {
+fn art_fused_spin_poll_match_unfused() {
     use crate::cpu::thumb::{FUSED_POLL_FIRES, FUSED_SPIN_FIRES};
     use std::sync::atomic::Ordering;
     let _g = lock_boot();
     // Spin: NOP@0x0C(L0) SUBS@0x0E(L0) BNE@0x10(L1), r2=2.
     // Iter1: SUBS L0 miss (+5, next=L1), BNE prefetched free, NOP L0
     // miss (+5). Iter2: SUBS buffered hit, BNE prefetched free.
-    // 5 insts + 10 stalls = 15. Strict mode is the unfused oracle
-    // (all three insns are Thumb-1).
+    // 5 insts + 10 stalls = 15. Debug STEP_ONE is the unfused oracle
+    // (strict mode now admits these pure-16-bit fusions — strict16 lane).
     let spin: [(u32, u16); 3] = [
         (0x0800_100C, 0xBF00), (0x0800_100E, 0x3A01), (0x0800_1010, 0xD1FC),
     ];
@@ -7295,8 +7680,10 @@ fn art_fused_spin_poll_match_strict_unfused() {
     assert_eq!(FUSED_SPIN_FIRES.load(Ordering::Relaxed), 2, "spin fused both iters");
     assert_eq!(df, 15, "spin fused stalls");
     FUSED_SPIN_FIRES.swap(0, Ordering::Relaxed);
-    let (du, _) = art_run_ex(&spin, 0x0800_100E, 5, 0x305, false, true, &setup_spin);
-    assert_eq!(FUSED_SPIN_FIRES.load(Ordering::Relaxed), 0, "spin unfused under strict");
+    crate::debug_fabric::set_step_one(true);
+    let (du, _) = art_run_ex(&spin, 0x0800_100E, 5, 0x305, false, false, &setup_spin);
+    crate::debug_fabric::set_step_one(false);
+    assert_eq!(FUSED_SPIN_FIRES.load(Ordering::Relaxed), 0, "spin unfused under STEP_ONE");
     assert_eq!(du, df, "spin unfused delta must equal fused");
     // Poll: LDR@0x0C(L0) LSLS@0x0E(L0) BPL@0x10(L1), word 0 -> taken.
     // Per iter: L0 entry miss (+5), L1 prefetched free. 6 insts + 10.
@@ -7312,8 +7699,10 @@ fn art_fused_spin_poll_match_strict_unfused() {
     assert_eq!(FUSED_POLL_FIRES.load(Ordering::Relaxed), 2, "poll fused both iters");
     assert_eq!(df, 16, "poll fused stalls");
     FUSED_POLL_FIRES.swap(0, Ordering::Relaxed);
-    let (du, _) = art_run_ex(&poll, 0x0800_100C, 6, 0x305, false, true, &setup_poll);
-    assert_eq!(FUSED_POLL_FIRES.load(Ordering::Relaxed), 0, "poll unfused under strict");
+    crate::debug_fabric::set_step_one(true);
+    let (du, _) = art_run_ex(&poll, 0x0800_100C, 6, 0x305, false, false, &setup_poll);
+    crate::debug_fabric::set_step_one(false);
+    assert_eq!(FUSED_POLL_FIRES.load(Ordering::Relaxed), 0, "poll unfused under STEP_ONE");
     assert_eq!(du, df, "poll unfused delta must equal fused");
 }
 

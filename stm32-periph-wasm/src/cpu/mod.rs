@@ -2949,12 +2949,14 @@ impl Cpu {
             // Fused members return their instruction count (spin 2, poll
             // 3, memcpy 4), else 0. done/cycles scale by it — the chunk publisher
             // and model clock stay exact.
-            // ARMv6-M strict stands every fusion down: memcntdn (CMP.W),
-            // memcpy (wide LDRB/STRB) and delay (BL leaves) are
-            // wide-insn shapes, and spin/poll gate with them for one
-            // predictable branch instead of five.
-            let fused_n = if self.m0_strict
-                || self.v8m
+            // ARMv6-M strict: only the pure-16-bit fusions run (spin /
+            // poll / selfbranch-16 — every member is a legal Thumb-1
+            // encoding the strict interpreter executes identically;
+            // §313 strict16 TB precedent). Wide shapes stay off under
+            // strict: memcntdn (CMP.W), memcpy (wide LDRB/STRB), delay
+            // (BL leaves + wide tails), audioloop (LDRH.W) and the
+            // generic backedge (may scan wide bodies).
+            let fused_n = if self.v8m
                 || crate::debug_fabric::fusions_off()
             {
                 // Debug fabric armed (or single-stepping): fusions
@@ -2972,31 +2974,61 @@ impl Cpu {
                 && !self.it_pred
                 && !trace_on
             {
-                thumb::fused_poll(self, sys, mem, pc, op)
+                if self.m0_strict {
+                    // strict16: poll triple only (audioloop carries
+                    // LDRH.W wide loads).
+                    thumb::fused_poll(self, sys, mem, pc, op)
+                } else {
+                    // Audio sample loop first (poll triple + body bulk);
+                    // any shape mismatch falls back to the poll triple.
+                    let n = thumb::fused_audioloop(self, sys, mem, pc, op, budget.saturating_sub(done));
+                    if n > 0 {
+                        n
+                    } else {
+                        thumb::fused_poll(self, sys, mem, pc, op)
+                    }
+                }
             } else if (op & 0xF800) == 0x9800
+                && !self.m0_strict
                 && self.it_n == 0
                 && !self.it_pred
                 && !trace_on
                 && !tb_on
             {
                 thumb::fused_memcntdn(self, sys, mem, pc, op, budget.saturating_sub(done))
+            } else if ((op & 0xF800) == 0xE000 || (op & 0xF000) == 0xD000)
+                && self.it_n == 0
+                && !self.it_pred
+                && !trace_on
+            {
+                // Self-branch spin (`b .` / taken B.cond -> own address):
+                // bulk-charged iterations, state exact by construction.
+                thumb::fused_selfbranch(self, sys, mem, pc, op, budget.saturating_sub(done))
             } else if (op & 0xF800) == 0xF800
                 && op < 0xFA00
                 && (op >> 4) & 0xF == 1
+                && !self.m0_strict
                 && self.it_n == 0
                 && !self.it_pred
                 && !trace_on
             {
                 thumb::fused_memcpy(self, sys, mem, pc, op, budget.saturating_sub(done))
             } else if (op & 0xF800) == 0xF000
+                && !self.m0_strict
                 && self.it_n == 0
                 && !self.it_pred
                 && !trace_on
             {
                 // Arduino delay() tail (BL leaf / BL leaf / SUBS / CMP /
                 // BCC): fused_delay rejects non-BL F000 shapes on its
-                // first fetch (wide ALU o2[15]=0, B.W o2[15:14]=10).
-                thumb::fused_delay(self, sys, mem, pc, op, budget.saturating_sub(done))
+                // first fetch (wide ALU o2[15]=0, B.W o2[15:14]=10);
+                // the fallback covers the wide self-branch spin.
+                let n = thumb::fused_delay(self, sys, mem, pc, op, budget.saturating_sub(done));
+                if n > 0 {
+                    n
+                } else {
+                    thumb::fused_selfbranch(self, sys, mem, pc, op, budget.saturating_sub(done))
+                }
             } else {
                 0
             };

@@ -49,8 +49,8 @@
 //     status {text,cls} .. status line updates (same text as page setStatus)
 //     measureResult {id,mips,runs} reply to measure
 //     fault {info} ....... guest fault (faultInfo, for the fault panel)
-import * as bindings from './vendor/stm32_periph_wasm.js?v=315';
-import { createEmulator } from './emulator.js?v=72';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=322';
+import { createEmulator } from './emulator.js?v=75';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
 
@@ -184,13 +184,14 @@ async function boot(c) {
         ram_size: c.ram_size,
         flash_base: c.flashBase || null,
         vector_table: c.flashBase || 0x08000000,
-        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=315',
+        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=322',
         extra_mem: c.extraMem || [],
         extra_ram: c.extraRam || [],
         fpDp: !!c.fpDp,
         strictCm3: !!c.strictCm3,
         v8m: !!c.v8m,
         tz: !!c.tz,
+        tzen: c.tzen,
         strictCm0: !!c.strictCm0,
         uart_addr: c.uartAddr,
         enable_irqs: !!c.enable_irqs,
@@ -318,7 +319,7 @@ function burst() {
     if (paceMult > 0) {
         const frameBudget = paceClockHz * paceMult / 60;
         let allowed = paceI0 + (t0 - paceT0) / 1000 * paceClockHz * paceMult - paceInst;
-        if (allowed > frameBudget * PACE_BACKLOG_FRAMES) { paceI0 += allowed - frameBudget * PACE_BACKLOG_FRAMES; allowed = frameBudget * PACE_BACKLOG_FRAMES; }
+        if (allowed > frameBudget * PACE_BACKLOG_FRAMES) { paceI0 -= allowed - frameBudget * PACE_BACKLOG_FRAMES; allowed = frameBudget * PACE_BACKLOG_FRAMES; } // drop excess: target := paceInst+cap (the pre-fix += raised the target, doubling A per burst — pace1 ran 9.6-12.3x after any >2*cap stall; ardtail lane)
         paceCap = Math.max(0, Math.floor(allowed));
     }
     let res = null, steps = 0, chunk = '';

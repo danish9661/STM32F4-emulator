@@ -3606,6 +3606,26 @@ export function tb_flat_build(image, segs) {
 }
 
 /**
+ * Translated-block memory-clean predicate for drivers: no enforced
+ * memory layer — MPU off (either security state) AND no GTZC denials
+ * possible (enforcement off, or TZEN=0 whose judge arms are all
+ * pass-through per RM0456 §5.4.6). Translated bodies bypass per-access
+ * MPU/SAU/GTZC judging (they address guest memory / the device service
+ * directly), so the driver declines every submit while this is false.
+ * This is the v8m/TrustZone TB gate (§306): with TZEN=0 direct-NS
+ * configs no layer can deny and v8m-specific encodings still decline
+ * in the translator's classify(), while TF-M (TZEN=1) or MPU-on
+ * guests stay interpreted. (Enforcement alone is NOT the dirty term:
+ * TZ_ACTIVE×GTZC_PRESENT is true in TZEN=0 demos where the judge
+ * passes everything — measured hits=0 with the stricter form.)
+ * @returns {boolean}
+ */
+export function tb_mem_clean() {
+    const ret = wasm.tb_mem_clean();
+    return ret !== 0;
+}
+
+/**
  * Classify an access for the translated-block device fallback.
  * 0 = not a peripheral/QSPI window (fall back to the interpreter, which
  *     either serves the mapped memory or raises the precise bus-fault),
