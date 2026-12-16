@@ -829,6 +829,14 @@ const _SAVE_LOCAL: u32 = 13;
 /// i32 local fails validation (caught live: every tree module rejected,
 /// silent driver fallback to flat). Nested funcs declare one i64 local.
 const CALLRET_LOCAL: u32 = 10;
+/// Nest mid-entry flag (l11, tree modules only): set by a NestEntry
+/// edge op before a nest construct, consulted+cleared at the nest
+/// loop top on first entry. Declared after the i64 local in both tree
+/// funcs (run: l1-l9 i32 + l10 i64 + l11; callee: l0-l9 i32 + l10 i64 +
+/// l11) so the index matches everywhere; flat modules never reference
+/// it. No emission helper touches l11 (max scratch index elsewhere is
+/// l10), so item emission inside the nest cannot clobber it.
+const NESTMID_LOCAL: u32 = 11;
 /// Emit the executed-count value for a miss/forward exit. Stack out: [i64].
 fn emit_exec_count(c: &mut Code, exec: &ExecCount) {
     match *exec {
@@ -2149,6 +2157,13 @@ struct TLoop {
     lsize: usize,
     nests: Vec<TLoop>,
     calls: Vec<TCall>,
+    // Mid-nest entry (inline nests only): a forward edge immediately
+    // before `top` targets `entry_mid` strictly inside (top, li) — the
+    // compiled poll shape enters the inner body directly, skipping the
+    // inner setup on first entry per outer iteration (blinky_h743
+    // uart_puts inlined, §303). `entry_edge` is that edge's hw.
+    entry_mid: Option<usize>,
+    entry_edge: Option<usize>,
 }
 // A call site: forward edge in a loop body targeting a callee root.
 struct TCall {
@@ -2375,6 +2390,58 @@ fn build_tree(
             }
         }
         let _ = is_start; // boundary checks happen at emission
+    }
+    // Mid-nest entries (v1, tight): at most one forward edge per nest,
+    // from immediately before the nest top (hw + size == top, so the
+    // outer walk emits the entry dispatch directly before the nest
+    // construct with no intervening fallthrough items), targeting an
+    // item boundary strictly inside (top, li). The blinky uart_puts
+    // shape (§303): `b inner_body` skips the inner subs/beq setup on
+    // first entry; the latch re-enters at the top. No other edge from
+    // outside the span may target strictly inside it.
+    let mut nest_entry: Vec<Option<(usize, usize)>> = vec![None; nested.len()];
+    for (nidx, &(_, _, nt, nls)) in nested.iter().enumerate() {
+        let nli = nested[nidx].0;
+        let nest_end = nli + nls;
+        let cands: Vec<&TEdge> = lay
+            .edges
+            .iter()
+            .filter(|e| {
+                e.hw < nt
+                    && thw_of(e.target, base_pc).map_or(false, |th| th > nt && th < nli)
+            })
+            .collect();
+        if cands.len() > 1 {
+            return None;
+        }
+        if let Some(e) = cands.first() {
+            let mid = thw_of(e.target, base_pc).unwrap();
+            if e.hw + e.size != nt || !is_start(mid) {
+                return None;
+            }
+            // The entry edge must not sit inside another nest span.
+            if nested
+                .iter()
+                .enumerate()
+                .any(|(j, &(li2, _, t2, _))| j != nidx && e.hw > t2 && e.hw < li2)
+            {
+                return None;
+            }
+            nest_entry[nidx] = Some((e.hw, mid));
+        }
+        for e in lay.edges.iter() {
+            if e.hw >= nt && e.hw < nli {
+                continue; // nest-internal (incl. its latch at nli: target nt, not > nt)
+            }
+            if nest_entry[nidx].map_or(false, |(eh, _)| eh == e.hw) {
+                continue;
+            }
+            if let Some(th) = thw_of(e.target, base_pc) {
+                if th > nt && th < nest_end {
+                    return None;
+                }
+            }
+        }
     }
     // No calls inside nested spans (v1 cap).
     for &(_, _, nt, nli) in nested.iter() {
@@ -2615,6 +2682,8 @@ fn build_tree(
                     lsize: nls,
                     nests: Vec::new(),
                     calls: Vec::new(),
+                    entry_mid: None,
+                    entry_edge: None,
                 }),
                 dup_src: dups.first().map(|&(a, _)| a).unwrap_or(0),
                 dup_end: dups.first().map(|&(_, b)| b).unwrap_or(0),
@@ -2624,8 +2693,18 @@ fn build_tree(
             return None; // cap: 1 call (2 funcs)
         }
     }
-    let mut top = TLoop { top: t0, li: li0, cc: cc0, lsize: ls0, nests: Vec::new(), calls };
-    for &(nli, ncc, nt, nls) in nested.iter() {
+    let mut top = TLoop {
+        top: t0,
+        li: li0,
+        cc: cc0,
+        lsize: ls0,
+        nests: Vec::new(),
+        calls,
+        entry_mid: None,
+        entry_edge: None,
+    };
+    for (nidx, &(nli, ncc, nt, nls)) in nested.iter().enumerate() {
+        let (emid, eedge) = nest_entry[nidx].map_or((None, None), |(eh, mid)| (Some(mid), Some(eh)));
         top.nests.push(TLoop {
             top: nt,
             li: nli,
@@ -2633,6 +2712,8 @@ fn build_tree(
             lsize: nls,
             nests: Vec::new(),
             calls: Vec::new(),
+            entry_mid: emid,
+            entry_edge: eedge,
         });
     }
     // Mid-entry validation (v1): entry must be an item start strictly
@@ -2771,7 +2852,7 @@ fn emit_tree(
         li: usize,
         latch_size: usize,
         latch_cc: Option<u32>,
-        nests: &[(usize, usize, usize)], // (top, li, lsize) inline nests
+        nests: &[(usize, usize, usize, Option<usize>)], // (top, li, lsize, mid-entry edge hw) inline nests
         calls: &[(usize, usize, u32)],     // (edge_hw, func_idx, callee_top)
         brks: &[(usize, usize)],         // (edge_hw, dup_src_hw)
         walk_from: usize,
@@ -2806,7 +2887,7 @@ fn emit_tree(
         let span_end = li + latch_size;
         while pos < span_end {
             // Inline nest construct covers [ntop..nli+nlsize].
-            if let Some(&(ntop, nli, nls)) = nests.iter().find(|&&(t, _, _)| t == pos) {
+            if let Some(&(ntop, nli, nls, _)) = nests.iter().find(|&&(t, _, _, _)| t == pos) {
                 if !reach.contains(&pos) {
                     return None;
                 }
@@ -2827,6 +2908,34 @@ fn emit_tree(
                     ops.push(BodyOp::Latch(e.size));
                     cyc += 1;
                     pos += e.size;
+                    continue;
+                }
+                // Mid-nest entry edge (validated in build_tree): forward
+                // edge immediately before a nest top targeting strictly
+                // inside the nest. Emits the entry dispatch for the nest
+                // construct that follows at the fallthrough position;
+                // the nest top is reachable by construction (cond
+                // fallthrough, or the taken edge itself).
+                if let Some(&(ntop, nli, _, Some(ehw))) =
+                    nests.iter().find(|&&(_, _, _, ee)| ee == Some(pos))
+                {
+                    if ehw != pos {
+                        return None;
+                    }
+                    let thw = match thw_of(e.target, base_pc) {
+                        Some(t) => t,
+                        None => return None,
+                    };
+                    if thw <= ntop || thw >= nli || !is_start(thw) {
+                        return None;
+                    }
+                    if !reach.contains(&pos) {
+                        return None;
+                    }
+                    ops.push(BodyOp::NestEntry(pos, thw));
+                    cyc += 1;
+                    pos += e.size;
+                    reach.insert(pos);
                     continue;
                 }
                 // Nested-exit break (dup'd tail follows the construct;
@@ -2877,11 +2986,17 @@ fn emit_tree(
                     }
                     // Span must avoid nest bodies and call edges: a
                     // skipped-over nest/call would execute unsynced.
-                    for &(nt, nli2, _) in nests.iter() {
-                        if nt > pos && nt < thw {
+                    // Exception (conditional only, by the cc check above):
+                    // a skip over a WHOLE nest (target at/after its end)
+                    // wraps the nest construct in the skip block — taken
+                    // branches past it unexecuted, exactly like native
+                    // (blinky delay counter>=bound exit, §303). A target
+                    // strictly inside a spanned nest declines (mid-entry
+                    // edges are handled above as NestEntry).
+                    for &(nt, nli2, nls2, _) in nests.iter() {
+                        if nt > pos && nt < thw && nli2 + nls2 > thw {
                             return None;
                         }
-                        let _ = nli2;
                     }
                     for &(ch, _, _) in calls.iter() {
                         if ch > pos && ch < thw {
@@ -2936,12 +3051,14 @@ fn emit_tree(
         if !matches!(ops.last(), Some(BodyOp::Latch(_))) {
             return None;
         }
-        // Skip-vs-nest span overlap check (skips must avoid nest bodies).
+        // Skip-vs-nest span overlap check (skips must avoid nest bodies;
+        // whole-nest spans are allowed — see the forward-edge arm).
         for op in ops.iter() {
             if let BodyOp::Skip(hw, _, _, tgt) = *op {
-                for &(nt, nli, _) in nests.iter() {
-                    // Overlap if nest top strictly inside (hw, tgt).
-                    if nt > hw && nt < tgt {
+                for &(nt, nli, nls, _) in nests.iter() {
+                    // Partial overlap if nest top strictly inside (hw, tgt)
+                    // and the skip target lands before the nest end.
+                    if nt > hw && nt < tgt && nli + nls > tgt {
                         return None;
                     }
                 }
@@ -3032,6 +3149,7 @@ fn emit_tree(
         Nest(usize),   // nested loop top hw
         Latch(usize),  // latch branch size (cc looked up at emission)
         Brk(usize),    // nested-exit break (hw) -> break out of inner loop
+        NestEntry(usize, usize), // (edge hw, mid target hw): set the nest mid-entry flag
     }
     // ---- Walker, constructs, funcs, module ----
     // Walk planned ops (Latch handled by the loop assembler, not here).
@@ -3055,6 +3173,7 @@ fn emit_tree(
                     BodyOp::Nest(h) => h,
                     BodyOp::Latch(_) => continue,
                     BodyOp::Brk(h) => h,
+                    BodyOp::NestEntry(h, _) => h,
                 };
                 while open_skip == Some(ophw) {
                     c.end();
@@ -3102,6 +3221,24 @@ fn emit_tree(
                     BodyOp::Nest(hw) => {
                         let nest = nests.iter().find(|n| n.top == hw)?;
                         self.emit_nest(c, nest, &[])?;
+                        art_prev = None; // nest fetches intervened
+                    }
+                    BodyOp::NestEntry(hw, _) => {
+                        // Entry edge into the following nest: flag = taken?
+                        // (1 unconditional). The nest construct's first
+                        // iteration consults and clears it.
+                        emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
+                        emit_tick(c);
+                        match self.edge_at(hw).map(|(_, cc, _)| cc) {
+                            Some(Some(k)) => {
+                                emit_cond(c, k);
+                                c.local_set(NESTMID_LOCAL);
+                            }
+                            Some(None) => {
+                                c.i32_const(1).local_set(NESTMID_LOCAL);
+                            }
+                            None => return None,
+                        }
                         art_prev = None; // nest fetches intervened
                     }
                     BodyOp::Latch(_) => {}
@@ -3214,7 +3351,45 @@ fn emit_tree(
             c.loop_void();
             self.stack.push(NFrame::Loop);
             self.fuel(c, cyc, self.base_pc + (nest.top as u32) * 2)?;
-            self.walk(c, &ops, &[], &[])?;
+            if let Some(mid) = nest.entry_mid {
+                if !brks.is_empty() {
+                    return None; // mid-entry is inline-nest only (v1)
+                }
+                // First entry (flag set by the outer NestEntry edge)
+                // skips the top part [top..mid] once; latch re-entries
+                // (flag cleared) run it. A skip spanning `mid` declines
+                // inside walk (open_skip left at the slice end).
+                let split = ops.iter().position(|op| match *op {
+                    BodyOp::Item(h, _)
+                    | BodyOp::Skip(h, _, _, _)
+                    | BodyOp::Exit(h, _, _, _)
+                    | BodyOp::Call(h, _, _, _)
+                    | BodyOp::Nest(h)
+                    | BodyOp::Brk(h)
+                    | BodyOp::NestEntry(h, _) => h >= mid,
+                    BodyOp::Latch(_) => true,
+                });
+                let split = match split {
+                    Some(s) if s > 0 && s < ops.len() => s,
+                    _ => return None,
+                };
+                c.block_void();
+                self.stack.push(NFrame::Skip);
+                let d = self.depth_of(NFrame::Skip)?;
+                c.local_get(NESTMID_LOCAL);
+                c.if_void();
+                self.stack.push(NFrame::If);
+                c.i32_const(0).local_set(NESTMID_LOCAL);
+                c.br(d + 1);
+                c.end();
+                self.stack.pop();
+                self.walk(c, &ops[..split], &[], &[])?;
+                c.end();
+                self.stack.pop(); // Skip ($midskip)
+                self.walk(c, &ops[split..], &[], &[])?;
+            } else {
+                self.walk(c, &ops, &[], &[])?;
+            }
             self.emit_latch(c, nest.li, nest.cc)?;
             c.end();
             self.stack.pop(); // Loop
@@ -3341,6 +3516,7 @@ fn emit_tree(
         c.local(10, I32); // l0 (unused dummy; keeps l1..l9 layout identical
         // to the run func so shared LTOT=l9 / l10-temp indices match)
         c.local(1, I64); // l10 (i64 call-result temp; callees make no calls but share layout)
+        c.local(1, I32); // l11 (nest mid-entry flag; see NESTMID_LOCAL)
         c.i32_const(0).local_set(LTOT_LOCAL);
         c.block_void();
         st.stack.push(NFrame::Fuel);
@@ -3438,11 +3614,11 @@ fn emit_tree(
     if top_calls.len() > 1 {
         return None;
     }
-    let top_nests: Vec<(usize, usize, usize)> = tree.top.nests.iter()
-        .map(|n| (n.top, n.li, n.lsize)).collect();
+    let top_nests: Vec<(usize, usize, usize, Option<usize>)> = tree.top.nests.iter()
+        .map(|n| (n.top, n.li, n.lsize, n.entry_edge)).collect();
     let (top_ops, top_cyc) = plan_span(
         lay, base_pc, tree.top.top, tree.top.li, tree.top.lsize, tree.top.cc,
-        &top_nests.iter().map(|&(t, l, s)| (t, l, s)).collect::<Vec<_>>(),
+        &top_nests,
         &top_calls,
         &[],
         tree.top.top,
@@ -3456,7 +3632,7 @@ fn emit_tree(
     let part_ops: Vec<BodyOp> = if tree.entry != tree.top.top {
         let (po, _) = plan_span(
             lay, base_pc, tree.top.top, tree.top.li, tree.top.lsize, tree.top.cc,
-            &top_nests.iter().map(|&(t, l, s)| (t, l, s)).collect::<Vec<_>>(),
+            &top_nests,
             &top_calls,
             &[],
             tree.entry,
@@ -3474,6 +3650,7 @@ fn emit_tree(
         // Inline emit_run_func body (needs tree.top.nests as &[TLoop]).
         crun.local(9, I32);
         crun.local(1, I64);
+        crun.local(1, I32); // l11 (nest mid-entry flag; see NESTMID_LOCAL)
         crun.local_get(0);
         crun.global_set(FUEL_GLOBAL);
         crun.i32_const(0).global_set(ADJ_GLOBAL);
@@ -5062,6 +5239,74 @@ mod tests {
         // Top-entry on the same shape must also emit (isolates entry).
         let b0 = translate(&ops, &[0x2000_0000u32, 65536], 0x1000);
         assert!(b0.is_loop, "top-entry must emit loop");
+    }
+
+    #[test]
+    fn nest_mid_entry_shape() {
+        // blinky_h743 uart_puts-inlined shape (0x80001c4/0x8000232 census,
+        // §303): outer top with an unconditional B into the inner loop
+        // BODY (skipping the inner subs/beq setup on first entry), inner
+        // latch back to the inner top, beq forward exit to the outer
+        // continuation, outer latch to the top. Synthetic halfwords:
+        //  hw0 SUBS r2,#1        (outer body)
+        //  hw1 B ->hw4           (entry edge, immediately before nest top)
+        //  hw2 SUBS r3,#1        (inner top)
+        //  hw3 BEQ ->hw8         (inner timeout exit to outer continuation)
+        //  hw4 ADDS r4,#1        (mid entry target)
+        //  hw5 CMP r4,#0
+        //  hw6 BPL ->hw2         (inner latch)
+        //  hw7 NOP
+        //  hw8 SUBS r1,#1        (outer continuation)
+        //  hw9 SUBS r2,#1
+        //  hw10 BNE ->hw0        (outer latch)
+        // Pre-fix the tree declined in plan_span (unconditional forward
+        // edge + skip-span-over-nest) and the flat scan declined in
+        // classify_body reachability (unconditional internal target
+        // never marked reachable): meta is_loop=0, exit_off=7 (inner
+        // latch) on the real guest bytes.
+        let ops = [
+            0x3A01u16, 0xE001, 0x3B01, 0xD003, 0x3401, 0x2C00, 0xD5FA, 0xBF00, 0x3901, 0x3A01,
+            0xD1F4,
+        ];
+        let t = build_tree(&ops, 0x1000, 0x1000, false).expect("mid-entry nest tree must form");
+        assert_eq!(t.top.nests.len(), 1);
+        assert_eq!(t.top.nests[0].entry_mid, Some(4), "unconditional B targets inner body hw4");
+        assert_eq!(t.top.nests[0].entry_edge, Some(1));
+        let b = translate(&ops, &[0x2000_0000u32, 65536], 0x1000);
+        assert!(b.is_loop, "mid-entry nest shape must translate as a loop");
+        assert_eq!((b.consumed, b.exit_off), (11, 11));
+        assert_eq!(&b.bytes[0..4], &[0x00, 0x61, 0x73, 0x6D]);
+    }
+
+    #[test]
+    fn nest_skip_over_whole_shape() {
+        // blinky_h743 delay shape (0x8000208/0x8000276 census, §303):
+        // conditional forward edge over the WHOLE inner nest to the
+        // outer continuation (the compiled counter>=bound exit), outer
+        // latch to the top. Synthetic halfwords:
+        //  hw0 MOVS r4,#3        (inner counter reset)
+        //  hw1 SUBS r3,#1        (outer-side item)
+        //  hw2 CMP r1,#5
+        //  hw3 BGE ->hw6         (skip over the nest: target == nest end)
+        //  hw4 SUBS r4,#1        (nest top)
+        //  hw5 BNE ->hw4         (nest latch)
+        //  hw6 NOP               (outer continuation)
+        //  hw7 SUBS r1,#1
+        //  hw8 BNE ->hw0         (outer latch, flags from SUBS r1)
+        // Pre-fix plan_span declined the skip (span-over-nest) and the
+        // flat loop exited kind-3 at the inner latch every iteration
+        // (short-gated outer submits, latch-exit declines at the
+        // continuation pc).
+        let ops = [
+            0x2403u16, 0x3B01, 0x2905, 0xDA01, 0x3C01, 0xD1FD, 0xBF00, 0x3901, 0xD1F6,
+        ];
+        let t = build_tree(&ops, 0x1000, 0x1000, false).expect("skip-over-nest tree must form");
+        assert_eq!(t.top.nests.len(), 1);
+        assert_eq!(t.top.nests[0].entry_mid, None);
+        let b = translate(&ops, &[0x2000_0000u32, 65536], 0x1000);
+        assert!(b.is_loop, "skip-over-nest shape must translate as a loop");
+        assert_eq!((b.consumed, b.exit_off), (9, 9));
+        assert_eq!(&b.bytes[0..4], &[0x00, 0x61, 0x73, 0x6D]);
     }
 
     #[test]

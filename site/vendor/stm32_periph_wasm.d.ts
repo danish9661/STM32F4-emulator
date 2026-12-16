@@ -319,6 +319,12 @@ export class WasmCpu {
      * stay zero).
      */
     set_fpscr(v: number): void;
+    /**
+     * STM32F7 ITCM flash alias at [0x0020_0000, +flash.len()) (see
+     * FlatMemory::itcm_flash_alias): the JS driver sets it from the
+     * stm32f7 chip hint at emulator creation.
+     */
+    set_itcm_flash_alias(v: boolean): void;
     set_m0_strict(v: boolean): void;
     /**
      * Set CPU2's M0-strict mode (independent of CPU1's `set_m0_strict`).
@@ -1121,6 +1127,14 @@ export function get_next_pending_interrupt(): number;
  */
 export function get_uart_output(): string;
 
+/**
+ * Packed GPIO input snapshot for reset carve-outs (see
+ * `GpioPorts::input_snapshot`): low16 = driven levels, high16 =
+ * driven mask. The JS watchdog-reboot restore replays only driven
+ * pins so undriven pull-up/down pins keep their PUPDR resolution.
+ */
+export function gpio_input_snapshot(port: number): number;
+
 export function gpio_read_input(port: number, pin: number): boolean;
 
 export function gpio_read_output(port: number, pin: number): boolean;
@@ -1224,6 +1238,16 @@ export function i2c_register_regfile_ex(peripheral: string, address: number, siz
  * returned on master reads (`i2c_push_rx`).
  */
 export function i2c_register_slave(peripheral: string, address: number): void;
+
+/**
+ * I2C RX-DMA readiness iff `addr` is an I2C RX data seat on this map
+ * (classic DR@+0x10, WB RXDR@+0x24), else -1. The JS DMA drain's
+ * I2C gate keys on this so a transfer staged at DMA_Cmd (before
+ * START/DMAEN) cannot phantom-drain stale DR at the first step
+ * boundary — the Rust memory owner drains ready transfers in-step
+ * (see Peripherals::i2c_dr_seat_ready).
+ */
+export function i2c_rx_dma_ready_at(addr: number): number;
 
 /**
  * Harness = the external master putting OUR address on the wire of the
@@ -1498,6 +1522,16 @@ export function sdio_fault_data_crc(): void;
  * Read one 512-byte card block (scope probe for the CMD24 round-trip).
  */
 export function sdio_read_block(block: number): Uint8Array;
+
+/**
+ * SDIO TX-FIFO DMA readiness iff `addr` is an SDIO/SDMMC FIFO port on
+ * this map, else -1: 0 = wire window open (hold staged), 1 = window
+ * elapsed (drain fallback), 2 = legacy not-armed/timed-out (drain).
+ * The JS DMA drain's SDIO gate keys on this so it cannot complete a
+ * TX transfer before wire time — the Rust memory owner drains at the
+ * window in-step (see Peripherals::sdio_fifo_tx_state_at).
+ */
+export function sdio_tx_dma_ready_at(addr: number): number;
 
 /**
  * Oscillator tolerance in ppm, applied only to the cycle publication
@@ -1860,7 +1894,8 @@ export function uart_sc_retries(base: number): number;
 export function uart_set_cts(base: number, asserted: boolean): void;
 
 /**
- * Queued TX length of the USART at `base` (scope probe for CTSE-hold).
+ * Cumulative emitted TX count of the USART at `base` (scope probe for
+ * CTSE-hold deltas; bytes are not retained — see usart.rs).
  */
 export function uart_tx_len(base: number): number;
 
@@ -2156,6 +2191,7 @@ export interface InitOutput {
     readonly fsmc_tap: (a: number) => void;
     readonly get_next_pending_interrupt: () => number;
     readonly get_uart_output: (a: number) => void;
+    readonly gpio_input_snapshot: (a: number) => number;
     readonly gpio_read_input: (a: number, b: number) => number;
     readonly gpio_read_output: (a: number, b: number) => number;
     readonly gpio_set_input: (a: number, b: number, c: number) => void;
@@ -2173,6 +2209,7 @@ export interface InitOutput {
     readonly i2c_register_regfile: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly i2c_register_regfile_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly i2c_register_slave: (a: number, b: number, c: number) => void;
+    readonly i2c_rx_dma_ready_at: (a: number) => number;
     readonly i2c_slave_address: (a: number, b: number, c: number) => number;
     readonly i2c_slave_read: (a: number) => number;
     readonly i2c_slave_status: (a: number) => number;
@@ -2209,6 +2246,7 @@ export interface InitOutput {
     readonly sdio_card_blocks: () => number;
     readonly sdio_card_irq: (a: number) => void;
     readonly sdio_read_block: (a: number, b: number) => void;
+    readonly sdio_tx_dma_ready_at: (a: number) => number;
     readonly spi_clear_miso: (a: number, b: number) => void;
     readonly spi_fault_crc: (a: number) => void;
     readonly spi_flash_debug: (a: number, b: number, c: number) => void;
@@ -2361,6 +2399,7 @@ export interface InitOutput {
     readonly wasmcpu_set_fp_dp: (a: number, b: number) => void;
     readonly wasmcpu_set_fp_dp2: (a: number, b: number) => void;
     readonly wasmcpu_set_fpscr: (a: number, b: number) => void;
+    readonly wasmcpu_set_itcm_flash_alias: (a: number, b: number) => void;
     readonly wasmcpu_set_m0_strict: (a: number, b: number) => void;
     readonly wasmcpu_set_m0_strict2: (a: number, b: number) => void;
     readonly wasmcpu_set_m3_strict: (a: number, b: number) => void;

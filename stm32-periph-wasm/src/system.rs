@@ -59,6 +59,14 @@ static ALIF_USB_JOB_PENDING: AtomicBool = AtomicBool::new(false);
 pub fn alif_usb_job_pending() -> bool { ALIF_USB_JOB_PENDING.load(Ordering::Relaxed) }
 pub(crate) fn set_alif_usb_job_pending(v: bool) { ALIF_USB_JOB_PENDING.store(v, Ordering::Relaxed); }
 
+/// STM32 DWC2 host-DMA guest-RAM job queued (peripherals/usb.rs latch):
+/// same contract as ALIF_USB_JOB_PENDING — the CPU run loop peeks once
+/// per instruction and drains via `service_sync_dma`, which owns guest
+/// RAM. The queue itself is per-system (WasmSystem.usb_host_dma_jobs).
+static USB_HOST_DMA_PENDING: AtomicBool = AtomicBool::new(false);
+pub fn usb_host_dma_pending() -> bool { USB_HOST_DMA_PENDING.load(Ordering::Relaxed) }
+pub(crate) fn set_usb_host_dma_pending(v: bool) { USB_HOST_DMA_PENDING.store(v, Ordering::Relaxed); }
+
 static WATCHDOG_RESET_EVENT: AtomicBool = AtomicBool::new(false);
 // MPU master-enable latch (MPU_CTRL.ENABLE write). Level semantics follow
 // the register: clearing ENABLE clears this. The driver halts while set —
@@ -398,6 +406,23 @@ static SDIO_DATA_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn sdio_data_active() -> bool { SDIO_DATA_ACTIVE.load(Ordering::Acquire) }
 pub(crate) fn set_sdio_data_active(v: bool) { SDIO_DATA_ACTIVE.store(v, Ordering::Release); }
 
+/// Earliest instruction count at which an armed SDIO TX data window
+/// elapses (wire time): the in-step drain hint for `service_sync_dma`
+/// (cpu/mem.rs SDIO arm) and the Cpu::run loop-top/cross-boundary peeks.
+/// Armed by Sdio at CMD/DTEN-restart (`sdio_dma_hint_at`, fetch_min) and
+/// woken immediately when an SDIO-FIFO DMA transfer queues; recomputed
+/// (store) at the end of every SDIO drain pass. u64::MAX = nothing due.
+/// Before this hint the TX DMA completion only happened in the JS
+/// step-end drain, quantizing TC/DATAEND pend phase to the host chunk
+/// boundary instead of wire time (§285 residuals: FMUv3 INVSTATE
+/// @46.4M, FMUv6C INVPC @353.2M — both chunk-phase pend landings in the
+/// SysTick restore window).
+static SDIO_DMA_NEXT_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn sdio_dma_next_due() -> u64 { SDIO_DMA_NEXT_DUE.load(Ordering::Acquire) }
+pub(crate) fn sdio_dma_hint_at(v: u64) { SDIO_DMA_NEXT_DUE.fetch_min(v, Ordering::AcqRel); }
+pub(crate) fn set_sdio_dma_next_due(v: u64) { SDIO_DMA_NEXT_DUE.store(v, Ordering::Release); }
+
 /// SDIO DAT0 busy-line mirror (card programming state): the card holds
 /// DAT0 low while a write block programs, then releases it (board
 /// pull-up reads high). NuttX's WRCOMPLETE wait polls/EXIs this line —
@@ -413,6 +438,14 @@ static SDIO_D0_POWERED: AtomicBool = AtomicBool::new(false);
 pub fn sdio_d0_busy() -> bool {
     SDIO_D0_POWERED.load(Ordering::Acquire)
         && instruction_count() < SDIO_D0_BUSY_UNTIL.load(Ordering::Acquire)
+}
+/// DAT0 line ready (high): slot powered and no write window open.
+/// The GPIO DAT0 mirrors must OR only this — `!sdio_d0_busy()` alone
+/// is also true unpowered, which would pin DAT0 high on systems that
+/// never power the SDMMC slot.
+pub fn sdio_d0_ready() -> bool {
+    SDIO_D0_POWERED.load(Ordering::Acquire)
+        && instruction_count() >= SDIO_D0_BUSY_UNTIL.load(Ordering::Acquire)
 }
 pub(crate) fn set_sdio_d0_busy_until(v: u64) { SDIO_D0_BUSY_UNTIL.store(v, Ordering::Release); }
 pub(crate) fn set_sdio_d0_powered(v: bool) { SDIO_D0_POWERED.store(v, Ordering::Release); }
@@ -1721,6 +1754,11 @@ pub struct WasmSystem {
     /// core FlatMemory in runs, a host buffer in tests) into the
     /// model's completion callbacks.
     alif_usb_jobs: RefCell<Vec<crate::peripherals::alif_usb::AlifUsbJob>>,
+    /// STM32 DWC2 host-DMA staged guest-RAM jobs queued by the UsbFs
+    /// host model (GAHBCFG DMAEN: IN writes at HDMA, OUT arm reads):
+    /// same staged-job contract as alif_usb_jobs, drained through the
+    /// memory owner (`UsbHostMem`) into `UsbFs::apply_host_dma_job`.
+    usb_host_dma_jobs: RefCell<Vec<crate::peripherals::usb::UsbHostDmaJob>>,
     /// Deferred master->slave timer trigger pulses (master names). TIM
     /// advance() runs with its slot borrow held, so TRGO routing cannot
     /// touch other slots inline — pulses queue here and drain at the end
@@ -1749,7 +1787,7 @@ pub fn test_dummy_system() -> ::std::rc::Rc<crate::system::System> {
     // tests run in parallel (see bug fix 2026-08-10).
     let empty = ExtDevices::default();
     let p = Rc::new(Peripherals::new_wasm(gpio, &empty));
-    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) })
+    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), usb_host_dma_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) })
 }
 
 /// Like `test_dummy_system` but with a caller-supplied device list, for
@@ -1759,7 +1797,7 @@ pub fn test_dummy_system() -> ::std::rc::Rc<crate::system::System> {
 pub fn test_system_with(ext: &crate::ext_devices::ExtDevices) -> ::std::rc::Rc<crate::system::System> {
     use crate::peripherals::Peripherals;
     let p = Rc::new(Peripherals::new_wasm(GpioPorts::default(), ext));
-    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) })
+    ::std::rc::Rc::new(WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), usb_host_dma_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) })
 }
 
 pub fn test_system_with_peripherals(p: crate::peripherals::Peripherals) -> ::std::rc::Rc<crate::system::System> {
@@ -1767,7 +1805,7 @@ pub fn test_system_with_peripherals(p: crate::peripherals::Peripherals) -> ::std
         p: Rc::new(p),
         pending_dma: RefCell::new(Vec::new()),
         mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()),
-        alif_usb_jobs: RefCell::new(Vec::new()),
+        alif_usb_jobs: RefCell::new(Vec::new()), usb_host_dma_jobs: RefCell::new(Vec::new()),
         pending_triggers: RefCell::new(Vec::new()),
         deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX),
     })
@@ -1785,7 +1823,7 @@ impl WasmSystem {
         let p = Rc::new(Peripherals::new_wasm(gpio, &*ext));
         drop(ext);
         Self::register_software_spis(&p);
-        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) }
+        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), usb_host_dma_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) }
     }
 
     pub fn new_svd(svd_xml: &str) -> Self {
@@ -1794,7 +1832,7 @@ impl WasmSystem {
         let p = Rc::new(Peripherals::from_svd(svd_xml, gpio, &*ext));
         drop(ext);
         Self::register_software_spis(&p);
-        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) }
+        WasmSystem { p, pending_dma: RefCell::new(Vec::new()), mdma_link_fetches: RefCell::new(Vec::new()), gpdma_link_fetches: RefCell::new(Vec::new()), alif_usb_jobs: RefCell::new(Vec::new()), usb_host_dma_jobs: RefCell::new(Vec::new()), pending_triggers: RefCell::new(Vec::new()), deferred_sdio_dma: RefCell::new(Vec::new()), tim_idr_slots: RefCell::new(None), tim_idr_at: Cell::new(u64::MAX) }
     }
 
     fn register_software_spis(p: &Peripherals) {
@@ -1822,6 +1860,12 @@ impl WasmSystem {
         if is_sdio_fifo_dma(&t) && !sdio_data_active() {
             self.deferred_sdio_dma.borrow_mut().push(t);
             return;
+        }
+        if is_sdio_fifo_dma(&t) {
+            // Wake the in-step drain at the next run-loop boundary: the
+            // SDIO arm inside service_sync_dma checks the wire window
+            // itself (early wake = one scan + hint recompute).
+            sdio_dma_hint_at(instruction_count());
         }
         self.pending_dma.borrow_mut().push(t);
     }
@@ -2022,6 +2066,93 @@ impl WasmSystem {
         n
     }
 
+    /// Queue one STM32 DWC2 host-DMA guest-RAM job (peripherals/usb.rs).
+    /// Called under the UsbFs slot borrow (HCCHAR arm / IN completion);
+    /// only touches this system's queue + the pending atomic.
+    pub fn queue_usb_host_dma_job(&self, job: crate::peripherals::usb::UsbHostDmaJob) {
+        self.usb_host_dma_jobs.borrow_mut().push(job);
+        set_usb_host_dma_pending(true);
+    }
+
+    pub fn usb_host_dma_job_count(&self) -> usize {
+        self.usb_host_dma_jobs.borrow().len()
+    }
+
+    /// Take every queued host-DMA job without applying it (model-only
+    /// tests drive `UsbFs::apply_host_dma_job` on a held instance).
+    pub fn take_usb_host_dma_jobs_all(&self) -> Vec<crate::peripherals::usb::UsbHostDmaJob> {
+        let jobs: Vec<_> = self.usb_host_dma_jobs.borrow_mut().drain(..).collect();
+        if self.usb_host_dma_jobs.borrow().is_empty() {
+            set_usb_host_dma_pending(false);
+        }
+        jobs
+    }
+
+    /// Drain queued host-DMA jobs through the memory owner's view
+    /// (`UsbHostMem`): each job applies its RAM move on the UsbFs slot
+    /// whose IRQ line matches the job's originating instance (FS/HS/
+    /// OTG2 cores share the model; fragmented FS seats forward through
+    /// `core_rc`). Jobs with no matching slot drop silently. Returns
+    /// the number of jobs handled.
+    pub fn drain_usb_host_dma_jobs(&self, mem: &mut dyn crate::peripherals::usb::UsbHostMem) -> usize {
+        let jobs: Vec<_> = self.usb_host_dma_jobs.borrow_mut().drain(..).collect();
+        let n = jobs.len();
+        let mut handled = 0usize;
+        for (idx, job) in jobs.iter().enumerate() {
+            // try_borrow guard: a drain attempted while a UsbFs slot is
+            // borrowed (model-only contexts) requeues instead of
+            // panicking; the pending flag stays set for the next drain.
+            let mut busy = false;
+            let mut applied = false;
+            for slot in &self.p.peripherals {
+                let Ok(mut b) = slot.peripheral.try_borrow_mut() else {
+                    busy = true;
+                    break;
+                };
+                if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::usb::UsbFs>() {
+                    if u.irq() == job.irq {
+                        u.apply_host_dma_job(job, mem);
+                        applied = true;
+                    }
+                } else if let Some(f) = b.as_any_mut().downcast_mut::<crate::peripherals::usb::UsbFsFrag>() {
+                    let rc = f.core_rc();
+                    let Ok(mut c) = rc.try_borrow_mut() else {
+                        busy = true;
+                        break;
+                    };
+                    if c.irq() == job.irq {
+                        c.apply_host_dma_job(job, mem);
+                        applied = true;
+                    }
+                }
+                if applied {
+                    break;
+                }
+            }
+            if busy {
+                let mut q = self.usb_host_dma_jobs.borrow_mut();
+                q.extend(jobs[idx..].iter().map(|j| crate::peripherals::usb::UsbHostDmaJob {
+                    irq: j.irq,
+                    kind: match &j.kind {
+                        crate::peripherals::usb::UsbHostDmaKind::Write { addr, data } =>
+                            crate::peripherals::usb::UsbHostDmaKind::Write { addr: *addr, data: data.clone() },
+                        crate::peripherals::usb::UsbHostDmaKind::ReadStage { ch, addr, len } =>
+                            crate::peripherals::usb::UsbHostDmaKind::ReadStage { ch: *ch, addr: *addr, len: *len },
+                    },
+                }));
+                drop(q);
+                set_usb_host_dma_pending(true);
+                return handled;
+            }
+            handled += 1;
+        }
+        if self.usb_host_dma_jobs.borrow().is_empty() {
+            set_usb_host_dma_pending(false);
+        }
+        let _ = n;
+        handled
+    }
+
     pub fn mark_dma_completed(&self, slot: usize, _success: bool) {
         // ADC-DR pacing gate: the JS driver completes a staged ADC DMA
         // buffer in one step (repeated DR copies), which would latch
@@ -2054,6 +2185,22 @@ impl WasmSystem {
                 let flags = DMA_STREAM_FLAGS[slot].swap(0, Ordering::Acquire);
                 if flags & 0x7 != 0 {
                     self.p.nvic.borrow_mut().set_intr_pending(irq);
+                }
+            }
+        }
+        // SDIO/SDMMC TX ordering: a completed DMA stream whose port is
+        // an SDIO FIFO releases that instance's DATAEND gate (silicon
+        // pend order DMA-TC before DATAEND; sdio.rs poll_data_done).
+        if slot < DMA_SLOTS {
+            let peri = DMA_STREAM_PERI[slot].load(Ordering::Acquire);
+            if peri != 0 {
+                for pslot in &self.p.peripherals {
+                    let mut b = pslot.peripheral.borrow_mut();
+                    if let Some(sd) = b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>() {
+                        if sd.fifo_port() == peri {
+                            sd.note_dma_tc();
+                        }
+                    }
                 }
             }
         }
@@ -2338,6 +2485,7 @@ pub fn reset_runtime_state() {
     ETH_RX_BUSY_UNTIL.store(0, Relaxed);
     ETH_COL_UNTIL.store(0, Relaxed);
     SDIO_DATA_ACTIVE.store(false, Relaxed);
+    SDIO_DMA_NEXT_DUE.store(u64::MAX, Relaxed);
     SDIO_D0_BUSY_UNTIL.store(0, Relaxed);
     SDIO_D0_POWERED.store(false, Relaxed);
     ETH_DMASR_MIRROR.store(0, Relaxed);

@@ -29,7 +29,7 @@ const eq = (a, b, what) => {
     const emu = await createEmulator({ firmware, bindings, svdXml, wasmInit: wasmBytes,
         flash_size: flashSize, ram_size: ramSize });
     let uart = '';
-    const step = (n = 20000) => { emu.step(n); uart += emu.drainUart().toString(); };
+    const step = (n = Number(process.env.STEP_N || 20000)) => { emu.step(n); uart += emu.drainUart().toString(); };
     const waitFor = (marker, budget = 300) => {
         for (let i = 0; i < budget && !uart.includes(marker); i++) step();
         if (!uart.includes(marker)) fail(`timeout waiting for ${JSON.stringify(marker)}\n--- uart ---\n${uart}`);
@@ -58,9 +58,18 @@ const eq = (a, b, what) => {
         return takeIn(0);
     };
     // Status-stage OUT ZLP after an IN data transfer (no reply to take).
+    // Bounded status stage: step only until the guest pops the status
+    // word (RXFLVL drains). A fixed step count burns budget*STEP_N guest
+    // instructions the guest spends in its next WAIT(rx) poll — the
+    // guest's 3M-iteration timeout is 15M inst, so 200 fixed steps at
+    // STEP_N=100000 (20M inst) trips "USB FAIL rx" before the next SETUP
+    // is ever injected (§300 census; at 20000 the 4M burn fits).
     const statusOut = (budget = 200) => {
         bindings.usb_inject_out(0, new Uint8Array(0));
-        for (let i = 0; i < budget; i++) step();
+        for (let i = 0; i < budget; i++) {
+            if (((emu.read32(0x50000014) >>> 0) & 0x10) === 0) break; // RXFLVL drained
+            step();
+        }
     };
 
     // GET_DESCRIPTOR device (18B), then its status OUT.
@@ -96,7 +105,9 @@ const eq = (a, b, what) => {
     if (!sawStall) fail('expected STALL status on EP0 for missing string 9');
     waitFor('USB stall set');
     waitFor('USB stall clear');
-    for (let i = 0; i < 400; i++) step(); // let the guest finish the clear
+    step(); step(); // guest finished the clear before printing; 2 steps
+    // reach its next WAIT(rx) — a fixed 400-step burn here is 40M inst at
+    // STEP_N=100000, past the guest's 15M-inst rx timeout (see statusOut).
     if (bindings.usb_in_status(0) === 2) fail('STALL status stuck after firmware cleared it');
     if (bindings.usb_out_status(0) === 2) fail('OUT STALL stuck after firmware cleared it');
 

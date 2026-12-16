@@ -639,6 +639,180 @@ export const BOARDS = {
         flash_base: 0x70000000,
         extra_ram: [{ addr: 0x34000000, size: 0x200000 }],
     },
+    // STM32L052 (generic L052C8Tx class): Cortex-M0+ @32 MHz, 64K
+    // flash / 8K SRAM. Sizes from Arduino core 2.12.0 boards.txt
+    // GenL0 GENERIC_L052C8TX (65536/8192). SVD STM32L052.svd (ST
+    // STM32_SVD 1.20.0, ~/.arduino15/.../svd/STM32L0xx/; sha256
+    // a0d3e9df… — census in .pw-scratch/finalboards2/). L0 RCC own
+    // layout (CR/ICSCR/CRRCR/CFGR@0x0C seats — l0_layout flip).
+    // DEV_ID 0x417 (ST community RM0376 table: L052/L053 Cat-3;
+    // stlink chipid.h STLINK_CHIPID_STM32_L0=0x417).
+    stm32l052: {
+        svd: 'stm32l052.svd',
+        flash_size: 0x10000,
+        ram_size: 0x2000,
+        maxClockMHz: 32,
+        label: 'STM32L052 (64K/8K)',
+        idcode: 0x417,
+        strict_cm0: true,
+    },
+    // STM32U031 (generic U031C8Tx class): Cortex-M0+ @56 MHz, 64K
+    // flash / 12K SRAM. Sizes from the variant boards_entry.txt
+    // GENERIC_U031C8TX (65536/12288; no GenU0 U031 FQBN in core
+    // 2.12.0 boards.txt — template only). SVD STM32U031.svd (ST
+    // 1.20.0, sha256 e70495b9…). U0 is M0+ (NOT M33: no GTZC/SEC
+    // blocks in the SVD census); RCC seats ride the WB offset map
+    // (u0 verbatim ENR arm). DEV_ID 0x459 sourced from the SVD's
+    // own DBGMCU_IDCODE.DEV_ID enum ("STM32U031xx" = B_0x459).
+    stm32u031: {
+        svd: 'stm32u031.svd',
+        flash_size: 0x10000,
+        ram_size: 0x3000,
+        maxClockMHz: 56,
+        label: 'STM32U031 (64K/12K)',
+        idcode: 0x459,
+        strict_cm0: true,
+    },
+    // STM32C031 (Nucleo-64 C031C6): Cortex-M0+ @48 MHz, 32K flash /
+    // 12K SRAM. Sizes from boards.txt NUCLEO_C031C6 (32768/12288).
+    // SVD STM32C031.svd (ST 1.20.0, sha256 1a61b003…). RCC seats are
+    // the G0 map verbatim (CFGR@0x08, ENRs@0x34+, CSR1@0x5C=BDCR
+    // fields, CSR2@0x60=CSR fields — g0_layout via RCC_CSR1 key).
+    // DEV_ID 0x453 sourced (stm32c0xx_ll_system.h DEV_ID==0x453
+    // branch documents STM32C031 packages).
+    stm32c031: {
+        svd: 'stm32c031.svd',
+        flash_size: 0x8000,
+        ram_size: 0x3000,
+        maxClockMHz: 48,
+        label: 'STM32C031 (32K/12K)',
+        idcode: 0x453,
+        strict_cm0: true,
+    },
+    // STM32F103C8 (Blue Pill class): clone of the stm32f103cb
+    // record with 64K flash (C8 = medium-density 64K/20K die; same
+    // stm32f103cb.svd superset map, DEV_ID 0x410 medium-density).
+    // blinky_f103 (643 B) fits the 64K window and boots on this
+    // record unchanged (scratch-proven .pw-scratch/finalboards2/).
+    stm32f103c8: {
+        svd: 'stm32f103cb.svd',
+        flash_size: 0x10000,
+        ram_size: 0x5000,
+        maxClockMHz: 72,
+        label: 'STM32F103C8 (64K/20K)',
+        idcode: 0x410,
+        strict_cm3: true,
+    },
+    // STM32F427ZG (generic ZGTx class): Cortex-M4F @180 MHz, 1M
+    // flash / 192K SRAM + 64K CCM. Sizes from Arduino core 2.12.0
+    // boards.txt GENERIC_F427ZGTX (1048576/196608). SVD
+    // STM32F427.svd (ST STM32_SVD 1.20.0, ~/.arduino15/.../STM32F4xx/;
+    // sha256 78e9aea8…). 83 peripherals: F407-class + SAI1/DMA2D, no
+    // LTDC block. DEV_ID 0x419 sourced (stm32f4xx_ll_system.h:
+    // F42xxx/F43xxx = 0x419; the SVD reset word 0x10006411 is a
+    // template error — lib.rs/init_svd_chip pins 0x419). Serial =
+    // USART3 PD8/PD9 on the Nucleo-F4x9 variant sharing this die
+    // family (variant_NUCLEO_F4x9ZI.h); generic variant has no
+    // LED_BUILTIN (BOARD_LED PA6 convention, F405 precedent).
+    stm32f427zg: {
+        svd: 'stm32f427.svd',
+        flash_size: 0x100000,
+        ram_size: 0x30000,
+        maxClockMHz: 180,
+        label: 'STM32F427ZG (1M/192K)',
+        idcode: 0x419,
+        extra_ram: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM (see stm32f407)
+    },
+    // STM32F439ZI (Nucleo-144): Cortex-M4F @180 MHz, 2M flash /
+    // 192K SRAM + 64K CCM. Sizes from boards.txt NUCLEO_F439ZI
+    // (2097152/196608). SVD STM32F439.svd (ST 1.20.0; sha256
+    // e08befc3…). 84 peripherals: F427 + LTDC. DEV_ID 0x419 sourced
+    // (ll_system.h F43xxx note; SVD reset templated 0x411 as above).
+    // LED_GREEN = PB0, Serial = USART3 PD8/PD9
+    // (variant_NUCLEO_F4x9ZI.h/.cpp PeripheralPins_NUCLEO_F4x9ZI.c).
+    stm32f439zi: {
+        svd: 'stm32f439.svd',
+        flash_size: 0x200000,
+        ram_size: 0x30000,
+        maxClockMHz: 180,
+        label: 'STM32F439ZI (2M/192K)',
+        idcode: 0x419,
+        extra_ram: [{ addr: 0x10000000, size: 0x10000 }], // silicon CCM (see stm32f407)
+    },
+    // STM32F410RB (Nucleo-64): Cortex-M4F @100 MHz, 128K flash /
+    // 32K SRAM (minimal F4 die). Sizes from boards.txt
+    // NUCLEO_F410RB (131072/32768). SVD STM32F410.svd (ST 1.20.0;
+    // sha256 881d703a…). 36 peripherals: single ADC, USART1/2/6,
+    // DAC, RNG @0x40080000, LPTIM1; no CAN/ETH/USB/LTDC/CRYP/HASH.
+    // DEV_ID 0x458 sourced (stm32f4xx_ll_system.h F410xx note).
+    // LED_BUILTIN = PA5 (variant_NUCLEO_F410RB.h); Serial = USART2
+    // PA2/PA3 (Nucleo-64 VCP).
+    stm32f410rb: {
+        svd: 'stm32f410.svd',
+        flash_size: 0x20000,
+        ram_size: 0x8000,
+        maxClockMHz: 100,
+        label: 'STM32F410RB (128K/32K)',
+        idcode: 0x458,
+    },
+    // STM32G030C8 (generic C8Tx class): Cortex-M0+ @64 MHz, 64K
+    // flash / 8K SRAM (smallest G0 die). Sizes from boards.txt
+    // GENERIC_G030C8TX (65536/8192). SVD STM32G030.svd (ST 1.20.0;
+    // sha256 7cefaa6f…). 33 peripherals: bare-name RCC registers
+    // (no RCC_CRRCR — G0 flip via the bare IOPENR/PLLSYSCFGR key),
+    // GPIO @0x50000000 A/B/C/D/F, USART1/2, no DAC/COMP/LPTIM.
+    // DEV_ID 0x456 ASSUMPTION (G0 family ID list 0x456/0x460/…; no
+    // local header pins G030 specifically — same caveat class as
+    // the G071 0x460 arm). Generic variant defines no LED_BUILTIN;
+    // Serial = USART1 PA9/PA10 (variant_generic PeripheralPins).
+    stm32g030c8: {
+        svd: 'stm32g030.svd',
+        flash_size: 0x10000,
+        ram_size: 0x2000,
+        maxClockMHz: 64,
+        label: 'STM32G030C8 (64K/8K)',
+        idcode: 0x456,
+        strict_cm0: true,
+    },
+    // STM32G070RB (Nucleo-64): Cortex-M0+ @64 MHz, 128K flash /
+    // 36K SRAM. Sizes from boards.txt NUCLEO_G070RB (131072/36864).
+    // SVD STM32G070.svd (ST 1.20.0; sha256 cf4a4dbb…). 43
+    // peripherals: G030 + DAC/COMP/LPTIM1-2/LPUART/USART3-4/HDMI_CEC/
+    // TIM6/7/15. DEV_ID 0x460 ASSUMPTION (stm32g0xx_ll_system.h pins
+    // G081xx = 0x460; G070 shares the family value class — no local
+    // source pins G070 specifically). LED_BUILTIN = PA5, Serial =
+    // USART2 PA2/PA3 (variant_NUCLEO_G070RB.h, SERIAL_PORT_HARDWARE
+    // Serial2).
+    stm32g070rb: {
+        svd: 'stm32g070.svd',
+        flash_size: 0x20000,
+        ram_size: 0x9000,
+        maxClockMHz: 64,
+        label: 'STM32G070RB (128K/36K)',
+        idcode: 0x460,
+        strict_cm0: true,
+    },
+    // STM32L496ZG (Nucleo-144): Cortex-M4F @80 MHz, 1M flash /
+    // 320K SRAM. Sizes from Arduino core 2.12.0 boards.txt
+    // NUCLEO_L496ZG (1048576/327680). SVD STM32L496.svd (ST
+    // STM32_SVD 1.20.0, ~/.arduino15/.../STM32L4xx/; sha256
+    // 452aec74…, vendored in §298). 77 peripherals: the L476
+    // census plus CAN2/DMA2D/GPIOI/HASH/I2C4 (same bases for the
+    // shared blocks). DEV_ID 0x462 ASSUMPTION (next in the L4
+    // sequence after L476 0x461; stm32l4xx_ll_system.h defines
+    // only the DEV_ID field mask — no local source pins the L496
+    // numeric; lib.rs arm carries the same caveat).
+    // LED_BUILTIN = PC7 (variant_NUCLEO_L496ZG.h); the bare-metal
+    // proof blinky drives PC7 over USART2 PA2/PA3 (the §298
+    // Espruino L496GDiscovery console shape).
+    stm32l496: {
+        svd: 'stm32l496.svd',
+        flash_size: 0x100000,
+        ram_size: 0x50000,
+        maxClockMHz: 80,
+        label: 'STM32L496ZG (1M/320K)',
+        idcode: 0x462,
+    },
 };
 
 // Firmware preset -> board. Anything absent here runs as stm32f407
@@ -657,6 +831,11 @@ export const BOARD_OF_FIRMWARE = {
     blinky_nucleo_f401: 'stm32f401',
     blinky_nucleo_f411: 'stm32f411',
     blinky_f429: 'stm32f429',
+    blinky_f427: 'stm32f427zg',
+    blinky_f439: 'stm32f439zi',
+    blinky_f410: 'stm32f410rb',
+    blinky_g030: 'stm32g030c8',
+    blinky_g070: 'stm32g070rb',
     blinky_f746: 'stm32f746',
     blinky_wb55: 'stm32wb55',
     blinky_f103: 'stm32f103cb',
@@ -680,6 +859,7 @@ export const BOARD_OF_FIRMWARE = {
     fpdp_h743: 'stm32h743zi',
     blinky_f207: 'stm32f207',
     blinky_l476: 'stm32l476',
+    blinky_l496: 'stm32l496',
     blinky_f303: 'stm32f303',
     blinky_f407ve: 'stm32f407ve',
     blinky_f407ze: 'stm32f407ve',
@@ -782,6 +962,31 @@ export const BOARD_LED = {
     // Nucleo-144 N657X0 LED_GREEN = PG0 (MicroPython NUCLEO_N657X0
     // pins.csv: LED_GREEN,PG0; LED_RED PG10, LED_BLUE PG8).
     stm32n657x0: { bank: 6, pin: 0, label: 'PG0' },
+    // Nucleo-class L052R8T LED_GREEN = PA5 (variant_NUCLEO_L053R8.h,
+    // same L052R(6-8)T variant dir).
+    stm32l052: { bank: 0, pin: 5, label: 'PA5' },
+    // No canonical U031 board LED (generic variant defines no
+    // LED_BUILTIN); PA5 follows the blinky shape used for proofs.
+    stm32u031: { bank: 0, pin: 5, label: 'PA5' },
+    // Nucleo C031C6 LED_GREEN = PA5 (variant_NUCLEO_C031C6.h).
+    stm32c031: { bank: 0, pin: 5, label: 'PA5' },
+    // Blue Pill C8 clone: PC13 as on stm32f103cb above.
+    stm32f103c8: { bank: 2, pin: 13, label: 'PC13' },
+    // Generic F427ZG has no LED_BUILTIN; PA6 follows the F405RG
+    // convention (the fam blinky proof toggles PA5).
+    stm32f427zg: { bank: 0, pin: 6, label: 'PA6' },
+    // Nucleo-F439ZI LED_GREEN = PB0 (variant_NUCLEO_F4x9ZI.h).
+    stm32f439zi: { bank: 1, pin: 0, label: 'PB0' },
+    // Nucleo-F410RB LED_BUILTIN = PA5 (variant_NUCLEO_F410RB.h).
+    stm32f410rb: { bank: 0, pin: 5, label: 'PA5' },
+    // Generic G030C8 defines no LED_BUILTIN; PA5 follows the
+    // blinky_g030 proof pin.
+    stm32g030c8: { bank: 0, pin: 5, label: 'PA5' },
+    // Nucleo-G070RB LED_BUILTIN = PA5 (variant_NUCLEO_G070RB.h).
+    stm32g070rb: { bank: 0, pin: 5, label: 'PA5' },
+    // Nucleo-L496ZG LED_BUILTIN = PC7 (variant_NUCLEO_L496ZG.h:
+    // "LED_GREEN = PC7"; the blinky_l496 proof toggles PC7).
+    stm32l496: { bank: 2, pin: 7, label: 'PC7' },
 };
 
 // Nucleo-64 variants on the F401/F411 maps drive Arduino D13 = PA5, not the
@@ -816,6 +1021,11 @@ export const BOARDS_OF_FIRMWARE = {
     blinky_f411: ['stm32f411'],
     blinky_nucleo_f411: ['stm32f411'],
     blinky_f429: ['stm32f429'],
+    blinky_f427: ['stm32f427zg'],
+    blinky_f439: ['stm32f439zi'],
+    blinky_f410: ['stm32f410rb'],
+    blinky_g030: ['stm32g030c8'],
+    blinky_g070: ['stm32g070rb'],
     blinky_f446: ['stm32f446re'],
     blinky_f412: ['stm32f412ce'],
     blinky_f417: ['stm32f417ig'],
@@ -839,6 +1049,7 @@ export const BOARDS_OF_FIRMWARE = {
     fpdp_h743: ['stm32h743zi'],
     blinky_f207: ['stm32f207'],
     blinky_l476: ['stm32l476'],
+    blinky_l496: ['stm32l496'],
     blinky_f303: ['stm32f303'],
     blinky_f407g: ['stm32f407'],
     blinky_f407ve: ['stm32f407ve', 'stm32f407'],

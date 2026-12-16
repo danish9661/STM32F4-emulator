@@ -23,7 +23,7 @@ const emu = await createEmulator({
 });
 const hx = (v) => '0x' + (v >>> 0).toString(16);
 let uart = '';
-const step = (n = 20000) => { emu.step(n); uart += emu.drainUart().toString(); };
+const step = (n = Number(process.env.STEP_N || 20000)) => { emu.step(n); uart += emu.drainUart().toString(); };
 function fail(m) {
   console.error('CDC FAIL:', m);
   const regs = emu.getRegisters();

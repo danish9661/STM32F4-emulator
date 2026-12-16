@@ -274,7 +274,10 @@ impl Rtc {
                 // second; date borrow is out of scope — seconds field
                 // only, matching the model's second-granularity time).
                 let pred = (self.prer & 0x7FFF) + 1;
-                self.ssr = (self.ssr & !0x7FFF) | ((pred + ssr - subfs) & 0x7FFF);
+                // Wrapping borrow within PREDIV_S range (mod 0x8000):
+                // pred+ssr can be < subfs for guest-programmed SHIFTR —
+                // wrapping_sub is the mod-2^15 result, never panics.
+                self.ssr = (self.ssr & !0x7FFF) | (pred.wrapping_add(ssr).wrapping_sub(subfs) & 0x7FFF);
                 self.tr = bcd_dec_tr(self.tr);
             }
         }
@@ -789,6 +792,22 @@ mod tests {
         assert_eq!(r.isr & (1 << 5), 1 << 5, "RSF latches on shift");
         r.write(&sys, 0x2C, 1 << 31); // ADD1S
         assert_eq!(r.tr & 0x7F, 0x50, "ADD1S: seconds back to 50");
+    }
+
+    // MMIO-fuzz regression pin (AGENTS §280): SHIFTR borrow with
+    // PREDIV_S=0 (pred=1), SSR=0, SUBFS=0x7FFF used to subtract-overflow
+    // (debug panic); wrapping result is (1-0x7FFF) mod 0x8000 = 2.
+    #[test]
+    fn shiftr_borrow_wraps_without_overflow() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Rtc::new("RTC").unwrap();
+        let r = boxed.as_any_mut().downcast_mut::<Rtc>().unwrap();
+        r.write(&sys, 0x0C, 0);
+        r.write(&sys, 0x10, 0); // PRER PREDIV_S = 0 -> pred = 1
+        r.write(&sys, 0x00, 0x0012_3050);
+        r.write(&sys, 0x28, 0); // SSR = 0
+        r.write(&sys, 0x2C, 0x7FFF); // SUBFS max: borrow wraps mod 0x8000
+        assert_eq!(r.ssr & 0x7FFF, 2, "wrapped SSR sub-seconds");
     }
 
     // BKPR0..19 storage round-trips; a filtered tamper event erases all

@@ -1,6 +1,6 @@
 // DMA2D Chrom-ART test (F429 only): register-to-memory fill, mem-to-mem
 // copy, pixel-format conversion, alpha blend, and line-offset stride.
-// Completion runs through the real path: START -> JS blit -> TCIF + IRQ56,
+// Completion runs through the real path: START -> JS blit -> TCIF + IRQ90,
 // whose ISR write-1-clears the flag and counts. All checks print OK;
 // any timeout or mismatch prints FAIL and stops.
 #define RCC_BASE      0x40023800
@@ -23,6 +23,7 @@
 #define DMA2D_NLR     (*(volatile unsigned int *)(DMA2D_BASE + 0x44))
 
 #define NVIC_ISER1    (*(volatile unsigned int *)0xE000E104)
+#define NVIC_ISER2    (*(volatile unsigned int *)0xE000E108)
 
 static volatile unsigned int dma2d_irqs = 0;
 
@@ -76,7 +77,7 @@ int main(void) {
     uart_puts("=== DMA2D Test ===\r\n");
 
     RCC_AHB1ENR |= (1u << 23); // DMA2DEN
-    NVIC_ISER1 |= (1u << 24);  // IRQ56 = DMA2D
+    NVIC_ISER2 |= (1u << 26);  // IRQ90 = DMA2D (CMSIS DMA2D_IRQn)
 
     // T1: register-to-memory solid red fill, 64x32 ARGB8888.
     DMA2D_OMAR = (unsigned int)frame1;

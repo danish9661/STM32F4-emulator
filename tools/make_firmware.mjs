@@ -70,6 +70,11 @@ const firmwares = [
     ['blinky_f417', 'firmware/blinky/blinky_f417.bin', 'blinky_f417.bin'],
     ['blinky_f413', 'firmware/blinky/blinky_f413.bin', 'blinky_f413.bin'],
     ['blinky_f405', 'firmware/blinky/blinky_f405.bin', 'blinky_f405.bin'],
+    ['blinky_f427', 'firmware/blinky/blinky_f427.bin', 'blinky_f427.bin'],
+    ['blinky_f439', 'firmware/blinky/blinky_f439.bin', 'blinky_f439.bin'],
+    ['blinky_f410', 'firmware/blinky/blinky_f410.bin', 'blinky_f410.bin'],
+    ['blinky_g030', 'firmware/blinky_g030/blinky_g030.bin', 'blinky_g030.bin'],
+    ['blinky_g070', 'firmware/blinky_g070/blinky_g070.bin', 'blinky_g070.bin'],
     // board variants (own link scripts/sizes/LEDs; VE/ZE share the stock bin)
     ['blinky_f401', 'firmware/blinky_f401/blinky_f401.bin', 'blinky_f401.bin'],
     ['blinky_f411', 'firmware/blinky_f411/blinky_f411.bin', 'blinky_f411.bin'],
@@ -96,6 +101,10 @@ const firmwares = [
     // (auxiliary bundle entry — only booted as CPU2 of h745_dual_test).
     ['h745_dual_test', 'firmware/h745_cm7/h745_cm7.bin', 'h745_cm7.bin'],
     ['h745_cm4', 'firmware/h745_cm4/h745_cm4.bin', 'h745_cm4.bin'],
+    // WB55 dual-core pair: wb55_dual_cm4 is CPU1; wb55_dual_cm0p is
+    // the CM0+ CPU2 image test_wb55_dual.mjs loads at 0x08080000.
+    ['wb55_dual_cm4', 'firmware/wb55_dual_cm4/wb55_dual_cm4.bin', 'wb55_dual_cm4.bin'],
+    ['wb55_dual_cm0p', 'firmware/wb55_dual_cm0p/wb55_dual_cm0p.bin', 'wb55_dual_cm0p.bin'],
     ['blinky_f469', 'firmware/blinky_f469/blinky_f469.bin', 'blinky_f469.bin'],
     ['blinky_f769', 'firmware/blinky_f769/blinky_f769.bin', 'blinky_f769.bin'],
     ['blinky_h742', 'firmware/blinky_h742/blinky_h742.bin', 'blinky_h742.bin'],
@@ -104,6 +113,7 @@ const firmwares = [
     ['fpdp_h743', 'firmware/fpdp_h743/fpdp_h743.bin', 'fpdp_h743.bin'],
     ['blinky_f207', 'firmware/blinky_f207/blinky_f207.bin', 'blinky_f207.bin'],
     ['blinky_l476', 'firmware/blinky_l476/blinky_l476.bin', 'blinky_l476.bin'],
+    ['blinky_l496', 'firmware/blinky_l496/blinky_l496.bin', 'blinky_l496.bin'],
     ['blinky_f303', 'firmware/blinky_f303/blinky_f303.bin', 'blinky_f303.bin'],
     ['blinky_f407ve', 'firmware/blinky/blinky.bin', 'blinky.bin'],
     ['blinky_f407ze', 'firmware/blinky/blinky.bin', 'blinky.bin'],
@@ -205,6 +215,8 @@ const firmwares = [
     ['mpu_test', 'firmware/mpu_test/mpu_test.bin', 'mpu_test.bin'],
     // USB OTG FS device: CDC-ACM echo, enumerated by a harness host
     ['usb_cdc_test', 'firmware/usb_cdc_test/usb_cdc_test.bin', 'usb_cdc_test.bin'],
+    // USB OTG FS host DMA: FHMOD bulk IN/OUT through HDMA guest-RAM moves
+    ['usb_host_dma_test', 'firmware/usb_host_dma_test/usb_host_dma_test.bin', 'usb_host_dma_test.bin'],
     ['usb_hid_test', 'firmware/usb_hid_test/usb_hid_test.bin', 'usb_hid_test.bin'],
     ['usb_msc_test', 'firmware/usb_msc_test/usb_msc_test.bin', 'usb_msc_test.bin'],
     // USB CDC LIVE echo: same enum, echo loop never ends (console serial-input peer)

@@ -106,6 +106,37 @@ pub struct Pwr {
     u5_layout: bool,
     u5_vosr: u32,
     u5_tail: [u32; 16],
+    /// STM32H5 reseating (stm32h563.svd / stm32h573.svd PWR @0x44020800;
+    /// set from SVD content by `from_svd` — a PWR block defining
+    /// PWR_VOSCR+PWR_VOSSR; N6 also spells a VOSCR but at +0x20 with
+    /// packed status, no VOSSR). Seats: PMCR@0x00 (reset SVOS=0b11 ->
+    /// 0xC), PMSR@0x04 (STOPF@5/SBF@6 from the csr latch), VOSCR@0x10
+    /// (VOS[5:4] stored; a change re-arms the VOS settle window),
+    /// VOSSR@0x14 (reset 0x8 = VOSRDY@3; after a VOSCR write + settle:
+    /// VOSRDY@3 + ACTVOSRDY@13 + ACTVOS[15:14]=requested VOS),
+    /// BDCR@0x20/DBPCR@0x24 verbatim, BDSR@0x28 (BRRDY@16 composed
+    /// after the BREN settle window), UCPDR@0x2C/SCCR@0x30/VMCR@0x34/
+    /// USBSCR@0x38 verbatim, VMSR@0x3C composed (PVDO@22 F4 law,
+    /// AVDO@19 follows AVDEN, USB33RDY@24 follows USB33DEN/SV,
+    /// VDDIO2RDY@20 = 1 rail present), WUSCR@0x40 (CWUF1 w1c clears
+    /// the wakeup latch), WUSR@0x44 (WUF1@0), WUCR@0x48/IORETR@0x50
+    /// verbatim, SECCFGR@0x100/PRIVCFGR@0x104 verbatim stores.
+    /// Zephyr nucleo_h563zi clock init polls VOSSR.VOSRDY after its
+    /// VOSCR write and spins forever on the F4 seats (+0x10/+0x14 = 0).
+    h5_layout: bool,
+    h5_pmcr: u32,
+    h5_voscr: u32,
+    h5_vos_written: bool,
+    h5_bdcr: u32,
+    h5_dbpcr: u32,
+    h5_ucpdr: u32,
+    h5_sccr: u32,
+    h5_vmcr: u32,
+    h5_usbscr: u32,
+    h5_wucr: u32,
+    h5_ioretr: u32,
+    h5_seccfgr: u32,
+    h5_privcfgr: u32,
 }
 // PVD/VOSRDY model note: PLS[7:5] is observable — PVDO (CSR bit 2) follows
 // it against a fixed emulated supply. The emulator has no analog rail, so
@@ -140,6 +171,20 @@ impl Default for Pwr {
             u5_layout: false,
             u5_vosr: 0,
             u5_tail: [0; 16],
+            h5_layout: false,
+            h5_pmcr: 0,
+            h5_voscr: 0,
+            h5_vos_written: false,
+            h5_bdcr: 0,
+            h5_dbpcr: 0,
+            h5_ucpdr: 0,
+            h5_sccr: 0,
+            h5_vmcr: 0,
+            h5_usbscr: 0,
+            h5_wucr: 0,
+            h5_ioretr: 0,
+            h5_seccfgr: 0,
+            h5_privcfgr: 0,
         }
     }
 }
@@ -192,6 +237,15 @@ impl Pwr {
     /// PWR_VOSR present, no SR1). See the field doc for the seat map.
     pub fn set_u5_layout(&mut self, v: bool) { self.u5_layout = v; }
     pub fn u5_layout(&self) -> bool { self.u5_layout }
+
+    /// STM32H5 reseating flip (SVD-content detection in `from_svd`:
+    /// PWR_VOSCR+PWR_VOSSR present). Seeds the PMCR reset value
+    /// (SVOS[3:2] = 0b11 -> 0xC per SVD).
+    pub fn set_h5_layout(&mut self, v: bool) {
+        if v && !self.h5_layout { self.h5_pmcr = 0xC; }
+        self.h5_layout = v;
+    }
+    pub fn h5_layout(&self) -> bool { self.h5_layout }
 
     /// G4 SR1 view: WUF1 (bit0) <- csr WUF, SBF (bit8) <- csr SBF,
     /// WUFI (bit15) <- any wakeup flag present.
@@ -418,6 +472,60 @@ impl Peripheral for Pwr {
                 _ => 0,
             };
         }
+        if self.h5_layout {
+            use crate::system::instruction_count;
+            let vos_ready = !self.stop_regulator
+                && instruction_count() >= self.vos_settle_until;
+            return match offset {
+                0x00 => self.h5_pmcr,
+                // PMSR: STOPF@5 mirrors the wakeup latch (csr0), SBF@6
+                // the standby latch (csr1).
+                0x04 => (((self.csr & 1) << 5) | (((self.csr >> 1) & 1) << 6)),
+                0x10 => self.h5_voscr,
+                // VOSSR: reset leaf = VOSRDY@3 only (SVD 0x8). After a
+                // VOSCR write settles: VOSRDY + ACTVOSRDY + ACTVOS.
+                0x14 => {
+                    let mut v = 0u32;
+                    if vos_ready {
+                        v |= 1 << 3;
+                        if self.h5_vos_written {
+                            v |= 1 << 13;
+                            v |= (((self.h5_voscr >> 4) & 3) << 14);
+                        }
+                    }
+                    v
+                }
+                0x20 => self.h5_bdcr,
+                0x24 => self.h5_dbpcr,
+                // BDSR: BRRDY@16 once BREN's settle window elapses.
+                0x28 => {
+                    if self.h5_bdcr & 1 != 0 && instruction_count() >= self.bren_settle_until {
+                        1 << 16
+                    } else { 0 }
+                }
+                0x2C => self.h5_ucpdr,
+                0x30 => self.h5_sccr,
+                0x34 => self.h5_vmcr,
+                0x38 => self.h5_usbscr,
+                // VMSR: PVDO@22 (F4 law: 1 while PVDE=0), AVDO@19
+                // follows AVDEN@8, VDDIO2RDY@20 = 1 (rail present),
+                // USB33RDY@24 follows USB33DEN/SV in USBSCR.
+                0x3C => {
+                    let mut v = 1 << 20;
+                    if self.h5_vmcr & 1 == 0 { v |= 1 << 22; }
+                    if self.h5_vmcr & (1 << 8) != 0 { v |= 1 << 19; }
+                    if self.h5_usbscr & ((1 << 24) | (1 << 25)) != 0 { v |= 1 << 24; }
+                    v
+                }
+                0x40 => 0, // WUSCR write-only clear
+                0x44 => self.csr & 1, // WUSR WUF1@0
+                0x48 => self.h5_wucr,
+                0x50 => self.h5_ioretr,
+                0x100 => self.h5_seccfgr,
+                0x104 => self.h5_privcfgr,
+                _ => 0,
+            };
+        }
         match offset {
             0x00 => self.cr,
             // CSR: live PVD/VOSRDY/overdrive bits ORed over the latched
@@ -594,6 +702,52 @@ impl Peripheral for Pwr {
                     self.u5_tail[((offset - 0x10) / 4) as usize] = value;
                 }
                 _ => {}
+            }
+            return;
+        }
+        if self.h5_layout {
+            match offset {
+                // PMCR writables: LPMS@0, SVOS@2-3, FLPS@9, BOOSTE@12,
+                // ETHERNETSO@16, SRAM3SO@23, SRAM2_16SO@24,
+                // SRAM2_48SO@25, SRAM1SO@26 (CSSF/AVD_READY read-only).
+                0x00 => {
+                    const PMCR_MASK: u32 = 1 | (3 << 2) | (1 << 9) | (1 << 12)
+                        | (1 << 16) | (1 << 23) | (7 << 24);
+                    self.h5_pmcr = value & PMCR_MASK;
+                }
+                // VOSCR: VOS[5:4]; a change re-arms the settle window
+                // (VOSSR reads 0 until it elapses).
+                0x10 => {
+                    use crate::system::instruction_count;
+                    let old_vos = (self.h5_voscr >> 4) & 3;
+                    self.h5_voscr = value & (3 << 4);
+                    self.h5_vos_written = true;
+                    if ((value >> 4) & 3) != old_vos {
+                        self.vos_settle_until = instruction_count().wrapping_add(1_000);
+                    }
+                }
+                0x20 => {
+                    use crate::system::instruction_count;
+                    let old_bren = self.h5_bdcr & 1;
+                    self.h5_bdcr = value;
+                    if old_bren == 0 && self.h5_bdcr & 1 != 0 {
+                        self.bren_settle_until = instruction_count().wrapping_add(1_000);
+                    }
+                }
+                0x24 => { self.h5_dbpcr = value; }
+                0x2C => { self.h5_ucpdr = value; }
+                0x30 => { self.h5_sccr = value; }
+                0x34 => { self.h5_vmcr = value; }
+                0x38 => { self.h5_usbscr = value; }
+                // WUSCR: CWUF1@0 clears the wakeup latch.
+                0x40 => {
+                    if value & 1 != 0 { self.csr &= !(1 << 0); }
+                }
+                0x48 => { self.h5_wucr = value; }
+                0x50 => { self.h5_ioretr = value; }
+                0x100 => { self.h5_seccfgr = value; }
+                0x104 => { self.h5_privcfgr = value; }
+                _ => {} // PMSR/VOSSR/BDSR/VMSR/WUSR are read-only status
             }
             return;
         }

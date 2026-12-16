@@ -161,7 +161,7 @@ impl Scb {
     /// live `cpacr` field IS the current state's bank (tz_swap_cpacr
     /// exchanges it with `cpacr_ns` on transitions), so the view is
     /// a mask on the live field, never the banked copy.
-    fn cpacr_view(&self) -> u32 {
+    pub(crate) fn cpacr_view(&self) -> u32 {
         if crate::system::tz_active() && !crate::system::current_secure() {
             self.cpacr & self.nsacr_spread()
         } else {

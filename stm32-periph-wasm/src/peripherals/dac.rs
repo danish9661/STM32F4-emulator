@@ -64,6 +64,13 @@ pub struct Dac {
     tri_cnt2: u16,
     tri_dir1: bool,
     tri_dir2: bool,
+    /// Fresh-sample staged flags for the routed (timer-TRGO) trigger
+    /// path: set by any DHR write (DMA beats land here via the JS
+    /// drain, CPU writes likewise — documented simplification),
+    /// cleared when a trigger converts the sample. DMAEN triggers
+    /// with nothing staged latch DMAUDR (RM0090 §13.5).
+    staged1: bool,
+    staged2: bool,
 }
 
 impl Default for Dac {
@@ -87,6 +94,7 @@ impl Default for Dac {
             tri_cnt1: 0, tri_cnt2: 0,
             tri_dir1: true,
             tri_dir2: true,
+            staged1: false, staged2: false,
         }
     }
 }
@@ -222,7 +230,16 @@ impl Dac {
             return; // DOR holds (no fresh sample — silicon stalls it)
         }
         self.advance_waveform(ch);
-        if ch == 1 { self.update_dor1(); } else { self.update_dor2(); }
+        if ch == 1 { self.update_dor1(); self.staged1 = false; } else { self.update_dor2(); self.staged2 = false; }
+    }
+
+    /// Routed timer-TRGO arrival (TIM6/TIM8/TIM7/TIM5/TIM2/TIM4 update
+    /// pulses fan out here from `tim::route_trgo`): the staged-sample
+    /// question is answered from the DHR-write flags above, unlike
+    /// the harness-driven `hw_trigger` whose caller supplies it.
+    pub fn hw_trigger_routed(&mut self, ch: u8, src: u8) {
+        let staged = if ch == 1 { self.staged1 } else { self.staged2 };
+        self.hw_trigger(ch, src, staged);
     }
 
     fn advance_waveform(&mut self, ch: u8) {
@@ -305,12 +322,12 @@ impl Peripheral for Dac {
                 if value & 1 != 0 { self.advance_waveform(1); self.update_dor1(); }
                 if value & (1 << 1) != 0 { self.advance_waveform(2); self.update_dor2(); }
             }
-            0x08 => { self.dhr12r1 = value & 0xFFF; self.in1 = value & 0xFFF; if !self.ten1() { self.update_dor1(); } }
-            0x0C => { self.dhr12l1 = value & 0xFFF0; self.in1 = (value >> 4) & 0xFFF; if !self.ten1() { self.update_dor1(); } }
-            0x10 => { self.dhr8r1 = value & 0xFF; self.in1 = (value & 0xFF) << 4; if !self.ten1() { self.update_dor1(); } }
-            0x14 => { self.dhr12r2 = value & 0xFFF; self.in2 = value & 0xFFF; if !self.ten2() { self.update_dor2(); } }
-            0x18 => { self.dhr12l2 = value & 0xFFF0; self.in2 = (value >> 4) & 0xFFF; if !self.ten2() { self.update_dor2(); } }
-            0x1C => { self.dhr8r2 = value & 0xFF; self.in2 = (value & 0xFF) << 4; if !self.ten2() { self.update_dor2(); } }
+            0x08 => { self.dhr12r1 = value & 0xFFF; self.in1 = value & 0xFFF; self.staged1 = true; if !self.ten1() { self.update_dor1(); } }
+            0x0C => { self.dhr12l1 = value & 0xFFF0; self.in1 = (value >> 4) & 0xFFF; self.staged1 = true; if !self.ten1() { self.update_dor1(); } }
+            0x10 => { self.dhr8r1 = value & 0xFF; self.in1 = (value & 0xFF) << 4; self.staged1 = true; if !self.ten1() { self.update_dor1(); } }
+            0x14 => { self.dhr12r2 = value & 0xFFF; self.in2 = value & 0xFFF; self.staged2 = true; if !self.ten2() { self.update_dor2(); } }
+            0x18 => { self.dhr12l2 = value & 0xFFF0; self.in2 = (value >> 4) & 0xFFF; self.staged2 = true; if !self.ten2() { self.update_dor2(); } }
+            0x1C => { self.dhr8r2 = value & 0xFF; self.in2 = (value & 0xFF) << 4; self.staged2 = true; if !self.ten2() { self.update_dor2(); } }
             // Dual synchronous writes split into both channels
             // (RM0090: 12RD ch1 bits11:0 / ch2 bits27:16; 12LD ch1
             // bits15:4 / ch2 bits31:16-lane; 8RD ch1 bits7:0 / ch2 15:8).
@@ -318,6 +335,7 @@ impl Peripheral for Dac {
                 self.dhr12rd = value;
                 self.dhr12r1 = value & 0xFFF; self.in1 = value & 0xFFF;
                 self.dhr12r2 = (value >> 16) & 0xFFF; self.in2 = (value >> 16) & 0xFFF;
+                self.staged1 = true; self.staged2 = true;
                 if !self.ten1() { self.update_dor1(); }
                 if !self.ten2() { self.update_dor2(); }
             }
@@ -325,6 +343,7 @@ impl Peripheral for Dac {
                 self.dhr12ld = value;
                 self.dhr12l1 = value & 0xFFF0; self.in1 = (value >> 4) & 0xFFF;
                 self.dhr12l2 = value & 0xFFF0_0000; self.in2 = (value >> 20) & 0xFFF;
+                self.staged1 = true; self.staged2 = true;
                 if !self.ten1() { self.update_dor1(); }
                 if !self.ten2() { self.update_dor2(); }
             }
@@ -332,6 +351,7 @@ impl Peripheral for Dac {
                 self.dhr8rd = value;
                 self.dhr8r1 = value & 0xFF; self.in1 = (value & 0xFF) << 4;
                 self.dhr8r2 = (value >> 8) & 0xFF; self.in2 = ((value >> 8) & 0xFF) << 4;
+                self.staged1 = true; self.staged2 = true;
                 if !self.ten1() { self.update_dor1(); }
                 if !self.ten2() { self.update_dor2(); }
             }

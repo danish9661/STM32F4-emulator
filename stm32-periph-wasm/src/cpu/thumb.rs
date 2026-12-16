@@ -1321,8 +1321,15 @@ fn fault(c: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16,
     // path) take the UsageFault ladder — vector 6 when SHCSR
     // USGFAULTENA is set, else HardFault escalation — instead of the
     // loud halt. r15 still holds pc|1 (no `adv` yet), so the take is
-    // precise at the faulting instruction, like silicon.
+    // precise at the faulting instruction, like silicon. Undefined
+    // encodings latch UFSR.UNDEFINSTR (CFSR bit 16) before the take
+    // (rsemu v7m Trap::UNDEFINED status; silicon law) — BKPT-shaped
+    // halfwords (BE00, len 2) keep their pre-existing no-latch path.
     if c.m3_strict {
+        if !(l == 2 && (op1 & 0xFF00) == 0xBE00) {
+            let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+            sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 16));
+        }
         c.raise_sync(sys, mem, Cpu::usage_target(sys));
         return c.fault.is_none();
     }
@@ -3465,10 +3472,10 @@ fn m3_unsupported(o1: u32, o2: u32) -> bool {
     if (0xEC00..=0xEFFF).contains(&o1) || (o1 & 0xFF00) == 0xFE00 {
         return true;
     }
-    // TBB/TBH: E8D0|Rn + F000/F010 table op2.
-    if (o1 & 0x0FF0) == 0x08D0 && ((o2 & 0xFFF0) == 0xF000 || (o2 & 0xFFF0) == 0xF010) {
-        return true;
-    }
+    // NOTE: TBB/TBH (E8D0|Rn + F000/F010) are ARMv7-M instructions and
+    // stay legal under m3_strict (GNU as -mcpu=cortex-m3 accepts them,
+    // rsemu v7m exec.rs TableBranch; an earlier "M4-only" reading was
+    // wrong and HardFaulted real F100/F103 guests at their jump tables).
     // FB multiply space: DSP-extension ops 1-4 wholesale; op 12 only
     // the SMLALD sub-form (sub==0xC; plain SMLAL stays legal); op 13
     // only the non-SDIV shape (SMLSLD; the F:F shape is SDIV).
@@ -3479,6 +3486,13 @@ fn m3_unsupported(o1: u32, o2: u32) -> bool {
             13 => (o2 & 0xF0F0) != 0xF0F0,
             _ => false,
         };
+    }
+    // SSAT16/USAT16 (op 10010/11010 with imm3:imm2 shift == 0) are
+    // ARMv7E-M DSP-extension only; on ARMv7-M the SSAT/USAT decode
+    // (sh=1, shift=0, !HaveDSPExt) is UNDEFINED (DDI0403E A7-415).
+    let sh = (((o2 >> 12) & 0x7) << 2) | ((o2 >> 6) & 0x3);
+    if o2 < 0x8000 && sh == 0 && ((o1 & 0xFFE0) == 0xF320 || (o1 & 0xFFF0) == 0xF3A0) {
+        return true;
     }
     false
 }
@@ -3551,10 +3565,9 @@ fn mve_advance_vpt(cpu: &mut Cpu) {
 /// CPACR + FPEXC.EN + FPCCR.USER, else the NOCP UsageFault ladder.
 /// Returns Some(result) when the caller must return immediately.
 fn mve_gate(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut FlatMemory, pc: u32, op1: u16, op2: u16) -> Option<bool> {
-    let cpacr_ok = sys.p.read(sys, 0xE000ED88, 4) & 0x00F0_0000 == 0x00F0_0000;
-    let fpccr = sys.p.read(sys, 0xE000EF34, 4);
-    let user_ok = crate::system::current_privileged() || fpccr & 2 != 0;
-    if !cpacr_ok || !sys.p.fpu_fpexc_en() || !user_ok {
+    let (cpacr_ok, fpexc_en, fpccr_user) = sys.p.fpu_gate_fast();
+    let user_ok = crate::system::current_privileged() || fpccr_user;
+    if !cpacr_ok || !fpexc_en || !user_ok {
         let cfsr = sys.p.read(sys, 0xE000ED28, 4);
         sys.p.write(sys, 0xE000ED28, 4, cfsr | 0x0008_0000);
         if !cpu.deliver_irqs {
@@ -5888,7 +5901,8 @@ pub fn exec32(
         // Cortex-M3 strict: the M4-only surfaces are undefined on the
         // ARMv7-M base profile — the whole VFP coprocessor space
         // (decoder arm: o1 in EC00-EFFF, plus the FE00 rounding-VCVT
-        // space), TBB/TBH, and the DSP-extension multiply families
+        // space) and the DSP-extension multiply families
+        // (TBB/TBH are ARMv7-M and stay legal — see m3_unsupported)
         // (FB ops 1-4 = SMLAXY/SMULXY, SMLAD/SMUAD, SMLAW/SMULW,
         // SMLSD/SMUSD; op 12 sub==0xC = SMLALD; op 13 non-SDIV shape =
         // SMLSLD). SDIV/UDIV (ops 9/13 F:F shapes), SMLAL/UMLAL/UMAAL,
@@ -6053,6 +6067,27 @@ pub fn exec32(
             let sat = ((o2 & 0x1F) + 1) as u32;
             let sh = (((o2 >> 12) & 0x7) << 2) | ((o2 >> 6) & 0x3);
             let a = rr(cpu, (o1 & 0xF) as usize, pc);
+            if (o1 >> 5) & 1 == 1 && sh == 0 && (o2 & 0x30) == 0 {
+                // SSAT16 (DDI0403E A7-416, ARMv7E-M; GAS: ssat16
+                // r4,#8,r0 = F320 0407): the ASR#0 encoding saturates
+                // each signed halfword independently to sat_imm[3:0]+1
+                // bits, sign-extended per half; Q if either saturates.
+                // (Previously executed as SSAT32 ASR#0 — wrong word.)
+                let sat16 = (o2 & 0xF) + 1;
+                let (lo_b, hi_b): (i64, i64) =
+                    (-(1i64 << (sat16 - 1)), (1i64 << (sat16 - 1)) - 1);
+                let sat_half = |v: i64| {
+                    ((v.clamp(lo_b, hi_b) as u32) & 0xFFFF, v < lo_b || v > hi_b)
+                };
+                let (lo_r, lo_sat) = sat_half(a as u16 as i16 as i64);
+                let (hi_r, hi_sat) = sat_half((a >> 16) as u16 as i16 as i64);
+                if lo_sat || hi_sat {
+                    cpu.regs.xpsr |= 0x08000000; // Q sticky
+                }
+                cpu.regs.r[((o2 >> 8) & 0xF) as usize] = (hi_r << 16) | lo_r;
+                adv(cpu, pc, 4);
+                return true;
+            }
             let v = if (o1 >> 5) & 1 == 0 {
                 a.wrapping_shl(sh)
             } else {
@@ -6071,6 +6106,30 @@ pub fn exec32(
             cpu.regs.r[((o2 >> 8) & 0xF) as usize] = r;
             adv(cpu, pc, 4);
             return true;
+        }
+        if o1 & 0xFFF0 == 0xF3A0 && o2 < 0x8000 {
+            // USAT16 (DDI0403E A7-491, ARMv7E-M; GAS: usat16 r4,#8,r0 =
+            // F3A0 0408): op=11010 with imm3:imm2 shift == 0 and hw2
+            // bits[5:4]==0 saturates each *signed* halfword to the
+            // unsigned range [0, 2^sat_imm-1], zero-extended; Q if
+            // either half saturates. Other F3A0 shapes keep the F3
+            // misc block's fault fate below (LLVM: <unknown>).
+            let sh = (((o2 >> 12) & 0x7) << 2) | ((o2 >> 6) & 0x3);
+            if sh == 0 && (o2 & 0x30) == 0 {
+                let a = rr(cpu, (o1 & 0xF) as usize, pc);
+                let max = (1i64 << ((o2 & 0xF) as u32)) - 1;
+                let sat_half = |v: i64| {
+                    ((v.clamp(0, max) as u32) & 0xFFFF, v < 0 || v > max)
+                };
+                let (lo_r, lo_sat) = sat_half(a as u16 as i16 as i64);
+                let (hi_r, hi_sat) = sat_half((a >> 16) as u16 as i16 as i64);
+                if lo_sat || hi_sat {
+                    cpu.regs.xpsr |= 0x08000000; // Q sticky
+                }
+                cpu.regs.r[((o2 >> 8) & 0xF) as usize] = (hi_r << 16) | lo_r;
+                adv(cpu, pc, 4);
+                return true;
+            }
         }
     // ---- F3: misc (hints, barriers, MRS/MSR, bitfield) ----
     // NOTE: F3xx overlaps Bcc.W's op1 range (F000-F3FF), so this must only
@@ -6243,6 +6302,12 @@ pub fn exec32(
                     let mut v = v & 3;
                     if cpu.ipsr == 0 && cpu.regs.control & 1 != 0 {
                         v = cpu.regs.control & 3;
+                    }
+                    // SPSEL is writable only in Thread mode (rsemu MSR
+                    // sysm-20 arm: `if !in_handler`); a handler-mode write
+                    // preserves the (entry-cleared) bit and never swaps r13.
+                    if cpu.ipsr != 0 {
+                        v = (v & 1) | (cpu.regs.control & 2);
                     }
                     let sfpa_next = if cpu.tz && cpu.secure { sfpa_in } else { cpu.regs.control & 8 };
                     if (v ^ cpu.regs.control) & 2 != 0 {
@@ -7885,6 +7950,11 @@ pub fn exec32(
                     mem.write8(rr(cpu, rn, pc), (v & 0xFF) as u8);
                 } else {
                     let a = rr(cpu, rn, pc);
+                    // STREXH: halfword alignment mandatory (rsemu
+                    // check_alignment always=true; §aligndual).
+                    if a % 2 != 0 {
+                        return acqrel_align_fault(cpu, sys, mem, pc);
+                    }
                     mem.write8(a, (v & 0xFF) as u8);
                     mem.write8(a.wrapping_add(1), ((v >> 8) & 0xFF) as u8);
                 }
@@ -7915,6 +7985,13 @@ pub fn exec32(
             }
             let addr =
                 rr(cpu, rn, pc).wrapping_add((o2 & 0xFF).wrapping_mul(4));
+            // STREX word: word alignment mandatory regardless of
+            // CCR.UNALIGN_TRP/mappedness (rsemu LoadStoreExclusive
+            // check_alignment(.., true) before write_mem). TT above
+            // returns first (no memory access, no alignment fault).
+            if addr % 4 != 0 {
+                return acqrel_align_fault(cpu, sys, mem, pc);
+            }
             mem.write32(addr, rr(cpu, rt, pc));
             cpu.regs.r[rd] = 0;
             adv(cpu, pc, 4);
@@ -7956,6 +8033,11 @@ pub fn exec32(
                     return fault(cpu, sys, mem, pc, op1, op2, 4);
                 }
                 let addr = rr(cpu, rn, pc);
+                // LDREXH: halfword alignment mandatory (rsemu
+                // check_alignment always=true; §aligndual).
+                if size == 5 && addr % 2 != 0 {
+                    return acqrel_align_fault(cpu, sys, mem, pc);
+                }
                 cpu.regs.r[rt] = if size == 4 {
                     mem.read8(addr) as u32
                 } else {
@@ -7969,6 +8051,11 @@ pub fn exec32(
             // never a size select — even 0x4x/0x5x values are offsets.
             let addr =
                 rr(cpu, rn, pc).wrapping_add((o2 & 0xFF).wrapping_mul(4));
+            // LDREX word: word alignment mandatory regardless of
+            // CCR.UNALIGN_TRP/mappedness (rsemu check_alignment true).
+            if addr % 4 != 0 {
+                return acqrel_align_fault(cpu, sys, mem, pc);
+            }
             cpu.regs.r[rt] = mem.read32(addr);
             adv(cpu, pc, 4);
             return true;
@@ -8077,6 +8164,13 @@ pub fn exec32(
             } else {
                 base
             };
+            // LDRD/STRD are always word-aligned, whatever UNALIGN_TRP
+            // says (rsemu check_alignment(addr,4,true), DDI 0403
+            // A7.7.49) — checked before any access/bind/writeback, so
+            // the trap precedes MPU/bus outcome in every space.
+            if addr % 4 != 0 {
+                return acqrel_align_fault(cpu, sys, mem, pc);
+            }
             // Partial-bind abort per element (B1.5.10): a fault on word1
             // binds Rt only; on word2 Rt stands, Rt2/writeback skipped.
             let fseq = crate::system::fault_seq();
@@ -8187,10 +8281,9 @@ pub fn exec32(
         // SHCSR.USGFAULTENA it escalates to HardFault. Each successful FPU
         // arm sets CONTROL.FPCA like hardware (drives lazy stacking on
         // exception entry).
-        let cpacr_ok = sys.p.read(sys, 0xE000ED88, 4) & 0x00F0_0000 == 0x00F0_0000;
-        let fpccr = sys.p.read(sys, 0xE000EF34, 4);
-        let user_ok = crate::system::current_privileged() || fpccr & 2 != 0;
-        if !cpacr_ok || !sys.p.fpu_fpexc_en() || !user_ok {
+        let (cpacr_ok, fpexc_en, fpccr_user) = sys.p.fpu_gate_fast();
+        let user_ok = crate::system::current_privileged() || fpccr_user;
+        if !cpacr_ok || !fpexc_en || !user_ok {
             let cfsr = sys.p.read(sys, 0xE000ED28, 4);
             sys.p.write(sys, 0xE000ED28, 4, cfsr | 0x0008_0000);
             if !cpu.deliver_irqs {

@@ -643,6 +643,53 @@ fn usat_ssat_q() {
 }
 
 #[test]
+fn saturate16_halfword_q() {
+    // GAS (arm-none-eabi-as 13.2 / clang thumbv7em, -mcpu=cortex-m4):
+    // ssat16 r4,#8,r0 = F320 0407; ssat16 r4,#16,r0 = F320 040F;
+    // usat16 r4,#8,r0 = F3A0 0408; usat16 r4,#0,r0 = F3A0 0400.
+    // DDI0403E A7-416/491: each halfword saturated independently from
+    // its signed 16-bit value; Q set if either half saturates.
+    // SSAT16 #8: lo=1000 -> 127, hi=-200 -> -128 (0xFF80), Q set.
+    // (Pre-fix this executed as SSAT32 ASR#0 -> 0xFFFFFF80.)
+    let (mut cpu, _) = run_snippet(&[0xF320, 0x0407], &[(0, 0xFF38_03E8)]);
+    assert_eq!(cpu.regs.r[4], 0xFF80_007F);
+    assert_ne!(cpu.regs.xpsr & 0x08000000, 0);
+    // SSAT16 #8 no saturation: lo=100, hi=-100, Q clear.
+    let (mut cpu, _) = run_snippet(&[0xF320, 0x0407], &[(0, 0xFF9C_0064)]);
+    assert_eq!(cpu.regs.r[4], 0xFF9C_0064);
+    assert_eq!(cpu.regs.xpsr & 0x08000000, 0);
+    // SSAT16 #16 identity boundary (sat_imm=15): extremes pass, Q clear.
+    let (mut cpu, _) = run_snippet(&[0xF320, 0x040F], &[(0, 0x8001_7FFF)]);
+    assert_eq!(cpu.regs.r[4], 0x8001_7FFF);
+    assert_eq!(cpu.regs.xpsr & 0x08000000, 0);
+    // USAT16 #8: lo=-5 -> 0 (+Q), hi=1000 -> 255.
+    // (Pre-fix this faulted in the F3 misc block.)
+    let (mut cpu, _) = run_snippet(&[0xF3A0, 0x0408], &[(0, 0x03E8_FFFB)]);
+    assert_eq!(cpu.regs.r[4], 0x00FF_0000);
+    assert_ne!(cpu.regs.xpsr & 0x08000000, 0);
+    // USAT16 #8 no saturation: lo=10, hi=20, Q clear.
+    let (mut cpu, _) = run_snippet(&[0xF3A0, 0x0408], &[(0, 0x0014_000A)]);
+    assert_eq!(cpu.regs.r[4], 0x0014_000A);
+    assert_eq!(cpu.regs.xpsr & 0x08000000, 0);
+    // USAT16 #0: saturate_to=0, any nonzero half saturates to 0 + Q.
+    let (mut cpu, _) = run_snippet(&[0xF3A0, 0x0400], &[(0, 0x0001_0000)]);
+    assert_eq!(cpu.regs.r[4], 0);
+    assert_ne!(cpu.regs.xpsr & 0x08000000, 0);
+}
+
+#[test]
+fn rand931_f7804788_undefined() {
+    // S6 seed4 rand931: F780 4788 is UNDEFINED, not USAT16. SSAT/USAT
+    // T1 (DDI0403E A7-415/490) fixes hw1 bit10=(0); F780 has bit10=1
+    // with op[8:4]=11000 (USAT shape). GAS objdump: <UNDEFINED>;
+    // LLVM: <unknown>. rsemu dp_plain_imm ignores bit10 (lax retire
+    // as USAT r7,#8,r0,LSL#18); ours faults with no write.
+    let (mut cpu, _) = run_snippet(&[0xF780, 0x4788], &[(0, 0xE366_3B9D), (7, 0x1122_3344)]);
+    assert!(cpu.fault.is_some(), "F780 4788 executed instead of faulting undefined");
+    assert_eq!(cpu.regs.r[7], 0x1122_3344, "undefined F780 wrote its destination");
+}
+
+#[test]
 fn smlald_dual_add_long() {
     // smlald r0,r1,r2,r3 = fbc2 01c3: acc += lo*lo + hi*hi (signed).
     let (mut cpu, _) = run_snippet(
@@ -3416,6 +3463,436 @@ fn svc_exit_from_isr_crafted_epilogue_frame() {
     cpu.run(sys, &mut mem, 10); // crafted-frame epilogue + bx lr
     cpu.run(sys, &mut mem, 200);
     it_svc_asserts(&cpu, &mem);
+}
+
+// MSP-leak lane repro (scratch .pw-scratch/mspleak/repro1.s, clang-assembled
+// 0x08000100): loopable ChibiOS epilogue shape. Thread (PSP) pends IRQ0;
+// handler = push{r4,lr}; craft PSP-0x68 frame (xPSR/PC=trampoline);
+// msr psp; pop{r4,pc} (EXC_RETURN); trampoline: svc 0; b thread_loop.
+// SVC handler: counter++; PSP+=0x68; bx lr. Iterating must keep BOTH
+// banks exact: MSP init top, PSP thread top (SPSEL=1).
+fn mspleak_image(ctrl: u32) -> Vec<u8> {
+    let code: &[u16] = &[
+        0x4816, 0xF380, 0x8809, 0x4816, 0xF380, 0x8814, 0xEE00, 0x0A10, 0xE7FF, 0x4814, 0x2101,
+        0x6001, 0xE7FB, 0xB510, 0xF3EF, 0x8409, 0x3C68, 0x4B11, 0x61E3, 0x4B11, 0x61A3, 0xF384,
+        0x8809, 0xBD10, 0xDF00, 0xE7EE, 0x480E, 0x6801, 0x1C49, 0x6001, 0xF3EF, 0x8309, 0x3368,
+        0xF383, 0x8809, 0x4770, 0x3000, 0x2000, 0x0002, 0x0000, 0x0000, 0x0100, 0xE200, 0xE000,
+        0x1000, 0x2000, 0x0048, 0x0000, 0x004C, 0x0000, 0x0054, 0x0000, 0x0050, 0x0000, 0x0030,
+        0x0000, 0x0058, 0x0000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000); // MSP init top
+    w32(&mut img, 0x04, 0x08000101); // reset -> _start
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000119); // others -> thread_loop branch
+    }
+    w32(&mut img, 11 * 4, 0x08000135); // SVC -> svc_handler+0x34
+    w32(&mut img, 16 * 4, 0x0800011B); // IRQ0 -> irq_handler+0x1a
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x100 + 0x4C, ctrl); // ctrl_val word
+    // The scratch .o was unlinked: literal pools hold section offsets of
+    // their labels. Rewrite pools with the VALUES the code consumes
+    // (psp_top/ctrl/ISPR0/xpsr are loaded as values; trampoline as an
+    // address; svc_counter as the counter's RAM address).
+    w32(&mut img, 0x100 + 0x5C, 0x2000_3000); // psp_top value
+    w32(&mut img, 0x100 + 0x60, ctrl); // ctrl_val value
+    w32(&mut img, 0x100 + 0x64, 0xE000_E200); // ISPR0 value
+    w32(&mut img, 0x100 + 0x68, 0x0100_0000); // crafted_xpsr value
+    w32(&mut img, 0x100 + 0x6C, 0x0800_0131); // trampoline addr|1
+    w32(&mut img, 0x100 + 0x70, 0x2000_1000); // svc_counter addr
+    img
+}
+
+fn mspleak_run(ctrl: u32, fpccr: u32, tag: &str) {
+    let (mut cpu, mut mem) = boot(&mspleak_image(ctrl));
+    let sys = crate::sys();
+    mem.write32(0xE000ED88, 0x00F0_0000); // CPACR CP10+CP11
+    mem.write32(0xE000EF34, fpccr); // FPCCR ASPEN/LSPEN per variant
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 1); // ISER0: IRQ0 enable
+    let mut seen = 0u32;
+    for _step in 0..200_000 {
+        cpu.run(sys, &mut mem, 1);
+        let cnt = mem.read32(0x20001000);
+        if cnt > seen && (cpu.regs.r[15] & !1) == 0x08000112 {
+            seen = cnt;
+            assert_eq!(cpu.ipsr, 0, "{tag}: thread mode at loop iter {seen}");
+            assert_eq!(
+                cpu.read_msp(),
+                0x20002000,
+                "{tag}: MSP bank drifted by iter {seen} (delta {:#x})",
+                cpu.read_msp().wrapping_sub(0x20002000)
+            );
+            assert_eq!(
+                cpu.read_psp(),
+                0x20003000,
+                "{tag}: PSP bank drifted/zeroed by iter {seen} (psp {:#010x})",
+                cpu.read_psp()
+            );
+            assert_eq!(cpu.regs.control & 2, 2, "{tag}: SPSEL still 1 at iter {seen}");
+            if seen >= 50 {
+                break;
+            }
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen, 50, "{tag}: completed 50 epilogue->svc cycles (seen {seen})");
+}
+
+#[test]
+fn mspleak_epilogue_svc_iterated_msp_psp_balance() {
+    // §252 ArduPilot census: MSP loses exactly 8 B per epilogue SysTick
+    // after onset. Variants: basic frame; extended lazy (ASPEN|LSPEN);
+    // extended eager (ASPEN only). PSP=0-under-SPSEL (PX4 §254 flag) is
+    // asserted alongside MSP every iteration (read_psp + SPSEL above).
+    let _g = lock_boot();
+    // _start executes vmov s0,r0 (FPCA sticky set like HW); variants
+    // differ only in FPCCR ASPEN/LSPEN (entry frame size selector).
+    mspleak_run(2, 0, "basic");
+    mspleak_run(2, 0xC000_0000, "ext-lazy");
+    mspleak_run(2, 0x8000_0000, "ext-eager");
+}
+
+fn mspleak2_image(ctrl: u32) -> Vec<u8> {
+    // Switch-leg repro (scratch .pw-scratch/mspleak/repro2.s): two PSP
+    // threads alternate through a __port_switch clone on every epilogue
+    // SysTick (trampoline = bl do_preempt; svc 0). Thread structs carry
+    // saved SP at +0xc (0x20002000 A / 0x20002010 B); B's initial saved
+    // context mimics a thread switched out at its own epilogue.
+    let code: &[u16] = &[
+        0x4826, 0xF380, 0x8809, 0x4826, 0xF380, 0x8814, 0xE7FF, 0x4825, 0x2101, 0x6001, 0xE7FB,
+        0xB510, 0xF3EF, 0x8409, 0x3C68, 0x4B22, 0x61E3, 0x4B22, 0x61A3, 0xF384, 0x8809, 0xBD10,
+        0xF000, 0xF802, 0xDF00, 0xE7EC, 0xB538, 0x4B1E, 0x681C, 0x2C00, 0xD104, 0x481D, 0x491D,
+        0x2401, 0x601C, 0xE003, 0x481B, 0x491A, 0x2400, 0x601C, 0xE8BD, 0x4038, 0xE7FF, 0xE92D,
+        0x4FF0, 0xF8C1, 0xD00C, 0xF8D0, 0xD00C, 0xE8BD, 0x8FF0, 0x4815, 0x6801, 0x1C49, 0x6001,
+        0xF3EF, 0x8309, 0x3368, 0xF383, 0x8809, 0x4770, 0x3000, 0x2000, 0x0002, 0x0000, 0x0000,
+        0x0100, 0xE200, 0xE000, 0x1000, 0x2000, 0x1004, 0x2000, 0x2000, 0x2000, 0x2010, 0x2000,
+        0x0000, 0x007A, 0x0000, 0x007E, 0x0000, 0x0086, 0x0000, 0x0082, 0x0000, 0x002C, 0x0000,
+        0x008E, 0x0000, 0x0096, 0x0000, 0x0092, 0x0000, 0x008A, 0x0000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000115);
+    }
+    w32(&mut img, 11 * 4, 0x08000167); // SVC -> svc_handler+0x66
+    w32(&mut img, 16 * 4, 0x08000117); // IRQ0 -> irq_handler+0x16
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x100 + 0x9C, 0x2000_3000); // pspA_top
+    w32(&mut img, 0x100 + 0xA0, ctrl); // ctrl_val
+    w32(&mut img, 0x100 + 0xA4, 0xE000_E200); // ISPR0
+    w32(&mut img, 0x100 + 0xA8, 0x0100_0000); // crafted_xpsr
+    w32(&mut img, 0x100 + 0xAC, 0x0800_012D); // switch_tramp|1
+    w32(&mut img, 0x100 + 0xB0, 0x2000_1004); // cur_flag
+    w32(&mut img, 0x100 + 0xB4, 0x2000_2010); // structB
+    w32(&mut img, 0x100 + 0xB8, 0x2000_2000); // structA
+    w32(&mut img, 0x100 + 0xBC, 0x2000_1000); // svc_counter
+    img
+}
+
+#[test]
+fn mspleak2_switch_leg_msp_psp_balance() {
+    // Switch leg of the §252 cycle: epilogue -> bl do_preempt ->
+    // __port_switch (push.w/pop.w + SP swap) -> svc discard. Assert MSP
+    // init top and alternating exact PSP tops (never 0) every cycle.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&mspleak2_image(2));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 1);
+    // Thread B initial stack (Btop 0x20003800): entry frame at Btop-32
+    // (PC=thread_loop, xPSR=0x01000000); saved switch context at
+    // Btop-104-36 with pc=svc_insn|1; structB+0xc = that save SP.
+    let btop = 0x2000_3800u32;
+    mem.write32(btop - 32 + 24, 0x0800_010F);
+    mem.write32(btop - 32 + 28, 0x0100_0000);
+    let bsave = btop - 104 - 36;
+    mem.write32(bsave + 32, 0x0800_0131); // pop.w pc slot = svc_insn|1
+    mem.write32(0x2000_2010 + 0xC, bsave);
+    let mut seen = 0u32;
+    let mut last_psp = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        let cnt = mem.read32(0x20001000);
+        if cnt > seen && (cpu.regs.r[15] & !1) == 0x0800010E {
+            seen = cnt;
+            assert_eq!(cpu.ipsr, 0, "switch: thread at iter {seen}");
+            assert_eq!(cpu.read_msp(), 0x20002000, "switch: MSP drift iter {seen}");
+            let psp = cpu.read_psp();
+            assert!(
+                psp == 0x20003000 || psp == btop,
+                "switch: PSP {:#010x} not a thread top at iter {seen}",
+                psp
+            );
+            assert_ne!(psp, last_psp, "switch: PSP did not alternate at iter {seen}");
+            assert_ne!(psp, 0, "switch: PSP=0 under SPSEL at iter {seen}");
+            assert_eq!(cpu.regs.control & 2, 2, "switch: SPSEL at iter {seen}");
+            last_psp = psp;
+            if seen >= 40 {
+                break;
+            }
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen, 40, "switch: completed 40 cycles (seen {seen})");
+}
+
+fn mspleak2f_image() -> Vec<u8> {
+    // FPU switch-leg repro (scratch .pw-scratch/mspleak/repro2f.s):
+    // repro2 + vpush/vpop {s16-s31} in __port_switch, CONTROL=6,
+    // extended lazy frames (switch pushes 100 bytes).
+    let code: &[u16] = &[
+        0x4829, 0xF380, 0x8809, 0x4829, 0xF380, 0x8814, 0xEE00, 0x0A10, 0xE7FF, 0x4827, 0x2101,
+        0x6001, 0xE7FB, 0xB510, 0xF3EF, 0x8409, 0x3C68, 0x4B24, 0x61E3, 0x4B24, 0x61A3, 0xF384,
+        0x8809, 0xBD10, 0xF000, 0xF802, 0xDF00, 0xE7EC, 0xB538, 0x4B20, 0x681C, 0x2C00, 0xD104,
+        0x481F, 0x491F, 0x2401, 0x601C, 0xE003, 0x481D, 0x491C, 0x2400, 0x601C, 0xE8BD, 0x4038,
+        0xE7FF, 0xE92D, 0x4FF0, 0xED2D, 0x8A10, 0xF8C1, 0xD00C, 0xF8D0, 0xD00C, 0xECBD, 0x8A10,
+        0xE8BD, 0x8FF0, 0x4815, 0x6801, 0x1C49, 0x6001, 0xF3EF, 0x8309, 0x3368, 0xF383, 0x8809,
+        0x4770, 0x3000, 0x2000, 0x0002, 0x0000, 0x0000, 0x0100, 0xE200, 0xE000, 0x1000, 0x2000,
+        0x1004, 0x2000, 0x2000, 0x2000, 0x2010, 0x2000, 0x0000, 0x0086, 0x0000, 0x008A, 0x0000,
+        0x0092, 0x0000, 0x008E, 0x0000, 0x0030, 0x0000, 0x009A, 0x0000, 0x00A2, 0x0000, 0x009E,
+        0x0000, 0x0096, 0x0000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000119);
+    }
+    w32(&mut img, 11 * 4, 0x08000173); // SVC -> svc_handler+0x72
+    w32(&mut img, 16 * 4, 0x0800011B); // IRQ0 -> irq_handler+0x1a
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x100 + 0xA8, 0x2000_3000);
+    w32(&mut img, 0x100 + 0xAC, 2); // ctrl = SPSEL (FPCA via vmov sticky)
+    w32(&mut img, 0x100 + 0xB0, 0xE000_E200);
+    w32(&mut img, 0x100 + 0xB4, 0x0100_0000);
+    w32(&mut img, 0x100 + 0xB8, 0x0800_0131);
+    w32(&mut img, 0x100 + 0xBC, 0x2000_1004);
+    w32(&mut img, 0x100 + 0xC0, 0x2000_2010);
+    w32(&mut img, 0x100 + 0xC4, 0x2000_2000);
+    w32(&mut img, 0x100 + 0xC8, 0x2000_1000);
+    img
+}
+
+#[test]
+fn mspleak2f_switch_fpu_leg_msp_psp_balance() {
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&mspleak2f_image());
+    let sys = crate::sys();
+    mem.write32(0xE000ED88, 0x00F0_0000); // CPACR
+    mem.write32(0xE000EF34, 0xC000_0000); // FPCCR ASPEN|LSPEN (lazy)
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 1);
+    let btop = 0x2000_3800u32;
+    // B extended entry frame at Btop-104; saved switch ctx (100B) below
+    // the crafted-pop landing (Btop-104): pc slot at savesp+96.
+    mem.write32(btop - 104 + 24, 0x0800_0113);
+    mem.write32(btop - 104 + 28, 0x0100_0000);
+    let bsave = btop - 104 - 100;
+    mem.write32(bsave + 96, 0x0800_0135);
+    mem.write32(0x2000_2010 + 0xC, bsave);
+    let mut seen = 0u32;
+    let mut last_psp = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        let cnt = mem.read32(0x20001000);
+        if cnt > seen && (cpu.regs.r[15] & !1) == 0x08000112 {
+            seen = cnt;
+            assert_eq!(cpu.ipsr, 0, "fpu-switch: thread at iter {seen}");
+            assert_eq!(cpu.read_msp(), 0x20002000, "fpu-switch: MSP drift iter {seen}");
+            let psp = cpu.read_psp();
+            assert!(
+                psp == 0x20003000 || psp == btop,
+                "fpu-switch: PSP {:#010x} not a thread top at iter {seen}",
+                psp
+            );
+            assert_ne!(psp, last_psp, "fpu-switch: PSP did not alternate at iter {seen}");
+            assert_ne!(psp, 0, "fpu-switch: PSP=0 under SPSEL at iter {seen}");
+            last_psp = psp;
+            if seen >= 40 {
+                break;
+            }
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen, 40, "fpu-switch: completed 40 cycles (seen {seen})");
+}
+
+fn mspleak3_image() -> Vec<u8> {
+    // Tail-chain repro (scratch .pw-scratch/mspleak/repro3a.s): repro1
+    // epilogue pends IRQ1 (equal prio, plain push/pop handler) right
+    // before pop{r4,pc}, so the crafted EXC_RETURN tail-chains.
+    let code: &[u16] = &[
+        0x481D, 0xF380, 0x8809, 0x481D, 0xF380, 0x8814, 0xEE00, 0x0A10, 0xE7FF, 0x481B, 0x2101,
+        0x6001, 0xE7FB, 0xB510, 0xF3EF, 0x8409, 0x3C68, 0x4B18, 0x61E3, 0x4B18, 0x61A3, 0xF384,
+        0x8809, 0x4B17, 0x2202, 0x601A, 0xBD10, 0xDF00, 0xE7EB, 0xB508, 0x4814, 0x6801, 0x1C49,
+        0x6001, 0xBD08, 0x4813, 0x6801, 0x1C49, 0x6001, 0xF3EF, 0x8309, 0x3368, 0xF383, 0x8809,
+        0x4770, 0x3000, 0x2000, 0x0002, 0x0000, 0x0000, 0x0100, 0xE200, 0xE000, 0x1000, 0x2000,
+        0xE204, 0xE000, 0x1008, 0x2000, 0x0000, 0x005A, 0x0000, 0x005E, 0x0000, 0x0066, 0x0000,
+        0x0062, 0x0000, 0x0036, 0x0000, 0x006E, 0x0000, 0x0072, 0x0000, 0x006A, 0x0000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000119);
+    }
+    w32(&mut img, 11 * 4, 0x08000147); // SVC -> svc_handler+0x46
+    w32(&mut img, 16 * 4, 0x0800011B); // IRQ0 -> irq_handler+0x1a
+    w32(&mut img, 17 * 4, 0x0800013B); // IRQ1 -> irq1_handler+0x3a
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x100 + 0x78, 0x2000_3000);
+    w32(&mut img, 0x100 + 0x7C, 2);
+    w32(&mut img, 0x100 + 0x80, 0xE000_E200);
+    w32(&mut img, 0x100 + 0x84, 0x0100_0000);
+    w32(&mut img, 0x100 + 0x88, 0x0800_0137); // trampoline+0x36|1
+    w32(&mut img, 0x100 + 0x8C, 0xE000_E200); // ISPR0 (write 2 = pend IRQ1)
+    w32(&mut img, 0x100 + 0x90, 0x2000_1008); // irq1_counter
+    w32(&mut img, 0x100 + 0x94, 0x2000_1000); // svc_counter
+    img
+}
+
+fn mspleak4_image() -> Vec<u8> {
+    // Nested repro (scratch .pw-scratch/mspleak/repro4.s): thread pends
+    // IRQ0 (plain handler); IRQ0 handler pends IRQ1 at higher priority
+    // (preempts nested on MSP); IRQ1 handler counts + returns via F1.
+    let code: &[u16] = &[
+        0x4817, 0xF380, 0x8809, 0x4817, 0xF380, 0x8814, 0xEE00, 0x0A10, 0xE7FF, 0x4815, 0x2101,
+        0x6001, 0xE7FB, 0xB510, 0x4B13, 0x2202, 0x601A, 0xBD10, 0xDF00, 0xE7F4, 0x4811, 0x6801,
+        0x1C49, 0x6001, 0x4770, 0x480F, 0x6801, 0x1C49, 0x6001, 0xF3EF, 0x8309, 0x3368, 0xF383,
+        0x8809, 0x4770, 0x3000, 0x2000, 0x0002, 0x0000, 0x0000, 0x0100, 0xE200, 0xE000, 0x1000,
+        0x2000, 0xE204, 0xE000, 0x0000, 0x0046, 0x0000, 0x004A, 0x0000, 0x0052, 0x0000, 0x005A,
+        0x0000, 0x0056, 0x0000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000119);
+    }
+    w32(&mut img, 11 * 4, 0x08000133); // SVC -> svc_handler+0x32 (unused)
+    w32(&mut img, 16 * 4, 0x0800011B); // IRQ0 -> irq_handler+0x1a
+    w32(&mut img, 17 * 4, 0x08000129); // IRQ1 -> irq1_handler+0x28
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    w32(&mut img, 0x100 + 0x60, 0x2000_3000);
+    w32(&mut img, 0x100 + 0x64, 2);
+    w32(&mut img, 0x100 + 0x68, 0xE000_E200);
+    w32(&mut img, 0x100 + 0x6C, 0xE000_E200); // ISPR0 (write 2 = pend IRQ1)
+    w32(&mut img, 0x100 + 0x70, 0x2000_1000);
+    img
+}
+
+#[test]
+fn mspleak3_tailchain_and_mspleak4_nested_balance() {
+    let _g = lock_boot();
+    // Tail-chain at crafted return (basic + extended lazy).
+    for (fpccr, tag) in [(0u32, "tail-basic"), (0xC000_0000u32, "tail-extlazy")] {
+        let (mut cpu, mut mem) = boot(&mspleak3_image());
+        let sys = crate::sys();
+        mem.write32(0xE000ED88, 0x00F0_0000);
+        mem.write32(0xE000EF34, fpccr);
+        cpu.deliver_irqs = true;
+        mem.write32(0xE000E100, 3); // ISER0: IRQ0+IRQ1
+        let mut seen = 0u32;
+        for _step in 0..400_000 {
+            cpu.run(sys, &mut mem, 1);
+            let cnt = mem.read32(0x20001000);
+            if cnt > seen && (cpu.regs.r[15] & !1) == 0x08000112 {
+                seen = cnt;
+                assert_eq!(cpu.ipsr, 0, "{tag}: thread iter {seen}");
+                assert_eq!(
+                    cpu.read_msp(),
+                    0x20002000,
+                    "{tag}: MSP drift iter {seen} (delta {:#x})",
+                    cpu.read_msp().wrapping_sub(0x20002000)
+                );
+                assert_eq!(cpu.read_psp(), 0x20003000, "{tag}: PSP drift/zero iter {seen}");
+                if seen >= 40 {
+                    break;
+                }
+            }
+        }
+        no_fault(&cpu, &mem);
+        assert_eq!(seen, 40, "{tag}: 40 cycles (seen {seen})");
+        assert_eq!(
+            mem.read32(0x20001008),
+            40,
+            "{tag}: IRQ1 tail-chain handler ran every cycle (count {})",
+            mem.read32(0x20001008)
+        );
+    }
+    // Nested preemption on MSP (IRQ1 prio 0x40 preempts IRQ0 0x80).
+    for (fpccr, tag) in [(0u32, "nested-basic"), (0xC000_0000u32, "nested-extlazy")] {
+        let (mut cpu, mut mem) = boot(&mspleak4_image());
+        let sys = crate::sys();
+        mem.write32(0xE000ED88, 0x00F0_0000);
+        mem.write32(0xE000EF34, fpccr);
+        cpu.deliver_irqs = true;
+        mem.write32(0xE000E100, 3);
+        mem.write32(0xE000E400, 0x0000_4080); // IPR0=0x80 (IRQ0), IPR1=0x40 (IRQ1)
+        let mut seen = 0u32;
+        for _step in 0..400_000 {
+            cpu.run(sys, &mut mem, 1);
+            let cnt = mem.read32(0x20001000);
+            if cnt > seen && (cpu.regs.r[15] & !1) == 0x08000112 {
+                seen = cnt;
+                assert_eq!(cpu.ipsr, 0, "{tag}: thread iter {seen}");
+                assert_eq!(
+                    cpu.read_msp(),
+                    0x20002000,
+                    "{tag}: MSP drift iter {seen} (delta {:#x})",
+                    cpu.read_msp().wrapping_sub(0x20002000)
+                );
+                assert_eq!(cpu.read_psp(), 0x20003000, "{tag}: PSP drift/zero iter {seen}");
+                if seen >= 40 {
+                    break;
+                }
+            }
+        }
+        no_fault(&cpu, &mem);
+        assert_eq!(seen, 40, "{tag}: 40 cycles (seen {seen})");
+    }
 }
 
 #[test]
@@ -7074,8 +7551,9 @@ fn m0_strict_off_movw_runs() {
 // ---- Cortex-M3 (ARMv7-M base) strict mode pins ----
 //
 // Same synthetic image/harness as the M0 pins above. m3_strict makes
-// the M4-only surfaces (VFP space, TBB/TBH, DSP-extension multiplies)
-// undefined and routes decoder faults through the UsageFault ladder.
+// the M4-only surfaces (VFP space, DSP-extension multiplies — NOT
+// TBB/TBH, which are ARMv7-M) undefined and routes decoder faults
+// through the UsageFault ladder.
 fn m3_boot(main: &[u16], usg_en: bool) -> (Cpu, FlatMemory) {
     let img = m0_img(main, 0x0800_0101);
     let (mut cpu, mem) = boot(&img);
@@ -7100,6 +7578,10 @@ fn m3_strict_vadd_usagefault() {
     assert_eq!(mem.read32(M0_USG_CTR), 1, "VFP insn did not take UsageFault under M3 strict");
     assert_eq!(mem.read32(M0_HF_CTR), 0, "VFP insn escalated despite USGFAULTENA");
     assert_eq!(cpu.regs.s[4], 0, "VFP insn executed under M3 strict");
+    // Undefined encodings latch UFSR.UNDEFINSTR (CFSR bit 16) on the
+    // take (rsemu v7m Trap::UNDEFINED status law).
+    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+    assert_ne!(cfsr & (1 << 16), 0, "undefined insn left UFSR.UNDEFINSTR clear (CFSR=0x{cfsr:x})");
 }
 
 #[test]
@@ -7116,15 +7598,29 @@ fn m3_strict_vadd_hardfault_when_usagefault_disabled() {
 }
 
 #[test]
-fn m3_strict_tbb_usagefault() {
+fn m3_strict_tbb_tbh_run() {
     let _g = lock_boot();
-    // tbb [pc,r0] = E8D0 F000. Table branch is M4-only.
-    let main: [u16; 3] = [0xE8D0, 0xF000, 0xE7FE];
+    // TBB/TBH are ARMv7-M instructions (GNU as -mcpu=cortex-m3 accepts
+    // them; rsemu v7m TableBranch) — legal under m3_strict. The earlier
+    // "M4-only" pin was wrong: it HardFaulted real F100/F103 guests
+    // (Espruino VLDiscovery TBH jump table on the F103CB map).
+    // TBB [pc,r0], r0=0: byte at insn+4 is 1 -> target insn+4+2*1 = movs.
+    let main: [u16; 5] = [0xE8DF, 0xF000, 0x0001, 0x2137, 0xE7FE];
     let (mut cpu, mut mem) = m3_boot(&main, true);
+    cpu.regs.r[0] = 0;
     let sys = crate::sys();
     cpu.run(sys, &mut mem, 40);
-    assert_eq!(mem.read32(M0_USG_CTR), 1, "TBB did not take UsageFault under M3 strict");
-    assert_eq!(mem.read32(M0_HF_CTR), 0, "TBB escalated despite USGFAULTENA");
+    assert_eq!(mem.read32(M0_USG_CTR), 0, "TBB took UsageFault under M3 strict");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "TBB escalated under M3 strict");
+    assert_eq!(cpu.regs.r[1], 0x37, "TBB did not branch through its table");
+    // TBH [pc,r0], r0=0: halfword at pc+4 is 1 -> target pc+4+2*1 = movs.
+    let main2: [u16; 5] = [0xE8DF, 0xF010, 0x0001, 0x2142, 0xE7FE];
+    let (mut cpu2, mut mem2) = m3_boot(&main2, true);
+    cpu2.regs.r[0] = 0;
+    cpu2.run(sys, &mut mem2, 40);
+    assert_eq!(mem2.read32(M0_USG_CTR), 0, "TBH took UsageFault under M3 strict");
+    assert_eq!(mem2.read32(M0_HF_CTR), 0, "TBH escalated under M3 strict");
+    assert_eq!(cpu2.regs.r[1], 0x42, "TBH did not branch through its table");
 }
 
 #[test]
@@ -7142,6 +7638,27 @@ fn m3_strict_smlad_usagefault() {
     // r0 is the handler's own counter-address load, so execution is
     // excluded by value: SMLAD would have produced 5 + 3*4 + 0 = 17.
     assert_ne!(cpu.regs.r[0], 17, "SMLAD executed under M3 strict");
+}
+
+#[test]
+fn m3_strict_ssat16_usat16_usagefault() {
+    let _g = lock_boot();
+    // SSAT16/USAT16 are ARMv7E-M (DSP extension) only: on ARMv7-M the
+    // SSAT decode (sh=1, shift=0, !HaveDSPExt) is UNDEFINED (DDI0403E
+    // A7-415). ssat16 r4,#8,r0 = F320 0407; usat16 r4,#8,r0 = F3A0 0408.
+    let main: [u16; 3] = [0xF320, 0x0407, 0xE7FE];
+    let (mut cpu, mut mem) = m3_boot(&main, true);
+    cpu.regs.r[0] = 0xFF38_03E8;
+    let sys = crate::sys();
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 1, "SSAT16 did not take UsageFault under M3 strict");
+    assert_eq!(cpu.regs.r[4], 0, "SSAT16 executed under M3 strict");
+    let main2: [u16; 3] = [0xF3A0, 0x0408, 0xE7FE];
+    let (mut cpu2, mut mem2) = m3_boot(&main2, true);
+    cpu2.regs.r[0] = 0x03E8_FFFB;
+    cpu2.run(sys, &mut mem2, 40);
+    assert_eq!(mem2.read32(M0_USG_CTR), 1, "USAT16 did not take UsageFault under M3 strict");
+    assert_eq!(cpu2.regs.r[4], 0, "USAT16 executed under M3 strict");
 }
 
 #[test]
@@ -11805,4 +12322,1126 @@ fn wb0_dma_mem2mem_from_otp_lands_programmed_word() {
     crate::system::set_tz_active(false);
     crate::system::set_v8m_active(false);
     crate::system::set_mpu_enabled(false);
+}
+
+// Crazyflie cf2 RX ownership (§251 follow-up): a classic-DMA peripheral
+// read from I2C DR staged BEFORE CR2.DMAEN rises (cf2's DMA_Cmd pre-STart
+// + EV-ISR I2C_DMACmd arm) must drain in-step at the DMAEN write — the
+// memory owner (service_sync_dma, run after every peripheral store)
+// consumes the beats at request time, so later CPU DR reads / STOP /
+// buffer reuse cannot poison the landing with shifted or stuck bytes.
+// Fail-pre: service_sync_dma only drains MemCopy, so the transfer sat
+// queued for the step-end JS drain and DST kept the sentinel forever.
+#[test]
+fn i2c_rx_dma_drains_in_step_at_request_time_cfrxown() {
+    let _g = lock_boot();
+    // Global-ext registration (removed at pin end): FlatMemory routes
+    // peripheral stores through the process sys(), which new_svd builds
+    // from the global device list.
+    let regfile = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::ext_devices::i2c_regfile::I2cRegFile::new(
+            crate::ext_devices::i2c_regfile::I2cRegFileConfig {
+                peripheral: "I2C1".into(),
+                address: 0x50,
+                size: 16,
+                init: (0..16u8).map(|i| 0xA0 + i).collect(),
+                clear_on_read: vec![],
+                ptr_bytes: 1,
+            },
+        ),
+    ));
+    crate::system::get_ext_devices().lock().unwrap().i2c_regfiles.push(regfile.clone());
+    let sys_new = WasmSystem::new_svd(include_str!("../../../site/vendor/stm32f407.svd"));
+    crate::init_svd_for_test(sys_new);
+    let sys = crate::sys();
+    let mut mem = FlatMemory::new(0x100000, 0x20000);
+    const I2C1: u32 = 0x4000_5400;
+    const DMA1: u32 = 0x4002_6000; // F407 DMA1 (stm32f407.svd)
+    const DST: u32 = 0x2000_0100;
+    mem.load(&[0xEE; 6], DST);
+    // Master-read transaction: PE + START + addr-read (byte0 prefetched).
+    mem.write32(I2C1, 1);
+    mem.write32(I2C1, 1 | (1 << 8));
+    mem.write32(I2C1 + 0x10, 0xA1);
+    // Stage DMA1 stream0 peripheral-read (DIR=00), 6 byte beats -> DST.
+    mem.write32(DMA1 + 0x18, I2C1 + 0x10); // PAR0 = I2C1_DR
+    mem.write32(DMA1 + 0x1C, DST); // M0AR0
+    mem.write32(DMA1 + 0x14, 6); // NDTR0
+    mem.write32(DMA1 + 0x10, (1 << 10) | (1 << 4) | 1); // CR0 MINC|TCIE|EN
+    assert_eq!(sys.pending_dma_count(), 1, "transfer staged at EN (DMAEN still off)");
+    assert_eq!(&mem.read32(DST).to_le_bytes()[..4], &[0xEE; 4][..], "nothing landed before DMAEN");
+    // EV-ISR arm: CR2 DMAEN|BUF|EVT. The store boundary itself must
+    // drain (no explicit service call here — in-step is the law).
+    mem.write32(I2C1 + 0x04, (1 << 11) | (1 << 10) | (1 << 9)); // DMAEN@11 (SVD) | BUF | EVT
+    let landed: Vec<u8> = (0..6).map(|i| mem.read8(DST + i)).collect();
+    assert_eq!(landed, vec![0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5],
+        "RX beats land request-time bytes at the DMAEN write");
+    assert_eq!(sys.pending_dma_count(), 0, "Rust drain consumed the transfer (JS must not re-drain)");
+    assert_ne!(mem.read32(DMA1) & (1 << 5), 0, "TCIF0 latches at completion");
+    // Intervening CPU consumption + STOP (the cf2 race): landed bytes
+    // are immune — they were sampled at request time, not step-end.
+    let _ = mem.read8(I2C1 + 0x10);
+    let _ = mem.read8(I2C1 + 0x10);
+    mem.write32(I2C1, 1 | (1 << 9)); // STOP
+    mem.service_sync_dma();
+    let landed2: Vec<u8> = (0..6).map(|i| mem.read8(DST + i)).collect();
+    assert_eq!(landed2, vec![0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5],
+        "landed bytes survive later DR reads/STOP (no late re-scatter)");
+    // Deregister the global peer (identity-clean under BOOT_LOCK).
+    let ptr = std::rc::Rc::as_ptr(&regfile);
+    crate::system::get_ext_devices().lock().unwrap().i2c_regfiles
+        .retain(|d| std::rc::Rc::as_ptr(d) != ptr);
+}
+
+// SDIO TX wire phase (§285 residuals): a Write-direction DMA transfer
+// to the SDIO FIFO port, staged before CMD24 (deferred queue), must
+// drain IN-STEP when its wire window elapses during a plain Cpu::run
+// spin — TC pends (DMA IRQ69 ISPR) and DATAEND latches (STA field,
+// read without a STA poll) at that boundary, with no JS step-end
+// drain, no tick(), and no STA read. Fail-pre: the transfer sat in
+// the deferred/pending queue for the JS drain, so after the run ISPR
+// stayed clear and DATAEND never latched.
+#[test]
+fn sdio_tx_dma_drains_in_step_at_wire_window() {
+    let _g = lock_boot();
+    // Minimal image: vector SP + reset into a spin loop at 0x08000100.
+    let mut bin = vec![0u8; 0x102];
+    bin[0..4].copy_from_slice(&0x2000_8000u32.to_le_bytes());
+    bin[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+    bin[0x100..0x102].copy_from_slice(&0xE7FEu16.to_le_bytes()); // b .
+    let (mut cpu, mut mem) = boot(&bin);
+    let sys = crate::sys();
+    sys.p.sdio_bind_card(8);
+    const SDIO: u32 = 0x4001_2C00;
+    const FIFO: u32 = SDIO + 0x80;
+    const SRC: u32 = 0x2000_0100;
+    let sta_bits = |sys: &WasmSystem| -> u32 {
+        for slot in &sys.p.peripherals {
+            if slot.start == SDIO {
+                let mut b = slot.peripheral.borrow_mut();
+                return b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>()
+                    .unwrap().sta_bits();
+            }
+        }
+        panic!("SDIO slot missing");
+    };
+    let cmd = |mem: &mut FlatMemory, idx: u32, arg: u32| {
+        mem.write32(SDIO + 0x08, arg);
+        mem.write32(SDIO + 0x0C, 0x40 | idx);
+    };
+    cmd(&mut mem, 0, 0);
+    cmd(&mut mem, 2, 0);
+    cmd(&mut mem, 3, 0);
+    cmd(&mut mem, 7, 0x01D0_0000);
+    // Source pattern: word i = 0xA5000000 + i.
+    let mut pat = Vec::with_capacity(512);
+    for i in 0..128u32 {
+        pat.extend_from_slice(&(0xA500_0000u32.wrapping_add(i)).to_le_bytes());
+    }
+    mem.load(&pat, SRC);
+    // Stage DMA2-stream6-shaped TX transfer (global slot 14, IRQ69 TCIE)
+    // BEFORE the data command: the FIFO queue gate defers it.
+    let t = crate::system::DmaTransfer {
+        direction: crate::system::DmaDir::Write, stream_idx: 14,
+        dma_name: "DMA2".to_string(), src: SRC, dst: FIFO, size: 512,
+        peri_addr: FIFO, peripheral: true, pinc: false, p_size: 4, d_size: 0,
+        pack_mode: 0, src_stride: 0, dst_stride: 0, strided_flags: 0,
+        endian_mask: 0, endian_width: 0, exch_mode: 0, src_burst: 0,
+        dst_burst: 0, sao: 0, dao: 0, brsao: 0, brdao: 0, block_src: 0,
+        nblocks: 0, sinc: false, dinc: false,
+        src_secure: true, dst_secure: true, privileged: true,
+    };
+    crate::system::set_dma_intr_info(14, 69, 1);
+    crate::system::set_dma_peri_info(14, FIFO, 128, t.clone());
+    sys.queue_dma_transfer(t);
+    assert_eq!(sys.pending_dma_count(), 0, "SDIO FIFO TX deferred before CMD arm");
+    // Arm CMD24 (DMAEN live, generous DTIMER, DLEN 512).
+    mem.write32(SDIO + 0x24, 0xFFFFF);
+    mem.write32(SDIO + 0x28, 512);
+    mem.write32(SDIO + 0x2C, 0x8);
+    cmd(&mut mem, 24, 2);
+    // Wire window open: nothing may have completed yet (the CMD store's
+    // own service_sync_dma boundary included).
+    assert_eq!(sys.p.sdio_fifo_tx_state_at(FIFO), Some(0),
+        "TX state holds while the wire window is open");
+    assert_eq!(sta_bits(sys) & (1 << 8), 0, "no DATAEND at arm");
+    assert_eq!((mem.read32(0xE000_E208) >> 5) & 1, 0, "no DMA TC pend at arm");
+    // Long in-step run across the window (~4160 insts at CLKDIV=0/1-bit).
+    let done = cpu.run(sys, &mut mem, 100_000);
+    assert!(done > 20_000, "spin made progress: done={done}");
+    no_fault(&cpu, &mem);
+    // TC pended in-step (ISPR2 bit5 = IRQ69) and the transfer is gone
+    // from the pending queue (JS must not re-drain it).
+    assert_eq!((mem.read32(0xE000_E208) >> 5) & 1, 1, "DMA TC pended in-step at wire window");
+    assert_eq!(sys.pending_dma_count(), 0, "Rust drain consumed the TX transfer");
+    // DATAEND latched at the same boundary (field read — no STA poll ran).
+    assert_ne!(sta_bits(sys) & (1 << 8), 0, "DATAEND latched in-step after TC note");
+    // Staged words committed to the card image at DATAEND.
+    for slot in &sys.p.peripherals {
+        if slot.start == SDIO {
+            let mut b = slot.peripheral.borrow_mut();
+            let sd = b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>().unwrap();
+            let blk = sd.read_block(2);
+            assert_eq!(&blk[0..4], &pat[0..4], "card block word0 committed");
+            assert_eq!(&blk[508..512], &pat[508..512], "card block word127 committed");
+        }
+    }
+}
+
+// ---- aligndual (§260-adjacent rand923 residual): mandatory word alignment
+// for LDRD/STRD + LDREX/STREX (and halfword exclusives) ----
+struct AdOut {
+    usg: u32,
+    bf: u32,
+    hf: u32,
+    cfsr: u32,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+    stacked_pc: u32,
+    frame_r0: u32,
+    frame_r1: u32,
+    frame_r2: u32,
+    ram: [u8; 8],
+}
+
+fn ad_case(insn: [u16; 2], addr: u32, trp: bool) -> AdOut {
+    let main = [insn[0], insn[1], 0xE7FE];
+    let img = m0_img(&main, 0x0800_0101);
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000ED24, (1 << 17) | (1 << 18)); // BUSFAULTENA|USGFAULTENA
+    mem.write32(0xE000ED14, if trp { 0x208 } else { 0 }); // CCR UNALIGN_TRP
+    // RAM pattern at 0x20001100 (clear of the m0 counters at 0x20001000).
+    for (i, b) in [0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77].iter().enumerate() {
+        mem.write8(0x2000_1100 + i as u32, *b);
+    }
+    cpu.regs.r[0] = 0xE000_0000;
+    cpu.regs.r[1] = 0xA111_1111;
+    cpu.regs.r[2] = 0xB222_2222;
+    cpu.regs.r[3] = addr;
+    cpu.regs.r[15] = 0x0800_0101;
+    cpu.run(sys, &mut mem, 40);
+    let stacked_pc = if mem.read32(M0_USG_CTR) != 0 {
+        mem.read32(0x2000_2000 - 32 + 24) & !1
+    } else {
+        0
+    };
+    // Stacked frame regs (handler clobbers live r0/r1 after stacking).
+    let frame_r0 = mem.read32(0x2000_2000 - 32);
+    let frame_r1 = mem.read32(0x2000_2000 - 32 + 4);
+    let frame_r2 = mem.read32(0x2000_2000 - 32 + 8);
+    let mut ram = [0u8; 8];
+    for i in 0..8 {
+        ram[i] = mem.read8(0x2000_1100 + i as u32);
+    }
+    AdOut {
+        usg: mem.read32(M0_USG_CTR),
+        bf: mem.read32(M0_BF_CTR),
+        hf: mem.read32(M0_HF_CTR),
+        cfsr: mem.read32(0xE000ED28),
+        r0: cpu.regs.r[0],
+        r1: cpu.regs.r[1],
+        r2: cpu.regs.r[2],
+        r3: cpu.regs.r[3],
+        stacked_pc,
+        frame_r0,
+        frame_r1,
+        frame_r2,
+        ram,
+    }
+}
+
+fn ad_assert_usg(o: &AdOut, cell: &str) {
+    assert_eq!(o.usg, 1, "{cell}: mandatory alignment must take UsageFault");
+    assert_eq!(o.bf, 0, "{cell}: BusFault must not preempt the alignment trap");
+    assert_eq!(o.hf, 0, "{cell}: must not escalate to HardFault");
+    assert_ne!(o.cfsr & (1 << 24), 0, "{cell}: UFSR.UNALIGNED latched: cfsr={:#x}", o.cfsr);
+    assert_eq!(o.stacked_pc, 0x0800_0100, "{cell}: stacked PC is the faulting insn");
+}
+
+// Mandatory-alignment law (rsemu v7m exec.rs:4326-4358 `check_alignment(..,
+// true)` before read_mem/write_mem; DDI 0403 LDRD/STRD A7.7.49 + LDREX/STREX
+// always-fault class): word dual/exclusive accesses fault UNALIGNED at any
+// address (mapped RAM, hole, Device aperture) regardless of CCR.UNALIGN_TRP,
+// before any register bind/store/writeback. Halfword exclusives fault only
+// when odd. Pre-fix ours relied on mem unaligned_deny (mapped + TRP/Device
+// gated, deferred): TRP=0 RAM split-completed, hole took BusFault, the
+// peripheral aperture completed shifted — all cells below fail-pre verified
+// against that behavior (scratch .pw-scratch/aligndual/diag_prefix.log +
+// probe_rsemu.log). TB declines these shapes (tb_xlate classify Stop), so
+// the interpreter decoder check is the whole path.
+const AD_LDRD: [u16; 2] = [0xE9D3, 0x1200];
+const AD_STRD: [u16; 2] = [0xE9C3, 0x1200];
+const AD_LDREX: [u16; 2] = [0xE853, 0x1F00];
+const AD_STREX: [u16; 2] = [0xE843, 0x1000];
+const AD_LDREXH: [u16; 2] = [0xE8D3, 0x1F5F];
+const AD_STREXH: [u16; 2] = [0xE8C3, 0x1F50];
+const AD_RAM_TAIL: [u8; 8] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+
+#[test]
+fn aligndual_ldrd_word_align_traps_usg() {
+    let _g = lock_boot();
+    for (cell, a, trp) in [
+        ("LDRD ram2 trp0", 0x2000_1102u32, false),
+        ("LDRD ramOdd trp0", 0x2000_1101, false),
+        ("LDRD ram2 trp1", 0x2000_1102, true),
+        ("LDRD hole2 trp0", 0x2003_0002, false),
+        ("LDRD hole2 trp1", 0x2003_0002, true),
+        ("LDRD per2 trp0", 0x4002_0012, false),
+        ("LDRD per2 trp1", 0x4002_0012, true),
+    ] {
+        let o = ad_case(AD_LDRD, a, trp);
+        ad_assert_usg(&o, cell);
+        assert_eq!(o.frame_r1, 0xA111_1111, "{cell}: Rt preserved");
+        assert_eq!(o.frame_r2, 0xB222_2222, "{cell}: Rt2 preserved");
+        assert_eq!(o.r3, a, "{cell}: base preserved (no writeback)");
+    }
+}
+
+#[test]
+fn aligndual_strd_word_align_traps_usg() {
+    let _g = lock_boot();
+    for (cell, a, trp) in [
+        ("STRD ram2 trp0", 0x2000_1102u32, false),
+        ("STRD ramOdd trp0", 0x2000_1101, false),
+        ("STRD ram2 trp1", 0x2000_1102, true),
+        ("STRD hole2 trp0", 0x2003_0002, false),
+        ("STRD per2 trp0", 0x4002_0012, false),
+    ] {
+        let o = ad_case(AD_STRD, a, trp);
+        ad_assert_usg(&o, cell);
+        assert_eq!(o.frame_r1, 0xA111_1111, "{cell}: Rt preserved");
+        assert_eq!(o.frame_r2, 0xB222_2222, "{cell}: Rt2 preserved");
+        assert_eq!(o.ram, AD_RAM_TAIL, "{cell}: no store landed");
+    }
+}
+
+#[test]
+fn aligndual_ldrex_word_align_traps_usg() {
+    let _g = lock_boot();
+    for (cell, a, trp) in [
+        ("LDREX ram2 trp0", 0x2000_1102u32, false),
+        ("LDREX ramOdd trp0", 0x2000_1101, false),
+        ("LDREX hole2 trp0", 0x2003_0002, false),
+        ("LDREX hole2 trp1", 0x2003_0002, true),
+        ("LDREX per2 trp0", 0x4002_0012, false),
+    ] {
+        let o = ad_case(AD_LDREX, a, trp);
+        ad_assert_usg(&o, cell);
+        assert_eq!(o.frame_r1, 0xA111_1111, "{cell}: Rt preserved");
+    }
+}
+
+#[test]
+fn aligndual_strex_word_align_traps_usg() {
+    let _g = lock_boot();
+    for (cell, a, trp) in [
+        ("STREX ram2 trp0", 0x2000_1102u32, false),
+        ("STREX ramOdd trp0", 0x2000_1101, false),
+        ("STREX ram2 trp1", 0x2000_1102, true),
+        ("STREX hole2 trp0", 0x2003_0002, false),
+        ("STREX per2 trp0", 0x4002_0012, false),
+    ] {
+        let o = ad_case(AD_STREX, a, trp);
+        ad_assert_usg(&o, cell);
+        assert_eq!(o.frame_r0, 0xE000_0000, "{cell}: Rd status preserved (no success write)");
+        assert_eq!(o.ram, AD_RAM_TAIL, "{cell}: no store landed");
+    }
+}
+
+#[test]
+fn aligndual_excl_half_align_traps_usg() {
+    let _g = lock_boot();
+    for (cell, insn, a, trp) in [
+        ("LDREXH ramOdd trp0", AD_LDREXH, 0x2000_1101u32, false),
+        ("LDREXH ramOdd trp1", AD_LDREXH, 0x2000_1101, true),
+        ("LDREXH holeOdd trp0", AD_LDREXH, 0x2003_0001, false),
+        ("STREXH ramOdd trp0", AD_STREXH, 0x2000_1101, false),
+        ("STREXH ramOdd trp1", AD_STREXH, 0x2000_1101, true),
+        ("STREXH holeOdd trp0", AD_STREXH, 0x2003_0001, false),
+    ] {
+        let o = ad_case(insn, a, trp);
+        ad_assert_usg(&o, cell);
+        assert_eq!(o.frame_r1, 0xA111_1111, "{cell}: Rt preserved");
+        assert_eq!(o.frame_r0, 0xE000_0000, "{cell}: Rd preserved");
+        assert_eq!(o.ram, AD_RAM_TAIL, "{cell}: no store landed");
+    }
+}
+
+#[test]
+fn aligndual_aligned_controls_complete() {
+    let _g = lock_boot();
+    let o = ad_case(AD_LDRD, 0x2000_1100, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "LDRD aligned: no fault");
+    assert_eq!(o.r1, 0x3322_1100, "LDRD aligned Rt");
+    assert_eq!(o.r2, 0x7766_5544, "LDRD aligned Rt2");
+    let o = ad_case(AD_STRD, 0x2000_1100, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "STRD aligned: no fault");
+    assert_eq!(o.ram, [0x11, 0x11, 0x11, 0xA1, 0x22, 0x22, 0x22, 0xB2], "STRD aligned stores");
+    let o = ad_case(AD_LDREX, 0x2000_1100, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "LDREX aligned: no fault");
+    assert_eq!(o.r1, 0x3322_1100, "LDREX aligned Rt");
+    let o = ad_case(AD_STREX, 0x2000_1100, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "STREX aligned: no fault");
+    assert_eq!(o.r0, 0, "STREX aligned Rd success (single-thread model)");
+    assert_eq!(o.ram[..4], [0x11, 0x11, 0x11, 0xA1], "STREX aligned store");
+    let o = ad_case(AD_LDREXH, 0x2000_1100, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "LDREXH aligned: no fault");
+    assert_eq!(o.r1, 0x1100, "LDREXH aligned Rt");
+    let o = ad_case(AD_LDREXH, 0x2000_1102, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "LDREXH 2mod4 is half-aligned: no fault");
+    assert_eq!(o.r1, 0x3322, "LDREXH 2mod4 Rt");
+    let o = ad_case(AD_STREXH, 0x2000_1100, false);
+    assert_eq!((o.usg, o.bf), (0, 0), "STREXH aligned: no fault");
+    assert_eq!(o.r0, 0, "STREXH aligned Rd success");
+    assert_eq!(o.ram[..2], [0x11, 0x11], "STREXH aligned store");
+}
+
+// ---- SP[1:0] RAZ/WI (DDI0403E B1: "Armv7-M implementations treat SP
+// bits[1:0] as RAZ/WI"; A5.1.3: "Reading bits[1:0] returns zero") ----
+// PX4 FMUv6C/FMUv3 link their initial SP with [1:0]=2 (0x24010B52 /
+// 0x20008572) and their bootloader does `msr msp, stacktop` verbatim —
+// on silicon the banked SP drops [1:0], so the boot PUSH/LDRD stack
+// traffic is word-aligned. A model preserving [1:0] faults the first
+// mandatory-aligned LDRD [sp] (PX4 boot census: CFSR UNALIGNED at
+// 0x80238CE, SP mod4=2 from the vector, CCR.UNALIGN_TRP=0; §264 made
+// the LDRD check mandatory so this became a boot fault). Same shape
+// in Crazyflie cf2: production `_estack = 0x2001FFFF` (Bitcraze
+// DEF_CLOAD.ld), bootloader `__set_MSP` verbatim — §266 ruling.)
+#[test]
+fn sp_low_bits_raz_wi_reset_msr_and_ldrd_stack() {
+    let _g = lock_boot();
+    // Reset load: vector SP 0x20001002 -> banked/visible 0x20001000.
+    let r = super::regs::Regs::new(0x2000_1002, 0x0800_0101);
+    assert_eq!(r.r[13], 0x2000_1000, "reset SP[1:0] RAZ");
+    assert_eq!(r.msp, 0x2000_1000, "reset MSP[1:0] RAZ");
+    // Guest shape: SP from vector 0x20002002; movs r3,#0x42; push {r3,lr};
+    // ldrd r0,r1,[sp]; b . -- must complete fault-free on the masked SP
+    // (pre-fix: mandatory LDRD alignment traps UNALIGNED at [sp]).
+    let main: [u16; 5] = [0x2342, 0xB508, 0xE9DD, 0x0100, 0xE7FE];
+    let mut img = m0_img(&main, 0x0800_0101);
+    img[0..4].copy_from_slice(&0x2000_2002u32.to_le_bytes());
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000ED24, (1 << 17) | (1 << 18)); // BUSFAULTENA|USGFAULTENA
+    assert_eq!(cpu.regs.r[13], 0x2000_2000, "boot SP masked before first insn");
+    cpu.run(sys, &mut mem, 40);
+    assert_eq!(mem.read32(M0_USG_CTR), 0, "LDRD [sp] on masked SP must not UsageFault");
+    assert_eq!(mem.read32(M0_HF_CTR), 0, "no HardFault escalation");
+    assert_eq!(cpu.regs.r[0], 0x42, "LDRD Rt = pushed r3");
+    assert_eq!(cpu.regs.r[1], 0xFFFF_FFFD, "LDRD Rt2 = pushed LR (reset value)");
+    assert_eq!(cpu.regs.r[13], 0x2000_1FF8, "SP after push on masked base");
+    // MSR choke: write_psp/write_msp drop [1:0] too.
+    cpu.write_psp(0x2000_1003);
+    assert_eq!(cpu.regs.psp, 0x2000_1000, "MSR PSP[1:0] RAZ (bank)");
+    cpu.write_msp(0x2000_1001);
+    assert_eq!(cpu.regs.msp, 0x2000_1000, "MSR MSP[1:0] RAZ (bank)");
+}
+
+// ---- invstate (FMUv3 §267) discriminator pins ----
+// NuttX common-handler shape (scratch .pw-scratch/invstate/repro_nuttx.s):
+// PSP thread -> push{lr}; svc #0; pop{pc} trampoline; handler reserves the
+// 64B s16 area + ctx block, callee returns the same ctx, restore MSRs the
+// bank by EXC_RETURN bit2 and bx lr. Variants: FP-use (vmov) x FPCCR
+// (0 / ASPEN / ASPEN|LSPEN). Asserts per iteration at the loop head:
+// thread mode, SPSEL, PSP bank exact, no fault (pop{pc} to an even slot
+// would INVSTATE). PSP top 0x20003000; IRQ stack top 0x200023d0.
+fn invstate_image(with_fp: bool) -> Vec<u8> {
+    let mut code: [u16; 82] = [
+        0x4824, 0xF44F, 0x0170, 0x6001, 0x4823, 0xF380, 0x8809, 0x2002, 0xF380, 0x8814, 0xF3BF, 0x8F6F,
+        0x2100, 0xEE00, 0x1A10, 0x2307, 0xF000, 0xF805, 0x491D, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xB500,
+        0x2002, 0x4619, 0xDF00, 0xBD00, 0xF3EF, 0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109, 0x468D,
+        0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311, 0xF01E, 0x0F10, 0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D,
+        0x4FFC, 0x4669, 0xF8DF, 0xD038, 0xF000, 0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C, 0xECB0,
+        0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C, 0xF380, 0x8808, 0xF380, 0x8809, 0xF383, 0x8811, 0x4770,
+        0x4608, 0x4770, 0xED88, 0xE000, 0x3000, 0x2000, 0x1000, 0x2000, 0x23D0, 0x2000,
+    ];
+    if !with_fp {
+        code[13] = 0xBF00; // vmov s0,r1 -> nop
+        code[14] = 0xBF00;
+    }
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101); // reset -> _start
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000139); // all -> common_handler|1
+    }
+    w32(&mut img, 11 * 4, 0x08000139); // SVC -> common_handler
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    img
+}
+
+fn invstate_run(with_fp: bool, fpccr: u32, tag: &str) {
+    let (mut cpu, mut mem) = boot(&invstate_image(with_fp));
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, fpccr);
+    cpu.deliver_irqs = true;
+    let mut seen = 0u32;
+    for _step in 0..200_000 {
+        cpu.run(sys, &mut mem, 1);
+        let cnt = mem.read32(0x20001000);
+        if cnt > seen && (cpu.regs.r[15] & !1) == 0x0800_0120 {
+            seen = cnt;
+            assert_eq!(cpu.ipsr, 0, "{tag}: thread at iter {seen}");
+            assert_eq!(
+                cpu.read_psp(),
+                0x2000_3000,
+                "{tag}: PSP bank drift iter {seen} (psp {:#010x})",
+                cpu.read_psp()
+            );
+            assert_eq!(cpu.regs.control & 2, 2, "{tag}: SPSEL iter {seen}");
+            assert_eq!(cpu.regs.r[13], 0x2000_3000, "{tag}: live SP iter {seen}");
+            if seen >= 50 {
+                break;
+            }
+        }
+        if cpu.fault.is_some() {
+            break;
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen, 50, "{tag}: completed 50 trampoline cycles (seen {seen})");
+}
+
+#[test]
+fn invstate_nuttx_handler_shape_balance() {
+    let _g = lock_boot();
+    invstate_run(false, 0, "nofp/fpccr0");
+    invstate_run(false, 0xC000_0000, "nofp/lazy");
+    invstate_run(true, 0, "fp/fpccr0");
+    invstate_run(true, 0x8000_0000, "fp/eager-aspen");
+    invstate_run(true, 0xC000_0000, "fp/lazy");
+}
+
+// Two-task ping-pong through the same NuttX-shape handler: callee toggles
+// A<->B contexts (scratch .pw-scratch/invstate/repro_sw.s). B's initial
+// context is harness-crafted (basic frame PC=Bloop, ctx lr=FD) exactly as
+// a guest up_initial_state would lay it out. A loop head 0x08000120 (PSP
+// 0x20003000), B loop head 0x0800012E (PSP 0x20004000).
+fn invstate_sw_run(fpccr: u32, tag: &str) {
+    let code: [u16; 114] = [
+        0x4830, 0xF44F, 0x0170, 0x6001, 0x482F, 0xF380, 0x8809, 0x2002, 0xF380, 0x8814, 0xF3BF, 0x8F6F,
+        0x2100, 0xEE00, 0x1A10, 0x2307, 0xF000, 0xF80C, 0x4929, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xF000,
+        0xF805, 0x4927, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xB500, 0x2002, 0x4619, 0xDF00, 0xBD00, 0xF3EF,
+        0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109, 0x468D, 0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311,
+        0xF01E, 0x0F10, 0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D, 0x4FFC, 0x4669, 0xF8DF, 0xD060, 0xF000,
+        0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C, 0xECB0, 0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C,
+        0xF380, 0x8808, 0xF380, 0x8809, 0xF383, 0x8811, 0x4770, 0x4B0E, 0x681A, 0x2A00, 0xD006, 0x4C0D,
+        0x6021, 0x2200, 0x601A, 0x4C0C, 0x6820, 0x4770, 0x4C0A, 0x6021, 0x2201, 0x601A, 0x4C07, 0x6820,
+        0x4770, 0x0000, 0xED88, 0xE000, 0x3000, 0x2000, 0x1000, 0x2000, 0x1010, 0x2000, 0x23D0, 0x2000,
+        0x100C, 0x2000, 0x1004, 0x2000, 0x1008, 0x2000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000149); // all -> common_handler|1
+    }
+    w32(&mut img, 11 * 4, 0x08000149);
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, fpccr);
+    cpu.deliver_irqs = true;
+    // Craft task B initial context (top 0x20004000, basic frame at -32).
+    let btop = 0x2000_4000u32;
+    let bframe = btop - 32;
+    mem.write32(bframe + 20, 0x0800_012F); // LR slot (odd)
+    mem.write32(bframe + 24, 0x0800_012E); // PC slot = Bloop
+    mem.write32(bframe + 28, 0x0100_0000); // xPSR (no pad bit)
+    let bctx = bframe - 108;
+    mem.write32(bctx, bframe + 0x68);
+    mem.write32(bctx + 40, 0xFFFF_FFFD); // ctx lr = EXC_RETURN PSP basic
+    mem.write32(0x2000_1004, bctx); // slotB
+    mem.write32(0x2000_1008, 0); // slotA (saved on first switch-out)
+    mem.write32(0x2000_100C, 0); // cur = A
+    let mut seen_a = 0u32;
+    let mut seen_b = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.fault.is_some() {
+            break;
+        }
+        let pc = cpu.regs.r[15] & !1;
+        let ca = mem.read32(0x20001000);
+        let cb = mem.read32(0x20001010);
+        if ca > seen_a && pc == 0x0800_0120 {
+            seen_a = ca;
+            assert_eq!(cpu.ipsr, 0, "{tag}: A thread iter {seen_a}");
+            assert_eq!(cpu.read_psp(), 0x2000_3000, "{tag}: A PSP drift iter {seen_a} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_3000, "{tag}: A live SP iter {seen_a}");
+        }
+        if cb > seen_b && pc == 0x0800_012E {
+            seen_b = cb;
+            assert_eq!(cpu.ipsr, 0, "{tag}: B thread iter {seen_b}");
+            assert_eq!(cpu.read_psp(), 0x2000_4000, "{tag}: B PSP drift iter {seen_b} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_4000, "{tag}: B live SP iter {seen_b}");
+        }
+        if seen_a >= 25 && seen_b >= 25 {
+            break;
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen_a, 25, "{tag}: A completed 25 cycles (seen {seen_a}, B {seen_b})");
+    assert_eq!(seen_b, 25, "{tag}: B completed 25 cycles (seen {seen_b}, A {seen_a})");
+}
+
+#[test]
+fn invstate_nuttx_two_task_switch_balance() {
+    let _g = lock_boot();
+    invstate_sw_run(0, "sw/fpccr0");
+    invstate_sw_run(0x8000_0000, "sw/eager-aspen");
+    invstate_sw_run(0xC000_0000, "sw/lazy");
+}
+
+// Nested leg: callee pends SysTick (higher prio than SVC) inside the SVC
+// handler -> nested common-handler entry + F1 return before the outer
+// restore (scratch .pw-scratch/invstate/repro_nest.s).
+fn invstate_nest_run(fpccr: u32, tag: &str) {
+    let code: [u16; 100] = [
+        0x482B, 0xF44F, 0x0170, 0x6001, 0x482A, 0xF380, 0x8809, 0x2002, 0xF380, 0x8814, 0xF3BF, 0x8F6F,
+        0x2100, 0xEE00, 0x1A10, 0x2307, 0xF000, 0xF805, 0x4924, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xB500,
+        0x2002, 0x4619, 0xDF00, 0xBD00, 0xF3EF, 0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109, 0x468D,
+        0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311, 0xF01E, 0x0F10, 0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D,
+        0x4FFC, 0x4669, 0xF8DF, 0xD054, 0xF000, 0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C, 0xECB0,
+        0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C, 0xF380, 0x8808, 0xF380, 0x8809, 0xF383, 0x8811, 0x4770,
+        0x4B0B, 0x681A, 0x2A00, 0xD106, 0x2201, 0x601A, 0x4C09, 0xF04F, 0x6280, 0x6022, 0x4B06, 0x2200,
+        0x601A, 0x4608, 0x4770, 0x0000, 0xED88, 0xE000, 0x3000, 0x2000, 0x1000, 0x2000, 0x23D0, 0x2000,
+        0x1014, 0x2000, 0xED04, 0xE000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000139);
+    }
+    w32(&mut img, 11 * 4, 0x08000139); // SVC
+    w32(&mut img, 15 * 4, 0x08000139); // SysTick -> same handler
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, fpccr);
+    mem.write32(0xE000ED1C, 0x2000_0000); // SHPR2: SVC prio 0x20
+    mem.write32(0xE000ED20, 0x1000_0000); // SHPR3: SysTick prio 0x10 (preempts)
+    cpu.deliver_irqs = true;
+    let mut seen = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.fault.is_some() {
+            break;
+        }
+        let cnt = mem.read32(0x20001000);
+        if cnt > seen && (cpu.regs.r[15] & !1) == 0x0800_0120 {
+            seen = cnt;
+            assert_eq!(cpu.ipsr, 0, "{tag}: thread iter {seen}");
+            assert_eq!(cpu.read_psp(), 0x2000_3000, "{tag}: PSP drift iter {seen} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_3000, "{tag}: live SP iter {seen}");
+            assert_eq!(cpu.regs.control & 2, 2, "{tag}: SPSEL iter {seen}");
+            if seen >= 50 {
+                break;
+            }
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen, 50, "{tag}: completed 50 nested cycles (seen {seen})");
+}
+
+#[test]
+fn invstate_nuttx_nested_systick_balance() {
+    let _g = lock_boot();
+    invstate_nest_run(0, "nest/fpccr0");
+    invstate_nest_run(0x8000_0000, "nest/eager-aspen");
+    invstate_nest_run(0xC000_0000, "nest/lazy");
+}
+
+// Mixed-flavor ping-pong (scratch .pw-scratch/invstate/repro_mix.s): task A
+// is an MSP-flavor thread (SPSEL=0, F9 entries), task B PSP-flavor (FD).
+// FMUv3's nsh_main enters its fatal svc with LR=F9 in the model (probe4),
+// i.e. the A flavor, while other tasks are FD.
+fn invstate_mix_run(fpccr: u32, tag: &str) {
+    let code: [u16; 108] = [
+        0x482D, 0xF44F, 0x0170, 0x6001, 0x482C, 0xF380, 0x8808, 0x2100, 0xEE00, 0x1A10, 0x2307, 0xF000,
+        0xF80C, 0x4929, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xF000, 0xF805, 0x4926, 0x680A, 0x3201, 0x600A,
+        0xE7F8, 0xB500, 0x2002, 0x4619, 0xDF00, 0xBD00, 0xF3EF, 0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF,
+        0x8109, 0x468D, 0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311, 0xF01E, 0x0F10, 0xBF0C, 0xED2D, 0x8A10,
+        0xB090, 0xE92D, 0x4FFC, 0x4669, 0xF8DF, 0xD05C, 0xF000, 0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10,
+        0xBF0C, 0xECB0, 0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C, 0xF380, 0x8808, 0xF380, 0x8809, 0xF383,
+        0x8811, 0x4770, 0x4B0D, 0x681A, 0x2A00, 0xD006, 0x4C0C, 0x6021, 0x2200, 0x601A, 0x4C0B, 0x6820,
+        0x4770, 0x4C0A, 0x6021, 0x2201, 0x601A, 0x4C07, 0x6820, 0x4770, 0xED88, 0xE000, 0x3000, 0x2000,
+        0x1000, 0x2000, 0x1010, 0x2000, 0x23D0, 0x2000, 0x100C, 0x2000, 0x1004, 0x2000, 0x1008, 0x2000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x0800013F);
+    }
+    w32(&mut img, 11 * 4, 0x0800013F);
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, fpccr);
+    cpu.deliver_irqs = true;
+    let btop = 0x2000_4000u32;
+    let bframe = btop - 32;
+    mem.write32(bframe + 20, 0x0800_0125);
+    mem.write32(bframe + 24, 0x0800_0124); // PC = Bloop
+    mem.write32(bframe + 28, 0x0100_0000);
+    let bctx = bframe - 108;
+    mem.write32(bctx, bframe + 0x68);
+    mem.write32(bctx + 40, 0xFFFF_FFFD);
+    mem.write32(0x2000_1004, bctx);
+    mem.write32(0x2000_1008, 0);
+    mem.write32(0x2000_100C, 0);
+    let mut seen_a = 0u32;
+    let mut seen_b = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.fault.is_some() {
+            break;
+        }
+        let pc = cpu.regs.r[15] & !1;
+        let ca = mem.read32(0x20001000);
+        let cb = mem.read32(0x20001010);
+        if ca > seen_a && pc == 0x0800_0116 {
+            seen_a = ca;
+            assert_eq!(cpu.ipsr, 0, "{tag}: A thread iter {seen_a}");
+            assert_eq!(cpu.read_msp(), 0x2000_3000, "{tag}: A MSP drift iter {seen_a} ({:#010x})", cpu.read_msp());
+            assert_eq!(cpu.regs.r[13], 0x2000_3000, "{tag}: A live SP iter {seen_a}");
+            assert_eq!(cpu.regs.control & 2, 0, "{tag}: A SPSEL=0 iter {seen_a}");
+        }
+        if cb > seen_b && pc == 0x0800_0124 {
+            seen_b = cb;
+            assert_eq!(cpu.ipsr, 0, "{tag}: B thread iter {seen_b}");
+            assert_eq!(cpu.read_psp(), 0x2000_4000, "{tag}: B PSP drift iter {seen_b} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_4000, "{tag}: B live SP iter {seen_b}");
+        }
+        if seen_a >= 25 && seen_b >= 25 {
+            break;
+        }
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen_a, 25, "{tag}: A completed 25 cycles (seen {seen_a}, B {seen_b})");
+    assert_eq!(seen_b, 25, "{tag}: B completed 25 cycles (seen {seen_b}, A {seen_a})");
+}
+
+#[test]
+fn invstate_nuttx_mixed_flavor_switch_balance() {
+    let _g = lock_boot();
+    invstate_mix_run(0, "mix/fpccr0");
+    invstate_mix_run(0x8000_0000, "mix/eager-aspen");
+    invstate_mix_run(0xC000_0000, "mix/lazy");
+}
+
+// Tail-chain leg: callee masks SysTick (BASEPRI) + pends it; the handler's
+// own basepri restore unmasks right before bx lr, so the return tail-chains
+// into the SysTick common handler over the SVC frame (scratch repro_tail.s).
+fn invstate_tail_run(fpccr: u32, tag: &str) {
+    let code: [u16; 102] = [
+        0x482C, 0xF44F, 0x0170, 0x6001, 0x482B, 0xF380, 0x8809, 0x2002, 0xF380, 0x8814, 0xF3BF, 0x8F6F,
+        0x2100, 0xEE00, 0x1A10, 0x2307, 0xF000, 0xF805, 0x4925, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xB500,
+        0x2002, 0x4619, 0xDF00, 0xBD00, 0xF3EF, 0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109, 0x468D,
+        0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311, 0xF01E, 0x0F10, 0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D,
+        0x4FFC, 0x4669, 0xF8DF, 0xD058, 0xF000, 0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C, 0xECB0,
+        0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C, 0xF380, 0x8808, 0xF380, 0x8809, 0xF383, 0x8811, 0x4770,
+        0x4B0C, 0x681A, 0x2A00, 0xD109, 0x2201, 0x601A, 0x2210, 0xF382, 0x8811, 0x4C09, 0xF04F, 0x6280,
+        0x6022, 0xE001, 0x2200, 0x601A, 0x4608, 0x4770, 0xED88, 0xE000, 0x3000, 0x2000, 0x1000, 0x2000,
+        0x23D0, 0x2000, 0x1014, 0x2000, 0xED04, 0xE000,
+    ];
+    let mut img = vec![0u8; 0x200];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000139);
+    }
+    w32(&mut img, 11 * 4, 0x08000139);
+    w32(&mut img, 15 * 4, 0x08000139);
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, fpccr);
+    mem.write32(0xE000ED20, 0xF000_0000); // SHPR3: SysTick prio 0xF0
+    cpu.deliver_irqs = true;
+    let mut seen = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.fault.is_some() {
+            break;
+        }
+        let cnt = mem.read32(0x20001000);
+        if cnt > seen && (cpu.regs.r[15] & !1) == 0x0800_0120 {
+            seen = cnt;
+            assert_eq!(cpu.ipsr, 0, "{tag}: thread iter {seen}");
+            assert_eq!(cpu.read_psp(), 0x2000_3000, "{tag}: PSP drift iter {seen} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_3000, "{tag}: live SP iter {seen}");
+            assert_eq!(cpu.regs.control & 2, 2, "{tag}: SPSEL iter {seen}");
+            if seen >= 50 {
+                break;
+            }
+        }
+    }
+    if seen < 50 {
+        eprintln!(
+            "{tag}: stall/fault pc={:#010x} ipsr={} sp={:#010x} psp={:#010x} msp={:#010x} lr={:#010x} fault={:?} cnt={}",
+            cpu.regs.r[15], cpu.ipsr, cpu.regs.r[13], cpu.read_psp(), cpu.read_msp(), cpu.regs.r[14],
+            cpu.fault, mem.read32(0x20001000)
+        );
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen, 50, "{tag}: completed 50 tail-chain cycles (seen {seen})");
+}
+
+#[test]
+fn invstate_nuttx_tailchain_balance() {
+    let _g = lock_boot();
+    invstate_tail_run(0, "tail/fpccr0");
+    invstate_tail_run(0x8000_0000, "tail/eager-aspen");
+    invstate_tail_run(0xC000_0000, "tail/lazy");
+}
+
+// Combo leg: SVC switch A->B with a BASEPRI-masked SysTick pend, so the SVC
+// handler's bx lr tail-chains into the tick handler, which switches back
+// B->A over the still-stacked SVC frame (scratch repro_combo.s).
+fn invstate_combo_run(fpccr: u32, tag: &str) {
+    let code: [u16; 156] = [
+        0x4843, 0xF44F, 0x0170, 0x6001, 0x4842, 0xF380, 0x8809, 0x2002, 0xF380, 0x8814, 0xF3BF, 0x8F6F,
+        0x2100, 0xEE00, 0x1A10, 0x2307, 0xF000, 0xF80C, 0x493C, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xF000,
+        0xF805, 0x493A, 0x680A, 0x3201, 0x600A, 0xE7F8, 0xB500, 0x2002, 0x4619, 0xDF00, 0xBD00, 0xF3EF,
+        0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109, 0x468D, 0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311,
+        0xF01E, 0x0F10, 0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D, 0x4FFC, 0x4669, 0xF8DF, 0xD0AC, 0xF000,
+        0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C, 0xECB0, 0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C,
+        0xF380, 0x8808, 0xF380, 0x8809, 0xF383, 0x8811, 0x4770, 0xF3EF, 0x8305, 0x2B0B, 0xD118, 0x4B1F,
+        0x681A, 0x2A00, 0xD006, 0x4C1E, 0x6021, 0x2200, 0x601A, 0x4C1D, 0x6820, 0xE005, 0x4C1B, 0x6021,
+        0x2201, 0x601A, 0x4C18, 0x6820, 0x2210, 0xF382, 0x8811, 0x4C18, 0xF04F, 0x6280, 0x6022, 0x4770,
+        0x4B16, 0x681A, 0x2A00, 0xD103, 0x2201, 0x601A, 0x4608, 0x4770, 0x2200, 0x601A, 0x4B0D, 0x681A,
+        0x2A00, 0xD006, 0x4C0C, 0x6021, 0x2200, 0x601A, 0x4C0B, 0x6820, 0x4770, 0x4C0A, 0x6021, 0x2201,
+        0x601A, 0x4C07, 0x6820, 0x4770, 0xED88, 0xE000, 0x3000, 0x2000, 0x1000, 0x2000, 0x1010, 0x2000,
+        0x23D0, 0x2000, 0x100C, 0x2000, 0x1004, 0x2000, 0x1008, 0x2000, 0xED04, 0xE000, 0x1018, 0x2000,
+    ];
+    let mut img = vec![0u8; 0x300];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    w32(&mut img, 0x00, 0x20002000);
+    w32(&mut img, 0x04, 0x08000101);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, 0x08000147);
+    }
+    w32(&mut img, 11 * 4, 0x08000147);
+    w32(&mut img, 15 * 4, 0x08000147);
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x100 + i * 2, *w);
+    }
+    let (mut cpu, mut mem) = boot(&img);
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, fpccr);
+    mem.write32(0xE000ED20, 0xF000_0000);
+    cpu.deliver_irqs = true;
+    let btop = 0x2000_4000u32;
+    let bframe = btop - 32;
+    mem.write32(bframe + 20, 0x0800_012F);
+    mem.write32(bframe + 24, 0x0800_012E);
+    mem.write32(bframe + 28, 0x0100_0000);
+    let bctx = bframe - 108;
+    mem.write32(bctx, bframe + 0x68);
+    mem.write32(bctx + 40, 0xFFFF_FFFD);
+    mem.write32(0x2000_1004, bctx);
+    mem.write32(0x2000_1008, 0);
+    mem.write32(0x2000_100C, 0);
+    let mut seen_a = 0u32;
+    let mut seen_b = 0u32;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.fault.is_some() {
+            break;
+        }
+        let pc = cpu.regs.r[15] & !1;
+        let ca = mem.read32(0x20001000);
+        let cb = mem.read32(0x20001010);
+        if ca > seen_a && pc == 0x0800_0120 {
+            seen_a = ca;
+            assert_eq!(cpu.ipsr, 0, "{tag}: A thread iter {seen_a}");
+            assert_eq!(cpu.read_psp(), 0x2000_3000, "{tag}: A PSP drift iter {seen_a} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_3000, "{tag}: A live SP iter {seen_a}");
+        }
+        if cb > seen_b && pc == 0x0800_012E {
+            seen_b = cb;
+            assert_eq!(cpu.ipsr, 0, "{tag}: B thread iter {seen_b}");
+            assert_eq!(cpu.read_psp(), 0x2000_4000, "{tag}: B PSP drift iter {seen_b} ({:#010x})", cpu.read_psp());
+            assert_eq!(cpu.regs.r[13], 0x2000_4000, "{tag}: B live SP iter {seen_b}");
+        }
+        if seen_a >= 25 && seen_b >= 25 {
+            break;
+        }
+    }
+    if seen_a < 25 || seen_b < 25 {
+        eprintln!(
+            "{tag}: stall/fault pc={:#010x} ipsr={} sp={:#010x} psp={:#010x} msp={:#010x} lr={:#010x} fault={:?} ca={} cb={}",
+            cpu.regs.r[15], cpu.ipsr, cpu.regs.r[13], cpu.read_psp(), cpu.read_msp(), cpu.regs.r[14],
+            cpu.fault, mem.read32(0x20001000), mem.read32(0x20001010)
+        );
+    }
+    no_fault(&cpu, &mem);
+    assert_eq!(seen_a, 25, "{tag}: A completed 25 cycles (seen {seen_a}, B {seen_b})");
+    assert_eq!(seen_b, 25, "{tag}: B completed 25 cycles (seen {seen_b}, A {seen_a})");
+}
+
+// FMUv3 fine-cadence census pin (fwhunt12 lane D): nested-B-in-A with B's
+// return tail-chaining C, C's F1 return resuming A's continuation
+// (scratch .pw-scratch/fmu3fine/repro_nestchain.S, NuttX common-handler
+// clone). Variant A pends B with A's stack deep (SysTick worker nested
+// take); variant B pends B shallow (A's SP near IRQ-stack top), where the
+// chained C handler's stack descent overwrites B's frame pc slot - the
+// FMUv3 cad2000 fatal shape (pc slot 0x0c, slide to 0). A must resume
+// exactly every cycle; B must not complete its first cycle (guest stack
+// overwrite, silicon-identical given the same take SP).
+const NESTCHAIN_CODE_A: &[u16] = &[
+        0x4848, 0xF44F, 0x0170, 0x6001, 0x2100, 0xEE00, 0x1A10, 0xE7FF,
+        0x4845, 0x6801, 0x3101, 0x6001, 0x4844, 0xF04F, 0x6180, 0x6001,
+        0xE7F6, 0xF3EF, 0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109,
+        0x468D, 0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311, 0xF01E, 0x0F10,
+        0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D, 0x4FFC, 0x4669, 0xF8DF,
+        0xD0E0, 0xF000, 0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C,
+        0xECB0, 0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C, 0xF380, 0x8808,
+        0xF380, 0x8809, 0xF383, 0x8811, 0x4770, 0xB510, 0x460C, 0xF3EF,
+        0x8305, 0x2B0F, 0xD004, 0x2B41, 0xD017, 0x2B55, 0xD01D, 0xE022,
+        0x4B28, 0x681A, 0x3201, 0x601A, 0xE92D, 0x0FE0, 0xB090, 0x4B26,
+        0x2220, 0x0312, 0x601A, 0xF000, 0xF818, 0xB010, 0xE8BD, 0x0FE0,
+        0x4B22, 0x681A, 0x3201, 0x601A, 0xE00D, 0x4B21, 0x681A, 0x3201,
+        0x601A, 0x4B20, 0x2220, 0x601A, 0xE005, 0x4B1F, 0x681A, 0x3201,
+        0x601A, 0xF000, 0xF814, 0x4620, 0xBD10, 0xE92D, 0x4FF0, 0xB088,
+        0xF24A, 0x101A, 0xF2CA, 0x101A, 0xE9CD, 0x0000, 0xE9CD, 0x0002,
+        0xE9CD, 0x0004, 0xE9CD, 0x0006, 0xB008, 0xE8BD, 0x8FF0, 0xE92D,
+        0x4FF0, 0xB088, 0xF24C, 0x101C, 0xF2CC, 0x101C, 0xE9CD, 0x0000,
+        0xE9CD, 0x0002, 0xE9CD, 0x0004, 0xE9CD, 0x0006, 0xB008, 0xE8BD,
+        0x8FF0, 0x0000, 0xED88, 0xE000, 0x100C, 0x2000, 0xED04, 0xE000,
+        0x23D0, 0x2000, 0x1000, 0x2000, 0xE204, 0xE000, 0x1010, 0x2000,
+        0x1004, 0x2000, 0xE208, 0xE000, 0x1008, 0x2000,
+];
+const NESTCHAIN_CODE_B: &[u16] = &[
+        0x485F, 0xF44F, 0x0170, 0x6001, 0x2100, 0xEE00, 0x1A10, 0xE7FF,
+        0x485C, 0x6801, 0x3101, 0x6001, 0x485B, 0xF04F, 0x6180, 0x6001,
+        0xE7F6, 0xF3EF, 0x8005, 0xF01E, 0x0F04, 0xD002, 0xF3EF, 0x8109,
+        0x468D, 0x466A, 0xF102, 0x0268, 0xF3EF, 0x8311, 0xF01E, 0x0F10,
+        0xBF0C, 0xED2D, 0x8A10, 0xB090, 0xE92D, 0x4FFC, 0x4669, 0xF8DF,
+        0xD13C, 0xF000, 0xF812, 0xE8B0, 0x4FFC, 0xF01E, 0x0F10, 0xBF0C,
+        0xECB0, 0x8A10, 0x3040, 0xF01E, 0x0F04, 0xBF0C, 0xF380, 0x8808,
+        0xF380, 0x8809, 0xF383, 0x8811, 0x4770, 0xB510, 0x460C, 0xF3EF,
+        0x8305, 0x2B0F, 0xD004, 0x2B41, 0xD017, 0x2B55, 0xD01D, 0xE022,
+        0x4B3F, 0x681A, 0x3201, 0x601A, 0x4B3E, 0x2220, 0x0312, 0x601A,
+        0xE92D, 0x0FE0, 0xB090, 0xF000, 0xF818, 0xB010, 0xE8BD, 0x0FE0,
+        0x4B39, 0x681A, 0x3201, 0x601A, 0xE00D, 0x4B38, 0x681A, 0x3201,
+        0x601A, 0x4B37, 0x2220, 0x601A, 0xE005, 0x4B36, 0x681A, 0x3201,
+        0x601A, 0xF000, 0xF814, 0x4620, 0xBD10, 0xE92D, 0x4FF0, 0xB088,
+        0xF24A, 0x101A, 0xF2CA, 0x101A, 0xE9CD, 0x0000, 0xE9CD, 0x0002,
+        0xE9CD, 0x0004, 0xE9CD, 0x0006, 0xB008, 0xE8BD, 0x8FF0, 0xE92D,
+        0x4FF0, 0xB0B4, 0xF640, 0x30AD, 0xF6C0, 0x30AD, 0xE9CD, 0x0000,
+        0xE9CD, 0x0002, 0xE9CD, 0x0004, 0xE9CD, 0x0006, 0xE9CD, 0x0008,
+        0xE9CD, 0x000A, 0xE9CD, 0x000C, 0xE9CD, 0x000E, 0xE9CD, 0x0010,
+        0xE9CD, 0x0012, 0xE9CD, 0x0014, 0xE9CD, 0x0016, 0xE9CD, 0x0018,
+        0xE9CD, 0x001A, 0xE9CD, 0x001C, 0xE9CD, 0x001E, 0xE9CD, 0x0020,
+        0xE9CD, 0x0022, 0xE9CD, 0x0024, 0xE9CD, 0x0026, 0xE9CD, 0x0028,
+        0xE9CD, 0x002A, 0xE9CD, 0x002C, 0xE9CD, 0x002E, 0xE9CD, 0x0030,
+        0xE9CD, 0x0032, 0xE9CD, 0x0034, 0xB034, 0xE8BD, 0x8FF0, 0x0000,
+        0xED88, 0xE000, 0x100C, 0x2000, 0xED04, 0xE000, 0x23D0, 0x2000,
+        0x1000, 0x2000, 0xE204, 0xE000, 0x1010, 0x2000, 0x1004, 0x2000,
+        0xE208, 0xE000, 0x1008, 0x2000,
+];
+
+fn nestchain_image(variant_b: bool) -> Vec<u8> {
+    let code: &[u16] = if variant_b { NESTCHAIN_CODE_B } else { NESTCHAIN_CODE_A };
+    let mut img = vec![0u8; 0x800];
+    fn w32(img: &mut Vec<u8>, off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w16(img: &mut Vec<u8>, off: usize, v: u16) {
+        img[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let common = 0x0800_0223u32; // common_handler @ code 0x22, thumb bit
+    w32(&mut img, 0x00, 0x2000_2000);
+    w32(&mut img, 0x04, 0x0800_0201);
+    for v in 2..16u32 {
+        w32(&mut img, (v * 4) as usize, common);
+    }
+    w32(&mut img, 11 * 4, common);
+    w32(&mut img, 15 * 4, common);
+    w32(&mut img, 65 * 4, common);
+    w32(&mut img, 85 * 4, common);
+    for (i, w) in code.iter().enumerate() {
+        w16(&mut img, 0x200 + i * 2, *w);
+    }
+    img
+}
+
+fn nestchain_run(variant_b: bool, tag: &str) {
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&nestchain_image(variant_b));
+    let sys = crate::sys();
+    mem.write32(0xE000EF34, 0);
+    mem.write32(0xE000ED20, 0x8000_0000); // SHPR3: SysTick prio 0x80
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E104, 1 << 17); // ISER1: IRQ49 (B)
+    mem.write32(0xE000E108, 1 << 5); // ISER2: IRQ69 (C)
+    mem.write8(0xE000E400 + 49, 0x40); // B prio 0x40 (preempts A)
+    mem.write8(0xE000E400 + 69, 0x60); // C prio 0x60 (chains on B return)
+    let thread_loop = 0x0800_0210u32;
+    let mut abnormal = false;
+    let mut hf_dumped = false;
+    for _step in 0..400_000 {
+        cpu.run(sys, &mut mem, 1);
+        if cpu.ipsr == 3 && !hf_dumped {
+            hf_dumped = true;
+            eprintln!(
+                "{tag}: HARDFault entry pc={:#010x} lr={:#010x} sp={:#010x} msp={:#010x} psp={:#010x} excLog={:?}",
+                cpu.regs.r[15], cpu.regs.r[14], cpu.regs.r[13], cpu.read_msp(), cpu.read_psp(), cpu.dbg_exc_log
+            );
+            let mut words = String::new();
+            for a in (0x2000_2330..0x2000_23e0).step_by(4) {
+                words.push_str(&format!("{a:#x}={:#010x} ", mem.read32(a)));
+            }
+            eprintln!("{tag}: stack {words}");
+            if !variant_b {
+                break;
+            }
+        }
+        let pc = cpu.regs.r[15] & !1;
+        if pc == 0x0BAD_0BAC || (0x2000_2300..0x2000_2400).contains(&pc) || cpu.fault.is_some() {
+            abnormal = true;
+            if variant_b {
+                break;
+            }
+        }
+        if !variant_b {
+            assert!(!abnormal, "{tag}: abnormal pc {pc:#010x} before cycle complete");
+            if mem.read32(0x2000_1010) >= 20 {
+                break;
+            }
+        }
+        if cpu.ipsr == 0 && pc == thread_loop {
+            assert_eq!(cpu.read_msp(), 0x2000_2000, "{tag}: MSP drift at thread loop");
+            assert_eq!(cpu.read_psp(), 0, "{tag}: PSP drift at thread loop");
+        }
+    }
+    eprintln!(
+        "{tag}: end pc={:#010x} lr={:#010x} ipsr={} sp={:#010x} msp={:#010x} psp={:#010x} fault={:?} A={} B={} C={} Aret={} T={} abnormal={}",
+        cpu.regs.r[15], cpu.regs.r[14], cpu.ipsr, cpu.regs.r[13], cpu.read_msp(), cpu.read_psp(), cpu.fault,
+        mem.read32(0x2000_1000), mem.read32(0x2000_1004), mem.read32(0x2000_1008), mem.read32(0x2000_1010), mem.read32(0x2000_100C), abnormal
+    );
+    if variant_b {
+        assert!(abnormal, "{tag}: shallow-take variant completed without overwrite (geometry miss?)");
+        assert_eq!(mem.read32(0x2000_1000), 1, "{tag}: A count");
+        assert_eq!(mem.read32(0x2000_1004), 1, "{tag}: B count");
+        assert_eq!(mem.read32(0x2000_1008), 1, "{tag}: C count");
+        assert_eq!(mem.read32(0x2000_1010), 0, "{tag}: A must never return");
+        let mut marker = false;
+        for a in (0x2000_2300..0x2000_23e0).step_by(4) {
+            if mem.read32(a) == 0x0BAD_0BAD {
+                marker = true;
+            }
+        }
+        assert!(marker, "{tag}: C worker marker in IRQ stack region");
+    } else {
+        no_fault(&cpu, &mem);
+        assert_eq!(mem.read32(0x2000_1000), 20, "{tag}: A count");
+        assert_eq!(mem.read32(0x2000_1004), 20, "{tag}: B count (nested every cycle)");
+        assert_eq!(mem.read32(0x2000_1008), 20, "{tag}: C count (tail-chained every cycle)");
+        assert_eq!(mem.read32(0x2000_1010), 20, "{tag}: A returned every cycle");
+    }
+}
+
+#[test]
+fn nestchain_nested_tailchain_resume_balance() {
+    nestchain_run(false, "nestchain/deep-take");
+    nestchain_run(true, "nestchain/shallow-take-overwrite");
+}
+
+#[test]
+fn invstate_nuttx_combo_tailchain_switch_balance() {
+    let _g = lock_boot();
+    invstate_combo_run(0, "combo/fpccr0");
+    invstate_combo_run(0x8000_0000, "combo/eager-aspen");
+    invstate_combo_run(0xC000_0000, "combo/lazy");
+}
+
+#[test]
+fn dma2_mem2mem_flash_source_lands_bytes() {
+    // CubeF4 DMA_FLASHToRAM shape: DMA2 S0 mem2mem (DIR=10) copying a
+    // flash-resident source buffer to RAM. Fail-pre: the MemCopy drain
+    // read the source through the RAM-only view (read_ram_byte), so
+    // flash bytes landed as zeros while TC still completed.
+    let _g = lock_boot();
+    let sys_new = WasmSystem::new_svd(include_str!("../../../site/vendor/stm32f407.svd"));
+    crate::init_svd_for_test(sys_new);
+    crate::system::set_mpu_enabled(false);
+    crate::system::set_unalign_trp(false);
+    let mut mem = FlatMemory::new(0x100000, 0x20000);
+    let (s, d) = (0x0800_1000u32, 0x2000_0100u32);
+    for i in 0..8usize {
+        mem.flash[0x1000 + i * 4..0x1000 + i * 4 + 4]
+            .copy_from_slice(&(0xA0A0_0000u32 + i as u32).to_le_bytes());
+    }
+    for i in 0..8u32 {
+        mem.write32(d + i * 4, 0xEEEE_EEEE);
+    }
+    // F4 DMA stream0 regs sit past the 16-byte global header:
+    // CR@+0x10 NDTR@+0x14 PAR@+0x18 M0AR@+0x1C (Access::from_offset).
+    let d2 = 0x4002_6410u32; // DMA2 stream0
+    mem.write32(d2 + 0x08, s); // PAR = flash source
+    mem.write32(d2 + 0x0c, d); // M0AR = RAM destination
+    mem.write32(d2 + 0x04, 8); // NDTR
+    // CR0: DIR=10 (mem2mem) | MINC | PINC | MSIZE=32 | PSIZE=32 | TCIE, EN last.
+    mem.write32(d2 + 0x00, (2 << 6) | (1 << 10) | (1 << 9) | (2 << 13) | (2 << 11) | (1 << 4));
+    mem.write32(d2 + 0x00, (2 << 6) | (1 << 10) | (1 << 9) | (2 << 13) | (2 << 11) | (1 << 4) | 1);
+    for i in 0..8u32 {
+        assert_eq!(mem.read32(d + i * 4), 0xA0A0_0000 + i, "flash->ram word {i} landed");
+    }
+    let _ = mem.read32(d2 + 0x00); // ISR latch (completion settle)
+    assert_eq!(mem.read32(d2 + 0x04), 0, "NDTR consumed at TC");
 }

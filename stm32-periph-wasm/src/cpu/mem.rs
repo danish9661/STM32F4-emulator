@@ -423,6 +423,14 @@ pub struct FlatMemory {
     /// `set_alias_data_top` so the alias cannot shadow the stack.
     /// Fetch alias is unaffected (any low address).
     pub alias_data_top: u32,
+    /// STM32F7 ITCM flash alias: main flash is ALSO mapped at
+    /// [0x0020_0000, +flash.len()) for execution/data via the ITCM bus
+    /// (RM0431 memory map; Betaflight F74x/F765 linker scripts link
+    /// .text there — ITCM_FLASH — while the image loads at AXIM flash
+    /// 0x0800_0000, and set VTOR to the alias base). Set by the JS
+    /// driver from the stm32f7 chip hint; off on every other family
+    /// (F4 has no such window — the S6 differential maps stay exact).
+    pub itcm_flash_alias: bool,
     /// Last unmapped access (read or write), for diagnostics. Reads of
     /// unmapped memory return 0; writes are dropped.
     pub bad: Cell<Option<u32>>,
@@ -467,6 +475,7 @@ impl FlatMemory {
             ram_base: 0x20000000,
             alias_data_low: true,
             alias_data_top: 0x10000,
+            itcm_flash_alias: false,
             bad: Cell::new(None),
             write_seq: 0,
             layout_version: 0,
@@ -489,6 +498,7 @@ impl FlatMemory {
             ram_base: self.ram_base,
             alias_data_low: self.alias_data_low,
             alias_data_top: self.alias_data_top,
+            itcm_flash_alias: self.itcm_flash_alias,
             bad: std::cell::Cell::new(self.bad.get()),
             write_seq: self.write_seq,
             layout_version: self.layout_version,
@@ -513,6 +523,30 @@ impl FlatMemory {
     /// Setup-time only, like `set_flash_base`.
     pub fn set_alias_data_top(&mut self, top: u32) {
         self.alias_data_top = top;
+    }
+
+    /// Enable the STM32F7 ITCM flash alias window [0x0020_0000,
+    /// +flash.len()) (see the field doc). Setup-time only, like
+    /// `set_alias_data_top`. Bumps `layout_version` so any cached
+    /// translated-block region tables drop.
+    pub fn set_itcm_flash_alias(&mut self, on: bool) {
+        self.itcm_flash_alias = on;
+        self.layout_version = self.layout_version.wrapping_add(1);
+    }
+
+    /// Byte offset inside flash for the F7 ITCM alias window, or None.
+    #[inline]
+    fn itcm_alias_range(&self, addr: u32, size: u32) -> Option<usize> {
+        if !self.itcm_flash_alias {
+            return None;
+        }
+        let off = (addr as u64).wrapping_sub(0x0020_0000u64);
+        let end = off.checked_add(size as u64)?;
+        if end <= self.flash.len() as u64 {
+            Some(off as usize)
+        } else {
+            None
+        }
     }
 
     /// STM32WB0 boot-ROM window [0x10000000, 0x10040000): silicon ROM
@@ -980,6 +1014,13 @@ impl FlatMemory {
         if end <= self.flash.len() as u64 {
             return Some(off as usize);
         }
+        // STM32F7 ITCM flash alias (see itcm_flash_alias): the same
+        // backing array at [0x0020_0000, +len). Checked ahead of the
+        // boot alias below (the windows cannot overlap: the boot alias
+        // bound is flash.len() <= 2MB < 0x20_0000 on every F7 part).
+        if let Some(o) = self.itcm_alias_range(addr, size) {
+            return Some(o);
+        }
         // Boot-from-user-flash alias: main flash is ALSO mapped at
         // [0, flash.len()) (SYSCFG MEM_MODE reset state on every STM32
         // family here). Firmware that writes VTOR=0 in SystemInit
@@ -1019,6 +1060,10 @@ impl FlatMemory {
         let end = off.checked_add(size as u64)?;
         if end <= self.flash.len() as u64 {
             return Some(off as usize);
+        }
+        // STM32F7 ITCM flash alias execution window (see flash_range).
+        if let Some(o) = self.itcm_alias_range(addr, size) {
+            return Some(o);
         }
         // ITCM-mode maps (alias_data_low=false: H7, F7): RAM mapped at
         // low addresses (extra_ram ITCM) owns fetch there — the guest
@@ -1488,6 +1533,12 @@ impl FlatMemory {
             // wb0_otp_off): a DMA source in the OTP window reads the
             // programmed bytes, erased 0xFF — not the RAM-view 0 below.
             self.wb0_otp[o]
+        } else if let Some(o) = self.flash_range(addr, 1) {
+            // Internal-flash DMA sources (Cube DMA_FLASHToRAM shape):
+            // the bus-master view mirrors CPU data reads — flash_range
+            // carries the boot alias + F7 ITCM alias. Pre-fix these
+            // read 0 through the RAM-only view while TC still fired.
+            self.flash[o]
         } else {
             0
         }
@@ -1548,6 +1599,14 @@ impl FlatMemory {
         // popped zeros). The job stays queued until HP steps.
         if crate::system::alif_usb_job_pending() && crate::system::current_core() == 0 {
             crate::sys().drain_alif_usb_jobs(self);
+        }
+        // STM32 DWC2 host-DMA staged jobs (peripherals/usb.rs): IN
+        // completions write harness bytes to guest RAM at HDMA; OUT
+        // arms pre-stage HDMA bytes. Same CPU1-only rule as the AE3
+        // drain above (a CPU2 private-memory clone would swallow the
+        // move); the job stays queued until CPU1 steps.
+        if crate::system::usb_host_dma_pending() && crate::system::current_core() == 0 {
+            crate::sys().drain_usb_host_dma_jobs(self);
         }
         // Alif CSI frame fills (peripherals/alif_csi.rs): CR start writes
         // stage one fill job each; drain before the pended IRQ345 is
@@ -1702,6 +1761,189 @@ impl FlatMemory {
             }
             crate::sys().mark_dma_completed(t.stream_idx, true);
         }
+        // Classic-DMA peripheral reads from I2C DR (Crazyflie cf2 RX
+        // ownership): with CR2.DMAEN live the DMA engine consumes each
+        // RXNE beat in hardware before the CPU EV ISR can steal it via
+        // ReceiveData. The JS step-end drain is far too late for that
+        // arbitration (guest ISR runs first; DR shifts/freezes; the
+        // late scatter lands in a reused stack frame), so the memory
+        // owner drains READY I2C reads here, at the peripheral-store
+        // boundary that raised DMAEN — request-time bytes, scattered
+        // before the guest can complete/reuse the buffer. Readiness
+        // is slot-typed (`i2c_rx_dma_ready`): tap-stretched I2C and
+        // every other peripheral read (SPI/UART/ADC/DCMI/SDIO) stay
+        // with the JS driver untouched. Entry-budget bound so a CIRC
+        // re-stage inside mark_dma_completed cannot spin here.
+        let i2c_budget = crate::sys().pending_dma_count();
+        for _ in 0..i2c_budget {
+            let mut found = None;
+            for idx in 0..crate::sys().pending_dma_count() {
+                if let Some(t) = crate::sys().peek_pending_dma_transfer(idx) {
+                    if t.direction == crate::system::DmaDir::Read
+                        && t.peripheral
+                        && (t.dma_name == "DMA1" || t.dma_name == "DMA2")
+                        && t.pack_mode == 0 && t.src_burst == 0
+                        && t.src_stride == 0 && t.dst_stride == 0
+                        && crate::sys().p.i2c_rx_dma_ready(t.peri_addr)
+                    {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+            }
+            let Some(idx) = found else { break };
+            let t = match crate::sys().take_pending_dma_transfer(idx) {
+                Some(t) => t,
+                None => break,
+            };
+            // GTZC master judge, same snapshot contract as the JS
+            // drain / MemCopy arm above (inert when enforcement off).
+            let (rd_ok, wr_ok) = if crate::system::gtzc_enforcement() && t.size > 0 {
+                let rd = crate::sys().p.gtzc_judge_dma_side(
+                    t.src, t.size as u32, false, t.src_secure, t.privileged);
+                let wr = crate::sys().p.gtzc_judge_dma_side(
+                    t.dst, t.size as u32, true, t.dst_secure, t.privileged);
+                (rd == 0, wr == 0)
+            } else {
+                (true, true)
+            };
+            // Beats at request time: PSIZE chunks at the DR seat
+            // (PINC walk else repeat), exactly dma_periph_read_inner's
+            // walk (lib.rs). Denied read side lands zeros without
+            // consuming the peripheral (JS mirror law).
+            let mut buf = vec![0u8; t.size];
+            if rd_ok {
+                let psize = t.p_size.max(1);
+                let mut off = 0usize;
+                crate::system::set_dma_read_active(true);
+                while off < t.size {
+                    let chunk = psize.min(t.size - off);
+                    let ra = if t.pinc { t.peri_addr.wrapping_add(off as u32) } else { t.peri_addr };
+                    let val = crate::sys().p.read(&*crate::sys(), ra, chunk as u8);
+                    for k in 0..chunk {
+                        buf[off + k] = (val >> (k * 8)) as u8;
+                    }
+                    off += chunk;
+                }
+                crate::system::set_dma_read_active(false);
+            }
+            if wr_ok {
+                for (i, b) in buf.iter().enumerate() {
+                    self.write_ram_byte(t.dst.wrapping_add(i as u32), *b);
+                }
+            }
+            crate::sys().mark_dma_completed(t.stream_idx, true);
+        }
+        // SDIO TX FIFO writes (PX4 mkfatfs wire phase, §285 residuals):
+        // a plain Write-direction transfer to an SDIO FIFO port drains
+        // HERE when its wire window elapses — bytes RAM->FIFO beats at
+        // request-address time, TC pends in mark_dma_completed, and
+        // the instance's DATAEND poll latches at the same instruction
+        // boundary (silicon order TC -> DATAEND). Before this arm the
+        // JS step-end drain delivered both pends at the host chunk
+        // boundary, landing them in the guest's SysTick restore window
+        // (FMUv3 INVSTATE @46.4M / FMUv6C INVPC @353.2M). Readiness is
+        // slot-typed (`sdio_tx_dma_due`: FIFO seat + active write +
+        // window elapsed + not timed out); RX transfers and
+        // descriptor/packed shapes stay with the JS drain (JS gate
+        // holds state-0 windows so it cannot TC early; state>=1 is
+        // its fallback for TB / deliver-off slices). Entry-budget
+        // bound like the I2C arm (CIRC re-stage cannot spin here).
+        if crate::system::instruction_count() >= crate::system::sdio_dma_next_due() {
+            crate::sys().release_deferred_sdio_dma();
+            let sdio_budget = crate::sys().pending_dma_count();
+            for _ in 0..sdio_budget {
+                let mut found = None;
+                for idx in 0..crate::sys().pending_dma_count() {
+                    if let Some(t) = crate::sys().peek_pending_dma_transfer(idx) {
+                        if t.direction == crate::system::DmaDir::Write
+                            && t.peripheral
+                            && t.pack_mode == 0 && t.src_burst == 0
+                            && t.src_stride == 0 && t.dst_stride == 0
+                            && t.strided_flags == 0 && t.endian_mask == 0
+                            && t.exch_mode == 0
+                            && crate::sys().p.sdio_tx_dma_due(t.peri_addr)
+                        {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                let Some(idx) = found else { break };
+                let t = match crate::sys().take_pending_dma_transfer(idx) {
+                    Some(t) => t,
+                    None => break,
+                };
+                // GTZC master judge, same snapshot contract as the JS
+                // drain (inert when enforcement off).
+                let (rd_ok, wr_ok) = if crate::system::gtzc_enforcement() && t.size > 0 {
+                    let rd = crate::sys().p.gtzc_judge_dma_side(
+                        t.src, t.size as u32, false, t.src_secure, t.privileged);
+                    let wr = crate::sys().p.gtzc_judge_dma_side(
+                        t.dst, t.size as u32, true, t.dst_secure, t.privileged);
+                    (rd == 0, wr == 0)
+                } else {
+                    (true, true)
+                };
+                // Gather source RAM (denied read side lands zeros
+                // without consuming the FIFO, JS mirror law).
+                let mut buf = vec![0u8; t.size];
+                if rd_ok {
+                    for i in 0..t.size {
+                        buf[i] = self.read_ram_byte(t.src.wrapping_add(i as u32));
+                    }
+                }
+                // FIFO beats at PSIZE (PINC=0 repeats the FIFO port —
+                // the dma_periph_write walk; silicon pushes one word
+                // per SD clock beat into the TX FIFO staging).
+                if wr_ok {
+                    let beat = t.p_size.max(1);
+                    crate::system::set_dma_write_active(true);
+                    let mut off = 0usize;
+                    while off < buf.len() {
+                        let chunk = beat.min(buf.len() - off);
+                        let mut val = 0u32;
+                        for k in 0..chunk {
+                            val |= (buf[off + k] as u32) << (k * 8);
+                        }
+                        let ra = if t.pinc {
+                            t.peri_addr.wrapping_add(off as u32)
+                        } else {
+                            t.peri_addr
+                        };
+                        crate::sys().p.write(&*crate::sys(), ra, chunk as u8, val);
+                        off += chunk;
+                    }
+                    crate::system::set_dma_write_active(false);
+                }
+                // TC first (pend + SDIO gate note), then DATAEND at
+                // the same boundary via the instance poll.
+                crate::sys().mark_dma_completed(t.stream_idx, true);
+                crate::sys().p.sdio_poll_data_done_at(t.peri_addr);
+            }
+            // A transfer JS/TB already drained may have released the
+            // gate (dma_tc_done) with DATAEND still owed: poll any due
+            // instance so the latch lands in-step too. poll_data_done
+            // itself re-checks window/gate/timeout, so this is a no-op
+            // for instances still waiting on a restricted shape.
+            {
+                let sys = crate::sys();
+                let mut ports: Vec<u32> = Vec::new();
+                for slot in &sys.p.peripherals {
+                    if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                        if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>() {
+                            if u.tx_dma_ready_state() == 1 {
+                                ports.push(u.fifo_port());
+                            }
+                        }
+                    }
+                }
+                for port in ports {
+                    sys.p.sdio_poll_data_done_at(port);
+                }
+            }
+            crate::system::set_sdio_dma_next_due(crate::sys().p.sdio_next_tx_due_at());
+        }
     }
 }
 
@@ -1712,6 +1954,24 @@ impl FlatMemory {
 /// bus-master semantics). No fast_plain gate — the AE3 guest runs
 /// with its MPU enabled, under which read_range declines.
 impl crate::peripherals::alif_csi::CsiMem for FlatMemory {
+    fn write(&mut self, addr: u32, data: &[u8]) -> bool {
+        for (i, b) in data.iter().enumerate() {
+            self.write_ram_byte(addr.wrapping_add(i as u32), *b);
+        }
+        true
+    }
+}
+
+/// `UsbHostMem` over the core's FlatMemory (staged STM32 DWC2 host-DMA
+/// jobs, peripherals/usb.rs): same per-byte RAM view as the AE3 drain
+/// below (main RAM + extra regions; flash/unmapped reads 0 / drops).
+impl crate::peripherals::usb::UsbHostMem for FlatMemory {
+    fn read(&mut self, addr: u32, buf: &mut [u8]) -> bool {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.read_ram_byte(addr.wrapping_add(i as u32));
+        }
+        true
+    }
     fn write(&mut self, addr: u32, data: &[u8]) -> bool {
         for (i, b) in data.iter().enumerate() {
             self.write_ram_byte(addr.wrapping_add(i as u32), *b);
@@ -2671,6 +2931,43 @@ mod tests {
         // (single-threaded runs: no other test holds PG open).
         m.write8(0x08000040, 0x00);
         assert_eq!(m.read8(0x08000040), m.flash[0x40]);
+    }
+
+    /// STM32F7 ITCM flash alias: with `itcm_flash_alias` raised (the
+    /// JS driver sets it from the stm32f7 hint), main flash is also
+    /// mapped at [0x0020_0000, +len) for fetch and data — Betaflight
+    /// F74x/F765 images link .text at the alias base and vector there
+    /// straight out of reset (their first fetch at 0x0029_27e1 must
+    /// land in flash, not in a hole). Off by default: F4/H7/WB maps
+    /// keep the exact pre-existing windows.
+    #[test]
+    fn itcm_flash_alias_mirrors_main_flash_on_f7() {
+        let mut m = FlatMemory::new(0x100000, 0x20000);
+        for i in 0..0x100000 {
+            m.flash[i] = (i & 0xFF) as u8 ^ 0x3C;
+        }
+        // Off (default): the alias window is unmapped for both classes.
+        assert_eq!(m.flash_range(0x0020_0000, 4), None);
+        assert_eq!(m.flash_range_fetch(0x0020_0000, 4), None);
+        assert_eq!(m.read32(0x0020_0040), 0, "alias off: hole read");
+        assert!(!m.is_mapped(0x0020_0040));
+        // On: fetch + data agree with the main window at every offset.
+        m.set_itcm_flash_alias(true);
+        assert_eq!(m.flash_range(0x0020_0000, 4), Some(0));
+        assert_eq!(m.flash_range_fetch(0x0020_0040, 2), Some(0x40));
+        assert_eq!(m.flash_range(0x002F_FFF0, 16), Some(0xF_FFF0));
+        assert_eq!(m.flash_range(0x0030_0000, 4), None, "alias end is flash.len()");
+        assert!(m.is_mapped(0x0029_27e0), "BF F745 reset-handler fetch lands in flash");
+        for off in [0u32, 4, 0x40, 0x9_27E0, 0xF_FFFC] {
+            assert_eq!(m.fetch16(0x0020_0000 + off), m.fetch16(0x0800_0000 + off), "fetch alias @{off:#x}");
+            assert_eq!(m.read32(0x0020_0000 + off), m.read32(0x0800_0000 + off), "read32 alias @{off:#x}");
+        }
+        // Canonicalization: alias offsets report main-window addresses
+        // (the FLASH model's sector/program logic keys on those).
+        assert_eq!(m.flash_addr(0x0020_0040), 0x0800_0040);
+        // Toggling back off restores the hole.
+        m.set_itcm_flash_alias(false);
+        assert_eq!(m.flash_range_fetch(0x0020_0040, 2), None);
     }
 
     /// Bulk range fast path must be bit-identical to the per-byte path

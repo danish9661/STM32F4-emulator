@@ -19,9 +19,21 @@ use super::Peripheral;
 /// `usb_host_in_data` / `usb_host_take_out` / `usb_host_stall` in lib.rs),
 /// IN bytes land in the DFIFO window reads with XFRSIZ residue + PID
 /// toggle + XFRC/CHHLT like silicon, OUT bytes are staged from DFIFO
-/// writes and drained by the harness. Absent by design: HNP/SRP, periodic
-/// (isochronous/interrupt) scheduling, DMA engine (HDMA stores only —
-/// data moves through the FIFO window), split transfers, VBUS pulsing.
+/// writes and drained by the harness. Host DMA (GAHBCFG DMAEN bit 5,
+/// RM0090 AHB configuration + DWC2 host-channel DMA law): with DMAEN set,
+/// IN completions write the delivered bytes directly to guest RAM at the
+/// channel HDMA address and OUT arms pre-stage XFRSIZ bytes from guest
+/// RAM at HDMA — HDMA itself is hardware-updated (advances by the bytes
+/// moved) exactly like silicon, and DFIFO staging is bypassed. The RAM
+/// moves ride staged jobs (`UsbHostDmaJob`, drained by the memory owner
+/// in `service_sync_dma` — a peripheral cannot read guest RAM), the
+/// AE3-USB/CSI job pattern; register completion (residue/PID toggle/
+/// XFRC+CHHLT, HDMA advance) is applied at completion time. DMAEN=0 is
+/// the FIFO path above, byte-identical. Absent by design: HNP/SRP,
+/// periodic (isochronous/interrupt) scheduling, split transfers, VBUS
+/// pulsing. GTZC judging of host-DMA moves is a documented store (the
+/// DWC2 HDMA register carries no secure/privilege attribution fields;
+/// same class as the AE3/CSI job drains).
 ///
 /// Coverage is the functional subset a polling CDC firmware needs:
 /// - Core: GOTGCTL/GOTGINT/GAHBCFG/GUSBCFG/GRSTCTL (CSRST + TX/RX flush,
@@ -110,6 +122,37 @@ const HPR_RST: u32 = 1 << 12;
 /// >=50ms; the model completes after a short tick-count delay like the
 /// PHY auto-negotiation timing — firmware polls PRTEN/PRTRST either way).
 const HPR_RST_DELAY: u64 = 20_000;
+
+/// GAHBCFG DMAEN (bit 5): enables the core's internal DMA engine — here
+/// the host-channel DMA path (HDMA buffer in guest RAM). The device-mode
+/// subset keys its byte accounting off the same bit.
+const GAHB_DMAEN: u32 = 1 << 5;
+
+/// One staged host-DMA guest-RAM move (see the module header): queued on
+/// the system by `UsbFs` at completion/arm time, drained by the memory
+/// owner (`service_sync_dma`). `irq` identifies the originating UsbFs
+/// instance (FS/HS/OTG2 cores share this model; their IRQ lines differ).
+pub struct UsbHostDmaJob {
+    pub irq: i32,
+    pub kind: UsbHostDmaKind,
+}
+
+pub enum UsbHostDmaKind {
+    /// IN completion: write the delivered bytes to guest RAM at `addr`
+    /// (the channel HDMA snapshot at completion).
+    Write { addr: u32, data: Vec<u8> },
+    /// OUT arm: pre-stage `len` bytes from guest RAM at `addr` into
+    /// channel `ch`'s OUT staging queue (the send itself, and the HDMA
+    /// advance by the bytes taken, happen at `host_take_out`).
+    ReadStage { ch: usize, addr: u32, len: usize },
+}
+
+/// Guest-RAM view the memory owner exposes to host-DMA job drains
+/// (FlatMemory in cpu runs; a host buffer in model-only contexts).
+pub trait UsbHostMem {
+    fn read(&mut self, addr: u32, buf: &mut [u8]) -> bool;
+    fn write(&mut self, addr: u32, data: &[u8]) -> bool;
+}
 
 /// One host channel's register file. `armed` tracks CHENA between the
 /// HCCHAR write that sets it and completion/halt; OUT staging bytes are
@@ -334,22 +377,52 @@ impl UsbFs {
         }
     }
 
-    fn irq(&self) -> i32 {
+    pub(crate) fn irq(&self) -> i32 {
         self.irq
+    }
+
+    /// Apply one staged host-DMA job from the memory-owner drain
+    /// (`UsbHostMem`): IN bytes land in guest RAM; OUT staging reads
+    /// guest RAM into the channel queue the harness drains at send time.
+    pub(crate) fn apply_host_dma_job(&mut self, job: &UsbHostDmaJob, mem: &mut dyn UsbHostMem) {
+        match &job.kind {
+            UsbHostDmaKind::Write { addr, data } => {
+                let _ = mem.write(*addr, data);
+            }
+            UsbHostDmaKind::ReadStage { ch, addr, len } => {
+                let (ch, addr, len) = (*ch, *addr, *len);
+                if ch >= N_HC {
+                    return;
+                }
+                let n = len.min(USB_QUEUE_CAP.saturating_sub(self.hc[ch].out_staged.len()));
+                if n == 0 {
+                    return;
+                }
+                let mut buf = vec![0u8; n];
+                let _ = mem.read(addr, &mut buf);
+                self.hc[ch].out_staged.extend(buf);
+            }
+        }
     }
 
     /// Shared reset (CSRST + harness usb_reset): FIFOs/queues drained,
     /// address cleared, EPs back to reset (EP0 active). Keeps the IRQ line,
-    /// HS personality, and VBUS presence: a bus reset must not turn an HS
-    /// instance into FS, nor unplug the cable.
+    /// HS personality, VBUS presence, and the host cable state (attach +
+    /// port speed): a bus reset must not turn an HS instance into FS, nor
+    /// unplug the cable — PRTCONN is PHY connect-detect state, and CSRST
+    /// does not detach a plugged device on silicon either.
     fn reset_core(&mut self) {
-        let (irq, hs, vbus) = (self.irq, self.hs, self.vbus_present);
+        let (irq, hs, vbus, conn, speed) = (
+            self.irq, self.hs, self.vbus_present, self.hprt_conn, self.hprt_speed,
+        );
         let fresh = Self::default();
         // Keep nothing across reset: a fresh session starts unconfigured.
         *self = fresh;
         self.irq = irq;
         self.hs = hs;
         self.vbus_present = vbus;
+        self.hprt_conn = conn;
+        self.hprt_speed = speed;
     }
 
     /// Bus reset (host signaling, harness `usb_reset`): session state is
@@ -1015,12 +1088,30 @@ impl UsbFs {
         }
         let xfrsiz = self.hc[ch].tsiz & HCT_XFRSIZ;
         let mut delivered = 0u32;
+        // DMA mode (GAHBCFG DMAEN): delivered bytes go straight to guest
+        // RAM at HDMA (staged job for the memory owner; HDMA advances
+        // here like silicon), never through the DFIFO read queue.
+        let dma_en = self.gahbcfg & GAHB_DMAEN != 0;
+        let mut dma_bytes: Vec<u8> = Vec::new();
         if let Some((_, q)) = self.host_in_pending.iter_mut().find(|(a, _)| *a == addr) {
             let n = (xfrsiz as usize).min(q.len());
             for _ in 0..n {
-                self.host_fifo.push_back(q.pop_front().unwrap());
+                let b = q.pop_front().unwrap();
+                if dma_en {
+                    dma_bytes.push(b);
+                } else {
+                    self.host_fifo.push_back(b);
+                }
             }
             delivered = n as u32;
+        }
+        if dma_en && delivered > 0 {
+            let buf_addr = self.hc[ch].dma;
+            self.hc[ch].dma = buf_addr.wrapping_add(delivered);
+            sys.queue_usb_host_dma_job(UsbHostDmaJob {
+                irq: self.irq,
+                kind: UsbHostDmaKind::Write { addr: buf_addr, data: dma_bytes },
+            });
         }
         let mut t = self.hc[ch].tsiz;
         t = (t & !HCT_XFRSIZ) | (xfrsiz.saturating_sub(delivered));
@@ -1109,6 +1200,11 @@ impl UsbFs {
         for _ in 0..n {
             out.push(self.hc[ch].out_staged.pop_front().unwrap());
         }
+        // DMA mode: HDMA advanced by the bytes taken from the buffer
+        // (pre-staged from guest RAM at arm time; see write_hc).
+        if self.gahbcfg & GAHB_DMAEN != 0 {
+            self.hc[ch].dma = self.hc[ch].dma.wrapping_add(n as u32);
+        }
         let mut t = self.hc[ch].tsiz;
         t = (t & !HCT_XFRSIZ) | (xfrsiz.saturating_sub(n as u32));
         let pktcnt = (t >> 19) & 0x3FF;
@@ -1158,6 +1254,23 @@ impl UsbFs {
                 self.hc[ch].ch = value;
                 let ena = value & HC_CHENA != 0;
                 self.hc[ch].armed = ena;
+                if ena && !was_ena && value & HC_EPDIR == 0 && self.gahbcfg & GAHB_DMAEN != 0 {
+                    // DMA OUT arm: pre-stage XFRSIZ bytes from guest RAM
+                    // at HDMA (staged job; the send + HDMA advance happen
+                    // at host_take_out). Whole-blob snapshot at arm time,
+                    // matching the model's completion granularity.
+                    let len = (self.hc[ch].tsiz & HCT_XFRSIZ) as usize;
+                    if len > 0 {
+                        sys.queue_usb_host_dma_job(UsbHostDmaJob {
+                            irq: self.irq,
+                            kind: UsbHostDmaKind::ReadStage {
+                                ch,
+                                addr: self.hc[ch].dma,
+                                len,
+                            },
+                        });
+                    }
+                }
                 if ena && !was_ena && value & HC_EPDIR != 0 {
                     // IN arm: complete now if the harness already queued
                     // an answer (or a STALL) for this endpoint.
@@ -1639,6 +1752,13 @@ impl Peripheral for UsbFs {
                     return;
                 }
                 if self.host_mode() {
+                    // DMA mode: OUT data comes from guest RAM at HDMA
+                    // (pre-staged at arm); DFIFO writes move nothing on
+                    // silicon's DMA path, so stage nothing here.
+                    if self.gahbcfg & GAHB_DMAEN != 0 {
+                        self.update_irq(sys);
+                        return;
+                    }
                     // DFIFO write: stage LE bytes into the first armed
                     // OUT channel for the harness to drain. No armed OUT
                     // channel — the bytes go nowhere (lenient drop; a
@@ -2520,6 +2640,30 @@ mod tests {
         });
     }
 
+    /// Cable state (attach + port speed) is PHY/harness state, not core
+    /// register state: CSRST (and the bus-reset session path through it)
+    /// must not unplug the device. Proven by the usb_host_dma_test guest,
+    /// whose boot CSRST wiped the harness attach so HPRT PRTEN never set
+    /// (PRTCONN reads the PHY connect-detect on silicon, CSRST or not).
+    #[test]
+    fn host_attach_cable_state_survives_csrst() {
+        with_fs_usb(|usb, sys| {
+            usb.host_attach(sys, 1); // FS device on the cable (pre-FHMOD)
+            usb.write(sys, 0x00C, 1 << 29); // FHMOD
+            usb.write(sys, 0x010, 1); // CSRST (boot sequence)
+            usb.write(sys, 0x00C, 1 << 29); // FHMOD again, after CSRST
+            let v = usb.read(sys, 0x440);
+            assert_ne!(v & super::HPR_CONN, 0, "PRTCONN survives CSRST");
+            assert_eq!((v >> 17) & 3, 1, "PRTSPD survives CSRST");
+            // And the standard reset->enable sequence completes.
+            usb.write(sys, 0x440, super::HPR_RST);
+            crate::system::INSTRUCTION_COUNT
+                .fetch_add(30_000, std::sync::atomic::Ordering::Relaxed);
+            usb.tick(sys);
+            assert_ne!(usb.read(sys, 0x440) & super::HPR_EN, 0, "PRTEN after reset");
+        });
+    }
+
     #[test]
     fn host_in_completion_residue_toggle_xfrc() {
         with_fs_usb(|usb, sys| {
@@ -2641,5 +2785,83 @@ mod tests {
             }
         }
         assert!(found, "USB slot registered in new_wasm map");
+    }
+
+    // ---- host DMA pins (GAHBCFG DMAEN, RM0090 DWC2 host DMA) ----
+
+    #[test]
+    fn host_dma_in_writes_guest_ram_and_advances_hdma() {
+        use crate::cpu::mem::Memory as _;
+        // Phases split at the drain: the memory-owner drain re-borrows
+        // the slot, so it must run with no UsbFs borrow held (in runs
+        // service_sync_dma drains after the guest store returns).
+        let mut mem = crate::cpu::mem::FlatMemory::new(0x1000, 0x4000);
+        let buf: u32 = 0x2000_0100;
+        for i in 0..8u32 {
+            mem.write8(buf + i, 0xEE);
+        }
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29); // FHMOD
+            usb.host_attach(sys, 1);
+            usb.write(sys, 0x008, 1 | (1 << 5)); // GAHBCFG GEA + DMAEN
+            // Arm ch0 IN EP0 MPSIZ 64; HCTSIZ XFRSIZ 64 PKTCNT 1; HDMA=buf.
+            usb.write(sys, 0x510, 64 | (1 << 19));
+            usb.write(sys, 0x514, buf);
+            usb.write(sys, 0x500, (1 << 15) | (1 << 30) | 64);
+            usb.host_in_data(sys, 0x80, &[1, 2, 3, 4]);
+            // Register law applies at completion (HDMA is hardware-updated).
+            assert_eq!(usb.read(sys, 0x514), buf + 4, "HDMA advanced by delivered");
+            let t = usb.read(sys, 0x510);
+            assert_eq!(t & super::HCT_XFRSIZ, 60, "XFRSIZ residue 64-4");
+            let hcint = usb.read(sys, 0x508);
+            assert_ne!(hcint & super::HCI_XFRC, 0, "XFRC set");
+            assert_ne!(hcint & super::HCI_CHHLT, 0, "CHHLT set");
+            assert_eq!(usb.read(sys, 0x500) & super::HC_CHENA, 0, "CHENA dropped");
+            crate::system::set_access_width(4);
+            assert_eq!(usb.read(sys, 0x1000), 0, "DMA mode: nothing lands in DFIFO");
+            crate::system::set_access_width(4);
+        });
+        let sys = crate::sys();
+        assert_eq!(sys.drain_usb_host_dma_jobs(&mut mem), 1, "one DMA job drained");
+        for (i, want) in [1u8, 2, 3, 4].iter().enumerate() {
+            assert_eq!(mem.read8(buf + i as u32), *want, "IN byte {i} in guest RAM");
+        }
+        assert_eq!(mem.read8(buf + 4), 0xEE, "past-delivered byte untouched");
+    }
+
+    #[test]
+    fn host_dma_out_reads_guest_ram_and_advances_hdma() {
+        use crate::cpu::mem::Memory as _;
+        let mut mem = crate::cpu::mem::FlatMemory::new(0x1000, 0x4000);
+        let buf: u32 = 0x2000_0200;
+        let payload: &[u8] = b"WXYZ1234";
+        for (i, b) in payload.iter().enumerate() {
+            mem.write8(buf + i as u32, *b);
+        }
+        with_fs_usb(|usb, sys| {
+            usb.write(sys, 0x00C, 1 << 29); // FHMOD
+            usb.host_attach(sys, 1);
+            usb.write(sys, 0x008, 1 | (1 << 5)); // GAHBCFG GEA + DMAEN
+            // Arm ch2 OUT EP1 MPSIZ 64; HCTSIZ XFRSIZ 8 PKTCNT 1; HDMA=buf.
+            usb.write(sys, 0x550, 8 | (1 << 19));
+            usb.write(sys, 0x554, buf);
+            usb.write(sys, 0x540, (1 << 11) | (1 << 30) | 64);
+            // Memory-owner apply stages the RAM bytes for the send.
+            // (Single-phase: with_fs_usb re-inits the global system, and
+            // the slot drain path is covered by the IN pin above.)
+            let jobs = sys.take_usb_host_dma_jobs_all();
+            assert_eq!(jobs.len(), 1, "one DMA job staged at arm");
+            for j in &jobs {
+                usb.apply_host_dma_job(j, &mut mem);
+            }
+            let out = usb.host_take_out(sys, 0x01);
+            assert_eq!(out, payload.to_vec(), "OUT bytes sourced from guest RAM");
+            assert_eq!(usb.read(sys, 0x554), buf + 8, "HDMA advanced by sent");
+            let t = usb.read(sys, 0x550);
+            assert_eq!(t & super::HCT_XFRSIZ, 0, "XFRSIZ drained");
+            let hcint = usb.read(sys, 0x548);
+            assert_ne!(hcint & super::HCI_XFRC, 0, "XFRC set on OUT");
+            assert_eq!(usb.read(sys, 0x540) & super::HC_CHENA, 0, "CHENA dropped");
+        });
     }
 }

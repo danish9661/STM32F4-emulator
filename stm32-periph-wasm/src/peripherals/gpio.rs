@@ -152,7 +152,13 @@ impl GpioPorts {
     /// mirror it never releases (PX4 mkfatfs hang). Atomic-only read
     /// (reentrancy rule, same as the ETH mirrors).
     pub fn register_sdio_d0_mirror(&mut self) {
-        self.add_read_callback(Pin::new(2, 8), |_| !crate::system::sdio_d0_busy());
+        self.add_read_callback(Pin::new(2, 8), |_| crate::system::sdio_d0_ready());
+        // H7 SDMMC2 DAT0 = PB14 (RM0433): same busy-line contract —
+        // PX4/NuttX mmcsd_waitstatus polls PB14 via IDR before every
+        // write CMD; without this mirror the undriven pin reads 0
+        // forever and mkfatfs parks in eventwait (FMUv6C census).
+        // POWERED-gated like PC8 (inert until an SDMMC POW write).
+        self.add_read_callback(Pin::new(1, 14), |_| crate::system::sdio_d0_ready());
     }
 
     pub fn add_write_callback(&mut self, pin: Pin, cb: impl FnMut(&System, bool) + 'static) {
@@ -160,6 +166,11 @@ impl GpioPorts {
     }
 
     pub fn set_input_pin(&mut self, port: u8, pin: u8, value: bool) {
+        // Out-of-range port/pin (register-derived mux fields can carry
+        // any byte): no such pin on silicon — inert no-op, never panic.
+        if (port as usize) >= NUM_PORTS || pin >= 16 {
+            return;
+        }
         self.input_driven[port as usize] |= 1 << pin;
         if value {
             self.input_state[port as usize] |= 1 << pin;
@@ -169,10 +180,31 @@ impl GpioPorts {
     }
 
     pub fn read_input_pin(&self, port: u8, pin: u8) -> bool {
+        if (port as usize) >= NUM_PORTS || pin >= 16 {
+            return false;
+        }
         (self.input_state[port as usize] >> pin) & 1 != 0
     }
 
+    /// Packed reset-carve-out snapshot for one port: low 16 bits =
+    /// harness-driven levels (`input_state`), high 16 bits = driven
+    /// mask (`input_driven`). Undriven pins MUST round-trip as
+    /// undriven (mask bit clear) so PUPDR pulls keep resolving after
+    /// a watchdog reboot — restoring every pin through
+    /// `set_input_pin` would mark undriven pull-up pins driven-low
+    /// forever (MicroPython WB55 USRSW PC4 census, fwhunt11b).
+    /// Out-of-range port reads 0.
+    pub fn input_snapshot(&self, port: u8) -> u32 {
+        if (port as usize) >= NUM_PORTS {
+            return 0;
+        }
+        (self.input_state[port as usize] as u32) | ((self.input_driven[port as usize] as u32) << 16)
+    }
+
     pub fn read_output_pin(&self, port: u8, pin: u8) -> bool {
+        if (port as usize) >= NUM_PORTS || pin >= 16 {
+            return false;
+        }
         (self.output_state[port as usize] >> pin) & 1 != 0
     }
 
@@ -183,6 +215,9 @@ impl GpioPorts {
     /// exactly the F3 COMP-in-SYSCFG case. Mirror pins are ETH
     /// activity, not analog pad inputs, so excluding them is right.
     pub fn pin_level_raw(&self, port: u8, pin: u8) -> bool {
+        if (port as usize) >= NUM_PORTS || pin >= 16 {
+            return false;
+        }
         (self.input_state[port as usize] | self.output_state[port as usize]) >> pin & 1 != 0
     }
 
@@ -191,7 +226,8 @@ impl GpioPorts {
     }
 
     /// IDR read path: `read_port` plus internal pull resolution.
-    /// An undriven pin in input mode (MODER=00) reads its PUPDR pull
+    /// An undriven pin in input (MODER=00) or AF (MODER=10) mode
+    /// reads its PUPDR pull
     /// (01 = pull-up → 1, 10 = pull-down → 0); a harness-driven pin
     /// reads the driven level regardless of pull. Needed by real
     /// strap-read code (PX4 board-ID: configure pull-down, read;
@@ -203,6 +239,12 @@ impl GpioPorts {
     }
 
     fn read_port_inner(&mut self, sys: &System, port: u8, pulls: Option<(u32, u32)>) -> u16 {
+        // Register-derived port codes (v8m EXTI EXTICR full-byte field,
+        // COMP muxes) can name ports beyond NUM_PORTS: silicon has no
+        // such port — the line/pin reads 0. Never index out of bounds.
+        if (port as usize) >= NUM_PORTS {
+            return 0;
+        }
         // A pin driven as output (ODR/BSRR) reads back as that level on STM32.
         let mut v = self.input_state[port as usize] | self.output_state[port as usize];
         if let Some((mode, pupd)) = pulls {
@@ -211,8 +253,16 @@ impl GpioPorts {
                 if driven & (1 << pin) != 0 {
                     continue;
                 }
-                if (mode >> (pin * 2)) & 0x3 != 0 {
-                    continue; // pulls only resolve in input mode
+                // Pulls resolve in input (00) and alternate-function
+                // (10) modes — RM0433 §11.3.12 "the weak pull-up and
+                // pull-down resistors are activated or not depending
+                // on PUPDR" in AF configuration (SDMMC2 DAT0 idle-high
+                // via pull-up; PX4 FMUv6C waitstatus reads it here).
+                // Output mode (01) is driver-dominated; analog (11)
+                // disables pulls by hardware (§11.3.13).
+                let m = (mode >> (pin * 2)) & 0x3;
+                if m == 0b01 || m == 0b11 {
+                    continue;
                 }
                 match (pupd >> (pin * 2)) & 0x3 {
                     0b01 => v |= 1 << pin,
@@ -252,6 +302,9 @@ impl GpioPorts {
     }
 
     pub fn write_port(&mut self, sys: &System, port: u8, pin: u8, value: bool) {
+        if (port as usize) >= NUM_PORTS {
+            return;
+        }
         for (pin_cb, cb) in &mut self.write_callbacks[port as usize] {
             if *pin_cb == pin {
                 cb(sys, value);
@@ -260,6 +313,9 @@ impl GpioPorts {
     }
 
     pub fn set_output_pin(&mut self, port: u8, pin: u8, value: bool) {
+        if (port as usize) >= NUM_PORTS || pin >= 16 {
+            return;
+        }
         if value {
             self.output_state[port as usize] |= 1 << pin;
         } else {
@@ -506,7 +562,7 @@ impl Gpio {
         while changes != 0 {
             let right_most_bit = changes.trailing_zeros() as u8;
             let pin = right_most_bit / stride;
-            if pin <= 16 {
+            if pin < 16 {
                 let v = (new_value >> (pin * stride)) as u8 & stride_mask;
                 f(pin, v);
             }
@@ -884,6 +940,64 @@ mod tests {
         assert_eq!(idr4(sys), 1, "output mode reads ODR back");
     }
 
+    #[test]
+    fn idr_pull_resolves_in_af_mode() {
+        // RM0433 §11.3.12: in alternate-function mode "the weak
+        // pull-up and pull-down resistors are activated or not
+        // depending on PUPDR" — pulls resolve in AF mode too, not
+        // only input mode (§11.3.13: analog disables them). PX4
+        // FMUv6C shape: SDMMC2 DAT0 = PB14, guest configures AF +
+        // pull-up (idle-high DAT0), then mmcsd_waitstatus reads the
+        // pin via IDR (stm32_gpioread) — pre-fix it read 0 forever
+        // and mkfatfs parked in eventwait after the first sector.
+        let sys = setup();
+        let b = 0x4002_0400u32; // GPIOB (F4 seats in this test rig)
+        let idr14 = |sys: &crate::system::System| (rd(sys, b + 0x10) >> 14) & 1;
+        // PB14 = AF (MODER 10), pull-up (PUPDR 01): undriven reads 1.
+        wr(sys, b + 0x0C, 0b01 << 28);
+        wr(sys, b + 0x00, 0b10 << 28);
+        assert_eq!(idr14(sys), 1, "AF pull-up reads 1 (RM0433 §11.3.12)");
+        // AF pull-down: reads 0.
+        wr(sys, b + 0x0C, 0b10 << 28);
+        assert_eq!(idr14(sys), 0, "AF pull-down reads 0");
+        // Harness drive still wins in AF mode.
+        wr(sys, b + 0x0C, 0b10 << 28);
+        sys.p.gpio.borrow_mut().set_input_pin(1, 14, true);
+        assert_eq!(idr14(sys), 1, "driven high beats AF pull-down");
+        sys.p.gpio.borrow_mut().set_input_pin(1, 14, false);
+        wr(sys, b + 0x0C, 0b01 << 28);
+        assert_eq!(idr14(sys), 0, "driven low beats AF pull-up");
+    }
+
+    #[test]
+    fn sdmmc2_d0_pb14_mirror_ready_high_busy_low() {
+        // H7 SDMMC2 DAT0 = PB14 (RM0433 pinout; PX4 FMUv6C board).
+        // The DAT0 line idles HIGH via the board pull-up while the
+        // slot is powered and no write is programming, and reads LOW
+        // during the write window + settle — same contract as the
+        // F4 SDIO DAT0 (PC8) mirror. PX4/NuttX mmcsd_waitstatus
+        // polls this pin (stm32_gpioread) before every write CMD;
+        // without the mirror it reads 0 forever and mkfatfs parks
+        // in eventwait after the first sector (FMUv6C census).
+        use crate::system::{set_sdio_d0_busy_until, set_sdio_d0_powered, INSTRUCTION_COUNT};
+        use std::sync::atomic::Ordering;
+        let sys = setup();
+        let idr14 = |sys: &crate::system::System| {
+            (sys.p.gpio.borrow_mut().read_port(sys, 1) >> 14) & 1
+        };
+        set_sdio_d0_powered(false);
+        set_sdio_d0_busy_until(0);
+        assert_eq!(idr14(sys), 0, "unpowered: PB14 mirror inert");
+        set_sdio_d0_powered(true);
+        set_sdio_d0_busy_until(0);
+        assert_eq!(idr14(sys), 1, "powered+ready: PB14 DAT0 idle high");
+        INSTRUCTION_COUNT.fetch_add(16, Ordering::Relaxed);
+        set_sdio_d0_busy_until(INSTRUCTION_COUNT.load(Ordering::Relaxed) + 1_000_000);
+        assert_eq!(idr14(sys), 0, "write window: PB14 DAT0 low (busy)");
+        set_sdio_d0_busy_until(0);
+        set_sdio_d0_powered(false);
+    }
+
     // F1 AFIO remap pin: TIM2_CH1's OC pad follows TIM2_REMAP between
     // PA0 (field 00) and PA15 (field 10) in the GPIO IDR read path.
     // PA15 needs SWJ_CFG=010 first (default 000 locks the JTDI pin).
@@ -908,9 +1022,99 @@ mod tests {
         assert_eq!((rd(&sys, 0x4002_0000 + 0x08) >> 15) & 1, 0, "PA15 quiet at TIM2_REMAP=0");
     }
 
+    // MMIO-fuzz regression pins (AGENTS §280): register-derived
+    // port/pin values must never panic the GPIO model — ODR bit16
+    // used to reach set_output_pin(pin=16) (shift overflow), and
+    // v8m EXTI EXTICR full-byte port codes (e.g. 128) indexed the
+    // port arrays out of bounds.
+    #[test]
+    fn odr_bit16_and_oob_port_pin_never_panic() {
+        let sys = setup();
+        let a = 0x4002_0000u32; // GPIOA on the default map
+        wr(&sys, a + 0x14, 1 << 16); // ODR: change bit16 only
+        wr(&sys, a + 0x14, 0);
+        let mut g = sys.p.gpio.borrow_mut();
+        assert_eq!(g.read_port(&sys, 128), 0, "nonexistent port reads 0");
+        assert!(!g.pin_level_raw(200, 3));
+        assert!(!g.read_input_pin(19, 0));
+        assert!(!g.read_output_pin(0, 16));
+        g.set_input_pin(128, 0, true);
+        g.set_output_pin(0, 16, true);
+        g.write_port(&sys, 255, 0, true);
+    }
+
     #[test]
     fn f1_layout_defaults_off() {
         let g = Gpio::default();
         assert!(!g.f1_layout(), "flag defaults off (F4 byte-identical)");
+    }
+
+    // WB55-map GPIOC PC4 pull-up must resolve IDR bit4=1 undriven
+    // (MicroPython NUCLEO_WB55 boot polls the USRSW pin PC4 with a
+    // PUPDR pull-up; the from-SVD route is silicon-true — the live
+    // failure was the JS watchdog-restore snapshot, pinned below).
+    #[test]
+    fn wb55_gpioc_pullup_idr_discrimination() {
+        let sys = crate::system::test_dummy_system();
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32wb55xx.svd"),
+            crate::peripherals::gpio::GpioPorts::default(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let c = 0x4800_0800u32; // GPIOC on WB55
+        let mut found = false;
+        for s in &p.peripherals {
+            if s.start == c {
+                let mut b = s.peripheral.borrow_mut();
+                if let Some(g) = b.as_any_mut().downcast_ref::<Gpio>() {
+                    found = true;
+                    eprintln!("WB55 GPIOC slot: port={} f1_layout={}", g.port, g.f1_layout());
+                }
+            }
+        }
+        assert!(found, "GPIOC slot at 0x48000800 on WB55 map");
+        // PC4 input + pull-up (board USRSW config).
+        p.write(&sys, c + 0x00, 4, 0); // MODER all input
+        p.write(&sys, c + 0x0C, 4, 0b01 << 8); // PUPDR pin4 pull-up
+        assert_eq!(p.read(&sys, c + 0x0C, 4) & 0x300, 0x100, "PUPDR readback");
+        let idr = p.read(&sys, c + 0x10, 4);
+        eprintln!("WB55 GPIOC IDR=0x{idr:x}");
+        assert_ne!(idr & (1 << 4), 0, "undriven pull-up PC4 must read 1 on IDR");
+        // Control: GPIOA PA0 pull-up on the same map.
+        let a = 0x4800_0000u32;
+        p.write(&sys, a + 0x0C, 4, 0b01);
+        assert_ne!(p.read(&sys, a + 0x10, 4) & 1, 0, "undriven pull-up PA0 must read 1");
+    }
+
+    #[test]
+    fn input_snapshot_roundtrip_restores_only_driven_pins() {
+        // Reset carve-out contract (JS watchdogReboot): the packed
+        // snapshot carries levels + driven mask; restoring only the
+        // driven bits reproduces the word exactly and leaves
+        // undriven pins undriven so PUPDR pulls keep resolving
+        // (pre-fix restore drove EVERY pin, poisoning undriven
+        // pull-ups low — MicroPython WB55 USRSW census).
+        let mut b = GpioPorts::default();
+        b.set_input_pin(2, 4, false); // driven low (would block a pull-up)
+        b.set_input_pin(0, 0, true); // driven high
+        let snap_c = b.input_snapshot(2);
+        assert_eq!(snap_c & 0xFFFF, 0, "PC4 driven-low level bits");
+        assert_ne!(snap_c & (0x10 << 16), 0, "PC4 driven-mask bit");
+        assert_eq!(b.input_snapshot(0), 0x0001_0001, "PA0 driven-high word");
+        assert_eq!(b.input_snapshot(1), 0, "undriven port reads 0");
+        assert_eq!(b.input_snapshot(99), 0, "out-of-range port reads 0");
+        // Restore into a fresh bank, replaying driven bits only.
+        let mut b2 = GpioPorts::default();
+        for port in [0u8, 2] {
+            let w = [b.input_snapshot(0), 0, b.input_snapshot(2)][port as usize];
+            for pin in 0..16u8 {
+                if (w >> (16 + pin)) & 1 != 0 {
+                    b2.set_input_pin(port, pin, (w >> pin) & 1 != 0);
+                }
+            }
+        }
+        assert_eq!(b2.input_snapshot(2), snap_c, "restore reproduces PC snapshot");
+        assert_eq!(b2.input_snapshot(0), 0x0001_0001, "restore reproduces PA snapshot");
+        assert_eq!(b2.input_snapshot(1), 0, "undriven port stays undriven");
     }
 }

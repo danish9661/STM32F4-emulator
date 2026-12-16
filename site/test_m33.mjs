@@ -44,5 +44,30 @@ for (const [key, svd, bin] of CHIPS) {
     if (!ok) fails++;
     emu.close();
 }
+// §306 TB arm: translated blocks on v8m (TZEN=0 direct-NS, no enforced
+// memory layer — tb_mem_clean gate). Fail-pre: blanket v8m exclusion
+// gave hits=0 (interp-only). Asserts hits>0 + identical banner/ticks.
+for (const [key, svd, bin] of CHIPS) {
+    const board = BOARDS[key];
+    const svdXml = readFileSync(new URL(`./vendor/${svd}`, import.meta.url), 'utf8');
+    const firmware = new Uint8Array(readFileSync(new URL(`../firmware/m33_blinky/${bin}`, import.meta.url)));
+    const emu = await createEmulator({
+        firmware, bindings, svdXml, wasmInit: wasmBytes, svdFile: svd,
+        flash_size: board.flash_size, ram_size: board.ram_size,
+        v8m: true, tz: true, tzen: false, tb: true,
+    });
+    let uart = '';
+    for (let i = 0; i < 60; i++) {
+        emu.step(100000);
+        uart += emu.drainUart();
+        if (uart.includes('tick 1 LED=OFF')) break;
+    }
+    const hits = emu.tbStats ? (emu.tbStats().hits || 0) : 0;
+    const ok = uart.includes('M33 blinky boot') && uart.includes('tick 0 LED=ON')
+        && uart.includes('tick 1 LED=OFF') && hits > 0 && !emu.faultInfo?.();
+    console.log(`${key} TB: ${ok ? 'PASS' : 'FAIL'} hits=${hits} uart=${JSON.stringify(uart.slice(0, 60))}`);
+    if (!ok) fails++;
+    emu.close();
+}
 console.log(fails === 0 ? 'M33 PASS' : `M33 FAIL (${fails})`);
 process.exit(fails === 0 ? 0 : 1);

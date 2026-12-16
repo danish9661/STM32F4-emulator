@@ -241,6 +241,72 @@ const DOOM_SEGS = new Uint32Array([0x08000000, 0x100000, 0]);
         `r0=${inst.exports.r0.value}`);
 }
 
-if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3)`);
+// ── 6. Nested-loop shapes from blinky_h743 (§303 decline census) ────────
+// (a) uart_puts-inlined mid-entry: outer body falls into an unconditional
+// B targeting the inner loop BODY (hw4), skipping the inner subs/beq
+// setup on first entry; the inner latch BPL re-enters at the inner top;
+// BEQ exits forward to the outer continuation. Pre-fix this declined in
+// plan_span (unconditional forward edge / skip-over-nest) and in the
+// flat classify_body reachability: meta is_loop=0 exit_off=7 on the
+// real guest bytes at 0x80001c4/0x8000232.
+// (b) delay skip-over-whole-nest: conditional BGE jumps over the entire
+// inner nest to the outer continuation. Pre-fix plan_span declined the
+// span-over-nest skip; the flat loop exited kind-3 at the inner latch
+// every iteration (short-gated outer submits).
+// Exec equivalence is hand-traced native semantics (interpreter oracle):
+// (a) seed r1=5,r2=2,r3=3,r4=10: subs r2, B, [adds,cmp,bpl] (subs skipped
+//     first pass), [subs,beq,adds,cmp,bpl] x2, [subs,beq taken] -> kind3
+//     at the BEQ target with 17 insts, r3=0, r4=13, r2=1, r1=5.
+//     The countdown variant (b2) completes: seed r3=100,r4=2,r2=2,r1=5
+//     -> 11 insts kind0, r3=99 (subs ran once, on re-entry), r4=0, r1=4.
+// (b) seed r1=7,r3=10,r4=0: 3 outer iters skip the nest (7 insts ea),
+//     4 run it (13 ea) -> 73 insts kind0, r1=0, r3=3, r4=0.
+{
+    const SEGS_N = new Uint32Array([0x20000000, 65536]);
+    const UART_OPS = new Uint16Array(
+        [0x3A01, 0xE001, 0x3B01, 0xD003, 0x3401, 0x2C00, 0xD5FA, 0xBF00, 0x3901, 0x3A01, 0xD1F4]);
+    const UART_CD = new Uint16Array(
+        [0x3A01, 0xE001, 0x3B01, 0xD001, 0x3C01, 0xD1FB, 0x3901, 0x3A01, 0xD1F6]);
+    const DELAY_OPS = new Uint16Array(
+        [0x2403, 0x3B01, 0x2905, 0xDA01, 0x3C01, 0xD1FD, 0xBF00, 0x3901, 0xD1F6]);
+    const metaU = bindings.tb_translate_meta(UART_OPS, SEGS_N, 0x1000);
+    check('nest-midentry-is-loop', (metaU & 1) === 1 && (metaU >> 1) === 11,
+        `meta=0x${metaU.toString(16)}`);
+    const metaD = bindings.tb_translate_meta(DELAY_OPS, SEGS_N, 0x1000);
+    check('nest-skipover-is-loop', (metaD & 1) === 1 && (metaD >> 1) === 9,
+        `meta=0x${metaD.toString(16)}`);
+    async function runSynth(ops, seeds) {
+        const bytes = bindings.tb_translate(ops, SEGS_N, 0x1000);
+        const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), {});
+        for (const [r, v] of Object.entries(seeds)) inst.exports['r' + r].value = v | 0;
+        const ret = inst.exports.run(1000000);
+        return {
+            insts: Number(ret & 0xFFFFFFFFn), kind: Number(ret >> 32n),
+            tbAddr: inst.exports.tb_addr.value >>> 0,
+            regs: Object.fromEntries([1, 2, 3, 4].map((r) => [r, inst.exports['r' + r].value >>> 0])),
+        };
+    }
+    try {
+        const u = await runSynth(UART_OPS, { 1: 5, 2: 2, 3: 3, 4: 10 });
+        check('nest-midentry-exec-beq-exit',
+            u.kind === 3 && u.insts === 17 && u.tbAddr === 0x1010
+            && u.regs[1] === 5 && u.regs[2] === 1 && u.regs[3] === 0 && u.regs[4] === 13,
+            JSON.stringify(u));
+        const c = await runSynth(UART_CD, { 1: 5, 2: 2, 3: 100, 4: 2 });
+        check('nest-midentry-exec-complete',
+            c.kind === 0 && c.insts === 11
+            && c.regs[1] === 4 && c.regs[2] === 0 && c.regs[3] === 99 && c.regs[4] === 0,
+            JSON.stringify(c));
+        const d = await runSynth(DELAY_OPS, { 1: 7, 3: 10, 4: 0 });
+        check('nest-skipover-exec',
+            d.kind === 0 && d.insts === 73
+            && d.regs[1] === 0 && d.regs[3] === 3 && d.regs[4] === 0,
+            JSON.stringify(d));
+    } catch (e) {
+        check('nest-exec-valid', false, String(e && e.message || e));
+    }
+}
+
+if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3, nest 5)`);
 else console.log(`TB-XLATE FAIL ${fail} of ${pass + fail}`);
 process.exit(fail === 0 ? 0 : 1);

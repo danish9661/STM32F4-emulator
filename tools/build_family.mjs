@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 // EXPECT_SP values are the Arduino _estack tops (nm-verified on the built
 // arduino_board ELFs): f446 0x20020000, f412 0x20040000, f417 0x20020000.
-const EXPECT_SP = { f401: '0x20010000', f411: '0x20020000', f429: '0x20040000', f746: '0x20050000', f446: '0x20020000', f412: '0x20040000', f417: '0x20020000', f469: '0x20050000', f769: '0x20060000', h742: '0x24080000', h750: '0x24080000', g491: '0x2001c000', f767: '0x20080000', f413: '0x20050000', f405: '0x20020000', f756: '0x20050000', f405vg: '0x20020000', f415: '0x20020000', f765: '0x20080000' };
+const EXPECT_SP = { f401: '0x20010000', f411: '0x20020000', f429: '0x20040000', f746: '0x20050000', f446: '0x20020000', f412: '0x20040000', f417: '0x20020000', f469: '0x20050000', f769: '0x20060000', h742: '0x24080000', h750: '0x24080000', g491: '0x2001c000', f767: '0x20080000', f413: '0x20050000', f405: '0x20020000', f756: '0x20050000', f405vg: '0x20020000', f415: '0x20020000', f765: '0x20080000', f427: '0x20030000', f439: '0x20030000', f410: '0x20008000' };
 const TC = process.env.TOOLCHAIN || (process.env.HOME + '/.arduino15/packages/STMicroelectronics/tools/xpack-arm-none-eabi-gcc/14.2.1-1.1/bin/arm-none-eabi-');
 
 const FAMS = {
@@ -59,16 +59,23 @@ const FAMS = {
     // STM32F765II (PX4 FMU-v5): F767 sibling minus JPEG/DSI, 2M/512K,
     // SP at silicon top 0x20080000 (boards.js record).
     f765: { flash: '2M', ram: '512K', sp: '0x20080000' },
+    // Final-boards wave 1 (2026-12-15): F427ZG (1M/192K), F439ZI
+    // (2M/192K) F4-classic seats; F410RB minimal die (128K/32K) —
+    // only demos whose seat assumptions hold on the minimal map
+    // (blinky/fpu_test via explicit DEMOS fams below).
+    f427: { flash: '1M', ram: '192K', sp: '0x20030000' },
+    f439: { flash: '2M', ram: '192K', sp: '0x20030000' },
+    f410: { flash: '128K', ram: '32K', sp: '0x20008000' },
 };
 // demo -> { fams, flags }  (flags: soft | hard | O0 | freertos)
 const DEMOS = {
     adc_demo: {}, pwm_demo: {}, oled_test: {}, tft_test: {}, buzzer_test: {},
     rtc_test: {}, audio_test: {}, audio_play_test: {}, watchdog_demo: {},
     wwdg_demo: {}, wwdg_window_demo: {}, tim_capture_demo: {}, tim_deadtime_test: {},
-    spi_flash_test: {}, flash_test: {}, exti_test: {}, rx_interrupt_test: {}, blinky: {},
+    spi_flash_test: {}, flash_test: {}, exti_test: {}, rx_interrupt_test: {}, blinky: { fams: ['f401', 'f411', 'f429', 'f446', 'f412', 'f417', 'f469', 'f767', 'f413', 'f405', 'f405vg', 'f415', 'f427', 'f439', 'f410'] },
     freertos_test: { flags: 'freertos', fams: ['f401', 'f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f413', 'f405', 'f405vg', 'f415'] }, // .testvars now at RAM top-8K (link.ld), so F401's 64K link RAM works
     comprehensive_test: {}, crypto_deep_test: {}, rx_crypto_test: {},
-    fpu_test: { flags: 'hard' }, fpu_irq_test: { flags: 'hard' }, mpu_test: {},
+    fpu_test: { flags: 'hard', fams: ['f401', 'f411', 'f429', 'f446', 'f412', 'f417', 'f469', 'f767', 'f413', 'f405', 'f405vg', 'f415', 'f427', 'f439', 'f410'] }, fpu_irq_test: { flags: 'hard' }, mpu_test: {},
     test_firmware: {}, i2s_sai_test: { flags: 'O0' }, spi_tft_test: { flags: 'O0' },
     can_demo: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, can_test: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, can_host_rx: { fams: ['f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] },
     dac_demo: { fams: ['f429', 'f469', 'f446', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] }, usb_cdc_test: { fams: ['f401', 'f411', 'f429', 'f469', 'f446', 'f412', 'f417', 'f767', 'f413', 'f405', 'f405vg', 'f415'] },

@@ -49,8 +49,8 @@
 //     status {text,cls} .. status line updates (same text as page setStatus)
 //     measureResult {id,mips,runs} reply to measure
 //     fault {info} ....... guest fault (faultInfo, for the fault panel)
-import * as bindings from './vendor/stm32_periph_wasm.js?v=280';
-import { createEmulator } from './emulator.js?v=69';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=315';
+import { createEmulator } from './emulator.js?v=72';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
 
@@ -113,8 +113,17 @@ let bootedUart = '';
 // clock (maxClockMHz — F401 84M, F411 100M, F407 168M, F429 180M), so
 // 1x means one virtual second per wall second on every variant.
 // Target: paceI0 + (now - paceT0) * clockHz * pace. Backlog beyond
-// ~2 frames of pace budget is dropped (rebase forward: slow-mo under
-// load, never a catch-up sprint — the doom-worker pattern).
+// PACE_BACKLOG_FRAMES frames of pace budget is dropped (rebase forward:
+// slow-mo under load, never a catch-up sprint — the doom-worker pattern).
+// 8 (was 2): the 2-frame cap discarded allowance permanently after
+// routine >33 ms tick stalls under load (page depth-2 pipeline jitter;
+// §294 pace2 A/B: cap2 pace2 0.40-0.73 -> cap8 0.73-0.83, vs 0.838 with
+// the gate fully unleashed — 8 recovers ~all recoverable loss). The
+// retained backlog is VIRTUAL time only: any single burst still stops
+// at BURST_STEPS / WALL_BUDGET_MS, so worst-case wall latency behind a
+// burst is unchanged (~40 ms + one 100k step); catch-up merely spreads
+// over subsequent bursts, never ahead of the virtual target.
+const PACE_BACKLOG_FRAMES = 8;
 let paceMult = 0, paceClockHz = 168e6, paceT0 = 0, paceI0 = 0, paceInst = 0;
 
 const post = (msg, transfer) => self.postMessage(msg, transfer || []);
@@ -175,7 +184,7 @@ async function boot(c) {
         ram_size: c.ram_size,
         flash_base: c.flashBase || null,
         vector_table: c.flashBase || 0x08000000,
-        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=280',
+        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=315',
         extra_mem: c.extraMem || [],
         extra_ram: c.extraRam || [],
         fpDp: !!c.fpDp,
@@ -309,7 +318,7 @@ function burst() {
     if (paceMult > 0) {
         const frameBudget = paceClockHz * paceMult / 60;
         let allowed = paceI0 + (t0 - paceT0) / 1000 * paceClockHz * paceMult - paceInst;
-        if (allowed > frameBudget * 2) { paceI0 += allowed - frameBudget * 2; allowed = frameBudget * 2; }
+        if (allowed > frameBudget * PACE_BACKLOG_FRAMES) { paceI0 += allowed - frameBudget * PACE_BACKLOG_FRAMES; allowed = frameBudget * PACE_BACKLOG_FRAMES; }
         paceCap = Math.max(0, Math.floor(allowed));
     }
     let res = null, steps = 0, chunk = '';

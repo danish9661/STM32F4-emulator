@@ -77,6 +77,11 @@ impl Fpu {
 
     /// FPEXC.EN shadow for the VMRS/VMSR FPU-exception-register path.
     pub fn fpexc_en(&self) -> bool { self.fpexc_en }
+    /// Live FPCCR word (current security bank) for the fast FPU gate
+    /// (Peripherals::fpu_gate_fast): bit 1 (USER) is unaffected by the
+    /// Non-secure SECURE_ONLY view mask in read(), so the field reads
+    /// identically to the MMIO value for gate purposes.
+    pub fn fpccr(&self) -> u32 { self.fpccr }
     pub fn set_fpexc_en(&mut self, v: bool) { self.fpexc_en = v; }
 
     /// S5c: exchange the live FP system state with the banked copy on

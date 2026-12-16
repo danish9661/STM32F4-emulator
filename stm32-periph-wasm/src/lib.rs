@@ -2,6 +2,11 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use wasm_bindgen::prelude::*;
 
 mod system;
+/// [`System`] handle + the peripheral-owning constructor, re-exported
+/// for the out-of-crate MMIO fuzz harness (`tests/mmio_fuzz.rs`).
+pub use system::System;
+#[doc(hidden)]
+pub use system::test_system_with_peripherals;
 pub mod debug_fabric;
 pub mod peripherals;
 pub mod ext_devices;
@@ -99,7 +104,13 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         c if c.contains("f303") => Some(0x446), // F303xE (Nucleo-F303RE); xC = 0x422
         c if c.contains("h743") => Some(0x450),
         c if c.contains("h745") => Some(0x450),
-        c if c.contains("f429") => Some(0x419),
+        // STM32F42xxx/F43xxx DEV_ID 0x419 (stm32f4xx_ll_system.h
+        // note; F427/F437/F429/F439 share it — the F427/F439 SVD
+        // reset word 0x10006411 is a template error).
+        c if c.contains("f429") || c.contains("f427")
+            || c.contains("f437") || c.contains("f439") => Some(0x419),
+        // STM32F410xx DEV_ID 0x458 (stm32f4xx_ll_system.h note).
+        c if c.contains("f410") => Some(0x458),
         // F746/F756 share DEV_ID 0x449 (ST-LINK chipid table +
         // CubeProgrammer logs, boards.js f746 note; the F756 SVD is
         // census-identical to F746 — 88 peripherals, same bases).
@@ -172,6 +183,12 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         // site/test_periph_mock_consumer.mjs t_dbgmcu_idcode.
         c if c.contains("g474") => Some(0x466),
         c if c.contains("l476") => Some(0x461),
+        // STM32L496 DEV_ID 0x462 — ASSUMPTION: next in the L4
+        // sequence after L476 0x461 (RM0432 device-ID table class;
+        // stm32l4xx_ll_system.h defines only the DEV_ID field mask,
+        // no local source pins the L496 numeric — same caveat class
+        // as the l476 arm above).
+        c if c.contains("l496") => Some(0x462),
         // STM32F103CB DEV_ID 0x410 sourced (stm32f1xx_ll_system.h:
         // "For Medium Density devices, the device ID is 0x410" —
         // the xB medium-density line; Low=0x412, High=0x414).
@@ -191,12 +208,31 @@ pub fn init_svd_chip(svd_xml: &str, chip: &str) {
         // on DEV_ID, so a wrong guess degrades to a mislabelled
         // DBGMCU read only (same caveat class as F446/F412 above).
         c if c.contains("g071") => Some(0x460),
+        // STM32G070 DEV_ID 0x460 — same family value class as
+        // G071/G081 (stm32g0xx_ll_system.h pins G081xx = 0x460);
+        // no local source pins G070 specifically (ASSUMPTION, same
+        // caveat class as the G071 arm above). STM32G030 = 0x456
+        // (first value of the OpenOCD G0 family ID list
+        // 0x456/0x460/0x466/0x467; ASSUMPTION, unverified locally).
+        c if c.contains("g070") => Some(0x460),
+        c if c.contains("g030") => Some(0x456),
         // STM32N647/N657 DEV_ID 0x486 — sourced from the official
         // SVD itself: DBGMCU_IDCODE.DEV_ID enumerated value
         // "B_0x486" (Keil.STM32N6xx_DFP 1.2.2 STM32N657.svd,
         // census 2026-12-15). The DBGMCU seat on this map is the
         // APB block @0x44001000 (pin loop below).
         c if c.contains("n657") || c.contains("n647") => Some(0x486),
+        // Final-boards wave 2 (2026-12-15): L052 DEV_ID 0x417 (ST
+        // community RM0376 Cat-3 table: L052/L053 = 417; stlink
+        // chipid.h STLINK_CHIPID_STM32_L0 = 0x417); U031 0x459
+        // sourced from the SVD's own DBGMCU_IDCODE.DEV_ID enum
+        // ("STM32U031xx" = B_0x459); C031 0x453 sourced from
+        // stm32c0xx_ll_system.h (DEV_ID==0x453 branch documents
+        // STM32C031 packages). F103C8 rides the f103 arm above
+        // (0x410 medium-density, shared with F103CB).
+        c if c.contains("l052") => Some(0x417),
+        c if c.contains("u031") => Some(0x459),
+        c if c.contains("c031") => Some(0x453),
         _ => None,
     };
     if let Some(dev) = dev {
@@ -303,6 +339,19 @@ pub fn instruction_count() -> u64 {
 #[wasm_bindgen]
 pub fn is_mpu_enabled() -> bool {
     crate::system::is_mpu_enabled()
+}
+
+/// Translated-block memory-clean predicate for drivers: no enforced
+/// memory layer — MPU off (either security state) AND GTZC enforcement
+/// off. Translated bodies bypass per-access MPU/SAU/GTZC judging (they
+/// address guest memory / the device service directly), so the driver
+/// declines every submit while this is false. This is the v8m/TrustZone
+/// TB gate (§306): with TZEN=0 direct-NS configs no layer is enforced
+/// and v8m-specific encodings still decline in the translator's
+/// classify(), while TF-M (TZEN=1) or MPU-on guests stay interpreted.
+#[wasm_bindgen]
+pub fn tb_mem_clean() -> bool {
+    !crate::system::is_mpu_enabled() && !crate::system::gtzc_enforcement()
 }
 
 /// Run one peripheral-model tick WITHOUT advancing the instruction clock.
@@ -838,6 +887,28 @@ pub fn uart_rx_available_at(addr: u32) -> i32 {
     sys().p.uart_rx_available_at(addr).map(|n| n as i32).unwrap_or(-1)
 }
 
+/// I2C RX-DMA readiness iff `addr` is an I2C RX data seat on this map
+/// (classic DR@+0x10, WB RXDR@+0x24), else -1. The JS DMA drain's
+/// I2C gate keys on this so a transfer staged at DMA_Cmd (before
+/// START/DMAEN) cannot phantom-drain stale DR at the first step
+/// boundary — the Rust memory owner drains ready transfers in-step
+/// (see Peripherals::i2c_dr_seat_ready).
+#[wasm_bindgen]
+pub fn i2c_rx_dma_ready_at(addr: u32) -> i32 {
+    sys().p.i2c_dr_seat_ready(addr).map(|b| b as i32).unwrap_or(-1)
+}
+
+/// SDIO TX-FIFO DMA readiness iff `addr` is an SDIO/SDMMC FIFO port on
+/// this map, else -1: 0 = wire window open (hold staged), 1 = window
+/// elapsed (drain fallback), 2 = legacy not-armed/timed-out (drain).
+/// The JS DMA drain's SDIO gate keys on this so it cannot complete a
+/// TX transfer before wire time — the Rust memory owner drains at the
+/// window in-step (see Peripherals::sdio_fifo_tx_state_at).
+#[wasm_bindgen]
+pub fn sdio_tx_dma_ready_at(addr: u32) -> i32 {
+    sys().p.sdio_fifo_tx_state_at(addr).unwrap_or(-1)
+}
+
 #[wasm_bindgen]
 pub fn dma_set_completed(stream_idx: u32, success: bool) {
     sys().mark_dma_completed(stream_idx as usize, success);
@@ -988,6 +1059,15 @@ pub fn gpio_read_input(port: u32, pin: u32) -> bool {
     sys().p.gpio.borrow().read_input_pin(port as u8, pin as u8)
 }
 
+/// Packed GPIO input snapshot for reset carve-outs (see
+/// `GpioPorts::input_snapshot`): low16 = driven levels, high16 =
+/// driven mask. The JS watchdog-reboot restore replays only driven
+/// pins so undriven pull-up/down pins keep their PUPDR resolution.
+#[wasm_bindgen]
+pub fn gpio_input_snapshot(port: u32) -> u32 {
+    sys().p.gpio.borrow().input_snapshot(port as u8)
+}
+
 /// Force an ADC channel's next conversion(s) to return `value` (clamped to
 /// 12-bit) instead of the synthetic temp/vref/vbat/random default. Unlike
 /// spi_tap/i2c_register_slave this can be called any time, including after
@@ -1065,7 +1145,8 @@ pub fn uart_fault_rx(base: u32, fe: bool, pe: bool) {
     sys.p.uart_fault_rx(base, fe, pe);
 }
 
-/// Queued TX length of the USART at `base` (scope probe for CTSE-hold).
+/// Cumulative emitted TX count of the USART at `base` (scope probe for
+/// CTSE-hold deltas; bytes are not retained — see usart.rs).
 #[wasm_bindgen]
 pub fn uart_tx_len(base: u32) -> usize {
     let sys = crate::sys();
@@ -2675,6 +2756,10 @@ impl WasmCpu {
     /// Boot-alias DATA exclusion bound (default 0x10000; STM32N6
     /// ITCM needs 0x40000). See FlatMemory::alias_data_top.
     pub fn set_alias_data_top(&mut self, top: u32) { self.mem.set_alias_data_top(top); }
+    /// STM32F7 ITCM flash alias at [0x0020_0000, +flash.len()) (see
+    /// FlatMemory::itcm_flash_alias): the JS driver sets it from the
+    /// stm32f7 chip hint at emulator creation.
+    pub fn set_itcm_flash_alias(&mut self, v: bool) { self.mem.set_itcm_flash_alias(v); }
     pub fn read8(&self, addr: u32) -> u8 { self.mem.read8(addr) }
     pub fn write8(&mut self, addr: u32, v: u8) { self.mem.write8(addr, v) }
     pub fn read32(&self, addr: u32) -> u32 { self.mem.read32(addr) }

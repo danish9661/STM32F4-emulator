@@ -78,9 +78,10 @@ pub struct Rcc {
     wb0_layout: bool,
     wb_store: std::collections::HashMap<u32, u32>,
     /// HSI48 (CRRCR@0x98) present on this wb_layout map (G4/L432 SVDs
-    /// define RCC_CRRCR/CRRCR at 0x98; WB55/L476 define no register
-    /// there). Set from SVD content by `from_svd` alongside the wb
-    /// flip. When set, HSI48RDY@1 composes from HSI48ON@0 on read
+    /// define RCC_CRRCR/CRRCR at 0x98; WB55 silicon has it too —
+    /// CMSIS struct — but its SVD omits the register, seated
+    /// explicitly by the IPCC-keyed census in `from_svd`; L476 truly
+    /// has none). When set, HSI48RDY@1 composes from HSI48ON@0 on read
     /// (HAL_RCC_OscConfig's HSI48 branch polls it — verbatim storage
     /// spun G491RE Arduino boot at its 2-tick timeout, 2026-12-14).
     has_hsi48: bool,
@@ -219,6 +220,35 @@ pub struct Rcc {
     /// HSIKERON@2, HSIDIV@3-4, HSIDIVF@5, CSION@8, CSIKERON@10,
     /// HSI48ON@12, HSEEXT@20, PLL2ON@26, PLL3ON@28.
     h5_cr_extra: u32,
+    /// STM32L0 reseating (stm32l052.svd RCC @0x40021000; set from SVD
+    /// content by `from_svd` — bare CICR+CRRCR+ICSCR with the APB1ENR1/
+    /// PLL1DIVR exclusions in mod.rs). Seats: CR@0x00 ICSCR@0x04
+    /// CRRCR@0x08 CFGR@0x0C CIER@0x10 CIFR@0x14 CICR@0x18 IOPRSTR@0x1C
+    /// AHBRSTR@0x20 APB2RSTR@0x24 APB1RSTR@0x28 IOPENR@0x2C AHBENR@0x30
+    /// APB2ENR@0x34 APB1ENR@0x38 IOPSMEN@0x3C AHBSMENR@0x40
+    /// APB2SMENR@0x44 APB1SMENR@0x48 CCIPR@0x4C CSR@0x50. CR composes
+    /// HSI16RDYF@2/MSIRDY@9 (HSI16ON@0/MSION@8) + live HSERDY/PLLRDY;
+    /// CFGR@0x0C SW/SWS mirror at canonical low bits; CSR@0x50 carries
+    /// LSION@0/LSEON@8+LSERDY@9/RTC* fields (LSI/LSE stamps mirrored
+    /// into the canonical lsi/lse state). All other seats verbatim.
+    /// Off = every other map, byte-identical.
+    l0_layout: bool,
+    l0_cr: u32,
+    l0_cfgr: u32,
+    l0_store: std::collections::HashMap<u32, u32>,
+    /// STM32U0 reseating refinement (RCC_DBGCFGR present; set from SVD
+    /// content by `from_svd`, implies wb_layout). U0 register SEATS
+    /// are the WB offset map verbatim (CR@0 CFGR@8 PLLCFGR@0C
+    /// CIER@18 CIFR@1C CICR@20 AHBRSTR@28 IOPRSTR@2C APBRSTR1@38
+    /// APBRSTR2@40 AHBENR@48 IOPENR@4C DBGCFGR@50 APBENR1@58
+    /// APBENR2@60 SMENs@68+ CCIPR@88 BDCR@90 CSR@94 CRRCR@98), but
+    /// the WB ENR/RSTR compose arms mask U0-only enable bits
+    /// (FLASHEN@8, RNGEN@18, TSCEN@24, GPIOFEN@5, TIM3-7/USART3-4/
+    /// LPUART enables) — with this flag those seats store verbatim
+    /// in wb_store like the WB0 arm. CR/CFGR/CIER/BDCR/CSR compose
+    /// rides the WB arms (bit positions coincide: MSION@0/MSIRDY@1,
+    /// HSION@8/HSIRDY@10, CSR flags @29/30).
+    u0_layout: bool,
 }
 
 impl Default for Rcc {
@@ -267,6 +297,11 @@ impl Default for Rcc {
             h5_layout: false,
             h5_store: std::collections::HashMap::new(),
             h5_cr_extra: 0,
+            l0_layout: false,
+            l0_cr: 0,
+            l0_cfgr: 0,
+            l0_store: std::collections::HashMap::new(),
+            u0_layout: false,
             wb_store: std::collections::HashMap::new(),
             wb0_layout: false,
             // Silicon CR reset on WB/L4/G4: MSION=1 + MSIRANGE=6 (4 MHz).
@@ -379,6 +414,20 @@ impl Rcc {
         }
     }
     pub fn h5_layout(&self) -> bool { self.h5_layout }
+
+    /// STM32L0 reseating flip (SVD-content detection in `from_svd`:
+    /// bare CICR+CRRCR+ICSCR, APB1ENR1/PLL1DIVR excluded).
+    pub fn set_l0_layout(&mut self, v: bool) { self.l0_layout = v; }
+    pub fn l0_layout(&self) -> bool { self.l0_layout }
+
+    /// STM32U0 reseating refinement (SVD-content detection:
+    /// RCC_DBGCFGR present). Implies wb_layout; adds the verbatim
+    /// ENR/RSTR store arms in wb_read/wb_write.
+    pub fn set_u0_layout(&mut self, v: bool) {
+        self.u0_layout = v;
+        if v { self.wb_layout = true; }
+    }
+    pub fn u0_layout(&self) -> bool { self.u0_layout }
 
     fn now(&self) -> u64 { instruction_count() }
 
@@ -624,6 +673,31 @@ impl Rcc {
 
     pub fn apb2_freq(&self) -> u64 {
         self.ahb_freq() / apb_div((self.cfgr >> 13) & 0x7)
+    }
+
+    /// SYSCLK->PCLK2 divider for peripherals clocked from APB2 (ADC
+    /// conversion time). H7 CFGR stores verbatim (h7_store /
+    /// h7_cfgr_extra) and is never canonicalized into cfgr, so
+    /// apb2_freq() reads reset bits on H7 maps; decode the H7 seats
+    /// directly per the SVD census (RM0433): PCLK2 = SYSCLK /
+    /// (D1CPRE x D2PPRE2), D1CFGR@0x18 D1CPRE[11:8] (HPRE-codec
+    /// table), D2CFGR@0x1C D2PPRE2[10:8] (000/001=/1, 010/011=/2,
+    /// 100/101=/4, 110/111=/8).
+    pub fn apb2_pre_div(&self) -> u64 {
+        if self.h7_layout {
+            let d1 = self.h7_store_get(0x18);
+            let d2 = self.h7_store_get(0x1C);
+            let d1cpre: u64 = match (d1 >> 8) & 0xF {
+                0..=7 => 1, 8 => 2, 9 => 4, 10 => 8, 11 => 16,
+                12 => 64, 13 => 128, 14 => 256, _ => 512,
+            };
+            let d2ppre2: u64 = match (d2 >> 8) & 0x7 {
+                0 | 1 => 1, 2 | 3 => 2, 4 | 5 => 4, _ => 8,
+            };
+            return d1cpre * d2ppre2;
+        }
+        let (s, a) = (self.system_clock_hz(), self.apb2_freq());
+        if a > 0 && s >= a { (s / a).max(1) } else { 1 }
     }
 
     pub fn is_peripheral_enabled(&self, periph_base: u32) -> bool {
@@ -1250,6 +1324,80 @@ impl Rcc {
         }
     }
 
+    fn l0_store_get(&self, off: u32) -> u32 { self.l0_store.get(&off).copied().unwrap_or(0) }
+
+    /// L0 seats (see l0_layout): CR@0x00 composes RDY bits at L0
+    /// positions (HSI16RDYF@2 from HSI16ON@0, MSIRDY@9 from MSION@8,
+    /// HSERDY@17/PLLRDY@25 live settle windows via the canonical
+    /// stamps); CFGR@0x0C SW/SWS mirror; CRRCR@0x08 HSI48RDY@1 from
+    /// HSI48ON@0; CSR@0x50 verbatim store with LSIRDY@1/LSERDY@9
+    /// composed live + reset flags overlaid at canonical positions
+    /// (L0 CSR flag bits 26-30 coincide); all else verbatim.
+    fn l0_read(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x00 => {
+                let mut v = self.l0_cr & ((1 << 0) | (1 << 1) | (1 << 3) | (1 << 4)
+                    | (1 << 8) | (1 << 16) | (1 << 18) | (1 << 19) | (3 << 20) | (1 << 24));
+                if self.l0_cr & 1 != 0 { v |= 1 << 2; }        // HSI16RDYF
+                if self.l0_cr & (1 << 8) != 0 { v |= 1 << 9; } // MSIRDY
+                if self.hse_rdy() { v |= 1 << 17; }            // HSERDY
+                if self.pll_rdy() { v |= 1 << 25; }            // PLLRDY
+                v
+            }
+            0x08 => { // CRRCR: HSI48RDY@1 composes from HSI48ON@0
+                let v = self.l0_store_get(offset);
+                (v & !(1 << 1)) | (((v & 1) as u32) << 1)
+            }
+            0x0C => { // CFGR: SW[1:0] stored, SWS[3:2] mirrors SW
+                (self.l0_cfgr & !0xF) | ((self.l0_cfgr & 0x3) << 2) | (self.l0_cfgr & 0x3)
+            }
+            0x50 => { // CSR: stored enable/RTC fields + live LSIRDY@1 /
+                      // LSERDY@9 + reset flags at canonical seats
+                let mut v = self.l0_store_get(offset) & !((1 << 1) | (1 << 9));
+                if self.lsi_rdy() { v |= 1 << 1; }
+                if self.lse_rdy() { v |= 1 << 9; }
+                v |= self.csr_with_lsi(self.csr) & (0x7F << 24);
+                v
+            }
+            _ => self.l0_store_get(offset),
+        }
+    }
+
+    fn l0_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            0x00 => {
+                self.l0_cr = value;
+                // Canonical write stamps the HSE/PLL settle windows
+                // (bits 16/24 coincide) and mirrors the raw CR into
+                // the canonical field for hse_rdy/pll_rdy reads.
+                self.write_cr_canon(value);
+            }
+            0x0C => { // CFGR: verbatim store; canonical cfgr mirrors
+                      // SW + HPRE + PPRE1 (canonical positions coincide
+                      // for those three fields on L0)
+                self.l0_cfgr = value;
+                self.cfgr = (self.cfgr & !0x1FF) | (value & 0x1FF);
+                self.publish_mco();
+            }
+            0x18 => { // CICR: w1c into the CIFR store
+                let cur = self.l0_store_get(0x14);
+                self.l0_store.insert(0x14, cur & !value);
+            }
+            0x50 => { // CSR: LSION@0 -> LSI stamp; LSEON@8 -> LSE stamp;
+                      // RMVF@23 clears reset flags; rest verbatim
+                self.l0_store.insert(offset, value);
+                self.csr = (self.csr & !1) | (value & 1);
+                if value & (1 << 23) != 0 {
+                    clear_watchdog_reset_flags();
+                    self.csr &= !0x0C00_0000;
+                }
+                self.stamp_lsi(value & 1 != 0);
+                self.stamp_lse(value & (1 << 8) != 0);
+            }
+            _ => { self.l0_store.insert(offset, value); }
+        }
+    }
+
     fn h7_store_get(&self, off: u32) -> u32 { self.h7_store.get(&off).copied().unwrap_or(0) }
 
     /// H7 CR read composition: canonical ON/live-RDY bits at H7
@@ -1454,6 +1602,11 @@ impl Rcc {
         if self.wb0_layout && matches!(offset, 0x30 | 0x34 | 0x38 | 0x40 | 0x50 | 0x54 | 0x58 | 0x60) {
             return self.wb_store_get(offset);
         }
+        // U0 ENR/RSTR seats (see u0_layout): verbatim store — the WB
+        // compose arms below would mask U0-only enable bits.
+        if self.u0_layout && matches!(offset, 0x28 | 0x2C | 0x38 | 0x40 | 0x48 | 0x4C | 0x58 | 0x60) {
+            return self.wb_store_get(offset);
+        }
         match offset {
             0x00 => self.wb_read_cr(),
             0x08 => self.wb_read_cfgr(),
@@ -1577,8 +1730,8 @@ impl Rcc {
                         | ((iwdg_reset_flag() as u32) << 29) | ((wwdg_reset_flag() as u32) << 30)
                 }
             }
-            // CRRCR (G4/L432 @0x98 only — gated on has_hsi48 so WB55/
-            // L476 maps keep the verbatim/reserved law): HSI48ON@0 and
+            // CRRCR (G4/L432/WB55 @0x98 — gated on has_hsi48 so L476
+            // keeps the verbatim/reserved law): HSI48ON@0 and
             // HSI48CAL@7 store; HSI48RDY@1 composes from ON (immediate,
             // the wb_read_cr MSIRDY/PLLSAI1RDY precedent).
             0x98 => {
@@ -1594,6 +1747,11 @@ impl Rcc {
     fn wb_write(&mut self, sys: &System, offset: u32, value: u32) {
         // WB0 ENR/RSTR verbatim store (see wb_read).
         if self.wb0_layout && matches!(offset, 0x30 | 0x34 | 0x38 | 0x40 | 0x50 | 0x54 | 0x58 | 0x60) {
+            self.wb_store.insert(offset, value);
+            return;
+        }
+        // U0 ENR/RSTR verbatim store (see wb_read).
+        if self.u0_layout && matches!(offset, 0x28 | 0x2C | 0x38 | 0x40 | 0x48 | 0x4C | 0x58 | 0x60) {
             self.wb_store.insert(offset, value);
             return;
         }
@@ -1725,6 +1883,7 @@ impl Peripheral for Rcc {
         // h5 ahead of g0: an H5-content SVD also satisfies the G0
         // CRRCR predicate (excluded in mod.rs; belt-and-braces here).
         if self.h5_layout { return self.h5_read(offset); }
+        if self.l0_layout { return self.l0_read(offset); }
         if self.g0_layout { return self.g0_read(offset); }
         if self.u5_layout { return self.u5_read(offset); }
         if self.wb_layout { return self.wb_read(offset); }
@@ -1754,6 +1913,7 @@ impl Peripheral for Rcc {
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         if self.h7_layout { self.h7_write(_sys, offset, value); return; }
         if self.h5_layout { self.h5_write(offset, value); return; }
+        if self.l0_layout { self.l0_write(offset, value); return; }
         if self.g0_layout { self.g0_write(_sys, offset, value); return; }
         if self.u5_layout { self.u5_write(offset, value); return; }
         if self.wb_layout { self.wb_write(_sys, offset, value); return; }

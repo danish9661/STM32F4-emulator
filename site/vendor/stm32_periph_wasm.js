@@ -831,6 +831,15 @@ export class WasmCpu {
         wasm.wasmcpu_set_fpscr(this.__wbg_ptr, v);
     }
     /**
+     * STM32F7 ITCM flash alias at [0x0020_0000, +flash.len()) (see
+     * FlatMemory::itcm_flash_alias): the JS driver sets it from the
+     * stm32f7 chip hint at emulator creation.
+     * @param {boolean} v
+     */
+    set_itcm_flash_alias(v) {
+        wasm.wasmcpu_set_itcm_flash_alias(this.__wbg_ptr, v);
+    }
+    /**
      * @param {boolean} v
      */
     set_m0_strict(v) {
@@ -2500,6 +2509,19 @@ export function get_uart_output() {
 }
 
 /**
+ * Packed GPIO input snapshot for reset carve-outs (see
+ * `GpioPorts::input_snapshot`): low16 = driven levels, high16 =
+ * driven mask. The JS watchdog-reboot restore replays only driven
+ * pins so undriven pull-up/down pins keep their PUPDR resolution.
+ * @param {number} port
+ * @returns {number}
+ */
+export function gpio_input_snapshot(port) {
+    const ret = wasm.gpio_input_snapshot(port);
+    return ret >>> 0;
+}
+
+/**
  * @param {number} port
  * @param {number} pin
  * @returns {boolean}
@@ -2727,6 +2749,21 @@ export function i2c_register_slave(peripheral, address) {
     const ptr0 = passStringToWasm0(peripheral, wasm.__wbindgen_export2, wasm.__wbindgen_export3);
     const len0 = WASM_VECTOR_LEN;
     wasm.i2c_register_slave(ptr0, len0, address);
+}
+
+/**
+ * I2C RX-DMA readiness iff `addr` is an I2C RX data seat on this map
+ * (classic DR@+0x10, WB RXDR@+0x24), else -1. The JS DMA drain's
+ * I2C gate keys on this so a transfer staged at DMA_Cmd (before
+ * START/DMAEN) cannot phantom-drain stale DR at the first step
+ * boundary — the Rust memory owner drains ready transfers in-step
+ * (see Peripherals::i2c_dr_seat_ready).
+ * @param {number} addr
+ * @returns {number}
+ */
+export function i2c_rx_dma_ready_at(addr) {
+    const ret = wasm.i2c_rx_dma_ready_at(addr);
+    return ret;
 }
 
 /**
@@ -3249,6 +3286,21 @@ export function sdio_read_block(block) {
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
     }
+}
+
+/**
+ * SDIO TX-FIFO DMA readiness iff `addr` is an SDIO/SDMMC FIFO port on
+ * this map, else -1: 0 = wire window open (hold staged), 1 = window
+ * elapsed (drain fallback), 2 = legacy not-armed/timed-out (drain).
+ * The JS DMA drain's SDIO gate keys on this so it cannot complete a
+ * TX transfer before wire time — the Rust memory owner drains at the
+ * window in-step (see Peripherals::sdio_fifo_tx_state_at).
+ * @param {number} addr
+ * @returns {number}
+ */
+export function sdio_tx_dma_ready_at(addr) {
+    const ret = wasm.sdio_tx_dma_ready_at(addr);
+    return ret;
 }
 
 /**
@@ -4139,7 +4191,8 @@ export function uart_set_cts(base, asserted) {
 }
 
 /**
- * Queued TX length of the USART at `base` (scope probe for CTSE-hold).
+ * Cumulative emitted TX count of the USART at `base` (scope probe for
+ * CTSE-hold deltas; bytes are not retained — see usart.rs).
  * @param {number} base
  * @returns {number}
  */

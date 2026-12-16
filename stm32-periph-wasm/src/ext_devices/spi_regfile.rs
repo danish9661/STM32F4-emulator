@@ -86,6 +86,19 @@ pub struct SpiRegFile {
     /// by `add_spi_regfile*` (every NRF24 regfile on the system pairs
     /// with every other) or explicitly via `link_air_pair`.
     air_peers: Vec<Weak<RefCell<SpiRegFile>>>,
+    /// NRF24 address storage, captured per-register on SPI writes.
+    /// Silicon RX_ADDR_P0/P1 (5B each), RX_ADDR_P2..P5 (1B LSBs) and
+    /// TX_ADDR (5B) are distinct registers whose starting addresses
+    /// overlap in the flat `regs` byte file (P1 bytes sit on P0's
+    /// tail, TX_ADDR bytes sit on RX_PW_P0..) — the flat file alone
+    /// cannot hold e.g. P0 and P1 programmed to different
+    /// addresses at once. These arrays are the air-match truth;
+    /// `regs` remains the readback surface for everything else and
+    /// the seed source at construction.
+    nrf_rx_addr_p0: [u8; 5],
+    nrf_rx_addr_p1: [u8; 5],
+    nrf_rx_lsb: [u8; 4], // pipes 2..5
+    nrf_tx_addr: [u8; 5],
     /// Remaining bytes of the front RX payload being clocked out
     /// (R_RX_PAYLOAD pops the whole entry on commit at CS deassert —
     /// silicon pops on CS rise after the read; we pop here at entry
@@ -133,6 +146,13 @@ impl SpiRegFile {
         regs[..n].copy_from_slice(&config.init[..n]);
         let ro_mask = config.ro_mask.clone();
         let tx_irq_seed = config.status & 0x30;
+        let seed5 = |base: usize| -> [u8; 5] {
+            std::array::from_fn(|i| regs.get(base + i).copied().unwrap_or(0))
+        };
+        let (p0_seed, p1_seed, tx_seed, lsb_seed) = (
+            seed5(0x0A), seed5(0x0B), seed5(0x10),
+            std::array::from_fn(|i| regs.get(0x0C + i).copied().unwrap_or(0)),
+        );
         SpiRegFile {
             config,
             name: String::new(),
@@ -148,6 +168,10 @@ impl SpiRegFile {
             tx_fifo: VecDeque::new(),
             tx_stage: Vec::new(),
             tx_irq: tx_irq_seed,
+            nrf_rx_addr_p0: p0_seed,
+            nrf_rx_addr_p1: p1_seed,
+            nrf_rx_lsb: lsb_seed,
+            nrf_tx_addr: tx_seed,
             air_peers: Vec::new(),
             rx_pop_pending: false,
             ram_cmd: 0,
@@ -203,6 +227,14 @@ impl SpiRegFile {
                         self.nrf_status()
                     } else if idx == 0x17 {
                         self.nrf_fifo_status()
+                    } else if self.nrf_cmd == 0x0A && (0x0A..0x0F).contains(&idx) {
+                        self.nrf_rx_addr_p0[idx - 0x0A]
+                    } else if self.nrf_cmd == 0x0B && (0x0B..0x10).contains(&idx) {
+                        self.nrf_rx_addr_p1[idx - 0x0B]
+                    } else if (0x0C..=0x0F).contains(&self.nrf_cmd) && idx == self.nrf_cmd as usize {
+                        self.nrf_rx_lsb[idx - 0x0C]
+                    } else if self.nrf_cmd == 0x10 && (0x10..0x15).contains(&idx) {
+                        self.nrf_tx_addr[idx - 0x10]
                     } else {
                         self.regs[idx]
                     };
@@ -238,7 +270,31 @@ impl SpiRegFile {
                         self.tx_irq &= !(v & 0x30);
                     } else if idx == 0x17 {
                         // FIFO_STATUS is read-only on silicon.
+                    } else if (0x2C..=0x2F).contains(&self.nrf_cmd)
+                        && idx == (self.nrf_cmd & 0x1F) as usize
+                    {
+                        // RX_ADDR_P2..P5: 1-byte LSB register with
+                        // silicon storage separate from the flat
+                        // P0/P1 byte at this offset — do not store
+                        // into the flat file (would corrupt the P1
+                        // prefix byte the flat file still carries).
+                        self.nrf_rx_lsb[idx - 0x0C] = v;
                     } else {
+                        // Address-register capture (air-match truth):
+                        // burst writes land byte-wise while the
+                        // pointer walks the register's flat span.
+                        match self.nrf_cmd {
+                            0x2A if (0x0A..0x0F).contains(&idx) => {
+                                self.nrf_rx_addr_p0[idx - 0x0A] = v;
+                            }
+                            0x2B if (0x0B..0x10).contains(&idx) => {
+                                self.nrf_rx_addr_p1[idx - 0x0B] = v;
+                            }
+                            0x30 if (0x10..0x15).contains(&idx) => {
+                                self.nrf_tx_addr[idx - 0x10] = v;
+                            }
+                            _ => {}
+                        }
                         self.regs[idx] = v;
                     }
                     self.ptr = self.ptr.wrapping_add(1);
@@ -437,15 +493,29 @@ impl SpiRegFile {
     /// payloads stage exactly as before the air link existed, so
     /// the §62 single-node surface (TX_FULL at depth 3, no TX_DS)
     /// is unchanged.
-    /// Air-match rule (Enhanced ShockBurst, pipe 0): the peer
-    /// receives iff its RF_CH equals ours and its RX_ADDR_P0
-    /// prefix equals our TX_ADDR prefix at our SETUP_AW width.
-    /// Deliberately NOT gated (documented simplifications, same
-    /// class as the CE-absence above): CONFIG PWR_UP/PRIM_RX,
-    /// EN_RXADDR, CRC enable/width and RF_SETUP data rate, RX_PW
-    /// payload width (payloads are stored variable-length), and
-    /// pipes 1–5 addressing (pipe 1 shares TX_ADDR's upper bytes
-    /// with its own last byte — only pipe 0 is matched).
+    /// Air-match rule (Enhanced ShockBurst): the peer receives iff
+    /// all of the following hold —
+    /// - roles: we are PTX (CONFIG PRIM_RX=0; a PRX node never
+    ///   attempts, so it never sets TX_DS/MAX_RT) and the peer is
+    ///   PRX (PRIM_RX=1; a PTX peer yields no RX_DR);
+    /// - its RF_CH equals ours;
+    /// - CRC mode matches: EN_CRC off = mode 0, EN_CRC on with
+    ///   CRCO=0 = 1-byte (mode 1), CRCO=1 = 2-byte (mode 2) — wire
+    ///   CRC bytes are not computed, mismatched modes drop;
+    /// - data rate matches: RF_SETUP DR_LOW(bit5)/DR_HIGH(bit3)
+    ///   pair (00 = 1 Mbps, 10 = 250 kbps, 01 = 2 Mbps);
+    /// - an enabled pipe (EN_RXADDR bit) matches TX_ADDR at our
+    ///   SETUP_AW width: pipe 0 vs RX_ADDR_P0, pipe 1 vs
+    ///   RX_ADDR_P1 (full compare), pipes 2-5 vs their 1-byte
+    ///   RX_ADDR_Pn LSB on the RX_ADDR_P1 prefix (bytes 1..);
+    /// - RX_PW_Pn (when non-zero) equals the payload length
+    ///   (RX_PW=0 keeps the pre-existing variable-length model —
+    ///   silicon static widths are programmed non-zero by every
+    ///   real driver, and the seeded test profiles carry 0).
+    /// CONFIG PWR_UP is deliberately not gated (compat: the FE
+    /// §62 seed 0x08 leaves it clear; real drivers set it).
+    /// ACK generation follows our EN_AA pipe0 bit (pre-existing
+    /// semantics) or the EN_AA bit of the delivering pipe.
     fn nrf_air_attempt(&mut self) -> bool {
         let Some((payload, ack_cmd)) = self.tx_fifo.front().cloned() else {
             return false;
@@ -461,28 +531,78 @@ impl SpiRegFile {
         if peers.is_empty() {
             return false;
         }
-        let ack_expected = ack_cmd && (self.reg(0x01) & 0x01) != 0; // EN_AA pipe0
+        // Role gate (TX side): a PRX-configured node does not
+        // transmit — payload stays staged, no TX_DS/MAX_RT.
+        if self.reg(0x00) & 0x01 != 0 {
+            return false;
+        }
+        let crc_mode = |cfg: u8| -> u8 {
+            if cfg & 0x08 == 0 { 0 } else if cfg & 0x04 != 0 { 2 } else { 1 }
+        };
+        let rate_code = |rf_setup: u8| -> u8 {
+            (((rf_setup >> 5) & 1) << 1) | ((rf_setup >> 3) & 1)
+        };
+        let en_aa = self.reg(0x01);
         let aw = match self.reg(0x03) & 0x03 { 1 => 3, 2 => 4, _ => 5 }; // SETUP_AW
-        let tx_addr: Vec<u8> = (0..aw).map(|i| self.reg(0x10 + i)).collect();
+        let tx_addr = self.nrf_tx_addr;
         let ch = self.reg(0x05) & 0x7F; // RF_CH
+        let tx_crc = crc_mode(self.reg(0x00));
+        let tx_rate = rate_code(self.reg(0x06)); // RF_SETUP
         let mut delivered = false;
+        let mut delivered_pipe = 0u8;
         for peer in &peers {
             let mut p = peer.borrow_mut();
             if p.reg(0x05) & 0x7F != ch {
                 continue;
             }
-            let rx_addr: Vec<u8> = (0..aw).map(|i| p.reg(0x0A + i)).collect();
-            if rx_addr != tx_addr {
+            // Role gate (RX side): PTX peer yields no RX_DR.
+            if p.reg(0x00) & 0x01 == 0 {
+                continue;
+            }
+            if crc_mode(p.reg(0x00)) != tx_crc {
+                continue;
+            }
+            if rate_code(p.reg(0x06)) != tx_rate {
                 continue;
             }
             // RX FIFO full (depth 3): packet dropped, no ACK sent.
             if p.rx_fifo.len() >= 3 {
                 continue;
             }
-            p.push_rx_payload(0, &payload);
+            let en_rxaddr = p.reg(0x02);
+            let mut matched_pipe: Option<u8> = None;
+            for pipe in 0..6u8 {
+                if (en_rxaddr >> pipe) & 1 == 0 {
+                    continue;
+                }
+                let addr_match = match pipe {
+                    0 => (0..aw).all(|i| p.nrf_rx_addr_p0[i] == tx_addr[i]),
+                    1 => (0..aw).all(|i| p.nrf_rx_addr_p1[i] == tx_addr[i]),
+                    _ => {
+                        // Pipes 2-5: own LSB byte + P1 prefix bytes 1..
+                        p.nrf_rx_lsb[(pipe - 2) as usize] == tx_addr[0]
+                            && (1..aw).all(|i| p.nrf_rx_addr_p1[i] == tx_addr[i])
+                    }
+                };
+                if !addr_match {
+                    continue;
+                }
+                let pw = p.reg(0x11 + pipe as usize) & 0x3F; // RX_PW_Pn
+                if pw != 0 && pw as usize != payload.len() {
+                    continue;
+                }
+                matched_pipe = Some(pipe);
+                break;
+            }
+            let Some(pipe) = matched_pipe else { continue };
+            p.push_rx_payload(pipe, &payload);
             delivered = true;
+            delivered_pipe = pipe;
             break;
         }
+        let ack_expected = ack_cmd
+            && ((en_aa & 0x01) != 0
+                || (delivered && (en_aa >> delivered_pipe) & 1 != 0));
         if delivered || !ack_expected {
             // Transmitted (ACK received, or fire-and-forget — the
             // transmitter cannot know nobody listened): TX_DS, pop.
@@ -796,7 +916,8 @@ mod tests {
     /// ACK reception requires).
     fn nrf_air_cfg(tx: &Rc<RefCell<SpiRegFile>>, rx: &Rc<RefCell<SpiRegFile>>,
                    sys: &System, tx_ch: u8, rx_ch: u8) {
-        for (dev, ch) in [(tx, tx_ch), (rx, rx_ch)] {
+        for (dev, ch, cfg) in [(tx, tx_ch, 0x0Au8), (rx, rx_ch, 0x0Bu8)] {
+            let _ = xfer_rc(dev, sys, &[0x20, cfg]); // CONFIG: TX=PTX, RX=PRX
             let _ = xfer_rc(dev, sys, &[0x25, ch]); // RF_CH
             let _ = xfer_rc(dev, sys, &[0x23, 0x03]); // SETUP_AW = 5 bytes
             let _ = xfer_rc(dev, sys, &[0x21, 0x01]); // EN_AA pipe0
@@ -912,6 +1033,215 @@ mod tests {
         assert!(a.borrow_mut().nrf_air_flush());
         assert_eq!(b.borrow().rx_fifo.len(), 3);
         assert_eq!(b.borrow().rx_fifo[2].1, vec![b'X']);
+    }
+
+    // ── NRF24 air pipes 1-5 / gating (FEATURES #8 simplifications) ─────
+    fn nrf_wr(dev: &Rc<RefCell<SpiRegFile>>, sys: &System, reg: u8, val: u8) {
+        let _ = xfer_rc(dev, sys, &[0x20 | reg, val]);
+    }
+    fn nrf_wr_burst(dev: &Rc<RefCell<SpiRegFile>>, sys: &System, cmd: u8, data: &[u8]) {
+        let mut w = vec![cmd]; w.extend(data.iter());
+        let _ = xfer_rc(dev, sys, &w);
+    }
+    fn nrf_rd_payload(dev: &Rc<RefCell<SpiRegFile>>, sys: &System, want: &[u8]) {
+        let mut bytes = vec![0x61u8]; bytes.extend(std::iter::repeat(0u8).take(want.len()));
+        let r = xfer_rc(dev, sys, &bytes);
+        assert_eq!(&r[1..], want);
+    }
+
+    #[test]
+    fn nrf24_air_pipe1_full_address_delivery_and_rx_p_no() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        nrf_wr(&a, &sys, 0x00, 0x0A); // PTX
+        nrf_wr(&b, &sys, 0x00, 0x0B); // PRX
+        let addr1 = [0xC1u8, 0xC2, 0xC3, 0xC4, 0xC5];
+        nrf_wr_burst(&b, &sys, 0x2B, &addr1); // RX_ADDR_P1
+        nrf_wr_burst(&a, &sys, 0x30, &addr1); // TX_ADDR = P1 address
+        nrf_wr(&b, &sys, 0x02, 0x02); // EN_RXADDR: pipe1 only (pipe0 off)
+        nrf_wr(&b, &sys, 0x12, 6); // RX_PW_P1
+        nrf_wr(&a, &sys, 0x01, 0x03); // EN_AA p0+p1
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'P', b'I', b'P', b'E', b'1', b'!']);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x2E], "TX_DS|RX_P_PIPE=111");
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x42], "RX_DR pipe1 (0x40|1<<1)");
+        nrf_rd_payload(&b, &sys, b"PIPE1!");
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "RX drained");
+        // P0 and P1 programmed to different addresses coexist on
+        // the same node (the flat register file aliases their
+        // spans; silicon storage is separate): enabling pipe0
+        // with its own address still delivers on pipe 0.
+        nrf_wr(&b, &sys, 0x02, 0x03); // EN_RXADDR p0+p1
+        nrf_wr(&b, &sys, 0x11, 3); // RX_PW_P0
+        nrf_wr_burst(&a, &sys, 0x30, &[0xE7u8; 5]); // TX_ADDR = P0 address
+        let _ = xfer_rc(&a, &sys, &[0x27, 0x20]); // W1C TX_DS
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'P', b'0', b'!']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x40], "RX_DR pipe0 after pipe1");
+        nrf_rd_payload(&b, &sys, b"P0!");
+    }
+
+    #[test]
+    fn nrf24_air_pipes2_to5_lsb_match_on_pipe1_prefix() {
+        let sys = test_dummy_system();
+        let p1 = [0xC1u8, 0xC2, 0xC3, 0xC4, 0xC5];
+        for pipe in 2..=5u8 {
+            let a = nrf_air_rc("SPI1", "PA4");
+            let b = nrf_air_rc("SPI2", "PB12");
+            SpiRegFile::link_air_pair(&a, &b);
+            nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+            nrf_wr(&a, &sys, 0x00, 0x0A);
+            nrf_wr(&b, &sys, 0x00, 0x0B);
+            let lsb = 0xD0 + pipe;
+            let tx_addr = [lsb, p1[1], p1[2], p1[3], p1[4]];
+            nrf_wr_burst(&b, &sys, 0x2B, &p1); // RX_ADDR_P1 prefix
+            nrf_wr_burst(&b, &sys, 0x20 | (0x0A + pipe), &[lsb]); // RX_ADDR_Pn (1 byte)
+            nrf_wr_burst(&a, &sys, 0x30, &tx_addr); // TX_ADDR
+            nrf_wr(&b, &sys, 0x02, 1 << pipe); // EN_RXADDR: only this pipe
+            nrf_wr(&b, &sys, 0x11 + pipe, 3); // RX_PW_Pn
+            nrf_wr(&a, &sys, 0x01, 1 << pipe); // EN_AA this pipe
+            let payload = [0x50 + pipe, 0x51, 0x52];
+            let mut w = vec![0xA0u8]; w.extend(payload.iter());
+            let _ = xfer_rc(&a, &sys, &w);
+            assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x2E], "pipe{pipe} TX_DS");
+            assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x40 | (pipe << 1)], "RX_DR pipe{pipe}");
+            nrf_rd_payload(&b, &sys, &payload);
+        }
+        // LSB mismatch on pipe2: silence (MAX_RT, nothing delivered).
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        nrf_wr(&a, &sys, 0x00, 0x0A);
+        nrf_wr(&b, &sys, 0x00, 0x0B);
+        nrf_wr_burst(&b, &sys, 0x2B, &p1);
+        nrf_wr_burst(&b, &sys, 0x2C, &[0xD2]); // RX_ADDR_P2 LSB
+        nrf_wr(&b, &sys, 0x02, 0x04);
+        nrf_wr_burst(&a, &sys, 0x30, &[0xD9, p1[1], p1[2], p1[3], p1[4]]);
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'X', b'Y', b'Z']);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "LSB mismatch MAX_RT");
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "LSB mismatch: nothing delivered");
+    }
+
+    #[test]
+    fn nrf24_air_en_rxaddr_disabled_pipe_silence() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        nrf_wr(&a, &sys, 0x00, 0x0A);
+        nrf_wr(&b, &sys, 0x00, 0x0B);
+        nrf_wr(&b, &sys, 0x02, 0x00); // EN_RXADDR all off
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'H', b'E', b'L', b'L', b'O']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "EN_RXADDR=0: no RX_DR");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "no ACK -> MAX_RT");
+        assert_eq!(a.borrow().tx_payloads().len(), 1, "head retained");
+        nrf_wr(&b, &sys, 0x02, 0x01); // enable pipe0
+        assert!(a.borrow_mut().nrf_air_flush(), "flush after enable delivers");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x3E], "TX_DS|MAX_RT latched");
+        nrf_rd_payload(&b, &sys, b"HELLO");
+    }
+
+    #[test]
+    fn nrf24_air_crc_mode_mismatch_silence() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        // CRCO mismatch: A 2-byte CRC (0x0E), B 1-byte (0x0B).
+        nrf_wr(&a, &sys, 0x00, 0x0E);
+        nrf_wr(&b, &sys, 0x00, 0x0B);
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'C', b'R', b'C', b'1']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "CRC width mismatch: silence");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT");
+        nrf_wr(&b, &sys, 0x00, 0x0F); // B to 2-byte CRC
+        assert!(a.borrow_mut().nrf_air_flush());
+        nrf_rd_payload(&b, &sys, b"CRC1");
+        // EN_CRC mismatch: A off (0x02), B 1-byte on (0x0B).
+        let _ = xfer_rc(&a, &sys, &[0x27, 0x30]);
+        nrf_wr(&a, &sys, 0x00, 0x02);
+        nrf_wr(&b, &sys, 0x00, 0x0B);
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'C', b'R', b'C', b'2']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "EN_CRC mismatch: silence");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT");
+        nrf_wr(&b, &sys, 0x00, 0x03); // B CRC off too
+        assert!(a.borrow_mut().nrf_air_flush());
+        nrf_rd_payload(&b, &sys, b"CRC2");
+    }
+
+    #[test]
+    fn nrf24_air_data_rate_mismatch_silence() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        nrf_wr(&a, &sys, 0x00, 0x0A);
+        nrf_wr(&b, &sys, 0x00, 0x0B);
+        nrf_wr(&a, &sys, 0x06, 0x08); // RF_SETUP DR_HIGH: 2 Mbps
+        nrf_wr(&b, &sys, 0x06, 0x20); // RF_SETUP DR_LOW: 250 kbps
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'R', b'A', b'T', b'E']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "rate mismatch: silence");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT");
+        nrf_wr(&b, &sys, 0x06, 0x08);
+        assert!(a.borrow_mut().nrf_air_flush());
+        nrf_rd_payload(&b, &sys, b"RATE");
+        // Both at 1 Mbps (DR bits clear) deliver too.
+        let _ = xfer_rc(&a, &sys, &[0x27, 0x30]);
+        nrf_wr(&a, &sys, 0x06, 0x00);
+        nrf_wr(&b, &sys, 0x06, 0x00);
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'1', b'M', b'B']);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x2E], "1 Mbps matched: TX_DS");
+        nrf_rd_payload(&b, &sys, b"1MB");
+    }
+
+    #[test]
+    fn nrf24_air_role_gating_prx_no_tx_and_ptx_no_rx() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        nrf_wr(&a, &sys, 0x00, 0x0A); // PTX
+        nrf_wr(&b, &sys, 0x00, 0x0A); // B also PTX: must not receive
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'R', b'O', b'L', b'E', b'1']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "PTX peer yields no RX_DR");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT (no ACK)");
+        nrf_wr(&b, &sys, 0x00, 0x0B); // B to PRX
+        assert!(a.borrow_mut().nrf_air_flush());
+        nrf_rd_payload(&b, &sys, b"ROLE1");
+        let _ = xfer_rc(&a, &sys, &[0x27, 0x30]); // clear TX_DS|MAX_RT
+        // A as PRX must not transmit: no TX_DS, no MAX_RT, head kept.
+        nrf_wr(&a, &sys, 0x00, 0x0B);
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'R', b'O', b'L', b'E', b'2']);
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x0E], "PRX sender: no TX_DS/MAX_RT");
+        assert_eq!(a.borrow().tx_payloads().len(), 1, "PRX payload not transmitted");
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "peer received nothing");
+        nrf_wr(&a, &sys, 0x00, 0x0A); // back to PTX
+        assert!(a.borrow_mut().nrf_air_flush());
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x2E], "TX_DS after role flip");
+        nrf_rd_payload(&b, &sys, b"ROLE2");
+    }
+
+    #[test]
+    fn nrf24_air_rx_pw_mismatch_silence() {
+        let a = nrf_air_rc("SPI1", "PA4");
+        let b = nrf_air_rc("SPI2", "PB12");
+        SpiRegFile::link_air_pair(&a, &b);
+        let sys = test_dummy_system();
+        nrf_air_cfg(&a, &b, &sys, 0x28, 0x28);
+        nrf_wr(&a, &sys, 0x00, 0x0A);
+        nrf_wr(&b, &sys, 0x00, 0x0B);
+        nrf_wr(&b, &sys, 0x11, 4); // RX_PW_P0 = 4
+        let _ = xfer_rc(&a, &sys, &[0xA0, b'W', b'I', b'D', b'E', b'5']);
+        assert_eq!(xfer_rc(&b, &sys, &[0xFF]), vec![0x0E], "RX_PW mismatch: silence");
+        assert_eq!(xfer_rc(&a, &sys, &[0xFF]), vec![0x1E], "MAX_RT");
+        nrf_wr(&b, &sys, 0x11, 5);
+        assert!(a.borrow_mut().nrf_air_flush());
+        nrf_rd_payload(&b, &sys, b"WIDE5");
     }
 
     fn ramtron_dev(size: usize) -> SpiRegFile {

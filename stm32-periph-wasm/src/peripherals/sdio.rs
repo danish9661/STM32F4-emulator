@@ -106,6 +106,18 @@ pub struct Sdio {
     /// in this model and never arm it.
     cmd_to_at: u64,
     cmd_no_card_pending: bool,
+    /// Peripheral base (set by mod.rs from_svd; 0 = unregistered unit
+    /// instance). FIFO port = base+0x80. The TX DATAEND gate below keys
+    /// on it; unregistered instances stay ungated (legacy unit-test path).
+    base: u32,
+    /// DCTRL DMAEN bit for this instance's family: F4/F7 SDIO = bit3;
+    /// H7/U5-class SDMMC (base >= 0x48000000) = bit14 (RM0433; the H7
+    /// SVD omits the field). Derived in set_base.
+    dmaen_bit: u32,
+    /// Set by note_dma_tc (system.rs mark_dma_completed for a stream
+    /// whose port is this FIFO); cleared at each CMD data arm. One of
+    /// the two gate-release evidences (queue drain is the other).
+    dma_tc_done: bool,
 }
 
 impl Sdio {
@@ -131,6 +143,93 @@ impl Sdio {
     pub fn irq(&self) -> i32 {
         self.irq
     }
+
+    /// Register the peripheral base (mod.rs from_svd slot start) and
+    /// derive the family DMAEN bit. SDMMC2 (0x48022400) and the
+    /// 0x52007000-class SDMMC1 blocks carry DMAEN at bit14; F4/F7-class
+    /// SDIO/SDMMC at bit3.
+    pub fn set_base(&mut self, base: u32) {
+        self.base = base;
+        self.dmaen_bit = if self.irq == SDMMC2_IRQ || base >= 0x4800_0000 { 14 } else { 3 };
+    }
+
+    /// Kernel-clock cycles per SDMMC_CK clock (the wire-window
+    /// divider). H7-class (dmaen_bit 14, RM0433/SVD CLKCR.CLKDIV):
+    /// SDMMC_CK = SDMMCCLK / (2 * CLKDIV), field [9:0], CLKDIV=0 is
+    /// division 1. F4/F7-class: (CLKDIV & 0xFF) + 1 (the documented
+    /// estimate in data_cost — ordering contract, unchanged).
+    /// Before this split the F4 law ran on H7 too: CLKDIV=4 gave
+    /// div 5 vs silicon 8, mis-phasing every H7 TX wire window.
+    fn clk_div(&self) -> u64 {
+        if self.dmaen_bit == 14 {
+            let f = (self.clkcr & 0x3FF) as u64;
+            if f == 0 { 1 } else { 2 * f }
+        } else {
+            ((self.clkcr & 0xFF) as u64) + 1
+        }
+    }
+
+    /// FIFO port address (base+0x80); 0x80 when unregistered.
+    pub fn fifo_port(&self) -> u32 {
+        self.base.wrapping_add(0x80)
+    }
+
+    /// DMA-side completion note (system.rs mark_dma_completed): a DMA
+    /// stream whose target port is this FIFO finished its transfer —
+    /// releases the TX DATAEND gate.
+    pub fn note_dma_tc(&mut self) {
+        self.dma_tc_done = true;
+    }
+
+    /// Wire-window state for a TX (host-to-card) FIFO DMA transfer:
+    /// 0 = hold (write window armed, still open — silicon DMA cannot
+    /// have completed the last FIFO push yet), 1 = ready (window
+    /// elapsed, not timed out — the in-step drain may complete the
+    /// transfer and release DATAEND at this boundary), 2 = legacy
+    /// (no active write transfer, or the window already timed out —
+    /// the JS step-end drain keeps its pre-existing completion).
+    /// Mirrors poll_data_done's DTIMEOUT arm exactly (elapsed SDIO
+    /// clocks vs DTIMER, divider-scaled) so a timed-out transfer is
+    /// never wire-drained ahead of its DTIMEOUT latch.
+    pub fn tx_dma_ready_state(&self) -> i32 {
+        if !self.data_xfer_active || !self.xfer_is_write {
+            return 2;
+        }
+        use crate::system::instruction_count;
+        let now = instruction_count();
+        let div = self.clk_div();
+        if now.wrapping_sub(self.data_start) / div > self.dtimer as u64 {
+            return 2; // DTIMEOUT arm owns this transfer (poll path)
+        }
+        if now >= self.data_done_at { 1 } else { 0 }
+    }
+
+    /// Next wire-due hint for this instance: Some(data_done_at) while a
+    /// write transfer is armed, None otherwise (reads never hint — RX
+    /// stays on the JS drain per §285's RX silicon order law).
+    pub fn tx_next_due_at(&self) -> Option<u64> {
+        if self.data_xfer_active && self.xfer_is_write {
+            Some(self.data_done_at)
+        } else {
+            None
+        }
+    }
+
+    /// Publish this instance's wire window to the in-step drain hint
+    /// (called at CMD arm / DTEN restart, after data_done_at is set).
+    fn arm_due_hint(&self) {
+        if self.xfer_is_write {
+            crate::system::sdio_dma_hint_at(self.data_done_at);
+        }
+    }
+
+    /// Run the DATAEND poll now (memory-owner drain path: after the
+    /// DMA TC note lands at the wire boundary, DATAEND latches at the
+    /// same boundary instead of waiting for the next STA read / tick).
+    pub fn poll_data_done_now(&mut self, sys: &System) {
+        self.poll_data_done(sys);
+    }
+
 
     fn fire_interrupts(&mut self, sys: &System) {
         if self.sta & self.mask != 0 {
@@ -175,11 +274,18 @@ impl Default for Sdio {
             xfer_pending: false,
             irq: SDIO_IRQ,
             cmd_to_at: 0, cmd_no_card_pending: false,
+            base: 0, dmaen_bit: 3, dma_tc_done: false,
         }
     }
 }
 
 impl Sdio {
+    /// Raw STA bits (scope probe: lets host pins observe a latched
+    /// DATAEND without a STA read, whose poll arm would latch it).
+    pub fn sta_bits(&self) -> u32 {
+        self.sta
+    }
+
     /// Current bus width select (CLKCR WIDBUS via ACMD6): 0 = 1-bit,
     /// 1 = 4-bit, 2 = 8-bit. Scope probe for the wide-bus contract.
     pub fn bus_width(&self) -> u8 {
@@ -252,7 +358,7 @@ impl Sdio {
             2 => 8,
             _ => 1,
         } as u64;
-        let div = ((self.clkcr & 0xFF) as u64) + 1;
+        let div = self.clk_div();
         // Bits on the wire, spread over `lines` data lines, clocked at
         // 1/div virtual instructions per SDIO clock, plus 64 clocks of
         // command/response overhead.
@@ -284,7 +390,7 @@ impl Sdio {
         let now = instruction_count();
         // DTIMER is in SDIO-clock units: timeout when the elapsed window
         // exceeds DTIMER clocks (scaled like the cost: divider applies).
-        let div = ((self.clkcr & 0xFF) as u64) + 1;
+        let div = self.clk_div();
         let elapsed_clocks = now.wrapping_sub(self.data_start) / div;
         if elapsed_clocks > self.dtimer as u64 {
             self.sta |= 1 << 3; // DTIMEOUT
@@ -300,6 +406,30 @@ impl Sdio {
                 self.tx_stage.clear();
             }
             self.fire_interrupts(sys);
+            return;
+        }
+        // TX DMA ordering gate (silicon pend order): a DMA-armed write
+        // latches DATAEND only after the DMA stream's TC — TC (last
+        // FIFO push) strictly precedes DATAEND (card accepted last
+        // bits + CRC) on the wire. The DTIMEOUT arm above stays
+        // ungated. RX untouched (DATAEND may precede the FIFO-backlog
+        // drain TC on silicon).
+        // DMAEN read LIVE from DCTRL (not latched at arm): PX4/NuttX
+        // toggles DMAEN around the DTEN start write (setup write with
+        // DMAEN=1, start write with DMAEN=0, re-set during the window)
+        // — an arm-time latch permanently misses the re-set and the
+        // gate never engages (ring-proven on FMUv3). Silicon semantics
+        // are the live wire property: DMA driving the FIFO now.
+        let dma_live = self.base != 0 && (self.dctrl >> self.dmaen_bit) & 1 != 0;
+        // Engine-agnostic pending evidence: a staged DMA transfer whose
+        // peripheral port is this FIFO is driving the transfer right
+        // now (covers H7-class guests whose DCTRL DMAEN reads 0 at
+        // poll time — PX4/NuttX H7 writes DCTRL=DBCKEN-only around the
+        // window; ring-proven on FMUv6C). Queue presence is ground
+        // truth across classic DMA / GPDMA / BDMA staging.
+        let dma_pending = self.base != 0
+            && sys.dma_pending_for_range(self.fifo_port(), self.fifo_port().wrapping_add(1));
+        if self.xfer_is_write && (dma_live || dma_pending) && !self.dma_tc_done {
             return;
         }
         if now < self.data_done_at {
@@ -380,7 +510,7 @@ impl Sdio {
             self.sta |= 1 << 7; // CMDSENT (no response required)
             self.sta &= !(1 << 11); // CMDACT
         } else {
-            let div = ((self.clkcr & 0xFF) as u64) + 1;
+            let div = self.clk_div();
             self.cmd_to_at = instruction_count().wrapping_add(128 * div);
             self.cmd_no_card_pending = true;
             self.sta |= 1 << 11; // CMDACT: awaiting a response that never comes
@@ -702,6 +832,9 @@ impl Peripheral for Sdio {
                         // FIFO refills from the block start).
                         self.xfer_is_write = cmd_index == 24 || cmd_index == 25;
                         self.fifo_done = 0;
+                        // New transfer generation: prior sectors' DMA
+                        // TC must not release this transfer's gate.
+                        self.dma_tc_done = false;
                         // Data transfer: arm the timed completion (DATAEND/
                         // DBCKEND latch at data_done_at, not instantly).
                         // DTIMER timeout: if the programmed data timeout is
@@ -713,6 +846,7 @@ impl Peripheral for Sdio {
                         self.xfer_len = self.dlen;
                         self.data_start = now;
                         self.data_done_at = now.wrapping_add(cost);
+                        self.arm_due_hint();
                         self.data_xfer_active = true;
                         crate::system::set_sdio_data_active(true);
                         if self.xfer_is_write {
@@ -752,7 +886,12 @@ impl Peripheral for Sdio {
             0x28 => { self.dlen = value & 0x1FF_FFFF; self.dcount = value & 0x1FF_FFFF; }
             0x2C => {
                 let old_dten = self.dctrl & 1;
-                self.dctrl = value & 0x1F3F;
+                // 0x5F3F: legacy fields + bit14 (H7-class SDMMC DMAEN,
+                // RM0433 — the H7 SVD omits the field; F4 reserved).
+                self.dctrl = value & 0x5F3F;
+                // No DMAEN capture needed here: the TX DATAEND gate in
+                // poll_data_done reads DMAEN live from dctrl (PX4
+                // toggles DMAEN around the DTEN writes; ring-proven).
                 // DTEN clear while a transfer is in flight pauses it to
                 // pending (silicon: the data path stops, TXACT/RXACT
                 // drop; a later DTEN set restarts the DPSM — PX4/NuttX
@@ -777,6 +916,7 @@ impl Peripheral for Sdio {
                     self.xfer_len = self.dlen;
                     self.data_start = now;
                     self.data_done_at = now.wrapping_add(self.data_cost(self.dlen));
+                    self.arm_due_hint();
                     self.data_xfer_active = true;
                     crate::system::set_sdio_data_active(true);
                     self.xfer_pending = false;
@@ -886,6 +1026,104 @@ mod gap10_tests {
         let _ = s.read(&sys, 0x34);
         assert_eq!(s.read(&sys, 0x80), 0x11111111, "round-trip word 0");
         assert_eq!(s.read(&sys, 0x80), 0x22222222, "round-trip word 1");
+    }
+
+    // TX DMA pend order (PX4 mkfatfs INVPC): a DMA-armed CMD24 must
+    // not latch DATAEND before the DMA stream's TC (silicon: TC = last
+    // FIFO push, strictly before DATAEND = card accepted + CRC).
+    // Fail-pre: DATAEND latched at window end with no TC note.
+    #[test]
+    fn tx_dma_gate_defers_dataend_until_dma_tc() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio();
+        {
+            let d = s.as_any_mut().downcast_mut::<Sdio>().unwrap();
+            d.set_base(0x40012C00);
+        }
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        s.write(&sys, 0x08, 0x01D0_0000);
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, 512);
+        s.write(&sys, 0x2C, 0x8); // DMAEN (bit3), DTEN=0 pre-arm (PX4 shape)
+        cmd(&sys, &mut s, 24, 2);
+        s.write(&sys, 0x80, 0x11111111);
+        INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_eq!(sta & (1 << 8), 0, "DATAEND gated until DMA TC, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 3), 0, "no DTIMEOUT while gated, sta={:#x}", sta);
+        // DMA TC lands (system.rs mark_dma_completed -> note_dma_tc).
+        s.as_any_mut().downcast_mut::<Sdio>().unwrap().note_dma_tc();
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 8), 0, "DATAEND after DMA TC, sta={:#x}", sta);
+    }
+
+    // Gate scope: PIO writes (DMAEN clear) latch DATAEND at the window
+    // as before; a DMA-armed write with a short DTIMER still times out
+    // (DTIMEOUT arm is ungated, ahead of the gate).
+    #[test]
+    fn tx_gate_scope_pio_and_timeout_ungated() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio();
+        s.as_any_mut().downcast_mut::<Sdio>().unwrap().set_base(0x40012C00);
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        s.write(&sys, 0x08, 0x01D0_0000);
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        // PIO: DMAEN clear.
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, 512);
+        s.write(&sys, 0x2C, 0);
+        cmd(&sys, &mut s, 24, 1);
+        INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 8), 0, "PIO DATAEND ungated, sta={:#x}", sta);
+        // DMA-armed but DTIMER=0: DTIMEOUT fires despite the gate.
+        s.write(&sys, 0x38, (1 << 8) | (1 << 3)); // ICR clear sticky flags
+        s.write(&sys, 0x24, 0);
+        s.write(&sys, 0x28, 512);
+        s.write(&sys, 0x2C, 0x8);
+        cmd(&sys, &mut s, 24, 1);
+        INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+        let sta = s.read(&sys, 0x34);
+        assert_ne!(sta & (1 << 3), 0, "DTIMEOUT ungated, sta={:#x}", sta);
+        assert_eq!(sta & (1 << 8), 0, "no DATAEND on timeout, sta={:#x}", sta);
+    }
+
+    // H7 wire window (RM0433/SVD CLKCR.CLKDIV): SDMMC_CK =
+    // SDMMCCLK/(2*CLKDIV), CLKDIV=0 -> division 1. With CLKDIV=4 the
+    // 1-bit 512 B window is (512*8)*8 + 64*8 = 33280 insts; the old
+    // F4 div law ((clkcr&0xFF)+1 = 5) closed it at 20800. State must
+    // still hold at +25000 and release by +34000.
+    // Fail-pre: F4-law div makes state 1 at +25000.
+    #[test]
+    fn h7_clkdiv_window_uses_twice_field_law() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let (sys, mut s) = sdio();
+        s.as_any_mut().downcast_mut::<Sdio>().unwrap().set_base(0x4802_2400);
+        cmd(&sys, &mut s, 0, 0);
+        cmd(&sys, &mut s, 2, 0);
+        cmd(&sys, &mut s, 3, 0);
+        s.write(&sys, 0x08, 0x01D0_0000);
+        cmd(&sys, &mut s, 7, 0x01D0_0000);
+        s.write(&sys, 0x04, 4); // CLKCR CLKDIV=4 (H7 [9:0])
+        s.write(&sys, 0x24, 0xFFFFF);
+        s.write(&sys, 0x28, 512);
+        s.write(&sys, 0x2C, 1 << 14); // H7-class DMAEN bit14
+        cmd(&sys, &mut s, 24, 2);
+        let state = |s: &mut Box<dyn Peripheral>| {
+            s.as_any_mut().downcast_mut::<Sdio>().unwrap().tx_dma_ready_state()
+        };
+        INSTRUCTION_COUNT.fetch_add(25000, Ordering::Relaxed);
+        assert_eq!(state(&mut s), 0, "H7 window still open at +25000 (div=8 law)");
+        INSTRUCTION_COUNT.fetch_add(9000, Ordering::Relaxed);
+        assert_eq!(state(&mut s), 1, "H7 window elapsed by +34000");
     }
 
     // CMD25 multi-block write: R1 armed, data path arms as write, and

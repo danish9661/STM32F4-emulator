@@ -287,7 +287,7 @@ export async function createEmulator(opts) {
 
     const {
         periph_read, periph_write, tick, tick_n, tick_peripherals, get_uart_output,
-        dma_get_pending_count, dma_get_pending, dma_set_completed, dma_peek_pending, uart_rx_available, uart_rx_available_at,
+        dma_get_pending_count, dma_get_pending, dma_set_completed, dma_peek_pending, uart_rx_available, uart_rx_available_at, i2c_rx_dma_ready_at, sdio_tx_dma_ready_at,
         dma_periph_read, dma_periph_write,
         is_watchdog_reset_requested, add_spi_flash, add_i2c_eeprom, qspi_register_flash, octospi_register_flash, sdio_bind_card, init_svd, init_svd_chip,
         eth_is_tx_poll, eth_get_tx_desc_addr, eth_clear_tx_poll,
@@ -313,7 +313,7 @@ export async function createEmulator(opts) {
         i2c_register_slave, i2c_take_events, i2c_push_rx, i2c_push_rx_addr, drain_tap_queues,
         i2c_register_regfile, i2c_register_regfile_ex, i2c_regfile_get, i2c_regfile_set,
          audio_take_capture, can_inject, tim_inject_capture, hrtim_inject_event,
-        gpio_read_output, gpio_read_input, gpio_set_input,
+        gpio_read_output, gpio_read_input, gpio_set_input, gpio_input_snapshot,
         adc_set_channel_value, adc_clear_channel_value,
     } = bindings;
 
@@ -1266,6 +1266,9 @@ export async function createEmulator(opts) {
                 if (dev) hint = dev[1].toLowerCase();
             }
             if (typeof cpu.set_alias_data_low === 'function' && (hint.includes('h743') || hint.includes('h745') || hint.includes('stm32f7'))) cpu.set_alias_data_low(false);
+            // STM32F7 ITCM flash alias at 0x00200000 (BF F74x/F765 link
+            // .text there); typeof-guarded for older bundles.
+            if (typeof cpu.set_itcm_flash_alias === 'function' && hint.includes('stm32f7')) cpu.set_itcm_flash_alias(true);
         } catch {}
         // S7a loader parameterization: move the flash window / raise the
         // boot-alias data bound BEFORE load_firmware (setup-time only in
@@ -1907,6 +1910,31 @@ export async function createEmulator(opts) {
                     }
                     if (rxAv >= 0 && rxAv < Math.min(pending[4] || 0, 64)) continue;
                 }
+                // I2C RX gate (Crazyflie cf2 RX ownership): a transfer
+                // staged at DMA_Cmd — before START, before CR2.DMAEN —
+                // must not drain stale DR at this step boundary. The
+                // Rust memory owner drains READY I2C reads in-step at
+                // the DMAEN write (service_sync_dma); this gate holds
+                // the queue until the wire phase (DMAEN + master-read
+                // ADDR, slot-typed i2c_rx_dma_ready_at: -1 = not an
+                // I2C DR seat, 0 = seat not ready, 1 = ready). Ready
+                // transfers the Rust drain missed (no store boundary
+                // after the phase began) still drain here as fallback.
+                if (!entry.taken && pending[0] === 0 && pending[5] && typeof i2c_rx_dma_ready_at === 'function') {
+                    if (i2c_rx_dma_ready_at(pending[5] || 0) === 0) continue;
+                }
+                // SDIO TX wire-phase gate (PX4 mkfatfs §285 residuals):
+                // a Write-direction transfer to an SDIO FIFO port must
+                // not TC before its wire window elapses. The Rust
+                // memory owner drains ready transfers in-step at the
+                // window (service_sync_dma); this gate holds state-0
+                // transfers staged (slot-typed sdio_tx_dma_ready_at:
+                // -1 = not an SDIO FIFO seat, 0 = window open,
+                // 1/2 = elapsed/legacy drain as fallback for TB and
+                // deliver-off slices that never see the boundary).
+                if (!entry.taken && pending[0] === 1 && pending[5] && typeof sdio_tx_dma_ready_at === 'function') {
+                    if (sdio_tx_dma_ready_at(pending[5] || 0) === 0) continue;
+                }
                 if (!entry.taken) {
                     let curIdx = entry.idx;
                     for (const t of takenIdx) if (t < entry.idx) curIdx--;
@@ -2224,16 +2252,32 @@ export async function createEmulator(opts) {
         // the model clock is monotonic by design. §104 follow-up.
         const watchdogReboot = () => {
             tbWatchdogPending = false;
+            // Snapshot harness-driven inputs as packed words (low16 =
+            // levels, high16 = driven mask via gpio_input_snapshot).
+            // Only DRIVEN pins are restored after the reinit below:
+            // replaying every pin through gpio_set_input would mark
+            // undriven pins driven-low and permanently break PUPDR
+            // pull resolution (MicroPython WB55 USRSW census).
+            // Old-wasm fallback (no snapshot export): level bits only,
+            // restored at level 1 — driven-low pins become undriven
+            // (lesser evil vs poisoning every pull-up).
             let gpioSnap = null;
             try {
-                if (typeof gpio_read_input === 'function' && typeof gpio_set_input === 'function') {
+                if (typeof gpio_input_snapshot === 'function' && typeof gpio_set_input === 'function') {
+                    gpioSnap = [];
+                    for (let p = 0; p < 11; p++) {
+                        let w = 0;
+                        try { w = gpio_input_snapshot(p) >>> 0; } catch {}
+                        gpioSnap.push(w);
+                    }
+                } else if (typeof gpio_read_input === 'function' && typeof gpio_set_input === 'function') {
                     gpioSnap = [];
                     for (let p = 0; p < 11; p++) {
                         let w = 0;
                         for (let n = 0; n < 16; n++) {
                             try { if (gpio_read_input(p, n)) w |= (1 << n); } catch {}
                         }
-                        gpioSnap.push(w);
+                        gpioSnap.push((w | (w << 16)) >>> 0);
                     }
                 }
             } catch { gpioSnap = null; }
@@ -2251,8 +2295,11 @@ export async function createEmulator(opts) {
             pokeVtor(); // reinit cleared VTOR; direct-boot images need the boot-time poke
             if (gpioSnap) {
                 gpioSnap.forEach((w, p) => {
+                    const driven = (w >>> 16) & 0xffff;
                     for (let n = 0; n < 16; n++) {
-                        try { gpio_set_input(p, n, ((w >> n) & 1) !== 0); } catch {}
+                        if ((driven >> n) & 1) {
+                            try { gpio_set_input(p, n, ((w >> n) & 1) !== 0); } catch {}
+                        }
                     }
                 });
             }
@@ -2283,7 +2330,20 @@ export async function createEmulator(opts) {
         // strict gate must fault; F103-class firmware has ~0 TB hits.
         // Same for strictCm0 (the whole 32-bit space is undefined on
         // ARMv6-M except the MRS/MSR carve-out the decoder gates).
-        const tbEnabled = !!tb && !caches && !strictCm3 && !strictCm0 && !v8m && !tz && !secureOnly && tbIrqGate && typeof bindings.tb_translate === 'function';
+        // v8m/TZ (§306): no blanket exclusion anymore — per-submit memory
+        // gate instead (tbMemDirty below). Translated bodies bypass
+        // per-access MPU/SAU/GTZC judging, so submits decline while any
+        // layer is enforced (MPU on in either state, or GTZC enforcement
+        // under TZEN=1); with no layer enforced (TZEN=0 direct-NS) the
+        // bypass is semantically inert and every v8m-specific encoding
+        // (TT/BXNS/SG/MVE/FP/sysm) still declines in classify(). Older
+        // wasm bundles without tb_mem_clean keep the blanket v8m/TZ block.
+        // secureOnly stays excluded (no proven guest shape); flat mode
+        // keeps its v8m/TZ exclusion below (whole-program surface).
+        const tbMemCleanFn = typeof bindings.tb_mem_clean === 'function' ? bindings.tb_mem_clean : null;
+        const tbMemDirty = () => tbMemCleanFn !== null && !tbMemCleanFn();
+        const tbV8mLegacyBlock = !tbMemCleanFn && (v8m || tz);
+        const tbEnabled = !!tb && !caches && !strictCm3 && !strictCm0 && !secureOnly && !tbV8mLegacyBlock && tbIrqGate && typeof bindings.tb_translate === 'function';
         // TB-active fusion gate: with translation on, the interpreter's
         // stack-counter fusion stands down (see cpu TB_ACTIVE) so
         // submits land on loop boundaries. Old bundles lack the export.
@@ -2849,6 +2909,10 @@ export async function createEmulator(opts) {
             return 0;
         };
         const tbTryLoop = (pc, budget, follow = true) => {
+            // Per-submit memory gate (§306): covers the fast/cache paths
+            // below too — a guest that enabled MPU (or TZEN enforcement)
+            // after entries were cached must stop translating at once.
+            if (tbMemDirty()) { if (tbD) tbD.gateDecl++; return 0; }
             const pcU = pc >>> 0;
             if (tbFast.size !== 0) {
                 const f = tbFast.get(pcU);
@@ -2990,6 +3054,7 @@ export async function createEmulator(opts) {
         // be both a loop top and another loop's mid-body — string keys
         // never collide with the numeric top-path keys).
         const tbTryEntry = (top, pc, budget) => {
+            if (tbMemDirty()) { if (tbD) tbD.eMpu++; return 0; }
             // Wide enough for call/nested discovery from the top (VDP L1
             // needs ~31 halfwords) and for the traffic wait loops (the
             // eth_http RX latch sits 64 halfwords past the top): matches

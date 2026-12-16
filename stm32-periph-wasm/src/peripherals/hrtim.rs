@@ -86,13 +86,19 @@
 //! at the period wrap (BMSTAT clears, BMPER flag ISR bit 17 pends
 //! via BMPERIE), continuous repeats until BMSTAT is written 0
 //! (rc_w0) or BME clears. Burst clocks: BMCLK=0..5/11 roll-over
-//! events or 10 = fHRTIM/(1<<BMPRSC). During idle, outputs with
+//! events or 10 = fHRTIM/(1<<BMPRSC). BMCLK=6/7/8 are the on-chip
+//! GP-timer clocks of RM0440 Table 225 (tim16_oc1 / tim17_oc1 rising
+//! OC1REF edges, tim17_trgo level rises + MMS 0/2 update pulses),
+//! sampled from the Timer slots each tick (tick-batch granularity,
+//! the cross-timer-capture simplification class); BMCLK=9 is
+//! Reserved in Table 225 (no source — burst counter stalls, store).
+//! The OCHPEV trigger (BMTRGR bit 31) is the tim7_trgo rising edge
+//! of Table 226, sampled the same way. During idle, outputs with
 //! IDLEM=1 sit at IDLES (DIDL delays entry by the output deadtime),
 //! and TxBM/MTBM timers are held reset. Documented simplifications:
 //! idle phase is anchored at the trigger (Figure 263's continuous
-//! rotation offset differs; lengths are exact); BMCLK=6..9 on-chip
-//! event clocks and the OCHPEV trigger are pin-layer stores; the
-//! EEV7/EEV8 triggers ride `hrtim_inject_event` (TAEEV7/TDEEV8 arm a
+//! rotation offset differs; lengths are exact); the EEV7/EEV8
+//! triggers ride `hrtim_inject_event` (TAEEV7/TDEEV8 arm a
 //! pending flag consumed at the next period); BMPREN preload
 //! transfers on BME enable / period end with the RM write-ordering
 //! quirk (a BMPER write blocks transfer until BMCMPR is written).
@@ -104,10 +110,18 @@
 //! postscaler (ADCPSx: every PSC+1-th event) into every Adc instance,
 //! which converts iff its CFGR EXTSEL/JEXTSEL names that trigger
 //! (RM Table 67; see `Adc::hrtim_adc_trigger`). External-event
-//! sources ride `hrtim_inject_event`. Stores: ADCUR preload-update
-//! source selection (writes are immediate here, the documented
-//! PREEN-off behavior) and ADROM center-aligned postscaler gating
-//! (up-counting model only).
+//! sources ride `hrtim_inject_event`. Stores (sharpened): ADCUR
+//! update-source selection — ADC1R..4R/ADCER writes are immediate
+//! here (the documented PREEN-off behavior); the missing machinery
+//! is the model-wide preload/update engine (shadow registers for
+//! PER/CMP/DT/SET/RST/ADCxR + the REPU/RSTU/MSTU/TxU/UPDGAT/BRSTDMA/
+//! RSYNCU/MUDIS transfer conditions of RM0440 §28.3.11 — ADCUR bits
+//! store verbatim until that lands, an ADC-only shadow would
+//! mis-transfer UPDGAT≠0 / cross-timer-update guests) — and ADROM
+//! center-aligned postscaler gating, which needs the up-down (UDM)
+//! counting mode itself (direction state, crest/valley roll-over
+//! events, phase-inverted crossbar of §28.3.6; ADROM is inert
+//! unless UDM=1, CR2 stores verbatim).
 //!
 //! Documented stores (read-back correct, no datapath):
 //! - Push-pull/single-pulse modes in CR, external-event filtering
@@ -275,6 +289,15 @@ pub struct Hrtim {
     bm_cnt: u16,
     bm_phase: u64, // prescaled-fHRTIM burst-clock remainder (instructions)
     bm_idle_since: u64,
+    // GP-timer sampling state for BMCLK=6/7/8 + OCHPEV (RM0440
+    // Tables 225/226): previous OC1REF/TRGO levels + consumed TRGO
+    // pulse counts, refreshed every tick2 from the Timer slots.
+    gp_prev_oc16: bool,
+    gp_prev_oc17: bool,
+    gp_prev_trgo17: bool,
+    gp_trgo17_seen: u64,
+    gp_prev_trgo7: bool,
+    gp_trgo7_seen: u64,
     bm_pend_a7: bool, // TAEEV7 armed by an injected EEV7
     bm_pend_d8: bool, // TDEEV8 armed by an injected EEV8
     /// ADC trigger source registers ADC1R..4R + ADCER, postscaler
@@ -304,6 +327,8 @@ impl Default for Hrtim {
             bmcr: 0, bmtrg: 0, bmcmpr: 0, bmper: 0,
             bmcmpr_pre: 0, bmper_pre: 0, bmper_blocked: false,
             bm_active: false, bm_cnt: 0, bm_phase: 0, bm_idle_since: 0,
+            gp_prev_oc16: false, gp_prev_oc17: false, gp_prev_trgo17: false,
+            gp_trgo17_seen: 0, gp_prev_trgo7: false, gp_trgo7_seen: 0,
             bm_pend_a7: false, bm_pend_d8: false,
             adc_trg: [0; 4], adcer: 0, adcur: 0, adcps1: 0, adcps2: 0,
             adc_psc_cnt: [0; 10],
@@ -617,6 +642,51 @@ impl Hrtim {
         }
     }
 
+    /// Sample the GP-timer burst-clock/trigger signals (RM0440
+    /// Table 225: BMCLK 6=tim16_oc1, 7=tim17_oc1, 8=tim17_trgo;
+    /// Table 226: OCHPEV=tim7_trgo) from the Timer slots. Returns
+    /// (oc16, oc17, trgo17, ochp) rising-edge/pulse counts since the
+    /// last tick. Level rises count once; MMS 0/2 TRGO update pulses
+    /// count per pulse (Timer::trgo_pulses). Tick-batch granularity:
+    /// edges land in the tick that samples them, the cross-timer
+    /// capture simplification class. try_borrow skips a slot the tick
+    /// loop currently holds (the adc_postscale_fire pattern).
+    fn gp_sample(&mut self, sys: &System) -> (u64, u64, u64, u64) {
+        let (mut oc16, mut oc17, mut trgo17, mut ochp) = (0u64, 0u64, 0u64, 0u64);
+        for slot in &sys.p.peripherals {
+            let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
+            let Some(t) = b.as_any_mut().downcast_mut::<crate::peripherals::tim::Timer>() else { continue };
+            match t.timer_name() {
+                "TIM16" => {
+                    let lvl = t.oc_ref_level_pub(0);
+                    if lvl && !self.gp_prev_oc16 { oc16 += 1; }
+                    self.gp_prev_oc16 = lvl;
+                }
+                "TIM17" => {
+                    let lvl = t.oc_ref_level_pub(0);
+                    if lvl && !self.gp_prev_oc17 { oc17 += 1; }
+                    self.gp_prev_oc17 = lvl;
+                    let tl = t.trgo_signal_level();
+                    if tl && !self.gp_prev_trgo17 { trgo17 += 1; }
+                    self.gp_prev_trgo17 = tl;
+                    let pulses = t.trgo_pulses();
+                    trgo17 += pulses.saturating_sub(self.gp_trgo17_seen);
+                    self.gp_trgo17_seen = pulses;
+                }
+                "TIM7" => {
+                    let tl = t.trgo_signal_level();
+                    if tl && !self.gp_prev_trgo7 { ochp += 1; }
+                    self.gp_prev_trgo7 = tl;
+                    let pulses = t.trgo_pulses();
+                    ochp += pulses.saturating_sub(self.gp_trgo7_seen);
+                    self.gp_trgo7_seen = pulses;
+                }
+                _ => {}
+            }
+        }
+        (oc16, oc17, trgo17, ochp)
+    }
+
     fn pend_master(&self, sys: &System) {
         if self.master.misr & self.master.mdier & 0x7F != 0 {
             self.pend(sys, self.irqs[0]);
@@ -901,6 +971,9 @@ impl Hrtim {
         self.last_tick = now;
         self.flush_all(now);
         self.refresh_faults(sys);
+        // GP-timer burst signals (BMCLK 6/7/8, OCHPEV) sampled once
+        // per tick; counts feed the trigger + burst-clock sections.
+        let (gp_oc16, gp_oc17, gp_trgo17, gp_ochp) = self.gp_sample(sys);
 
         // ---- Master counter ----
         let mut mev: Vec<EvSrc> = Vec::new();
@@ -1081,6 +1154,10 @@ impl Hrtim {
                     trig = true;
                 }
             }
+            // OCHPEV (BMTRGR bit 31): tim7_trgo rising edge (Table 226).
+            if self.bmtrg & (1 << 31) != 0 && gp_ochp > 0 {
+                trig = true;
+            }
             if trig {
                 self.burst_trigger(sys);
             }
@@ -1136,7 +1213,19 @@ impl Hrtim {
                         }
                     }
                 }
-                _ => {} // 6..9: on-chip event clocks — pin-layer store
+                6 => {
+                    // tim16_oc1 rising edges (Table 225).
+                    for _ in 0..gp_oc16 { self.burst_clock(sys); }
+                }
+                7 => {
+                    // tim17_oc1 rising edges (Table 225).
+                    for _ in 0..gp_oc17 { self.burst_clock(sys); }
+                }
+                8 => {
+                    // tim17_trgo level rises + update pulses (Table 225).
+                    for _ in 0..gp_trgo17 { self.burst_clock(sys); }
+                }
+                _ => {} // 9: Reserved in Table 225 — no source, store
             }
         }
 
@@ -1942,6 +2031,125 @@ mod tests {
         }
         assert_eq!(sys.p.read(&sys, ADC1 + 0x00, 4) & (1 << 2), 0, "no EOC after deselect");
         crate::system::adc_clear_override("ADC1", 5);
+    }
+
+    fn g474_sys() -> Rc<System> {
+        crate::system::test_system_with_peripherals(g474())
+    }
+
+    fn tick_all(sys: &Rc<System>) {
+        for slot in &sys.p.peripherals {
+            slot.peripheral.borrow_mut().tick(sys);
+        }
+    }
+
+    fn adv_all(sys: &Rc<System>, n: u64) {
+        for _ in 0..n {
+            INSTRUCTION_COUNT.fetch_add(1, Relaxed);
+            tick_all(sys);
+        }
+    }
+
+    /// Shared burst-output rig: TA1 latched high, IDLEM forces idle 0.
+    fn burst_rig(sys: &Rc<System>) {
+        sys.p.write(sys, TA + 0x00, 4, 1 << 3); // CONT
+        sys.p.write(sys, TA + 0x14, 4, 99); // PERA
+        sys.p.write(sys, TA + 0x64, 4, 1 << 2); // IDLEM1, IDLES1=0
+        sys.p.write(sys, COM + 0x14, 4, 1); // OENR TA1
+        sys.p.write(sys, TA + 0x3C, 4, 1); // SST latch high
+        sys.p.write(sys, MST + 0x00, 4, 1 << 17); // TACEN
+        assert_eq!(out(&sys.p, 0, 0), 1, "TA1 running before burst");
+    }
+
+    fn burst_runs_to_end(sys: &Rc<System>) {
+        // Idle (1 burst clock) -> run -> single-shot end (2nd clock).
+        assert_ne!(sys.p.read(sys, COM + 0x20, 4) & (1 << 31), 0, "BMSTAT set on trigger");
+        assert_eq!(out(&sys.p, 0, 0), 0, "idle phase forces TA1 to IDLES=0");
+        let mut ran = false;
+        for _ in 0..600 {
+            adv_all(sys, 1);
+            if out(&sys.p, 0, 0) == 1 { ran = true; break; }
+        }
+        assert!(ran, "run phase reached on the GP-timer burst clock");
+        let mut ended = false;
+        for _ in 0..600 {
+            adv_all(sys, 1);
+            if sys.p.read(sys, COM + 0x20, 4) & (1 << 31) == 0 { ended = true; break; }
+        }
+        assert!(ended, "single-shot burst ended on the 2nd burst clock");
+        assert_ne!(sys.p.read(sys, COM + 0x08, 4) & (1 << 17), 0, "BMPER flag latched");
+    }
+
+    #[test]
+    fn bmclk6_tim16_oc1_edges_clock_burst() {
+        // RM0440 Table 225: BMCLK=0110 = tim16_oc1. TIM16 PWM1
+        // (ARR=9, CCR1=5): OC1REF rises at each wrap (period 10).
+        let sys = g474_sys();
+        const TIM16: u32 = 0x4001_4400;
+        sys.p.write(&sys, TIM16 + 0x2C, 4, 9); // ARR
+        sys.p.write(&sys, TIM16 + 0x34, 4, 5); // CCR1
+        sys.p.write(&sys, TIM16 + 0x18, 4, 6 << 4); // CCMR1 OC1M=PWM1
+        sys.p.write(&sys, TIM16 + 0x20, 4, 1); // CCER CC1E
+        sys.p.write(&sys, TIM16 + 0x00, 4, 1); // CR1 CEN
+        burst_rig(&sys);
+        adv_all(&sys, 3); // sync sampler prev-levels before triggering
+        sys.p.write(&sys, COM + 0x28, 4, 0); // BMCMPR: idle 1 clock
+        sys.p.write(&sys, COM + 0x2C, 4, 1); // BMPER: period 2 clocks
+        sys.p.write(&sys, COM + 0x20, 4, (6 << 2) | 1); // BMCR BMCLK=6 BME
+        sys.p.write(&sys, COM + 0x24, 4, 1); // BMTRG SW
+        burst_runs_to_end(&sys);
+    }
+
+    #[test]
+    fn bmclk7_tim17_oc1_and_bmclk8_tim17_trgo_clock_burst() {
+        // RM0440 Table 225: BMCLK=0111 = tim17_oc1 (PWM1 edges),
+        // BMCLK=1000 = tim17_trgo (MMS=2 update pulses). Two phases
+        // on one TIM17 rig (ARR=9: both signals pulse per wrap).
+        let sys = g474_sys();
+        const TIM17: u32 = 0x4001_4800;
+        sys.p.write(&sys, TIM17 + 0x2C, 4, 9); // ARR
+        sys.p.write(&sys, TIM17 + 0x34, 4, 5); // CCR1
+        sys.p.write(&sys, TIM17 + 0x18, 4, 6 << 4); // CCMR1 OC1M=PWM1
+        sys.p.write(&sys, TIM17 + 0x20, 4, 1); // CCER CC1E
+        sys.p.write(&sys, TIM17 + 0x04, 4, 2 << 4); // CR2 MMS=2 (update TRGO)
+        sys.p.write(&sys, TIM17 + 0x00, 4, 1); // CR1 CEN
+        burst_rig(&sys);
+        adv_all(&sys, 3);
+        sys.p.write(&sys, COM + 0x28, 4, 0);
+        sys.p.write(&sys, COM + 0x2C, 4, 1);
+        sys.p.write(&sys, COM + 0x20, 4, (7 << 2) | 1); // BMCLK=7 tim17_oc1
+        sys.p.write(&sys, COM + 0x24, 4, 1); // SW
+        burst_runs_to_end(&sys);
+        // Phase 2: same rig, TRGO-pulse clocked.
+        sys.p.write(&sys, COM + 0x20, 4, (8 << 2) | 1); // BMCLK=8 tim17_trgo
+        sys.p.write(&sys, COM + 0x24, 4, 1); // SW
+        burst_runs_to_end(&sys);
+    }
+
+    #[test]
+    fn ochpev_tim7_trgo_rising_triggers_burst() {
+        // RM0440 Table 226 + BMTRGR bit 31: tim7_trgo (MMS=2 update
+        // pulses, one per TIM7 wrap) starts the burst. Burst clock
+        // is prescaled fHRTIM here so only the trigger is GP-sourced.
+        let sys = g474_sys();
+        const TIM7: u32 = 0x4000_1400;
+        sys.p.write(&sys, TIM7 + 0x2C, 4, 9); // ARR: wrap every 10 inst
+        sys.p.write(&sys, TIM7 + 0x04, 4, 2 << 4); // CR2 MMS=2
+        sys.p.write(&sys, TIM7 + 0x00, 4, 1); // CR1 CEN
+        burst_rig(&sys);
+        adv_all(&sys, 3); // sampler synced, no wrap yet
+        assert_eq!(sys.p.read(&sys, COM + 0x20, 4) & (1 << 31), 0, "no burst before TIM7 TRGO");
+        sys.p.write(&sys, COM + 0x28, 4, 2); // BMCMPR idle 3 clocks
+        sys.p.write(&sys, COM + 0x2C, 4, 40); // BMPER long period
+        sys.p.write(&sys, COM + 0x20, 4, (10 << 2) | 1); // BMCLK=10+BMPRSC0, BME single-shot
+        sys.p.write(&sys, COM + 0x24, 4, 1 << 31); // BMTRGR OCHPEV only
+        let mut fired = false;
+        for _ in 0..300 {
+            adv_all(&sys, 1);
+            if sys.p.read(&sys, COM + 0x20, 4) & (1 << 31) != 0 { fired = true; break; }
+        }
+        assert!(fired, "OCHPEV tim7_trgo edge triggered the burst");
+        assert_eq!(out(&sys.p, 0, 0), 0, "burst idle forces TA1 low right after trigger");
     }
 
     #[test]

@@ -29,7 +29,9 @@ impl Default for Firewall {
 
 impl Firewall {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
-        if name == "FIREWALL" {
+        // "Firewall" = STM32L052 SVD spelling (sole mixed-case block
+        // in the vendor census; every other SVD says FIREWALL).
+        if name == "FIREWALL" || name == "Firewall" {
             Some(Box::new(Self::default()))
         } else {
             None

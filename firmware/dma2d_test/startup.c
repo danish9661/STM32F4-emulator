@@ -10,12 +10,14 @@ void DMA2D_IRQHandler(void);
 __attribute__((interrupt)) void Default_Handler(void) { while (1); }
 
 __attribute__((used, section(".vectors")))
-void (* const vector_table[16 + 72])(void) = {
+void (* const vector_table[16 + 91])(void) = {
     (void (*)(void))STACK_TOP, // [0] SP
     _start,                     // [1] Reset
     [2 ... 15] = Default_Handler,
-    [16 ... 71] = Default_Handler,
-    [72] = DMA2D_IRQHandler,    // IRQ56 = DMA2D (slot 16+56)
+    [16 ... 105] = Default_Handler,
+    [106] = DMA2D_IRQHandler,   // IRQ90 = DMA2D (slot 16+90; CMSIS
+                                // DMA2D_IRQn=90 on F429/F469/F767 —
+                                // IRQ56 is DMA2_Stream0)
 };
 
 __attribute__((naked)) void _start(void) {

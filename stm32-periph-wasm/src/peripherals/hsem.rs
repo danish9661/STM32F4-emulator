@@ -60,6 +60,11 @@ struct Sem {
 
 #[derive(Debug)]
 pub struct Hsem {
+    /// AXI COREID stamped by an RLR read-lock (the accessing core's
+    /// identity): WB55 CM4 = 4 (default, MicroPython-proven), H7 CM7
+    /// = 3 (mod.rs flips base 0x58026400; Zephyr LL_HSEM_1StepLock
+    /// polls RLRn == LOCK|(3<<8) there — RM0433 HSEM COREID field).
+    rlr_coreid: u8,
     sems: [Sem; HSEM_COUNT],
     c1ier: u32,
     c2ier: u32,
@@ -71,6 +76,7 @@ pub struct Hsem {
 impl Default for Hsem {
     fn default() -> Self {
         Self {
+            rlr_coreid: 4,
             sems: [Sem { owner: None }; HSEM_COUNT],
             c1ier: 0,
             c2ier: 0,
@@ -89,6 +95,12 @@ const fn sem_word(owner: Option<(u8, u8)>) -> u32 {
 }
 
 impl Hsem {
+    /// Set the AXI COREID an RLR read-lock stamps (mod.rs from_svd:
+    /// H7 base 0x58026400 -> CM7 = 3; WB55 default stays CM4 = 4).
+    pub fn set_rlr_coreid(&mut self, coreid: u8) {
+        self.rlr_coreid = coreid;
+    }
+
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "HSEM" { Some(Box::new(Self::default())) } else { None }
     }
@@ -127,7 +139,7 @@ impl Peripheral for Hsem {
                 // flagging the other core.
                 let idx = ((offset - 0x80) / 4) as usize;
                 if self.sems[idx].owner.is_none() {
-                    self.sems[idx].owner = Some((4, 0));
+                    self.sems[idx].owner = Some((self.rlr_coreid, 0));
                 }
                 sem_word(self.sems[idx].owner)
             }
@@ -288,6 +300,23 @@ mod tests {
         assert_eq!(sem(&sys, &mut boxed, 3), 0x8000_0400, "core-0 CR does not release a CM4 lock");
         boxed.write(&sys, 0x140, (HSEM_CLEAR_KEY << 16) | (4 << 8));
         assert_eq!(sem(&sys, &mut boxed, 3), 0, "read-lock released by owner-core CR");
+    }
+
+    #[test]
+    fn rlr_stamp_coreid_is_per_instance() {
+        // H7 silicon (RM0433): the RLR read-lock stamps the accessing
+        // core's AXI identity — CM7 COREID=3. Zephyr's
+        // LL_HSEM_1StepLock polls RLRn == LOCK|LL_HSEM_COREID
+        // (0x80000300 on CM7); stamping the WB55 CM4 identity (4)
+        // made Zephyr on STM32H745 exhaust its retry and k_panic
+        // (fwhunt11 lane-A7 census). Default stays WB55 CM4=4.
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Hsem::new("HSEM").unwrap();
+        let u = boxed.as_any_mut().downcast_mut::<Hsem>().unwrap();
+        u.set_rlr_coreid(3);
+        let v = boxed.read(&sys, 0x80 + 3 * 4); // RLR3
+        assert_eq!(v, 0x8000_0300, "RLR read-lock stamps CM7 identity (3,0)");
+        assert_eq!(sem(&sys, &mut boxed, 3), 0x8000_0300, "R3 shows CM7 read-lock");
     }
 
     #[test]

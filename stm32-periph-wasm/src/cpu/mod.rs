@@ -602,7 +602,10 @@ impl Cpu {
         }
     }
     /// Write the MSP (banked): updates r13 too when MSP is current.
+    /// SP[1:0] dropped (DDI 0403E B1.4.1 RAZ/WI; rsemu MSR arm
+    /// `set_msp(value & !3)`; the _NS alias arms already mask).
     pub fn write_msp(&mut self, v: u32) {
+        let v = v & !3;
         self.regs.msp = v;
         if self.ipsr != 0 || self.regs.control & 2 == 0 {
             self.regs.r[13] = v;
@@ -611,7 +614,9 @@ impl Cpu {
     /// Write the PSP (banked): updates r13 too when PSP is current.
     /// This is the FreeRTOS task-switch primitive (`msr psp, rX` in the
     /// PendSV handler while in handler mode only updates the bank).
+    /// SP[1:0] dropped as write_msp.
     pub fn write_psp(&mut self, v: u32) {
+        let v = v & !3;
         self.regs.psp = v;
         if self.ipsr == 0 && self.regs.control & 2 != 0 {
             self.regs.r[13] = v;
@@ -1386,6 +1391,10 @@ impl Cpu {
                 (false, true, true) => EXC_RETURN_PSP_FP,
             }
         };
+        // ExceptionTaken clears CONTROL.SPSEL (DDI 0403E.b B1.5.6; rsemu
+        // exception_entry): the handler runs on MSP whatever the thread
+        // used, and EXC_RETURN is what puts the selection back on return.
+        self.regs.control &= !2;
         // FAULTMASK clears on every exception entry except NMI (silicon:
         // a fault handler must be able to fault again, or nothing would
         // ever escalate twice).
@@ -1653,6 +1662,15 @@ impl Cpu {
         // The FP variants (ED/E9) select the same bank as their FType=1
         // twins; F1/E1 always unstack from MSP (handler mode runs on MSP).
         let mut sp = if to_psp { self.regs.psp } else { self.regs.r[13] };
+        // Live handler SP at the return point (= silicon's MSP register
+        // value, which handler-mode push/pop move without any bank sync
+        // in this model). Published to the MSP bank on PSP thread
+        // returns below: a nested F1 return writebacks msp past the
+        // inner frame, then the outer handler's pop{r4,pc} restores r13
+        // past it — without this publish the bank stays 8 bytes low and
+        // the next PSP-thread entry reloads a stale MSP (ArduPilot
+        // §252: MSP -8 B per epilogue SysTick once nesting occurs).
+        let handler_sp = self.regs.r[13];
         // Pop the returning entry's saved state first (its IT/FP context is
         // done; the outer frame owns the model FP state again). The FP pop
         // is unconditional: every take pushes exactly one save, so every
@@ -1905,6 +1923,7 @@ impl Cpu {
         let lr = mem.read32(sp.wrapping_add(20));
         let retpc = mem.read32(sp.wrapping_add(24));
         let xpsr = mem.read32(sp.wrapping_add(28));
+
         // S4 PopStack IPSR contradiction (rsemu exec/tz.rs:1245, MIT):
         // the stacked xPSR's IPSR field must agree with the mode the
         // EXC_RETURN names -- a thread return over a handler frame
@@ -1985,6 +2004,7 @@ impl Cpu {
         // later return unstacks the same frame twice).
         if to_psp {
             self.regs.psp = sp;
+            self.regs.msp = handler_sp;
         } else {
             self.regs.msp = sp;
         }
@@ -2405,6 +2425,7 @@ impl Cpu {
         });
         self.exc_stack.push(ExcEntry { irq, to_psp, fp_size, to_secure: target_secure });
         self.exc_log(2, irq);
+
         // The chained handler needs no FP reserve of its own here: the
         // reused frame already spans it (sizes matched), and a lazy reserve
         // just reuses FPCAR (the first-FPU-use hook stacks into the frame).
@@ -2421,23 +2442,21 @@ impl Cpu {
             encode_exc_return_tz_d(nested, to_psp, fp_ext, from_sec, target_secure, new_dcrs)
         } else if self.v8m {
             encode_exc_return_v8(nested, to_psp, fp_ext, self.secure_only)
-        } else if nested {
-            if fp_ext {
-                EXC_RETURN_HANDLER_FP
-            } else {
-                EXC_RETURN_HANDLER
-            }
-        } else if to_psp {
-            if fp_ext {
-                EXC_RETURN_PSP_FP
-            } else {
-                EXC_RETURN_PSP
-            }
-        } else if fp_ext {
-            EXC_RETURN_MSP_FP
         } else {
-            EXC_RETURN_MSP
+            // v7 tail-chain (rsemu exception_taken_on_frame): the chained
+            // handler gets the RETURNING handler's EXC_RETURN magic
+            // verbatim — it still describes the interrupted context the
+            // reused frame belongs to. Re-deriving it from the reused
+            // frame's recorded size breaks software context switches: a
+            // handler returning via a crafted FD (next task's basic
+            // frame) over an extended SVC frame chain-entered ED, and the
+            // chained handler's bx lr then popped 104 B over the basic
+            // frame (FMUv3 INVSTATE lane: B PSP +0x48 in the combo repro).
+            exc_magic
         };
+        // ExceptionTaken clears CONTROL.SPSEL on chained entry too
+        // (rsemu exception_taken_on_frame).
+        self.regs.control &= !2;
         self.ipsr = vector;
         self.event_register = true;
         crate::system::set_current_ipsr(vector);
@@ -2737,7 +2756,11 @@ impl Cpu {
             // read-only poll loops progress without a peripheral
             // store. One relaxed peek in the common case.
             if crate::system::mdma_link_pending() || crate::system::gpdma_link_pending()
-                || crate::system::alif_usb_job_pending() {
+                || crate::system::alif_usb_job_pending() || crate::system::usb_host_dma_pending()
+                // SDIO TX wire window elapsed (hint published at arm):
+                // drain at this instruction boundary so TC/DATAEND pend
+                // phase tracks wire time, not the JS chunk boundary.
+                || crate::system::instruction_count() >= crate::system::sdio_dma_next_due() {
                 mem.service_sync_dma();
             }
             let pc = self.regs.r[15] & !1;
@@ -3054,6 +3077,14 @@ impl Cpu {
                     // the guest's dyntimeo budget (PX4 FMUv6x at24c).
                     crate::system::i2c_drain_due_irqs(sys);
                     self.nvic_cell(sys).borrow_mut().maybe_set_systick_intr_pending();
+                }
+                // SDIO TX wire-due drain (deliver-off polling guests
+                // too: DATAEND must latch in-step for STA polls):
+                // one relaxed hint load in the common case; the arm
+                // inside service_sync_dma re-checks the window and
+                // recomputes the hint, so an early wake cannot spin.
+                if crate::system::instruction_count() >= crate::system::sdio_dma_next_due() {
+                    mem.service_sync_dma();
                 }
             }
             // Keep the inactive... no — keep the CURRENT stack bank in sync

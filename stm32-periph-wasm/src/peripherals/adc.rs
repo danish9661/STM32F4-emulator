@@ -49,7 +49,13 @@ impl AdcCommon {
     /// Non-consuming peek — never the SR/DR read arms.
     fn adc_snapshot(sys: &System, want: &str) -> Option<(bool, bool, u32, u64)> {
         for slot in &sys.p.peripherals {
-            let mut b = slot.peripheral.borrow_mut();
+            // try_borrow: callers run inside an ADC slot's own
+            // read/write/tick dispatch (that slot's RefCell is held);
+            // a contended slot is skipped — the snapshot is a
+            // best-effort simultaneity latch and every caller maps
+            // None to its no-data default. borrow_mut here panicked
+            // on guest-reachable paths (MMIO fuzz, AGENTS §280).
+            let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
             if let Some(a) = b.as_any_mut().downcast_mut::<Adc>() {
                 if a.name == want {
                     return Some((a.sr_eoc(), a.sr_ovr(), a.dr, a.conv_gen));
@@ -439,6 +445,46 @@ impl Adc {
     /// already hold the common slot — reading it here panicked
     /// "already borrowed" (common_block_mirrors_flags_and_data).
     fn refresh_clk_div(&mut self, sys: &System) {
+        if self.new_layout {
+            // New-family (H7/U5/H5/...): PRESC lives in the paired
+            // AdcCommon CCR (bits[21:18] on RM0433-family commons;
+            // bits[17:16] classic-style where the 4-bit field is 0)
+            // and the SYSCLK->PCLK2 divider is canonical Rcc state.
+            // The classic branch below reads F4-absolute seats
+            // (0x40012304/0x40023808), which bare-read 0 on H7 maps,
+            // pinning clk_div=2 while silicon runs PRESC*PPRE2 —
+            // conversions ran up to 8x too fast and the ADC DMA TC
+            // flood starved every other thread at fine cadence
+            // (Pixhawk6X AnalogIn, .pw-scratch/ardep1).
+            let want3 = matches!(self.name.as_str(), "ADC3" | "ADC4" | "ADC5");
+            let mut presc: u64 = 0;
+            for slot in &sys.p.peripherals {
+                let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
+                if let Some(c) = b.as_any_mut().downcast_mut::<AdcCommon>() {
+                    if c.pair3 == want3 {
+                        presc = match (c.ccr >> 18) & 0xF {
+                            0 => 0,
+                            1 => 2, 2 => 3, 3 => 4, 4 => 6, 5 => 8, 6 => 10,
+                            7 => 12, 8 => 16, 9 => 32, 10 => 64, 11 => 128,
+                            _ => 256,
+                        };
+                        if presc == 0 {
+                            presc = match (c.ccr >> 16) & 3 { 0 => 2, 1 => 4, 2 => 6, _ => 8 };
+                        }
+                    }
+                }
+            }
+            if presc == 0 { presc = 2; }
+            let mut ppre: u64 = 1;
+            for slot in &sys.p.peripherals {
+                let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
+                if let Some(r) = b.as_any_mut().downcast_mut::<crate::peripherals::rcc::Rcc>() {
+                    ppre = r.apb2_pre_div().max(1);
+                }
+            }
+            self.clk_div = presc * ppre;
+            return;
+        }
         let ccr = sys.p.read(sys, 0x4001_2304, 4);
         let presc: u64 = match (ccr >> 16) & 3 { 0 => 2, 1 => 4, 2 => 6, _ => 8 };
         let cfgr = sys.p.read(sys, 0x4002_3808, 4);
@@ -635,6 +681,11 @@ impl Adc {
                     // JSWSTART is edge-consumed (silicon clears the start
                     // condition once the sequence launches); JAUTO stays
                     // level (every regular conversion re-triggers).
+                    // JSWSTART (CR2 bit22) is HW-cleared at launch
+                    // (RM0090 §13.13.5) — clear the stored level too, so
+                    // a guest re-trigger write (bit22=1, no explicit
+                    // drop; BF shape) sees a fresh 0->1 edge.
+                    self.cr2 &= !(1 << 22);
                     if !jauto {
                         self.jsw_was_set = false;
                     }
@@ -840,6 +891,31 @@ mod tests {
     use crate::system::{adc_set_override, adc_clear_override, INSTRUCTION_COUNT};
     use std::sync::atomic::Ordering;
 
+    // MMIO-fuzz regression pin (AGENTS §280): adc_snapshot runs inside
+    // an ADC slot's own dispatch (its RefCell held) — it must skip the
+    // contended slot (try_borrow), never panic "already borrowed".
+    #[test]
+    fn adc_snapshot_skips_borrowed_slot() {
+        let sys = crate::system::test_dummy_system();
+        let mut idx = None;
+        for (i, s) in sys.p.peripherals.iter().enumerate() {
+            if let Ok(mut b) = s.peripheral.try_borrow_mut() {
+                if b.as_any_mut().downcast_mut::<Adc>().is_some_and(|a| a.name == "ADC1") {
+                    idx = Some(i);
+                }
+            }
+        }
+        let idx = idx.expect("ADC1 slot on the default map");
+        let borrowed = sys.p.peripherals[idx].peripheral.try_borrow_mut();
+        assert!(borrowed.is_ok());
+        assert_eq!(AdcCommon::adc_snapshot(&sys, "ADC1"), None,
+            "contended ADC1 skipped, no panic");
+        assert!(AdcCommon::adc_snapshot(&sys, "ADC2").is_some(),
+            "uncontended ADC2 still snapshots");
+        drop(borrowed);
+        assert!(AdcCommon::adc_snapshot(&sys, "ADC1").is_some());
+    }
+
     // Injected group: JSWSTART edge runs the JL-length sequence
     // (JL=1 converts JSQ3 then JSQ4 — RM0090 §13.13.12), JDR holds
     // sample-JOFR offset sign-extended, JSTRT+JEOC latch; JDR reads
@@ -885,6 +961,37 @@ mod tests {
         adc.read(&sys, 0x08);
         assert_eq!(adc.read(&sys, 0x3C), 0x100, "JDR1 sample");
         assert_eq!(adc.read(&sys, 0x00) & 0xC, 0, "JSTRT+JEOC clear after drain");
+        adc_clear_override("ADC1", 7);
+    }
+
+    // JSWSTART HW-clear law (RM0090 §13.13.5: JSWSTART is set by
+    // software and cleared by hardware when the injected conversion
+    // starts): a guest that re-triggers by writing CR2 with bit22=1
+    // again (full write or RMW — BF 4.5.1 STM32F405 shape, no
+    // explicit drop first) must launch a fresh sequence. Pre-fix the
+    // level stayed set in CR2 readback forever, so the second write
+    // saw no 0->1 edge and JEOC never re-latched (guest poll spins).
+    #[test]
+    fn jswstart_retrigger_without_drop_relaunches_injected() {
+        let sys = crate::system::test_dummy_system();
+        let mut boxed = Adc::new("ADC1").unwrap();
+        let adc = boxed.as_any_mut().downcast_mut::<Adc>().unwrap();
+        adc_set_override("ADC1", 7, 0x100);
+        adc.write(&sys, 0x38, 7 << 15); // JL=0: single channel JSQ4=7
+        adc.write(&sys, 0x08, (1 << 22) | 1); // JSWSTART edge
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_ne!(adc.read(&sys, 0x00) & 0xC, 0, "JSTRT+JEOC latched (first run)");
+        assert_eq!(adc.read(&sys, 0x3C), 0x100, "JDR1 sample (first run)");
+        assert_eq!(adc.read(&sys, 0x00) & 0xC, 0, "JEOC clear after drain");
+        // HW-clear: bit22 reads back 0 after launch.
+        assert_eq!(adc.read(&sys, 0x08) & (1 << 22), 0, "JSWSTART HW-cleared in CR2 readback");
+        // Re-trigger with NO drop: same full CR2 write again.
+        adc.write(&sys, 0x08, (1 << 22) | 1);
+        INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        adc.read(&sys, 0x08);
+        assert_ne!(adc.read(&sys, 0x00) & 0xC, 0, "JSTRT+JEOC latched (retrigger, no drop)");
+        assert_eq!(adc.read(&sys, 0x3C), 0x100, "JDR1 sample (retrigger)");
         adc_clear_override("ADC1", 7);
     }
 
@@ -1357,6 +1464,55 @@ mod tests {
         assert_ne!(cr_kick & (1 << 31), 0, "ADCAL reads set right after kick");
         assert_eq!(cr_done & (1 << 31), 0, "ADCAL auto-clears after calibration window");
         assert_ne!(cr_done & 1, 0, "ADEN still set after calibration");
+    }
+
+    // H7 new-layout clk_div (Pixhawk6X AnalogIn flood, .pw-scratch/ardep1):
+    // refresh_clk_div read F4-absolute CCR/CFGR seats (0x40012304/
+    // 0x40023808) which bare-read 0 on H7 maps, pinning clk_div=2 while
+    // silicon runs PRESC(/4, CCR[21:18]=0011) x APB2(/4) = 16. A 15-cycle
+    // conversion therefore takes 240 SYSCLK cycles, not 30: at +100 cycles
+    // EOC must still be clear. Pre-fix it sets (100 >= 30) -> red.
+    #[test]
+    fn h7_clk_div_scales_with_presc_and_ppre2() {
+        use std::sync::atomic::Ordering;
+        let p = crate::peripherals::Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        let sys = crate::system::test_system_with_peripherals(p);
+        let adc1 = 0x4002_2000u32; // ADC1 (H7 SVD)
+        let common = 0x4002_2300u32; // ADC12_Common
+        let rcc = 0x5802_4400u32; // RCC (H7 SVD)
+        let tick = |sys: &crate::system::System| {
+            let slot = sys.p.peripherals.iter().find(|s| s.start == adc1).unwrap();
+            slot.peripheral.borrow_mut().tick(sys);
+        };
+        // PRESC=/4: CCR PRESC[21:18]=0011 (RM0433).
+        sys.p.write(&sys, common + 0x08, 4, 3 << 18);
+        // D1CFGR: D1CPRE=/2 (bits[11:8]=1000); D2CFGR: D2PPRE2=/4
+        // (bits[10:8]=100). APB2 divider = 2*4 = 8 (SVD seats).
+        sys.p.write(&sys, rcc + 0x18, 4, 8 << 8);
+        sys.p.write(&sys, rcc + 0x1C, 4, 4 << 8);
+        // ADC1: SMP1=0 (code 0), SQR1 L=0/SQ1=0, CR ADEN then ADSTART.
+        sys.p.write(&sys, adc1 + 0x10, 4, 0);
+        sys.p.write(&sys, adc1 + 0x30, 4, 0);
+        sys.p.write(&sys, adc1 + 0x08, 4, 1); // ADEN
+        tick(&sys); // refresh clk_div at new seats
+        sys.p.write(&sys, adc1 + 0x08, 4, 1 | (1 << 2)); // ADEN|ADSTART
+        tick(&sys);
+        let _ = sys.p.read(&sys, adc1 + 0x40, 4); // DR read clears any catch-up EOC from the ADEN tick
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        // Silicon conv time = 15 ADC cycles x PRESC4 x APBdiv8 = 480.
+        crate::system::INSTRUCTION_COUNT.fetch_add(400, Ordering::Relaxed);
+        tick(&sys);
+        let isr_early = sys.p.read(&sys, adc1 + 0x00, 4);
+        crate::system::INSTRUCTION_COUNT.fetch_add(400, Ordering::Relaxed);
+        tick(&sys);
+        let isr_late = sys.p.read(&sys, adc1 + 0x00, 4);
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+        assert_eq!(isr_early & (1 << 2), 0, "H7 EOC must wait out PRESCxPPRE2-scaled conversion (ISR={isr_early:#x})");
+        assert_ne!(isr_late & (1 << 2), 0, "H7 EOC sets once the scaled conversion elapses (ISR={isr_late:#x})");
     }
 }
 

@@ -273,6 +273,13 @@ impl Peripherals {
         }
     }
 
+    /// Claimed slot `(start, end)` ranges (exclusive end), in slot
+    /// order. Enumeration surface for the MMIO fuzz harness
+    /// (`tests/mmio_fuzz.rs`); harmless additive getter.
+    pub fn slot_ranges(&self) -> Vec<(u32, u32)> {
+        self.peripherals.iter().map(|s| (s.start, s.end)).collect()
+    }
+
     /// Mark the PWR peripheral as having woken from low-power (sets CSR WUF).
     /// Called by the emulator when the core resumes after a WFI/WFE halt.
     /// Whether the last CDR read returned a latched simultaneous pair
@@ -337,6 +344,13 @@ impl Peripherals {
         // system handle available via with_dac's caller. DAC takes none,
         // so call the inherent method directly (no sys borrow games).
         self.with_dac(|u| u.hw_trigger(ch, src, dma_staged));
+    }
+
+    /// Routed timer-TRGO trigger arrival (TIM6/8/7/5/2/4 update pulses
+    /// fan out here from `tim::route_trgo`): staged-sample state comes
+    /// from the DAC's own DHR-write flags.
+    pub fn dac_hw_trigger_routed(&self, ch: u8, src: u8) {
+        self.with_dac(|u| u.hw_trigger_routed(ch, src));
     }
 
     /// DMAUDR underrun latched for DAC channel `ch` (scope probe).
@@ -498,6 +512,109 @@ impl Peripherals {
         self.with_i2c(base, |u| u.arm_arb_loss());
     }
 
+    /// RX-DMA readiness at a peripheral-read DMA source address: Some
+    /// slot-typed check — true only when `peri_addr` is an I2C DR seat
+    /// whose instance reports `rx_dma_ready_at` (DMAEN live, master-read
+    /// phase, synchronous slave; see i2c.rs). The memory owner's
+    /// in-step drain (cpu/mem.rs `service_sync_dma`) keys on this so
+    /// I2C RX beats are consumed at request time (silicon DMA
+    /// arbitration), not at the JS step-end drain.
+    pub fn i2c_rx_dma_ready(&self, peri_addr: u32) -> bool {
+        self.i2c_dr_seat_ready(peri_addr).unwrap_or(false)
+    }
+
+    /// SDIO TX-FIFO DMA readiness at a FIFO port address: Some(state)
+    /// iff `peri_addr` is exactly an SDIO/SDMMC instance's FIFO port
+    /// (base+0x80); state 0 = wire window open (hold), 1 = window
+    /// elapsed (in-step drain may complete), 2 = legacy (JS drain).
+    /// See Sdio::tx_dma_ready_state. The memory owner's in-step drain
+    /// (cpu/mem.rs `service_sync_dma`) keys on state 1 so TX DMA TC +
+    /// DATAEND pend at wire time inside a step, not at the JS
+    /// step-end boundary (§285 residuals); the JS drain's gate holds
+    /// state-0 transfers so it cannot TC early (fallback for TB /
+    /// deliver-off slices, which never see the in-step boundary).
+    pub fn sdio_fifo_tx_state_at(&self, peri_addr: u32) -> Option<i32> {
+        for slot in &self.peripherals {
+            if peri_addr >= slot.start && peri_addr < slot.end {
+                if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                    if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>() {
+                        if peri_addr == u.fifo_port() {
+                            return Some(u.tx_dma_ready_state());
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// True iff `peri_addr` is an SDIO FIFO port whose TX wire window
+    /// has elapsed (state 1) — the in-step drain predicate.
+    pub fn sdio_tx_dma_due(&self, peri_addr: u32) -> bool {
+        self.sdio_fifo_tx_state_at(peri_addr) == Some(1)
+    }
+
+    /// Latch DATAEND for the SDIO instance owning `peri_addr` (called
+    /// by the in-step drain right after mark_dma_completed's TC note,
+    /// silicon order TC -> DATAEND at the same instruction boundary).
+    pub fn sdio_poll_data_done_at(&self, peri_addr: u32) {
+        for slot in &self.peripherals {
+            if peri_addr >= slot.start && peri_addr < slot.end {
+                if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                    if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>() {
+                        if peri_addr == u.fifo_port() {
+                            u.poll_data_done_now(&crate::sys());
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /// Recompute the in-step SDIO drain hint after a drain pass: the
+    /// earliest future wire window among armed TX transfers; an
+    /// elapsed-but-undrained window (restricted transfer shape the
+    /// Rust drain skipped, or a JS/TB-drained transfer whose DATAEND
+    /// poll is still owed) retries in 1024 instructions instead of
+    /// spinning the due check every 16. u64::MAX when nothing armed.
+    pub fn sdio_next_tx_due_at(&self) -> u64 {
+        use crate::system::instruction_count;
+        let now = instruction_count();
+        let mut next = u64::MAX;
+        for slot in &self.peripherals {
+            let Ok(mut b) = slot.peripheral.try_borrow_mut() else { continue };
+            if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::sdio::Sdio>() {
+                if let Some(due) = u.tx_next_due_at() {
+                    let at = if due > now { due } else { now.wrapping_add(1024) };
+                    next = next.min(at);
+                }
+            }
+        }
+        next
+    }
+
+    /// Slot-typed I2C DR-seat readiness for the JS drain gate:
+    /// Some(ready) iff `peri_addr` is an I2C RX data seat on this map
+    /// (classic DR / WB RXDR), None otherwise (not an I2C seat — the
+    /// JS gate must not hold those transfers).
+    pub fn i2c_dr_seat_ready(&self, peri_addr: u32) -> Option<bool> {
+        for slot in &self.peripherals {
+            if peri_addr >= slot.start && peri_addr < slot.end {
+                let mut b = slot.peripheral.borrow_mut();
+                if let Some(u) = b.as_any_mut().downcast_mut::<crate::peripherals::i2c::I2c>() {
+                    let off = peri_addr - slot.start;
+                    if u.is_dr_offset(off) {
+                        return Some(u.rx_dma_ready_at(off));
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     /// Run a closure on the SPI peripheral with the given base address.
     fn with_spi<R>(&self, base: u32, f: impl FnOnce(&mut crate::peripherals::spi::Spi) -> R) -> Option<R> {
         for slot in &self.peripherals {
@@ -546,7 +663,8 @@ impl Peripherals {
         self.with_usart(base, |u| u.fault_rx(fe, pe));
     }
 
-    /// Queued TX length of the USART at `base` (scope probe for CTSE-hold).
+    /// Cumulative emitted TX count of the USART at `base` (scope probe
+    /// for CTSE-hold deltas; bytes are not retained — see usart.rs).
     pub fn uart_tx_len(&self, base: u32) -> usize {
         self.with_usart(base, |u| u.tx_len()).unwrap_or(0)
     }
@@ -1377,6 +1495,33 @@ impl Peripherals {
         true
     }
 
+    /// Fast FPU/MVE access gate: (CPACR-full, FPEXC.EN, FPCCR.USER-bit)
+    /// read straight from the model fields — observably identical to
+    /// the three MMIO reads the decoder used to issue per FP
+    /// instruction (CPACR via Scb::cpacr_view on the executing core's
+    /// SCB cell, FPCCR/FPEXC.EN from the Fpu slot found by binary
+    /// search instead of a linear slot scan). Defaults on a slot miss
+    /// match the MMIO reads of unmapped space (FPEXC.EN=true per
+    /// fpu_fpexc_en, FPCCR=0). USER bit 1 is outside the NS
+    /// SECURE_ONLY view mask, so the live field equals the MMIO read
+    /// for this bit.
+    pub fn fpu_gate_fast(&self) -> (bool, bool, bool) {
+        let cpacr = if crate::system::current_core() == 1 {
+            self.scb2.borrow().cpacr_view()
+        } else {
+            self.scb.borrow().cpacr_view()
+        };
+        let cpacr_ok = cpacr & 0x00F0_0000 == 0x00F0_0000;
+        let (fpexc_en, user_bit) = match Self::get_peripheral(&self.peripherals, 0xE000_EF34) {
+            Some(p) => match p.peripheral.borrow_mut().as_any_mut().downcast_mut::<Fpu>() {
+                Some(f) => (f.fpexc_en(), f.fpccr() & 2 != 0),
+                None => (true, false),
+            },
+            None => (true, false),
+        };
+        (cpacr_ok, fpexc_en, user_bit)
+    }
+
     pub fn set_fpu_fpexc_en(&self, v: bool) {
         for slot in &self.peripherals {
             if slot.start == 0xE000_EF34 {
@@ -1830,6 +1975,16 @@ impl Peripherals {
                 || device.name.starts_with("STM32F415")
             {
                 nvic_irq_count.max(87)
+            } else if device.name.starts_with("STM32F427") {
+                // F427 explicit-seat floor: its ST SVD lists the
+                // SAI1 and DMA2D blocks but omits their interrupt
+                // entries (CMSIS stm32f427xx.h: SAI1=87, DMA2D=90),
+                // so the census tops at SPI6=86 (count 87) and the
+                // per-map gate would drop both pends. Silicon
+                // implements through DMA2D=90: floor 91 (F439 cites
+                // the same CMSIS seats but its SVD lists them, so
+                // its census already reaches 91 — same §244 class).
+                nvic_irq_count.max(91)
             } else { nvic_irq_count };
             peripherals.nvic.borrow_mut().set_irq_count(nvic_irq_count);
             peripherals.nvic2.borrow_mut().set_irq_count(nvic_irq_count);
@@ -2158,7 +2313,16 @@ impl Peripherals {
                 .or_else(|| Stir::new(name))
                 .or_else(|| Ipcc::new(name))
                 .or_else(|| Hsem::new(name))
-                .or_else(|| Comp::new(name))
+                // STM32U031 names its COMP block bare "COMP1" at the
+                // G0-family base 0x40010200: claim it as Comp (U0
+                // flip below) — H7 COMP1 blocks (0x58003800, SR/CFGR
+                // registers) stay with CompH7.
+                .or_else(|| if name.as_str() == "COMP1"
+                    && (p.base_address as u32) == 0x4001_0200 {
+                    Comp::new("COMP")
+                } else {
+                    Comp::new(name)
+                })
                 .or_else(|| CompH7::new(name))
                 .or_else(|| Lptim::new(name))
                 .or_else(|| Pka::new(name))
@@ -3003,6 +3167,7 @@ impl Peripherals {
             }
             let mut rcc_bases: Vec<u32> = Vec::new();
             let mut rcc_wb0_bases: Vec<u32> = Vec::new();
+            let mut rcc_u0_bases: Vec<u32> = Vec::new();
             let mut rcc_u5_bases: Vec<u32> = Vec::new();
             let mut rcc_h5_bases: Vec<u32> = Vec::new();
             let mut hsi48_bases: Vec<u32> = Vec::new();
@@ -3037,8 +3202,29 @@ impl Peripherals {
                         rcc_wb0_bases.push(p.base_address as u32);
                     }
                     // HSI48 CRRCR@0x98 exists on G4 (RCC_CRRCR) and L432
-                    // (CRRCR) maps only — WB55/L476 have no register at
-                    // 0x98. svd_has_reg tolerates the RCC_ prefix.
+                    // (CRRCR) maps by SVD census; WB55 silicon has it
+                    // too (CMSIS stm32wb55xx.h RCC struct; Zephyr
+                    // nucleo_wb55rg polls HSI48RDY in clock init) but
+                    // the in-tree SVD omits the register (gap
+                    // CSR@0x94 -> HSECR@0x9C) — seat it explicitly,
+                    // keyed on wb_family (IPCC present: WB55-unique
+                    // among wb-layout maps; L476 truly has none).
+                    // svd_has_reg tolerates the RCC_ prefix.
+                    if svd_has_reg(resolved, "CRRCR") || wb_family {
+                        hsi48_bases.push(p.base_address as u32);
+                    }
+                } else if p.name == "RCC" && svd_has_reg(resolved, "DBGCFGR") {
+                    // STM32U0: RCC_DBGCFGR present (U0-unique across the
+                    // SVD census — stm32u031.svd only; G0/G4/WB spell no
+                    // DBGCFGR). Seats are the WB offset map (CR@0x00
+                    // CFGR@0x08 ... BDCR@0x90 CSR@0x94 CRRCR@0x98) but
+                    // ENR/RSTR arms must store verbatim (U0-only enable
+                    // bits) — see Rcc::set_u0_layout. Placed ahead of
+                    // the G0 CRRCR predicate in the F1 block below
+                    // (U031 also carries RCC_CRRCR, which would
+                    // mis-seat it as G0 there — excluded there too).
+                    rcc_bases.push(p.base_address as u32);
+                    rcc_u0_bases.push(p.base_address as u32);
                     if svd_has_reg(resolved, "CRRCR") {
                         hsi48_bases.push(p.base_address as u32);
                     }
@@ -3136,6 +3322,13 @@ impl Peripherals {
                             .downcast_mut::<rcc::Rcc>()
                         {
                             r.set_wb0_layout(true);
+                        }
+                    }
+                    if rcc_u0_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_u0_layout(true);
                         }
                     }
                     if hsi48_bases.contains(&slot.start) {
@@ -3315,6 +3508,7 @@ impl Peripherals {
             let mut rcc_f1_bases: Vec<u32> = Vec::new();
             let mut rcc_f3_bases: Vec<u32> = Vec::new();
             let mut rcc_g0_bases: Vec<u32> = Vec::new();
+            let mut rcc_l0_bases: Vec<u32> = Vec::new();
             let mut rcc_hsi48_bases: Vec<u32> = Vec::new();
             let mut tim1_bases: Vec<u32> = Vec::new();
             for p in &device.peripherals {
@@ -3334,9 +3528,15 @@ impl Peripherals {
                 }
                 // BRR present (F0/G0 GPIO @0x28; F4 blocks define no
                 // BRR) — see Gpio::set_has_brr. Family-wide on any
-                // match, like the F1 GPIO flip above.
+                // match, like the F1 GPIO flip above. U0/C0 SVDs
+                // prefix the register (GPIOA_BRR) — accept the
+                // _BRR suffix too (silicon-true wherever defined).
                 if p.name.starts_with("GPIO")
-                    && svd_has_reg_f1(resolved, "BRR")
+                    && (svd_has_reg_f1(resolved, "BRR")
+                        || resolved.registers().any(|reg| match reg {
+                            MaybeArray::Single(r) => r.name.ends_with("_BRR"),
+                            MaybeArray::Array(r, _) => r.name.ends_with("_BRR"),
+                        }))
                 {
                     gpio_has_brr = true;
                 }
@@ -3374,12 +3574,51 @@ impl Peripherals {
                 // reseat pin, 2026-12-15: g0_read swallowed CR/CFGR1).
                 // RCC_CSICFGR is H5-unique (h563/h573 only) and H5
                 // takes h5_layout in the WB block above.
+                // C0 inclusion: stm32c031.svd RCC seats are the G0 map
+                // verbatim (CFGR@0x08, ENRs@0x34+, CSR1@0x5C = BDCR
+                // fields, CSR2@0x60 = CSR fields) but carries no
+                // RCC_CRRCR/PLLCFGR — RCC_CSR1 is C0-unique in the
+                // census. EXCLUSION 3: U0 also carries RCC_CRRCR but
+                // RCC_DBGCFGR seats it on the WB map (u0_layout block
+                // above); the g0 dispatch would hijack its APBENR2
+                // seat @0x60 as CSR.
                 if p.name == "RCC"
-                    && svd_has_reg_f1(resolved, "RCC_CRRCR")
+                    && (svd_has_reg_f1(resolved, "RCC_CRRCR")
+                        || svd_has_reg_f1(resolved, "RCC_CSR1")
+                        // STM32G030/G070 SVDs spell RCC registers
+                        // bare (IOPENR/PLLSYSCFGR/APBENR2) and carry
+                        // no RCC_CRRCR (no HSI48 on these dies —
+                        // CMSIS g030/g070 headers agree). The bare
+                        // triple is unique to those two maps in the
+                        // vendor census (L052 has bare IOPENR but
+                        // neither PLLSYSCFGR nor APBENR2).
+                        || (svd_has_reg_f1(resolved, "IOPENR")
+                            && svd_has_reg_f1(resolved, "PLLSYSCFGR")
+                            && svd_has_reg_f1(resolved, "APBENR2")))
                     && !svd_has_reg_f1(resolved, "RCC_APB1ENR1")
+                    && !svd_has_reg_f1(resolved, "APB1ENR1")
                     && !svd_has_reg_f1(resolved, "RCC_CSICFGR")
+                    && !svd_has_reg_f1(resolved, "RCC_DBGCFGR")
                 {
                     rcc_g0_bases.push(p.base_address as u32);
+                }
+                // STM32L0 RCC: bare CICR+CRRCR+ICSCR (stm32l052.svd
+                // signature). Exclusions keep every other bare-name
+                // match off: H7/L4/L5/WB55 carry APB1ENR1 (bare or
+                // RCC_-prefixed) and H7 carries PLL1DIVR; G030/G070
+                // (bare CICR+ICSCR) carry no CRRCR. L052 is the only
+                // remaining match in the vendor census.
+                // See Rcc::set_l0_layout.
+                if p.name == "RCC"
+                    && svd_has_reg_f1(resolved, "CICR")
+                    && svd_has_reg_f1(resolved, "CRRCR")
+                    && svd_has_reg_f1(resolved, "ICSCR")
+                    && !svd_has_reg_f1(resolved, "APB1ENR1")
+                    && !svd_has_reg_f1(resolved, "RCC_APB1ENR1")
+                    && !svd_has_reg_f1(resolved, "PLL1DIVR")
+                    && !svd_has_reg_f1(resolved, "RCC_PLL1DIVR")
+                {
+                    rcc_l0_bases.push(p.base_address as u32);
                 }
                 // STM32F0 RCC_CR2 (HSI48ON@16/HSI48RDY@17): the F303
                 // SVD omits CR2 entirely, so CR2 presence separates
@@ -3392,7 +3631,7 @@ impl Peripherals {
                     rcc_hsi48_bases.push(p.base_address as u32);
                 }
             }
-            if f1_gpio || gpio_has_brr || !rcc_f1_bases.is_empty() || !rcc_f3_bases.is_empty() || !rcc_g0_bases.is_empty() || !rcc_hsi48_bases.is_empty() {
+            if f1_gpio || gpio_has_brr || !rcc_f1_bases.is_empty() || !rcc_f3_bases.is_empty() || !rcc_g0_bases.is_empty() || !rcc_l0_bases.is_empty() || !rcc_hsi48_bases.is_empty() {
                 for slot in &mut peripherals.peripherals {
                     if f1_gpio {
                         if let Some(g) = slot.peripheral.borrow_mut().as_any_mut()
@@ -3413,6 +3652,13 @@ impl Peripherals {
                             .downcast_mut::<rcc::Rcc>()
                         {
                             r.set_hsi48_layout(true);
+                        }
+                    }
+                    if rcc_l0_bases.contains(&slot.start) {
+                        if let Some(r) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<rcc::Rcc>()
+                        {
+                            r.set_l0_layout(true);
                         }
                     }
                     if rcc_g0_bases.contains(&slot.start) {
@@ -3464,11 +3710,18 @@ impl Peripherals {
                 };
                 // Digitless "LPTIM" (F413) is excluded: its SVD block
                 // misfiles I2C3_EV/ER interrupts (CMSIS seat 97 kept).
+                // The STM32L052 digitless block instead lists its true
+                // LPTIM1 vector (13) — admit it when the interrupt
+                // name itself says LPTIM (the F413 misfile does not).
                 if p.name != "LPTIM1" && p.name != "LPTIM2" && p.name != "LPTIM3"
-                    && p.name != "LPTIM4" && p.name != "LPTIM5" && p.name != "LPTIM6" {
+                    && p.name != "LPTIM4" && p.name != "LPTIM5" && p.name != "LPTIM6"
+                    && p.name != "LPTIM" {
                     continue;
                 }
                 if let Some(intr) = p.interrupt.first() {
+                    if p.name == "LPTIM" && !intr.name.contains("LPTIM") {
+                        continue;
+                    }
                     lptim_irqs.push((p.base_address as u32, intr.value as i32));
                 }
             }
@@ -3492,9 +3745,18 @@ impl Peripherals {
                         MaybeArray::Array(_, _) => continue,
                     };
                     if p.name == "RCC"
-                        && has_reg(p, "RCC_CRRCR")
+                        && ((has_reg(p, "RCC_CRRCR")
                         && !has_reg(p, "RCC_APB1ENR1")
-                        && !has_reg(p, "RCC_CSICFGR")
+                        && !has_reg(p, "RCC_CSICFGR"))
+                        // G030/G070 bare-name RCC (no RCC_CRRCR) —
+                        // same key as the RCC g0 predicate above;
+                        // their SVDs likewise declare no LPTIM
+                        // interrupts (CMSIS g070: TIM6_DAC_LPTIM1=17,
+                        // TIM7_LPTIM2=18).
+                        || (has_reg(p, "IOPENR")
+                        && has_reg(p, "PLLSYSCFGR")
+                        && has_reg(p, "APBENR2")
+                        && !has_reg(p, "APB1ENR1")))
                     {
                         is_g0 = true;
                     }
@@ -3683,37 +3945,45 @@ impl Peripherals {
             }
         }
 
-        // DMA2D IRQ override (SPDIFRX pattern, SDMMC1-class gated):
-        // the vector differs per family — F429/F469 guests vector
-        // DMA2D at CMSIS 56 (their ST SVDs list 90, so the SVD value
-        // must NOT be applied there), while SDMMC1-class maps
-        // (F746/F7/H7 SVD=90, N6=60, U5=118) match their SVDs. Maps
-        // claiming SDMMC1 take the SVD value; F4 SDIO maps keep 56.
+        // DMA2D IRQ override (SPDIFRX pattern): the vector differs
+        // per family — F4/F7/H7 = 90, N6 = 60, U5 = 118 per their
+        // SVDs. Correction to the §208 lane's SDMMC1 gate (which
+        // kept the model default 56 on F4 SDIO maps): both CMSIS
+        // header copies on disk (Arduino STM32F4xx Device
+        // stm32f427/429/437/439/469/479xx.h) define DMA2D_IRQn = 90
+        // on every F4 DMA2D chip, agreeing with the SVDs — 56 is
+        // DMA2_Stream0's seat. The SVD value therefore applies on
+        // every map that lists one. F427's SVD names the DMA2D
+        // block but omits its interrupt entry (the only such map
+        // in the 49-SVD census): CMSIS stm32f427xx.h seats it at
+        // 90, applied as the SDIO-class (F4) fallback below.
         {
-            let has_sdmmc1 = device.peripherals.iter().any(|p| matches!(p,
-                MaybeArray::Single(p) if p.name == "SDMMC1"));
-            if has_sdmmc1 {
-                let mut dma2d_irqs: Vec<(u32, i32)> = Vec::new();
-                for p in &device.peripherals {
-                    let p = match p {
-                        MaybeArray::Single(p) => p,
-                        MaybeArray::Array(_, _) => continue,
-                    };
-                    if p.name != "DMA2D" {
-                        continue;
-                    }
-                    if let Some(intr) = p.interrupt.first() {
-                        dma2d_irqs.push((p.base_address as u32, intr.value as i32));
-                    }
+            let has_sdio = device.peripherals.iter().any(|p| matches!(p,
+                MaybeArray::Single(p) if p.name == "SDIO"));
+            let mut dma2d_seats: Vec<(u32, i32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name != "DMA2D" {
+                    continue;
                 }
-                if !dma2d_irqs.is_empty() {
-                    for slot in &mut peripherals.peripherals {
-                        if let Some(&(_, irq)) = dma2d_irqs.iter().find(|&&(b, _)| b == slot.start) {
-                            if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
-                                .downcast_mut::<dma2d::Dma2d>()
-                            {
-                                d.set_irq(irq);
-                            }
+                match p.interrupt.first() {
+                    Some(intr) => dma2d_seats.push((p.base_address as u32, intr.value as i32)),
+                    None if has_sdio => {
+                        dma2d_seats.push((p.base_address as u32, 90));
+                    }
+                    None => {}
+                }
+            }
+            if !dma2d_seats.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if let Some(&(_, irq)) = dma2d_seats.iter().find(|&&(b, _)| b == slot.start) {
+                        if let Some(d) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<dma2d::Dma2d>()
+                        {
+                            d.set_irq(irq);
                         }
                     }
                 }
@@ -3753,6 +4023,21 @@ impl Peripherals {
                     }
                 }
             }
+            // L052: the SVD CRS block (@0x40006C00) lists NO interrupt,
+            // so the WB-seat default 42 would pend the wrong vector.
+            // CMSIS stm32l052xx.h seats RCC_CRS_IRQn = 4 (shared RCC+CRS
+            // vector, RM0376). Device-gated like the SPI456 slots (§244).
+            if device.name.starts_with("STM32L052") {
+                for slot in &mut peripherals.peripherals {
+                    if slot.start == 0x4000_6C00 {
+                        if let Some(c) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<crs::Crs>()
+                        {
+                            c.set_irq(4);
+                        }
+                    }
+                }
+            }
         }
 
         // SDMMC2 IRQ override (LPTIM pattern): the H743 SVD derives
@@ -3781,6 +4066,20 @@ impl Peripherals {
                             sd.set_irq(crate::peripherals::sdio::SDMMC2_IRQ);
                         }
                     }
+                }
+            }
+        }
+
+        // SDIO/SDMMC base registration (TX DMA-TC-before-DATAEND gate,
+        // sdio.rs): every claimed Sdio slot learns its peripheral base
+        // (FIFO port = base+0x80; family DMAEN bit derived in set_base).
+        {
+            for slot in &mut peripherals.peripherals {
+                if let Some(sd) = slot.peripheral.borrow_mut().as_any_mut()
+                    .downcast_mut::<sdio::Sdio>()
+                {
+                    let b = slot.start;
+                    sd.set_base(b);
                 }
             }
         }
@@ -3943,7 +4242,9 @@ impl Peripherals {
             }
             let mut f3_syscfg = false;
             let mut f0_syscfg = false;
+            let mut l0_syscfg = false;
             let mut comp_g0_bases: Vec<u32> = Vec::new();
+            let mut comp_u0_bases: Vec<u32> = Vec::new();
             let mut comp_g4_bases: Vec<(u32, usize)> = Vec::new(); // (base, CSR census)
             let mut exti_f3_bases: Vec<u32> = Vec::new();
             let mut usb_irqs: Vec<(u32, i32, i32)> = Vec::new();
@@ -3965,8 +4266,18 @@ impl Peripherals {
                     // STM32F0 SYSCFG_COMP: packed COMP_CSR word @+0x1C
                     // (COMP1 low half, COMP2 high half) — syscfg.rs
                     // f0_layout decode. Distinct from the F3
-                    // SYSCFG_COMP_OPAMP name above.
-                    f0_syscfg = true;
+                    // SYSCFG_COMP_OPAMP name above. Keyed on the
+                    // COMP_CSR register itself: the STM32L052 block
+                    // shares the SYSCFG_COMP name but carries
+                    // full-word COMP1_CSR@0x18/COMP2_CSR@0x1C (L0
+                    // law, syscfg.rs l0_layout) — the name alone
+                    // seated it on the F0 packed decode.
+                    if svd_reg_named(resolved, "COMP_CSR") {
+                        f0_syscfg = true;
+                    }
+                    if svd_reg_named(resolved, "COMP1_CSR") {
+                        l0_syscfg = true;
+                    }
                 }
                 if p.name == "COMP"
                     && svd_field_named(resolved, "COMP1_CSR", "BLANKSEL")
@@ -3976,6 +4287,15 @@ impl Peripherals {
                     // blocks carry COMP_C1CSR and are claimed by the
                     // arm below; WB/L4 say BLANKING + INMESEL).
                     comp_g0_bases.push(base);
+                }
+                if p.name == "COMP1"
+                    && svd_field_named(resolved, "COMP1_CSR", "BLANKSEL")
+                {
+                    // U0 COMP law (STM32U031 "COMP1" block): same
+                    // BLANKSEL field name, U0 pin tables (comp.rs
+                    // u0_layout). H7 COMP1 blocks carry SR/CFGR
+                    // registers (no COMP1_CSR) and never fire here.
+                    comp_u0_bases.push(base);
                 }
                 if p.name == "COMP" && svd_reg_named(resolved, "COMP_C1CSR") {
                     // CSR census: max COMP_CnCSR index + 1 (G474=7,
@@ -3998,7 +4318,7 @@ impl Peripherals {
                 if p.name == "EXTI" && svd_reg_named(resolved, "IMR2") {
                     exti_f3_bases.push(base);
                 }
-                if p.name == "USB_FS" {
+                if p.name == "USB_FS" || p.name == "USB_FS_device" {
                     let mut hp = crate::peripherals::usb_wb::USB_WB_HP_IRQ;
                     let mut lp = crate::peripherals::usb_wb::USB_WB_LP_IRQ;
                     for intr in &p.interrupt {
@@ -4034,6 +4354,9 @@ impl Peripherals {
             if f0_syscfg {
                 peripherals.syscfg.borrow_mut().set_f0_layout(true);
             }
+            if l0_syscfg {
+                peripherals.syscfg.borrow_mut().set_l0_layout(true);
+            }
             let exti_f3 = f3_syscfg && !exti_f3_bases.is_empty();
             let exti_g4 = !comp_g4_bases.is_empty() && !exti_f3_bases.is_empty();
             for slot in &mut peripherals.peripherals {
@@ -4054,6 +4377,12 @@ impl Peripherals {
                     if let Some(c) = slot.peripheral.borrow_mut().as_any_mut()
                         .downcast_mut::<comp::Comp>() {
                         c.set_g0_layout(true);
+                    }
+                }
+                if comp_u0_bases.contains(&slot.start) {
+                    if let Some(c) = slot.peripheral.borrow_mut().as_any_mut()
+                        .downcast_mut::<comp::Comp>() {
+                        c.set_u0_layout(true);
                     }
                 }
                 if exti_g4 && exti_f3_bases.contains(&slot.start) {
@@ -4136,8 +4465,18 @@ impl Peripherals {
                     && !svd_has_reg_l4(resolved, "SMPSCR")
                 {
                     rcc_l4_bases.push(p.base_address as u32);
-                    // L432 carries CRRCR@0x98 (HSI48); L476 does not.
-                    if svd_has_reg_l4(resolved, "CRRCR") {
+                    // L432 carries CRRCR@0x98 (HSI48); L476 does not
+                    // (CMSIS stm32l476xx.h has no CRRCR/HSI48 —
+                    // RCC_TypeDef ends at CSR@0x94). STM32L496 silicon
+                    // HAS CRRCR@0x98 (CMSIS stm32l496xx.h CRRCR@0x98 +
+                    // RCC_HSI48_SUPPORT) but its ST SVD omits the
+                    // register (WB55-class omission, §271) — seat by
+                    // device name. Espruino's L496GDiscovery build
+                    // polls HSI48RDY in clock init and spun forever
+                    // without it.
+                    if svd_has_reg_l4(resolved, "CRRCR")
+                        || device.name.starts_with("STM32L496")
+                    {
                         hsi48_l4_bases.push(p.base_address as u32);
                     }
                 }
@@ -4209,6 +4548,48 @@ impl Peripherals {
                             .downcast_mut::<pwr::Pwr>()
                         {
                             p.set_u5_layout(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // STM32H5 PWR layout (SVD-content based): a PWR block defining
+        // PWR_VOSCR+PWR_VOSSR carries PMCR@0x00 / VOSCR@0x10 /
+        // VOSSR@0x14; the F4 default layout reads +0x10/+0x14 as 0 and
+        // Zephyr H5 clock init's VOSRDY poll never exits. N6 also
+        // spells a VOSCR (at +0x20, packed status, no VOSSR) and is
+        // excluded by the VOSSR key. See pwr.rs h5_layout.
+        {
+            fn has_reg_h5(p: &PeripheralInfo, want: &str) -> bool {
+                p.registers().any(|reg| match reg {
+                    MaybeArray::Single(r) => r.name == want,
+                    MaybeArray::Array(r, _) => r.name == want,
+                })
+            }
+            let mut pwr_h5_bases: Vec<u32> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                if p.name == "PWR"
+                    && has_reg_h5(resolved, "PWR_VOSCR")
+                    && has_reg_h5(resolved, "PWR_VOSSR")
+                {
+                    pwr_h5_bases.push(p.base_address as u32);
+                }
+            }
+            if !pwr_h5_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if pwr_h5_bases.contains(&slot.start) {
+                        if let Some(p) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<pwr::Pwr>()
+                        {
+                            p.set_h5_layout(true);
                         }
                     }
                 }
@@ -4429,7 +4810,15 @@ impl Peripherals {
                     dma_f1_bases.push(p.base_address as u32);
                     // Seats from the block's own interrupt list (or
                     // its derived-from parent's, for derived blocks).
+                    // STM32C031 names the controller bare "DMA" while
+                    // its interrupts carry the DMA1 token
+                    // (DMA1_Channel1=9...): fall back to the DMA1
+                    // token parse (the exact-name arm for WB0's
+                    // "DMA"=17 still fires first via ctrl "DMA").
                     let seats = dma_f1_seats(&device, p, &p.name.clone())
+                        .or_else(|| if p.name == "DMA" {
+                            dma_f1_seats(&device, p, "DMA1")
+                        } else { None })
                         .or_else(|| dma_f1_seats(&device, resolved, &p.name.clone()));
                     if let Some(s) = seats {
                         dma_f1_seat_map.push((p.base_address as u32, s));
@@ -4703,11 +5092,25 @@ impl Peripherals {
         //   else the canonical defaults 41/2. -> Rtc::set_g0_layout.
         {
             fn g0_has_reg(p: &PeripheralInfo, want: &str) -> bool {
+                // EXTI_-prefixed spellings (U0/C0 SVDs: EXTI_RPR1/
+                // EXTI_IMR1) — the grouped EXTI0_1 interrupt check
+                // below still excludes the v8m per-line maps.
                 p.registers().any(|reg| match reg {
-                    MaybeArray::Single(r) => r.name == want,
-                    MaybeArray::Array(r, _) => r.name == want,
+                    MaybeArray::Single(r) => r.name == want
+                        || r.name.strip_prefix("EXTI_") == Some(want),
+                    MaybeArray::Array(r, _) => r.name == want
+                        || r.name.strip_prefix("EXTI_") == Some(want),
                 })
             }
+            // Grouped-EXTI family signature (EXTI0_1 vector present):
+            // gates the RTC_-prefixed spelling acceptance below so
+            // H5/U5/N6 RTC blocks (prefixed, per-line EXTI) keep
+            // their existing treatment.
+            let grouped_exti = device.peripherals.iter().any(|p| match p {
+                MaybeArray::Single(p) if p.name == "EXTI" =>
+                    p.interrupt.iter().any(|i| i.name == "EXTI0_1"),
+                _ => false,
+            });
             let mut exti_g0_bases: Vec<u32> = Vec::new();
             let mut rtc_g0_flips: Vec<(u32, u32, u32)> = Vec::new();
             for p in &device.peripherals {
@@ -4725,8 +5128,13 @@ impl Peripherals {
                             .any(|i| i.name == "EXTI0_1") => {
                         exti_g0_bases.push(p.base_address as u32);
                     }
-                    "RTC" if g0_has_reg(resolved, "ICSR")
-                        && g0_has_reg(resolved, "CR") => {
+                    // RTC_-prefixed spellings (U0/C0/G030: RTC_ICSR/
+                    // RTC_CR) accepted only on grouped-EXTI maps
+                    // (see grouped_exti above) — same seat law.
+                    "RTC" if (g0_has_reg(resolved, "ICSR")
+                            || (grouped_exti && g0_has_reg(resolved, "RTC_ICSR")))
+                        && (g0_has_reg(resolved, "CR")
+                            || (grouped_exti && g0_has_reg(resolved, "RTC_CR"))) => {
                         let ints: &Vec<svd_parser::svd::Interrupt> =
                             if p.interrupt.is_empty() { &resolved.interrupt } else { &p.interrupt };
                         let mut alarm: Option<u32> = None;
@@ -4738,7 +5146,8 @@ impl Peripherals {
                                 alarm = Some(v);
                             } else if int.name.contains("WKUP") {
                                 wakeup = Some(v);
-                            } else if int.name == "RTC_STAMP" || int.name == "RTC" {
+                            } else if int.name == "RTC_STAMP" || int.name == "RTC"
+                                || int.name == "RTC_TAMP" {
                                 shared = Some(v);
                             }
                         }
@@ -4909,6 +5318,7 @@ impl Peripherals {
             let mut adc_flips: Vec<(u32, i32)> = Vec::new();
             let mut adc_common_bases: Vec<u32> = Vec::new();
             let mut usb_irqs: Vec<(u32, i32, i32)> = Vec::new();
+            let mut hsem_cm7_bases: Vec<u32> = Vec::new();
             for p in &device.peripherals {
                 let p = match p {
                     MaybeArray::Single(p) => p,
@@ -4921,6 +5331,14 @@ impl Peripherals {
                 if p.name == "FLASH" && svd_has_reg_g4(resolved, "FLASH_PDKEYR") {
                     flash_bases.push(base);
                 }
+                // U0/C0 FLASH (no PDKEYR register; KEYR@0x08/CR@0x14
+                // prefixed names) speaks the same G4 seat map. F4
+                // blocks name the registers bare (KEYR@0x04) and H7/
+                // WB55 blocks are named "Flash", so neither fires.
+                if p.name == "FLASH" && svd_has_reg_g4(resolved, "FLASH_KEYR")
+                    && svd_has_reg_g4(resolved, "FLASH_CR") {
+                    flash_bases.push(base);
+                }
                 if p.name == "PWR" && svd_has_reg_g4(resolved, "PWR_CR1") && svd_has_reg_g4(resolved, "PWR_SR1") {
                     pwr_bases.push(base);
                 }
@@ -4930,6 +5348,12 @@ impl Peripherals {
                 }
                 if p.name == "ADC12_Common" || p.name == "ADC345_Common" {
                     adc_common_bases.push(base);
+                }
+                // H7 HSEM @0x58026400: RLR read-lock stamps the CM7
+                // AXI identity (COREID 3) — Zephyr LL_HSEM_1StepLock
+                // polls LOCK|(3<<8). WB55 @0x58001400 keeps CM4=4.
+                if p.name == "HSEM" && base == 0x5802_6400 {
+                    hsem_cm7_bases.push(base);
                 }
                 if p.name == "USB_FS_device" || p.name == "USB_FS" || p.name == "USB" {
                     let mut hp = None;
@@ -4952,7 +5376,7 @@ impl Peripherals {
                 }
             }
             if !flash_bases.is_empty() || !pwr_bases.is_empty() || !adc_flips.is_empty()
-                || !usb_irqs.is_empty() {
+                || !usb_irqs.is_empty() || !hsem_cm7_bases.is_empty() {
                 for slot in &mut peripherals.peripherals {
                     if flash_bases.contains(&slot.start) {
                         if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
@@ -4983,6 +5407,12 @@ impl Peripherals {
                             }
                         }
                     }
+                    if hsem_cm7_bases.contains(&slot.start) {
+                        if let Some(h) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<hsem::Hsem>() {
+                            h.set_rlr_coreid(3); // CM7 AXI identity
+                        }
+                    }
                 }
             }
         }
@@ -5008,6 +5438,7 @@ impl Peripherals {
                 })
             }
             let mut flash_l4_bases: Vec<u32> = Vec::new();
+            let mut flash_l0_bases: Vec<u32> = Vec::new();
             let mut adc_l4_bases: Vec<u32> = Vec::new();
             let mut common_bases: Vec<u32> = Vec::new();
             let mut has_vrefbuf = false;
@@ -5022,6 +5453,13 @@ impl Peripherals {
                 match p.name.as_str() {
                     "FLASH" if svd_has_reg_l4b(resolved, "PDKEYR") => {
                         flash_l4_bases.push(p.base_address as u32);
+                    }
+                    // STM32L0 FLASH ("Flash" @0x40022000 on L052):
+                    // PEKEYR register seats the L0 PECR/PEKEYR/
+                    // PRGKEYR map (flash.rs set_l0_layout). PEKEYR
+                    // appears in no other vendor SVD (census).
+                    "FLASH" | "Flash" if svd_has_reg_l4b(resolved, "PEKEYR") => {
+                        flash_l0_bases.push(p.base_address as u32);
                     }
                     "ADC1" | "ADC2" | "ADC3"
                         if svd_has_reg_l4b(resolved, "ISR") && svd_has_reg_l4b(resolved, "CFGR") => {
@@ -5038,6 +5476,17 @@ impl Peripherals {
             }
             if has_vrefbuf {
                 peripherals.syscfg.borrow_mut().set_vrefbuf(true);
+            }
+            if !flash_l0_bases.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if flash_l0_bases.contains(&slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>()
+                        {
+                            f.set_l0_layout(true);
+                        }
+                    }
+                }
             }
             if !flash_l4_bases.is_empty() || !adc_l4_bases.is_empty() {
                 let adc1_base = adc_l4_bases.iter().min().copied();
@@ -5063,6 +5512,57 @@ impl Peripherals {
                             {
                                 c.set_new_layout(true);
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // FLASH ACR reset seeding (SVD resetValue census): the
+        // canonical acr inits 0, but most families reset ACR
+        // nonzero — G0/L4/WB55 0x600, G4 0x40601, H7 0x37 (H745
+        // 0x600), H5 0x13, F0/F3/F1 0x30, C0/U0 0x40600 — while
+        // F2/F4/F7/U5/L5/L0 reset 0. Seed each claimed FLASH
+        // slot's ACR from its SVD ACR/FLASH_ACR register resetValue
+        // (offset 0 only; bank-2/dual-core mirrors stay unseeded).
+        // Runs after every layout flip so u5_layout instances seed
+        // their u5_store[0] seat; the F1 flip's 0x30 seed wins ties
+        // (same value). SEC_FLASH aliases claim no slot (Flash::new
+        // names only), so their bases never match.
+        {
+            let mut acr_seeds: Vec<(u32, u32)> = Vec::new();
+            for p in &device.peripherals {
+                let p = match p {
+                    MaybeArray::Single(p) => p,
+                    MaybeArray::Array(_, _) => continue,
+                };
+                if p.name != "FLASH" && p.name != "Flash" && p.name != "FLASH_Trusted" {
+                    continue;
+                }
+                let resolved = p.derived_from.as_ref()
+                    .and_then(|d| svd_map.get(d.as_str()).copied())
+                    .unwrap_or(p);
+                for reg in resolved.registers() {
+                    let r = match reg {
+                        MaybeArray::Single(r) => r,
+                        MaybeArray::Array(r, _) => r,
+                    };
+                    if (r.name == "ACR" || r.name == "FLASH_ACR") && r.address_offset == 0 {
+                        if let Some(v) = r.properties.reset_value {
+                            if v != 0 && v <= u32::MAX as u64 {
+                                acr_seeds.push((p.base_address as u32, v as u32));
+                            }
+                        }
+                    }
+                }
+            }
+            if !acr_seeds.is_empty() {
+                for slot in &mut peripherals.peripherals {
+                    if let Some(&(_, v)) = acr_seeds.iter().find(|&&(b, _)| b == slot.start) {
+                        if let Some(f) = slot.peripheral.borrow_mut().as_any_mut()
+                            .downcast_mut::<flash::Flash>()
+                        {
+                            f.seed_acr_reset(v);
                         }
                     }
                 }
@@ -5717,6 +6217,13 @@ impl Peripherals {
             self.syscfg.borrow_mut().write(sys, addr - self.syscfg_base, value);
         } else if let Some(p) = Self::get_peripheral(&self.peripherals, addr) {
             let off = addr - p.start;
+            // Publish the guest access size for width-sensitive
+            // peripherals (H7 I2S TXDR/RXDR packing keys on 2- vs
+            // 4-byte accesses, RM0433 Fig.641; read() already sets
+            // it, write() historically did not). Set here, at the
+            // dispatch point, so the byte-offset readback above
+            // cannot clobber it with its own width-4 read.
+            crate::system::set_access_width(size as u32);
             p.peripheral.borrow_mut().write(sys, off, value);
             // GTZC TZIC level refresh: IER/FCR writes move the
             // (SR&IER) level that pends/clears IRQ8 (gtzc.rs).
@@ -7096,6 +7603,60 @@ mod variants2_tests {
         };
         assert!(!l4, "WB55 RCC must NOT flip to l4_layout");
         assert!(wb, "WB55 RCC must flip to wb_layout");
+    }
+
+    #[test]
+    fn wb55_rcc_crrcr_hsi48_rdy_through_map() {
+        // WB55 silicon has RCC_CRRCR@0x98 (HSI48ON@0/HSI48RDY@1 —
+        // CMSIS stm32wb55xx.h RCC struct; Zephyr LL_RCC_HSI48_Enable
+        // + IsReady poll in clock init) but the in-tree ST SVD omits
+        // the register (gap CSR@0x94 -> HSECR@0x9C). The census must
+        // seat it explicitly (IPCC-keyed, WB55-unique among wb-layout
+        // maps): RDY composes from ON. Without it the verbatim store
+        // leaves RDY=0 forever and Zephyr spins in clock init.
+        let p = from_svd_file(include_str!("../../../site/vendor/stm32wb55xx.svd"));
+        let sys = crate::system::test_dummy_system();
+        let rcc = 0x5800_0000u32;
+        p.write(&sys, rcc + 0x98, 4, 1); // CRRCR.HSI48ON
+        let v = p.read(&sys, rcc + 0x98, 4);
+        assert_eq!(v & 1, 1, "WB55 CRRCR ON stores: {v:#x}");
+        assert_eq!(v & 2, 2, "WB55 CRRCR HSI48RDY composes from ON: {v:#x}");
+        p.write(&sys, rcc + 0x98, 4, 0);
+        assert_eq!(p.read(&sys, rcc + 0x98, 4) & 2, 0, "RDY clears with ON");
+        // Neighbour-negative: L476 truly has no CRRCR (no HSI48
+        // silicon) — 0x98 stays verbatim store, RDY never composes.
+        let pl = from_svd_file(include_str!("../../../site/vendor/stm32l476.svd"));
+        let rcc_l4 = 0x4002_1000u32;
+        pl.write(&sys, rcc_l4 + 0x98, 4, 1);
+        assert_eq!(pl.read(&sys, rcc_l4 + 0x98, 4) & 2, 0,
+            "L476 0x98 must NOT compose HSI48RDY");
+    }
+
+    #[test]
+    fn l496_rcc_crrcr_hsi48_rdy_through_map() {
+        // STM32L496 silicon has RCC_CRRCR@0x98 (HSI48ON@0/HSI48RDY@1 —
+        // CMSIS stm32l496xx.h RCC struct CRRCR@0x98 +
+        // RCC_HSI48_SUPPORT; contrast stm32l476xx.h, which has no
+        // CRRCR/HSI48 at all — its RCC_TypeDef ends at CSR@0x94) but
+        // the ST SVD omits the register (same omission class as the
+        // WB55 pin above). Census must seat it by device name
+        // (STM32L496): RDY composes from ON. Espruino's L496GDiscovery
+        // build polls exactly this bit in clock init and spun forever
+        // on the L476 stand-in map (faithful there — no such silicon).
+        let p = from_svd_file(include_str!("../../../site/vendor/stm32l496.svd"));
+        let sys = crate::system::test_dummy_system();
+        let rcc = 0x4002_1000u32;
+        p.write(&sys, rcc + 0x98, 4, 1); // CRRCR.HSI48ON
+        let v = p.read(&sys, rcc + 0x98, 4);
+        assert_eq!(v & 1, 1, "L496 CRRCR ON stores: {v:#x}");
+        assert_eq!(v & 2, 2, "L496 CRRCR HSI48RDY composes from ON: {v:#x}");
+        p.write(&sys, rcc + 0x98, 4, 0);
+        assert_eq!(p.read(&sys, rcc + 0x98, 4) & 2, 0, "RDY clears with ON");
+        // Neighbour-negative: L476 truly has no CRRCR (see WB55 pin).
+        let pl = from_svd_file(include_str!("../../../site/vendor/stm32l476.svd"));
+        pl.write(&sys, rcc + 0x98, 4, 1);
+        assert_eq!(pl.read(&sys, rcc + 0x98, 4) & 2, 0,
+            "L476 0x98 must NOT compose HSI48RDY");
     }
 
     #[test]
@@ -12590,9 +13151,9 @@ mod f7prove3_tests {
     // DMA2D job through each map: M2M+PFC program (RGB565 -> ARGB8888)
     // stages the exact job words, convert_px converts known pixels
     // exactly, job_done latches TCIF and pends the map's SVD seat
-    // (90 on SDMMC1-class F7 maps — pre-fix the model pended the
-    // hardcoded F429 seat 56; F429 guard keeps 56). Mirrors
-    // dma2d.rs convert/job pins at the F7 base @0x4002B000.
+    // (90 on F7 maps; F429 guard below — corrected from the §208
+    // lane's "F429 CMSIS 56" premise: headers + SVDs say 90).
+    // Mirrors dma2d.rs convert/job pins at the F7 base @0x4002B000.
     #[test]
     fn f7_dma2d_job_through_maps() {
         for (svd, what, _, _) in &MAPS {
@@ -12638,11 +13199,14 @@ mod f7prove3_tests {
             sys.p.nvic.borrow_mut().clear_pending(90);
             sys.p.nvic.borrow_mut().clear_pending(56);
             assert_ne!(isr & (1 << 1), 0, "{what} DMA2D TCIF after job_done");
-            assert!(pend90, "{what} DMA2D TC pends SVD seat 90 (SDMMC1-class override)");
-            assert!(!pend56, "{what} DMA2D must not pend the F429 seat 56 on F7 maps");
+            assert!(pend90, "{what} DMA2D TC pends SVD seat 90");
+            assert!(!pend56, "{what} DMA2D must not pend 56 (DMA2_Stream0 seat) on F7 maps");
         }
-        // F429 guard: the F4 SDIO map keeps the CMSIS 56 seat its
-        // guest vector tables use (SVD lists 90 — not applied there).
+        // F429 guard (corrected §208 premise): F4 SDIO maps seat
+        // DMA2D at 90 like every other family — SVD + both CMSIS
+        // header copies on disk agree (stm32f429xx.h DMA2D_IRQn=90;
+        // 56 is DMA2_Stream0). Pre-fix this guard asserted the
+        // model's wrong 56 default on the F429 map.
         let sys = sys_of(include_str!("../../../site/vendor/stm32f429.svd"));
         let b = 0x4002_B000u32;
         dma2d::clear_job();
@@ -12658,11 +13222,11 @@ mod f7prove3_tests {
             let mut bd = slot.peripheral.borrow_mut();
             bd.as_any_mut().downcast_mut::<dma2d::Dma2d>().unwrap().job_done(&sys);
         }
-        assert!(sys.p.nvic.borrow().irq_pending(56),
-            "F429 DMA2D TC keeps CMSIS seat 56");
-        assert!(!sys.p.nvic.borrow().irq_pending(90),
-            "F429 DMA2D must not pend the SVD-listed 90 seat");
-        sys.p.nvic.borrow_mut().clear_pending(56);
+        assert!(sys.p.nvic.borrow().irq_pending(90),
+            "F429 DMA2D TC pends SVD/CMSIS seat 90");
+        assert!(!sys.p.nvic.borrow().irq_pending(56),
+            "F429 DMA2D must not pend 56 (DMA2_Stream0 seat)");
+        sys.p.nvic.borrow_mut().clear_pending(90);
     }
 
     // JPEG encode through the F767/F769 maps: STD tables programmed
@@ -13924,6 +14488,20 @@ mod h7prove3_tests {
         }
     }
 
+    // H745 own map: RLR read-lock stamps the CM7 AXI identity (3,0) —
+    // Zephyr LL_HSEM_1StepLock polls RLRn == 0x80000300 (fwhunt11
+    // lane-A7 census: stamped 0x80000400 hung clock init to k_panic).
+    #[test]
+    fn h745_hsem_rlr_stamps_cm7_through_map() {
+        let sys = sys_of(include_str!("../../../site/vendor/stm32h745.svd"));
+        let b = 0x5802_6400u32; // HSEM
+        let v = sys.p.read(&sys, b + 0x80 + 3 * 4, 4); // RLR3 read-lock
+        assert_eq!(v, 0x8000_0300, "H745 RLR3 read-lock stamps CM7 (3,0)");
+        let wr = |a: u32, val: u32| sys.p.write(&sys, a, 4, val);
+        wr(b + 0x140, (hsem::HSEM_CLEAR_KEY << 16) | (3 << 8)); // owner core 3
+        assert_eq!(sys.p.read(&sys, b + 3 * 4, 4), 0, "CM7 CR releases the read-lock");
+    }
+
     // HRTIM master counter advance/repeat through each map
     // (hrtim.rs master_counter_advances_and_repeats shape).
     #[test]
@@ -14895,12 +15473,15 @@ mod f0prove3_tests {
     // map's own DMA2D base, then complete it via the HOST fn (not the
     // slot). Pre-fix the host fn matched only slot.start ==
     // 0x4002B000, so N657 (0x48021000) and H743 (0x52001000) never
-    // latched TCIF; F429 (0x4002B000, CMSIS IRQ56) is the regression arm.
+    // latched TCIF; F429 (0x4002B000, SVD/CMSIS IRQ90 — corrected
+    // from the §208 lane's IRQ56 premise: every CMSIS header on
+    // disk and the SVD agree on 90; 56 is DMA2_Stream0) is the
+    // regression arm.
     #[test]
     fn seatfix2_dma2d_job_done_host_fn_through_maps() {
         for (svd, what, b, irq) in [
             (include_str!("../../../site/vendor/stm32n657.svd"), "N657", 0x4802_1000u32, 60),
-            (include_str!("../../../site/vendor/stm32f429.svd"), "F429", 0x4002_B000, 56),
+            (include_str!("../../../site/vendor/stm32f429.svd"), "F429", 0x4002_B000, 90),
             (include_str!("../../../site/vendor/stm32h743.svd"), "H743", 0x5200_1000, 90),
         ] {
             let sys = seatfix2_sys_of(svd);
@@ -15263,7 +15844,7 @@ mod spi456dsi_wb0gpio_tests {
                     "{what} {nm} CR1 readback");
                 // TXEIE + SR reads pend the silicon seat, not the
                 // Keil-derived inherited 35/36/51.
-                sys.p.write(&sys, base + 4, 4, 1 << 1); // CR2 TXEIE
+                sys.p.write(&sys, base + 4, 4, 1 << 7); // CR2 TXEIE (RM0090 bit7; bit1 is TXDMAEN)
                 for _ in 0..3 { let _ = sys.p.read(&sys, base + 8, 4); } // SR
                 assert!(sys.p.nvic.borrow().irq_pending(irq),
                     "{what} {nm} TXE pends IRQ{irq}");
@@ -15346,6 +15927,44 @@ mod spi456dsi_wb0gpio_tests {
             "0x40016800 stays Ltdc");
         wr(0x4001_6800 + 0x08, 1 << 16); // SSCR store through LTDC
         assert_ne!(rd(0x4001_6800 + 0x08) & (1 << 16), 0, "LTDC SSCR store");
+    }
+
+    // F767 DSI completion layer through its own map: the HAL_DSI_Init
+    // register order (REGEN poll RRS -> NDIV/IDF/ODF+PLLEN, delay,
+    // poll PLLLS -> CR.EN -> PCTLR DEN|CKE + PCONFR.NL poll PSR stop
+    // states) completes; generic-command writes see GPSR.CMDFE.
+    #[test]
+    fn f767_dsi_hal_init_sequence_through_map() {
+        let sys = sys_of(include_str!("../../../site/vendor/stm32f767.svd"));
+        let b = 0x4001_6C00u32; // DSI
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        // Command FIFO empty from reset (every HAL write polls CMDFE).
+        assert_eq!(rd(b + 0x74) & 1, 1, "GPSR.CMDFE set at reset");
+        // Regulator: REGEN, settle, RRS+RRIF.
+        wr(b + 0x430, 1 << 24);
+        assert_eq!(rd(b + 0x40C) & (1 << 12), 0, "RRS clear during settle");
+        crate::system::INSTRUCTION_COUNT.fetch_add(100_000, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(rd(b + 0x40C) & (1 << 12), 0, "RRS set after regulator settle");
+        // PLL factors + enable, settle, PLLLS+PLLLIF.
+        wr(b + 0x430, (1 << 24) | (10 << 2) | (1 << 11) | 1);
+        assert_eq!(rd(b + 0x40C) & (1 << 8), 0, "PLLLS clear during PLL settle");
+        crate::system::INSTRUCTION_COUNT.fetch_add(100_000, std::sync::atomic::Ordering::Relaxed);
+        tick_slot(&sys, b, "DSI");
+        assert_ne!(rd(b + 0x40C) & (1 << 8), 0, "PLLLS set after PLL settle");
+        assert_ne!(rd(b + 0x40C) & (1 << 9), 0, "PLLLIF latched");
+        // Wrapper/host enable + PHY: DEN|CKE, NL=1 (two lanes).
+        wr(b + 0x04, 1); // DSI_CR.EN
+        wr(b + 0xA4, 1); // PCONFR.NL = 1
+        wr(b + 0xA0, (1 << 1) | (1 << 2)); // PCTLR DEN|CKE
+        let psr = rd(b + 0xB0);
+        assert_ne!(psr & (1 << 2), 0, "PSR.PSSC stop state (clock lane)");
+        assert_ne!(psr & (1 << 4), 0, "PSR.PSS0 stop state (data lane 0)");
+        assert_ne!(psr & (1 << 7), 0, "PSR.PSS1 stop state (data lane 1, NL=1)");
+        // A generic command write is accepted; FIFO still reports empty.
+        wr(b + 0x6C, 0x05 | (0x51 << 8)); // GHCR short DCS write shape
+        assert_eq!(rd(b + 0x74) & 1, 1, "GPSR.CMDFE still set after GHCR write");
+        assert_ne!(rd(b + 0x6C), 0, "GHCR store readback");
     }
 
     // WB0 GPIO port interrupts (RM0505 §8: SYSTEM_CTRL IO_* regs):
@@ -15458,5 +16077,3579 @@ mod uart_rx_gate_tests {
         assert!(pw.rx_byte(&sys, 0x4001_3800, b'z'));
         assert_eq!(pw.uart_rx_available_at(0x4001_3824), Some(1), "WB RDR seat counts queue");
         assert_eq!(pw.uart_rx_available_at(0x4001_3804), None, "WB +0x04 is not the RX seat");
+    }
+}
+
+#[cfg(test)]
+mod h5pwr_tests {
+    use super::*;
+
+    fn from_svd_file(svd: &'static str) -> Peripherals {
+        Peripherals::from_svd(svd, crate::system::dummy_gpio(), &crate::ext_devices::ExtDevices::default())
+    }
+
+    // H5 PWR reseat (RM0481 seats via SVD census): PMCR@0x00 (reset
+    // SVOS=0b11 -> 0xC), VOSCR@0x10 (VOS[5:4]), VOSSR@0x14 (reset 0x8:
+    // VOSRDY@3; ACTVOSRDY@13 + ACTVOS[15:14] compose after the VOS
+    // settle window). Zephyr nucleo_h563zi clock init writes VOSCR
+    // |= 0x30 then polls VOSSR bit3 forever against the F4-layout
+    // seats (0x10/0x14 read 0). Fail-pre: PMCR reset reads 0.
+    #[test]
+    fn h5_pwr_voscr_vossr_through_map() {
+        use crate::system::INSTRUCTION_COUNT;
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        for svd in [include_str!("../../../site/vendor/stm32h563.svd"),
+                    include_str!("../../../site/vendor/stm32h573.svd")] {
+            let p = from_svd_file(svd);
+            let b = 0x4402_0800u32;
+            assert_eq!(p.read(&sys, b, 4), 0xC, "H5 PWR PMCR reset SVOS=11");
+            assert_eq!(p.read(&sys, b + 0x14, 4), 0x8, "H5 PWR VOSSR reset = VOSRDY");
+            let vos = p.read(&sys, b + 0x10, 4);
+            p.write(&sys, b + 0x10, 4, vos | 0x30);
+            assert_eq!(p.read(&sys, b + 0x10, 4), 0x30, "H5 PWR VOSCR store");
+            assert_eq!(p.read(&sys, b + 0x14, 4) & (1 << 3), 0, "VOSRDY 0 while settling");
+            INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
+            let vossr = p.read(&sys, b + 0x14, 4);
+            assert_ne!(vossr & (1 << 3), 0, "VOSRDY@3 after settle (Zephyr clock-init poll)");
+            assert_ne!(vossr & (1 << 13), 0, "ACTVOSRDY@13 after settle");
+            assert_eq!((vossr >> 14) & 3, 3, "ACTVOS = requested VOS=11");
+            // BDCR BREN -> BDSR BRRDY@16 after its settle window.
+            p.write(&sys, b + 0x20, 4, 1);
+            assert_eq!(p.read(&sys, b + 0x28, 4) & (1 << 16), 0, "BRRDY 0 while settling");
+            INSTRUCTION_COUNT.fetch_add(2_000, Ordering::Relaxed);
+            assert_ne!(p.read(&sys, b + 0x28, 4) & (1 << 16), 0, "BRRDY@16 after BREN settle");
+        }
+        // Neighbour negative: F407 canonical PWR has no H5 seats.
+        let p4 = from_svd_file(include_str!("../../../site/vendor/stm32f407.svd"));
+        assert_eq!(p4.read(&sys, 0x4000_7010, 4), 0, "F407 PWR +0x10 stays canonical 0");
+    }
+}
+
+#[cfg(test)]
+mod finalboards2_tests {
+    use super::*;
+
+    fn from_svd_file(svd: &'static str) -> Peripherals {
+        Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    const L052: &str = include_str!("../../../site/vendor/stm32l052.svd");
+    const U031: &str = include_str!("../../../site/vendor/stm32u031.svd");
+    const C031: &str = include_str!("../../../site/vendor/stm32c031.svd");
+
+    fn downcast_at<T: 'static>(p: &Peripherals, base: u32) -> bool {
+        for slot in &p.peripherals {
+            if slot.start == base {
+                let mut b = slot.peripheral.borrow_mut();
+                return b.as_any_mut().downcast_mut::<T>().is_some();
+            }
+        }
+        false
+    }
+
+    fn usart_wb_at(p: &Peripherals, base: u32) -> bool {
+        for slot in &p.peripherals {
+            if slot.start == base {
+                let mut b = slot.peripheral.borrow_mut();
+                if let Some(u) = b.as_any_mut().downcast_mut::<usart::Usart>() {
+                    return u.wb_layout();
+                }
+            }
+        }
+        false
+    }
+
+    fn rcc_flags_at(p: &Peripherals, base: u32, what: &str) -> (bool, bool, bool, bool) {
+        // Containment scan (production dispatch law): the RCC slot
+        // covering `base` may start below it on merged claims.
+        for slot in &p.peripherals {
+            if slot.start <= base && base < slot.end {
+                let mut b = slot.peripheral.borrow_mut();
+                if let Some(r) = b.as_any_mut().downcast_mut::<rcc::Rcc>() {
+                    return (r.l0_layout(), r.u0_layout(), r.wb_layout(), r.g0_layout());
+                }
+            }
+        }
+        panic!("no Rcc slot covering {base:#x} on {what}");
+    }
+
+    fn dma_f1_at(p: &Peripherals, base: u32) -> bool {
+        for slot in &p.peripherals {
+            if slot.start == base {
+                let mut b = slot.peripheral.borrow_mut();
+                if let Some(d) = b.as_any_mut().downcast_mut::<dma::Dma>() {
+                    return d.f1_layout();
+                }
+            }
+        }
+        false
+    }
+
+    // Census pin: each new SVD claims its RCC/GPIO/USART1/IWDG/DMA/
+    // FLASH slots at the SVD bases, USARTs take the wb layout
+    // (ISR@0x1C/RDR@0x24/TDR@0x28 in all three SVDs), DMAs take the
+    // F1 channel flip, and RCC takes exactly its family flip
+    // (L052 l0, U031 wb+u0, C031 g0) — neighbour-negative on F407.
+    #[test]
+    fn new_family_maps_claim_slots_and_flips() {
+        let sys = crate::system::test_dummy_system();
+        for (svd, what, l0, u0, wb, g0) in [
+            (L052, "L052", true, false, false, false),
+            (U031, "U031", false, true, true, false),
+            (C031, "C031", false, false, false, true),
+        ] {
+            let p = from_svd_file(svd);
+            for base in [0x4002_1000u32, 0x5000_0000, 0x4000_3000, 0x4002_2000] {
+                assert!(p.peripherals.iter().any(|s| s.start == base),
+                    "{what} slot claimed at {base:#x}");
+            }
+            assert!(downcast_at::<usart::Usart>(&p, 0x4001_3800),
+                "{what} USART1 slot is a Usart");
+            assert!(usart_wb_at(&p, 0x4001_3800),
+                "{what} USART1 takes wb layout (ISR/TDR SVD seats)");
+            assert!(dma_f1_at(&p, 0x4002_0000),
+                "{what} DMA takes the F1 channel flip");
+            assert_eq!(rcc_flags_at(&p, 0x4002_1000, what), (l0, u0, wb, g0),
+                "{what} RCC flip set (l0,u0,wb,g0)");
+        }
+        // Neighbour negatives (behavioural — each map's own flip
+        // engaged at its own CFGR seat, which breaks if l0/u0
+        // mis-seat above it in dispatch order):
+        // F407 canonical: CR reset HSION|HSIRDY, CFGR@0x08 SWS@2-3.
+        let p4 = from_svd_file(include_str!("../../../site/vendor/stm32f407.svd"));
+        assert_eq!(p4.read(&sys, 0x4002_3800, 4) & 3, 3,
+            "F407 RCC@0x40023800 canonical CR reset (no l0/u0/g0 flip)");
+        p4.write(&sys, 0x4002_3808, 4, 3);
+        assert_eq!(p4.read(&sys, 0x4002_3808, 4) & 0xC, 0xC,
+            "F407 CFGR@0x08 canonical SWS mirror");
+        // G071 g0: CFGR@0x08 3-bit SWS@3-5.
+        let pg = from_svd_file(include_str!("../../../site/vendor/stm32g071.svd"));
+        pg.write(&sys, 0x4002_1008, 4, 1);
+        assert_eq!((pg.read(&sys, 0x4002_1008, 4) >> 3) & 7, 1,
+            "G071 CFGR@0x08 g0 3-bit SWS (no l0)");
+        // H743 h7: CFGR@0x10 3-bit SWS@3-5 (PLL1DIVR exclusion).
+        let ph = from_svd_file(include_str!("../../../site/vendor/stm32h743.svd"));
+        ph.write(&sys, 0x5802_4410, 4, 1);
+        assert_eq!((ph.read(&sys, 0x5802_4410, 4) >> 3) & 7, 1,
+            "H743 CFGR@0x10 h7 SWS (no l0)");
+        // WB55 wb: CFGR@0x08 SWS@2-3 (APB1ENR1 exclusion).
+        let pw = from_svd_file(include_str!("../../../site/vendor/stm32wb55xx.svd"));
+        pw.write(&sys, 0x5800_0008, 4, 3);
+        assert_eq!(pw.read(&sys, 0x5800_0008, 4) & 0xC, 0xC,
+            "WB55 CFGR@0x08 wb SWS (no l0)");
+        // G030 g0 (sibling PLLSYSCFGR key): CFGR@0x08 3-bit SWS.
+        let p30 = from_svd_file(include_str!("../../../site/vendor/stm32g030.svd"));
+        p30.write(&sys, 0x4002_1008, 4, 1);
+        assert_eq!((p30.read(&sys, 0x4002_1008, 4) >> 3) & 7, 1,
+            "G030 CFGR@0x08 g0 SWS (no l0)");
+    }
+
+    // L052 RCC L0 seats through its own map (stm32l052.svd RCC
+    // @0x40021000: CR@0x00 ICSCR@0x04 CRRCR@0x08 CFGR@0x0C CIER@0x10
+    // CIFR@0x14 CICR@0x18 IOPRSTR@0x1C AHBRSTR@0x20 APB2RSTR@0x24
+    // APB1RSTR@0x28 IOPENR@0x2C AHBENR@0x30 APB2ENR@0x34 APB1ENR@0x38
+    // IOPSMEN@0x3C AHBSMENR@0x40 APB2SMENR@0x44 APB1SMENR@0x48
+    // CCIPR@0x4C CSR@0x50; CR fields HSI16ON@0 HSI16RDYF@2 MSION@8
+    // MSIRDY@9 HSEON@16 HSERDY@17 PLLON@24 PLLRDY@25; CFGR SW[1:0]
+    // SWS[3:2]; CSR LSION@0 LSERDY@9 LSEON@8).
+    #[test]
+    fn l052_rcc_l0_seats_through_map() {
+        let sys = crate::system::test_dummy_system();
+        let p = from_svd_file(L052);
+        let b = 0x4002_1000u32;
+        // CR: MSI + HSI16 on compose their RDY bits (L0 seats).
+        p.write(&sys, b, 4, (1 << 8) | 1);
+        let cr = p.read(&sys, b, 4);
+        assert_ne!(cr & (1 << 8), 0, "L052 CR MSION@8 store");
+        assert_ne!(cr & (1 << 9), 0, "L052 CR MSIRDY@9 composes from MSION");
+        assert_ne!(cr & (1 << 0), 0, "L052 CR HSI16ON@0 store");
+        assert_ne!(cr & (1 << 2), 0, "L052 CR HSI16RDYF@2 composes from HSI16ON");
+        // CFGR@0x0C: SW=self, SWS mirrors SW at [3:2].
+        p.write(&sys, b + 0x0C, 4, 1);
+        let cfgr = p.read(&sys, b + 0x0C, 4);
+        assert_eq!(cfgr & 0x3, 1, "L052 CFGR SW@0x0C");
+        assert_eq!((cfgr >> 2) & 0x3, 1, "L052 CFGR SWS mirrors SW");
+        // ENR seats verbatim (IOPENR@0x2C, APB2ENR@0x34 USART1 bit14).
+        p.write(&sys, b + 0x2C, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x2C, 4) & 1, 1, "L052 IOPENR GPIOAEN@0x2C");
+        p.write(&sys, b + 0x34, 4, 1 << 14);
+        assert_eq!(p.read(&sys, b + 0x34, 4) & (1 << 14), 1 << 14,
+            "L052 APB2ENR USART1EN@0x34 bit14");
+        // CICR@0x18 w1c clears CIFR@0x14 flags.
+        p.write(&sys, b + 0x14, 4, 0xFF);
+        p.write(&sys, b + 0x18, 4, 1 << 2);
+        assert_eq!(p.read(&sys, b + 0x14, 4) & 0xFF, 0xFB,
+            "L052 CICR w1c clears CIFR HSI16RDYF");
+        // CRRCR@0x08: HSI48RDY@1 composes from HSI48ON@0.
+        p.write(&sys, b + 0x08, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x08, 4) & 0x3, 0x3,
+            "L052 CRRCR HSI48ON/RDY@0x08");
+        // CSR@0x50: LSION@0 + LSEON@8 stores (L0 CSR carries the
+        // backup-domain enables; LSERDY@9 stays 0 with no settle
+        // stamp discipline asserted here).
+        p.write(&sys, b + 0x50, 4, (1 << 8) | 1);
+        let csr = p.read(&sys, b + 0x50, 4);
+        assert_ne!(csr & 1, 0, "L052 CSR LSION@0");
+        assert_ne!(csr & (1 << 8), 0, "L052 CSR LSEON@8");
+    }
+
+    // U031 RCC U0 seats through its own map (stm32u031.svd RCC
+    // @0x40021000 with RCC_-prefixed registers; seats CR@0x00
+    // ICSCR@0x04 CFGR@0x08 PLLCFGR@0x0C CIER@0x18 CIFR@0x1C
+    // CICR@0x20 AHBRSTR@0x28 IOPRSTR@0x2C APBRSTR1@0x38
+    // APBRSTR2@0x40 AHBENR@0x48 IOPENR@0x4C DBGCFGR@0x50
+    // APBENR1@0x58 APBENR2@0x60 SMENs@0x68+ CCIPR@0x88 BDCR@0x90
+    // CSR@0x94 CRRCR@0x98 — the WB offset map; U0 ENR/RSTR arms
+    // store verbatim like the WB0 arm). CR fields MSION@0
+    // MSIRDY@1 HSION@8 HSIRDY@10; CFGR SW/SWS at [2:0]/[5:3].
+    #[test]
+    fn u031_rcc_u0_seats_through_map() {
+        let sys = crate::system::test_dummy_system();
+        let p = from_svd_file(U031);
+        let b = 0x4002_1000u32;
+        p.write(&sys, b, 4, (1 << 8) | 1); // HSION | MSION
+        let cr = p.read(&sys, b, 4);
+        assert_ne!(cr & 1, 0, "U031 CR MSION@0");
+        assert_ne!(cr & (1 << 1), 0, "U031 CR MSIRDY@1 composes from MSION");
+        assert_ne!(cr & (1 << 8), 0, "U031 CR HSION@8");
+        assert_ne!(cr & (1 << 10), 0, "U031 CR HSIRDY@10 composes from HSION");
+        // CFGR@0x08: SW low bits + SWS mirror (WB CFGR compose).
+        p.write(&sys, b + 0x08, 4, 3);
+        let cfgr = p.read(&sys, b + 0x08, 4);
+        assert_eq!(cfgr & 0x3, 3, "U031 CFGR SW@0x08");
+        assert_eq!((cfgr >> 2) & 0x3, 3, "U031 CFGR SWS mirrors SW");
+        // ENR seats verbatim at U0 offsets (the wb arm would mask
+        // FLASHEN@8/TSCEN@24 and GPIOFEN@5 away — u0 stores full).
+        p.write(&sys, b + 0x48, 4, (1 << 12) | (1 << 8) | (1 << 24));
+        assert_eq!(p.read(&sys, b + 0x48, 4) & ((1 << 12) | (1 << 8) | (1 << 24)),
+            (1 << 12) | (1 << 8) | (1 << 24), "U031 AHBENR@0x48 verbatim");
+        p.write(&sys, b + 0x4C, 4, 0x3F);
+        assert_eq!(p.read(&sys, b + 0x4C, 4) & 0x3F, 0x3F,
+            "U031 IOPENR@0x4C verbatim incl GPIOFEN");
+        p.write(&sys, b + 0x60, 4, (1 << 14) | 1);
+        assert_eq!(p.read(&sys, b + 0x60, 4) & ((1 << 14) | 1), (1 << 14) | 1,
+            "U031 APBENR2@0x60 USART1EN+SYSCFGEN verbatim");
+        // BDCR@0x90 LSEON store; CSR@0x94 LSION store.
+        p.write(&sys, b + 0x90, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x90, 4) & 1, 1, "U031 BDCR LSEON@0x90");
+        p.write(&sys, b + 0x94, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x94, 4) & 1, 1, "U031 CSR LSION@0x94");
+        // CRRCR@0x98: HSI48RDY@1 composes from HSI48ON@0 (has_hsi48).
+        p.write(&sys, b + 0x98, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x98, 4) & 0x3, 0x3,
+            "U031 CRRCR HSI48ON/RDY@0x98");
+    }
+
+    // C031 RCC G0 seats through its own map (stm32c031.svd RCC
+    // @0x40021000: CR@0x00 ICSCR@0x04 CFGR@0x08 CIER@0x18 CIFR@0x1C
+    // CICR@0x20 IOPRSTR@0x24 AHBRSTR@0x28 APBRSTR1@0x2C
+    // APBRSTR2@0x30 IOPENR@0x34 AHBENR@0x38 APBENR1@0x3C
+    // APBENR2@0x40 SMENs@0x44+ CCIPR@0x54 CSR1@0x5C (= BDCR fields)
+    // CSR2@0x60 (= CSR fields) — the G0 seat map verbatim; CR bits
+    // HSION@8, CFGR SW[2:0]/SWS[5:3]).
+    #[test]
+    fn c031_rcc_g0_seats_through_map() {
+        let sys = crate::system::test_dummy_system();
+        let p = from_svd_file(C031);
+        let b = 0x4002_1000u32;
+        p.write(&sys, b, 4, 1 << 8); // HSION@8 (G0 CR seat)
+        assert_ne!(p.read(&sys, b, 4) & (1 << 8), 0, "C031 CR HSION@8 store");
+        p.write(&sys, b + 0x08, 4, 1); // CFGR SW=1
+        let cfgr = p.read(&sys, b + 0x08, 4);
+        assert_eq!(cfgr & 0x7, 1, "C031 CFGR SW@0x08");
+        assert_eq!((cfgr >> 3) & 0x7, 1, "C031 CFGR SWS mirrors SW@0x08");
+        p.write(&sys, b + 0x34, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x34, 4) & 1, 1, "C031 IOPENR GPIOAEN@0x34");
+        p.write(&sys, b + 0x40, 4, 1 << 14);
+        assert_eq!(p.read(&sys, b + 0x40, 4) & (1 << 14), 1 << 14,
+            "C031 APBENR2 USART1EN@0x40 bit14");
+        // CSR1@0x5C carries the BDCR fields (LSEON@0); CSR2@0x60 the
+        // CSR fields (LSION@0, RMVF@23).
+        p.write(&sys, b + 0x5C, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x5C, 4) & 1, 1, "C031 CSR1 LSEON@0x5C");
+        p.write(&sys, b + 0x60, 4, 1);
+        assert_eq!(p.read(&sys, b + 0x60, 4) & 1, 1, "C031 CSR2 LSION@0x60");
+    }
+
+    // GPIO + EXTI + watchdogs readback tier through each new map:
+    // GPIOA @0x50000000 (MODER@0 ODR@0x14 BSRR@0x18 BRR@0x28 in all
+    // three SVDs), IWDG KR gating @0x40003000, WWDG CR@0x40002C00,
+    // EXTI SWIER->pending at each family's seats (L052 canonical
+    // IMR@0/SWIER@0x10/PR@0x14; U031/C031 G0 split IMR1@0x80/
+    // SWIER1@0x08/RPR1@0x0C).
+    #[test]
+    fn new_family_gpio_exti_watchdog_through_maps() {
+        let sys = crate::system::test_dummy_system();
+        for (svd, what) in [(L052, "L052"), (U031, "U031"), (C031, "C031")] {
+            let p = from_svd_file(svd);
+            let a = 0x5000_0000u32; // GPIOA
+            p.write(&sys, a, 4, 1u32 << 10); // MODER PA5 output
+            assert_eq!(p.read(&sys, a, 4) & (3u32 << 10), 1u32 << 10,
+                "{what} GPIOA MODER PA5 output");
+            p.write(&sys, a + 0x14, 4, 1 << 5); // ODR PA5 set
+            assert_eq!(p.read(&sys, a + 0x14, 4) & (1 << 5), 1 << 5,
+                "{what} GPIOA ODR direct");
+            p.write(&sys, a + 0x18, 4, 1u32 << (16 + 5)); // BSRR reset half
+            assert_eq!(p.read(&sys, a + 0x14, 4) & (1 << 5), 0,
+                "{what} GPIOA BSRR reset half");
+            p.write(&sys, a + 0x18, 4, 1 << 5); // BSRR set half
+            p.write(&sys, a + 0x28, 4, 1 << 5); // BRR clear
+            assert_eq!(p.read(&sys, a + 0x14, 4) & (1 << 5), 0,
+                "{what} GPIOA BRR@0x28 clears ODR PA5");
+            // IWDG: KR unlock gating (locked writes ignored).
+            let wd = 0x4000_3000u32;
+            p.write(&sys, wd + 0x08, 4, 0x2AB); // RLR while locked
+            assert_eq!(p.read(&sys, wd + 0x08, 4) & 0xFFF, 0xFFF,
+                "{what} IWDG RLR locked");
+            p.write(&sys, wd, 4, 0x5555);
+            p.write(&sys, wd + 0x08, 4, 0x2AB);
+            assert_eq!(p.read(&sys, wd + 0x08, 4) & 0xFFF, 0x2AB,
+                "{what} IWDG RLR after KR unlock");
+            // WWDG CR counter field store (WDGA clear: no reset path).
+            let wwdg = 0x4000_2C00u32;
+            p.write(&sys, wwdg, 4, 0x5A);
+            assert_eq!(p.read(&sys, wwdg, 4) & 0x7F, 0x5A,
+                "{what} WWDG CR T field");
+        }
+        // EXTI seats per family.
+        let p = from_svd_file(L052);
+        let e = 0x4001_0400u32; // EXTI canonical (IMR@0 EMR@4 RTSR@8 FTSR@C SWIER@0x10 PR@0x14)
+        p.write(&sys, e, 4, 1 << 5);
+        assert_eq!(p.read(&sys, e, 4) & (1 << 5), 1 << 5, "L052 EXTI IMR@0");
+        p.write(&sys, e + 0x10, 4, 1 << 5); // SWIER line5
+        assert_ne!(p.read(&sys, e + 0x14, 4) & (1 << 5), 0,
+            "L052 EXTI SWIER->PR@0x14");
+        for (svd, what) in [(U031, "U031"), (C031, "C031")] {
+            let p = from_svd_file(svd);
+            let e = 0x4002_1800u32; // EXTI G0 split (RTSR1@0 FTSR1@4 SWIER1@8 RPR1@C FPR1@0x10 EXTICR@0x60 IMR1@0x80)
+            p.write(&sys, e + 0x80, 4, 1 << 5);
+            assert_eq!(p.read(&sys, e + 0x80, 4) & (1 << 5), 1 << 5,
+                "{what} EXTI IMR1@0x80");
+            p.write(&sys, e + 0x08, 4, 1 << 5); // SWIER1 line5
+            assert_ne!(p.read(&sys, e + 0x0C, 4) & (1 << 5), 0,
+                "{what} EXTI SWIER1->RPR1@0x0C");
+        }
+    }
+}
+
+// ── Final-boards wave 1: F427/F439/F410/G030/G070 (2026-12-15) ─────
+// Test-only module: each chip's own SVD map (ST STM32_SVD 1.20.0,
+// copied into site/vendor/) exercised through Peripherals::from_svd /
+// the full test System bus, wave-2/3 pin shapes. Earns matrix cells
+// per the §152 bar (datapath pins only; slot claims alone stay ⚠️).
+#[cfg(test)]
+mod finalboards1_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn sys_of(svd: &'static str) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn sys_ext(
+        svd: &'static str,
+        ext: &crate::ext_devices::ExtDevices,
+    ) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(svd, crate::system::dummy_gpio(), ext);
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn tick_slot(sys: &crate::system::System, base: u32, what: &str) {
+        let s = sys.p.peripherals.iter().find(|s| s.start == base)
+            .unwrap_or_else(|| panic!("{what} slot must claim at {base:#x}"));
+        s.peripheral.borrow_mut().tick(sys);
+    }
+
+    fn has_slot(sys: &crate::system::System, base: u32) -> bool {
+        sys.p.peripherals.iter().any(|s| s.start == base)
+    }
+
+    const F427: &str = include_str!("../../../site/vendor/stm32f427.svd");
+    const F439: &str = include_str!("../../../site/vendor/stm32f439.svd");
+    const F410: &str = include_str!("../../../site/vendor/stm32f410.svd");
+    const G030: &str = include_str!("../../../site/vendor/stm32g030.svd");
+    const G070: &str = include_str!("../../../site/vendor/stm32g070.svd");
+
+    // (1) F4-classic trio shared datapaths through each own map:
+    // slot claims at census bases, CRC32 vector, FLASH KEYR+ACR,
+    // GPIOA PA5 MODER/ODR/BSRR, EXTI IMR@0x00, DAC TEN/SWTRIG law,
+    // ADC1 classic SWSTART->EOC/DR, TIM6 counter advance, DMA1 S0
+    // MEM2MEM stage->TCIF/IRQ11, RTC INIT calendar + BKP0R, IWDG KR
+    // gating, RNG seeded drain (per-chip RNG base), WWDG CR store.
+    #[test]
+    fn finalboards1_f4_shared_datapaths_through_maps() {
+        for (svd, what, rng_base) in [
+            (F427, "F427", 0x5006_0800u32),
+            (F439, "F439", 0x5006_0800),
+            (F410, "F410", 0x4008_0000),
+        ] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            for b in [0x4002_0000u32, 0x4002_3C00, 0x4002_3000, 0x4002_3800,
+                      0x4001_3C00, 0x4002_6000, 0x4001_1000, 0x4001_2000,
+                      0x4000_1000, 0x4000_2800, 0x4000_7400, rng_base] {
+                assert!(has_slot(&sys, b), "{what} slot claims at {b:#x}");
+            }
+            // CRC vector ("1234" -> 0xA695C4AA, crc.rs canonical pin).
+            wr(0x4002_3000, 0x3132_3334);
+            assert_eq!(rd(0x4002_3000), 0xA695_C4AA, "{what} CRC32 vector");
+            // FLASH: unlock via KEYR, ACR LATENCY|PRFTEN store/readback.
+            wr(0x4002_3C04, 0x4567_0123); // KEYR k1
+            wr(0x4002_3C04, 0xCDEF_89AB); // KEYR k2
+            wr(0x4002_3C00, 0x705);
+            assert_eq!(rd(0x4002_3C00) & 0x70F, 0x705, "{what} FLASH ACR readback");
+            // GPIOA PA5: MODER output, ODR/BSRR both halves.
+            wr(0x4002_0000, 1 << 10);
+            assert_eq!(rd(0x4002_0000) & (3 << 10), 1 << 10, "{what} GPIOA MODER PA5");
+            wr(0x4002_0014, 1 << 5); // ODR
+            assert_eq!(rd(0x4002_0014) & (1 << 5), 1 << 5, "{what} GPIOA ODR PA5");
+            wr(0x4002_0018, 1 << (16 + 5)); // BSRR reset half
+            assert_eq!(rd(0x4002_0014) & (1 << 5), 0, "{what} GPIOA BSRR reset PA5");
+            wr(0x4002_0018, 1 << 5); // BSRR set half
+            assert_eq!(rd(0x4002_0014) & (1 << 5), 1 << 5, "{what} GPIOA BSRR set PA5");
+            // EXTI canonical IMR@0x00 (F4 seats).
+            wr(0x4001_3C00, 1 << 5);
+            assert_eq!(rd(0x4001_3C00) & (1 << 5), 1 << 5, "{what} EXTI IMR5 readback");
+            // DAC TEN law (f7_dac shape): TEN stages, SWTRIG converts.
+            let d = 0x4000_7400u32;
+            wr(d, 1 | (1 << 2));
+            wr(d + 0x08, 0x222);
+            assert_eq!(rd(d + 0x2C) & 0xFFF, 0, "{what} DAC DOR holds under TEN");
+            wr(d + 0x04, 1);
+            assert_eq!(rd(d + 0x2C) & 0xFFF, 0x222, "{what} DAC SWTRIG converts");
+            // ADC1 classic (f7_adc shape): CH5 override, SWSTART, EOC+DR.
+            let ab = 0x4001_2000u32;
+            crate::system::adc_set_override("ADC1", 5, 0x0ABC);
+            wr(ab + 0x34, 5); // SQR3 CH5
+            wr(ab + 0x08, (1 << 30) | 1); // CR2 SWSTART|ADON
+            let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            crate::system::INSTRUCTION_COUNT.fetch_add(100_000, Ordering::Relaxed);
+            for _ in 0..4 { tick_slot(&sys, ab, what); }
+            let (sr, dr) = (rd(ab), rd(ab + 0x4C));
+            crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+            crate::system::adc_clear_override("ADC1", 5);
+            assert_ne!(sr & (1 << 1), 0, "{what} ADC1 EOC after SWSTART");
+            assert_eq!(dr, 0x0ABC, "{what} ADC1 DR channel-5 sample");
+            // TIM6 counter advance (PSC=0, CEN, 1000 cycles -> CNT>0).
+            let tb = 0x4000_1000u32;
+            wr(tb + 0x28, 0); wr(tb + 0x2C, 0xFFFF); wr(tb + 0x24, 0);
+            wr(tb, 1);
+            let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            crate::system::INSTRUCTION_COUNT.fetch_add(1_000, Ordering::Relaxed);
+            tick_slot(&sys, tb, what);
+            let cnt = rd(tb + 0x24);
+            crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+            assert!(cnt > 0, "{what} TIM6 CNT advances (got {cnt})");
+            // DMA1 S0 MEM2MEM stage -> TC pend IRQ11 (f7_dma1 shape,
+            // sys_of System + flip_stream_target completion latch).
+            let dm = 0x4002_6000u32;
+            sys.p.nvic.borrow_mut().clear_pending(11);
+            wr(dm + 0x18, 0x2000_0100); wr(dm + 0x1C, 0x2000_0200); wr(dm + 0x14, 16);
+            wr(dm + 0x10, 1 | (1 << 4) | (2 << 6) | (1 << 9) | (1 << 10));
+            let t = sys.take_pending_dma_transfer(0)
+                .unwrap_or_else(|| panic!("{what} DMA1 S0 staged at EN"));
+            assert_eq!((t.direction, t.src, t.dst, t.size),
+                (crate::system::DmaDir::MemCopy, 0x2000_0100, 0x2000_0200, 16),
+                "{what} DMA1 S0 staged exact");
+            sys.mark_dma_completed(0, true);
+            {
+                let s = sys.p.peripherals.iter().find(|s| s.start == dm).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                bd.as_any_mut().downcast_mut::<dma::Dma>().unwrap()
+                    .flip_stream_target(&sys, 0);
+            }
+            assert_ne!(rd(dm) & (1 << 5), 0, "{what} DMA1 LISR TCIF0 after completion");
+            assert!(sys.p.nvic.borrow().irq_pending(11), "{what} DMA1 TC pends IRQ11");
+            sys.p.nvic.borrow_mut().clear_pending(11);
+            // RTC canonical INIT calendar (f7_rtc shape) + BKP0R@0x50.
+            let rb = 0x4000_2800u32;
+            wr(rb + 0x10, 999); // PRER
+            wr(rb + 0x0C, 1 << 7); // ISR INIT
+            wr(rb, 0x0012_3050); // TR 12:30:50
+            wr(rb + 0x04, 0x2601_8100); // DR
+            wr(rb + 0x0C, 0); // INIT exit
+            assert_eq!(rd(rb + 0x04), 0x2601_8100, "{what} RTC DR readback");
+            let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            crate::system::INSTRUCTION_COUNT.fetch_add(10_000, Ordering::Relaxed);
+            let tr = rd(rb);
+            crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+            assert_eq!(tr, 0x0012_3100, "{what} RTC TR advances 10s to 12:31:00");
+            wr(rb + 0x50, 0xDEAD_BEEF); // BKP0R
+            assert_eq!(rd(rb + 0x50), 0xDEAD_BEEF, "{what} RTC BKP0R storage");
+            // IWDG KR gating (wb0_iwdg shape).
+            let iw = 0x4000_3000u32;
+            wr(iw + 4, 5);
+            assert_eq!(rd(iw + 4) & 0x7, 0, "{what} IWDG PR locked before unlock");
+            wr(iw, 0x5555);
+            wr(iw + 4, 5);
+            assert_eq!(rd(iw + 4) & 0x7, 5, "{what} IWDG PR after unlock");
+            // WWDG CR store (window value persists).
+            wr(0x4000_2C00, 0x7F);
+            assert_eq!(rd(0x4000_2C00) & 0x7F, 0x7F, "{what} WWDG CR store");
+            // RNG seeded drain (f7_rng shape at the chip's RNG base).
+            rng::rng_clear_entropy();
+            rng::rng_seed_entropy(&[0xCAFE_F00D]);
+            wr(rng_base, 1 << 2); // CR RNGEN
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            tick_slot(&sys, rng_base, what);
+            assert_eq!(rd(rng_base + 8), 0xCAFE_F00D, "{what} RNG DR drains entropy");
+            assert_eq!(rd(rng_base + 4) & (1 << 2), 0, "{what} RNG SECS clear");
+            rng::rng_clear_entropy();
+        }
+        // F410 census negatives: no CAN/ETH blocks in its SVD.
+        // (0x50000000 OTG_FS claims via the guarded explicit
+        // fallback slot on minimal maps — SVD-absence still
+        // governs the matrix USB cell, N/A by census.)
+        let sys = sys_of(F410);
+        for b in [0x4000_6400u32, 0x4000_6800, 0x4002_8000] {
+            assert!(!has_slot(&sys, b), "F410 has no slot at {b:#x} (SVD census)");
+        }
+        // F410 LPTIM1 counter (f413_lptim shape, SVD IRQ97).
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        let lb = 0x4000_2400u32;
+        wr(lb + 0x18, 9); wr(lb + 0x14, 5); wr(lb + 0x08, 0x3);
+        wr(lb + 0x04, 0x18); wr(lb + 0x10, 0x5);
+        let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(7, Ordering::Relaxed);
+        tick_slot(&sys, lb, "F410 LPTIM1");
+        assert_eq!(rd(lb + 0x1C), 7, "F410 LPTIM CNT advanced 7");
+        assert_ne!(rd(lb) & 1, 0, "F410 LPTIM CMPM at CNT==CMP");
+        assert!(sys.p.nvic.borrow().irq_pending(97), "F410 LPTIM CMPM pends IRQ97");
+        sys.p.nvic.borrow_mut().clear_pending(97);
+        crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+    }
+
+    // (2) F427/F439-only datapaths: bxCAN1 loopback (f7_bxcan shape),
+    // CRYP AES-128 ECB + HASH SHA-256 vectors (f7_cryp_hash shape),
+    // USB OTG FS enumeration smoke (f7_usb shape), ETH MACCR seat
+    // store, SAI1 slot (F427) / LTDC SSCR (F439).
+    #[test]
+    fn finalboards1_f427_f439_can_crypto_usb_eth_through_maps() {
+        fn enable_rx(p: &Peripherals, sys: &crate::system::System, base: u32) {
+            p.write(sys, base + 0x200, 4, (14 << 8) | 1);
+            p.write(sys, base + 0x204, 4, 0);
+            p.write(sys, base + 0x20C, 4, 0xFFFF_FFFF);
+            p.write(sys, base + 0x214, 4, 0);
+            p.write(sys, base + 0x240, 4, 0);
+            p.write(sys, base + 0x244, 4, 0);
+            p.write(sys, base + 0x21C, 4, 1);
+            p.write(sys, base + 0x200, 4, 14 << 8);
+            p.write(sys, base + 0x014, 4, 0x7F);
+        }
+        let key = [0x2b7e1516u32, 0x28aed2a6, 0xabf71588, 0x09cf4f3c];
+        let pt = [0x6bc1bee2u32, 0x2e409f96, 0xe93d7e11, 0x739172a4];
+        let ct = [0x6ce7e133u32, 0xbe1a23da, 0xff495b40, 0x88ecd4d0];
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            // bxCAN1 loopback.
+            let can1 = 0x4000_6400u32;
+            assert!(has_slot(&sys, can1), "{what} CAN1 slot claims");
+            enable_rx(&sys.p, &sys, can1);
+            can::can_inject(&sys, 0x2A5, 4, b"WAVE", false, false);
+            assert_eq!(rd(can1 + 0x00C) & 0x3, 1, "{what} CAN1 FMP0 after accept");
+            assert_eq!((rd(can1 + 0x1B0) >> 21) & 0x7FF, 0x2A5, "{what} CAN1 RX id");
+            assert_eq!(rd(can1 + 0x1B8), 0x4556_4157, "{what} CAN1 RX data WAVE");
+            wr(can1 + 0x00C, 1 << 5); // RFOM0
+            wr(can1 + 0x01C, 1 << 30); // BTR LBKM
+            wr(can1 + 0x184, 8);
+            wr(can1 + 0x188, 0x4F4C_3746);
+            wr(can1 + 0x18C, 0x2121_504F);
+            wr(can1 + 0x180, (0x123 << 21) | 1);
+            can::arbitrate_bus(&sys);
+            let tsr = rd(can1 + 0x008);
+            assert_ne!(tsr & (1 << 16), 0, "{what} CAN1 loopback TX completes");
+            assert_eq!(rd(can1 + 0x00C) & 0x3, 1, "{what} CAN1 loopback self-delivery");
+            // CRYP AES-128 ECB + HASH SHA-256("abcd") vectors.
+            for (i, &k) in key.iter().enumerate() {
+                wr(0x5006_0000 + 0x20 + 4 * i as u32, k);
+            }
+            wr(0x5006_0000, 0x8000);
+            for &w in &pt { wr(0x5006_0000 + 0x08, w); }
+            for (i, &want) in ct.iter().enumerate() {
+                assert_eq!(rd(0x5006_0000 + 0x0C), want, "{what} CRYP DOUT{i} ECB vector");
+            }
+            wr(0x5006_0400, 1);
+            wr(0x5006_0400, 1 << 18);
+            wr(0x5006_0400 + 4, 0x6162_6364);
+            wr(0x5006_0400 + 8, 0x100);
+            assert_eq!(rd(0x5006_0400 + 0x310), 0x88D4_266F, "{what} HASH SHA-256 HR0");
+            // USB OTG FS enumeration smoke (f7_usb shape).
+            assert!(has_slot(&sys, 0x5000_0000), "{what} OTG_FS slot claims");
+            sys.p.usb_reset(&sys);
+            sys.p.usb_enumerated(&sys);
+            sys.p.usb_inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
+            assert_eq!(rd(0x5000_0020), (6 << 17) | (8 << 4), "{what} OTG GRXSTSP SETUP");
+            assert_eq!(rd(0x5000_1000), 0x0100_0680, "{what} OTG FIFO0 SETUP w0");
+            // ETH MACCR seat store (claimed, store-tier only here).
+            assert!(has_slot(&sys, 0x4002_8000), "{what} ETH_MAC slot claims");
+            wr(0x4002_8000, 0xC); // MACCR RE|TE
+            assert_eq!(rd(0x4002_8000) & 0xC, 0xC, "{what} ETH MACCR store readback");
+        }
+        // F427: SAI1 claimed (no LTDC in SVD). F439: LTDC SSCR + SAI.
+        let sys427 = sys_of(F427);
+        assert!(has_slot(&sys427, 0x4001_5800), "F427 SAI1 slot claims at 0x40015800");
+        assert!(!has_slot(&sys427, 0x4001_6800), "F427 has no LTDC slot (SVD census)");
+        let sys439 = sys_of(F439);
+        assert!(has_slot(&sys439, 0x4001_6800), "F439 LTDC slot claims");
+        sys439.p.write(&sys439, 0x4001_6808, 4, 0x0007_0007); // SSCR
+        assert_eq!(sys439.p.read(&sys439, 0x4001_6808, 4), 0x0007_0007,
+            "F439 LTDC SSCR readback through map");
+        assert!(has_slot(&sys439, 0x4001_5800), "F439 SAI slot claims");
+    }
+
+    // (3) G0 pair shared datapaths: RCC g0_layout flip (FAIL-PRE:
+    // stm32g030/g070.svd spell RCC registers bare and carry no
+    // RCC_CRRCR, so the existing detector keyed on RCC_CRRCR +
+    // RCC_-prefixed names never fires), EXTI g0 grouped flip,
+    // RTC g0_layout flip (FAIL-PRE: registers spelled RTC_ICSR/
+    // RTC_CR, detector keys bare ICSR+CR), CRC vector, FLASH ACR,
+    // GPIOA PA5, TIM14 counter, ADC new-layout EOC/DR, DMA1 CH1
+    // MEM2MEM->IRQ9, DMAMUX C1CR mask, VREFBUF CSR/CCR stores,
+    // TAMP BKP0R storage, IWDG KR gating.
+    #[test]
+    fn finalboards1_g0_shared_datapaths_through_maps() {
+        for (svd, what) in [(G030, "G030"), (G070, "G070")] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            for b in [0x5000_0000u32, 0x4002_1000, 0x4002_2000, 0x4002_3000,
+                      0x4002_1800, 0x4000_2800, 0x4001_2400, 0x4002_0000,
+                      0x4002_0800, 0x4001_3800, 0x4000_5400, 0x4001_3000,
+                      0x4000_2000, 0x4000_B000] {
+                assert!(has_slot(&sys, b), "{what} slot claims at {b:#x}");
+            }
+            // VREFBUF is a separate SVD block only on G030
+            // (@0x40010030); G070's SVD carries none (census).
+            if what == "G030" {
+                assert!(has_slot(&sys, 0x4001_0030), "G030 VREFBUF slot claims at 0x40010030");
+            }
+            // RCC g0 flip engaged + IOPENR@0x34 / AHBENR@0x38 seats.
+            {
+                let s = sys.p.peripherals.iter().find(|x| x.start == 0x4002_1000).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                let r = bd.as_any_mut().downcast_mut::<rcc::Rcc>().unwrap();
+                assert!(r.g0_layout(), "{what} RCC must take the G0 flip (bare-name SVD)");
+            }
+            wr(0x4002_1000 + 0x34, 0x1); // IOPENR GPIOAEN
+            assert_eq!(rd(0x4002_1000 + 0x34) & 1, 1, "{what} RCC IOPENR@0x34 seat");
+            // EXTI g0: IMR1@0x80 + SWIER->RPR1/FPR1 (g071seats shape).
+            {
+                let s = sys.p.peripherals.iter().find(|x| x.start == 0x4002_1800).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                let e = bd.as_any_mut().downcast_mut::<exti::Exti>().unwrap();
+                assert!(e.g0_layout(), "{what} EXTI g0 flip engaged");
+            }
+            wr(0x4002_1800 + 0x80, 1 << 5); // IMR1
+            assert_eq!(rd(0x4002_1800 + 0x80) & (1 << 5), 1 << 5, "{what} EXTI IMR1@0x80");
+            // CRC vector.
+            wr(0x4002_3000, 0x3132_3334);
+            assert_eq!(rd(0x4002_3000), 0xA695_C4AA, "{what} CRC32 vector");
+            // FLASH ACR store/readback (f0_g071 shape). Residual:
+            // the SVD ACR resetValue (0x600) is not seeded by the
+            // canonical flash model (acr inits 0) — same gap as on
+            // G071, whose FLASH cell rests on this write/readback.
+            wr(0x4002_2000, 0x705);
+            assert_eq!(rd(0x4002_2000) & 0x705, 0x705, "{what} FLASH ACR readback");
+            // GPIOA PA5 via BSRR.
+            wr(0x5000_0000, 1 << 10);
+            assert_eq!(rd(0x5000_0000) & (3 << 10), 1 << 10, "{what} GPIOA MODER PA5");
+            wr(0x5000_0018, 1 << 5);
+            assert_eq!(rd(0x5000_0014) & (1 << 5), 1 << 5, "{what} GPIOA BSRR set PA5");
+            assert_eq!(rd(0x5000_0010) & (1 << 5), 1 << 5, "{what} GPIOA IDR PA5 high");
+            // TIM14 counter advance (f0_tim shape).
+            let tb = 0x4000_2000u32;
+            wr(tb + 0x28, 0); wr(tb + 0x2C, 0xFFFF); wr(tb + 0x24, 0); wr(tb, 1);
+            let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            crate::system::INSTRUCTION_COUNT.fetch_add(10_000, Ordering::Relaxed);
+            tick_slot(&sys, tb, what);
+            let cnt = rd(tb + 0x24);
+            crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+            assert!(cnt > 0, "{what} TIM14 CNT advances (got {cnt})");
+            // ADC new-layout (f0_g071 shape): CHSELR CH5, ADEN|ADSTART, EOC+DR.
+            let ab = 0x4001_2400u32;
+            crate::system::adc_set_override("ADC", 0, 0x5A5);
+            wr(ab + 0x28, 1 << 5);
+            wr(ab + 0x08, 1 | (1 << 2));
+            let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            crate::system::INSTRUCTION_COUNT.fetch_add(1_000, Ordering::Relaxed);
+            let _ = rd(ab + 0x08);
+            let eoc = rd(ab) & (1 << 2);
+            let dr = rd(ab + 0x40);
+            crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+            crate::system::adc_clear_override("ADC", 0);
+            assert_ne!(eoc, 0, "{what} ADC EOC after ADSTART");
+            assert_eq!(dr, 0x5A5, "{what} ADC DR driven sample");
+            // DMA1 CH1 MEM2MEM -> TC IRQ9 (g071_dma shape; F1 seats).
+            let dm = 0x4002_0000u32;
+            sys.p.nvic.borrow_mut().clear_pending(9);
+            wr(dm + 0x10, 0x2000_0100); // CPAR1
+            wr(dm + 0x14, 0x2000_0200); // CMAR1
+            wr(dm + 0x0C, 16); // CNDTR1
+            wr(dm + 0x08, (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 1) | 1);
+            let t = sys.take_pending_dma_transfer(0)
+                .unwrap_or_else(|| panic!("{what} DMA1 CH1 staged at EN"));
+            assert_eq!(t.direction, crate::system::DmaDir::MemCopy,
+                "{what} DMA1 CH1 MemCopy staged");
+            sys.mark_dma_completed(0, true);
+            assert!(sys.p.nvic.borrow().irq_pending(9), "{what} DMA1 TC pends IRQ9");
+            sys.p.nvic.borrow_mut().clear_pending(9);
+            // DMAMUX C1CR mask store (m33_dmamux shape).
+            wr(0x4002_0800 + 4, 0xFFFF_FFFF);
+            let r = rd(0x4002_0800 + 4);
+            assert_eq!(r & 0x7F, 0x7F, "{what} DMAMUX C1CR DMAREQ_ID stores");
+            assert_eq!(r & (1 << 7), 0, "{what} DMAMUX C1CR bit7 dropped");
+            // VREFBUF CSR/CCR through the bus (seatfix2 shape) —
+            // G030 only (separate SVD block; see slot gate above).
+            if what == "G030" {
+                assert_eq!(rd(0x4001_0030), 0x2, "{what} VREFBUF CSR reset HIZ");
+                wr(0x4001_0030, 1 | (2 << 4));
+                wr(0x4001_0034, 0x2A);
+                assert_eq!(rd(0x4001_0030), 1 | (2 << 4), "{what} VREFBUF CSR store via bus");
+                assert_eq!(rd(0x4001_0034), 0x2A, "{what} VREFBUF CCR TRIM via bus");
+            }
+            // RTC g0 flip + seats (g071_rtc shape): ICSR INITF, SSR@0x08,
+            // CR@0x18, SR@0x50 is status not BKP storage.
+            {
+                let s = sys.p.peripherals.iter().find(|x| x.start == 0x4000_2800).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                let r = bd.as_any_mut().downcast_mut::<rtc::Rtc>().unwrap();
+                assert!(r.g0_layout(), "{what} RTC must take the G0 flip (RTC_-prefixed SVD)");
+            }
+            let rb = 0x4000_2800u32;
+            wr(rb + 0x0C, 1 << 7); // ICSR INIT
+            assert_ne!(rd(rb + 0x0C) & (1 << 6), 0, "{what} RTC ICSR INITF");
+            wr(rb + 0x08, 0x123); // SSR
+            assert_eq!(rd(rb + 0x08), 0x123, "{what} RTC SSR@0x08 seat");
+            wr(rb + 0x18, 0x1F3); // CR
+            assert_eq!(rd(rb + 0x18), 0x1F3, "{what} RTC CR@0x18 seat");
+            wr(rb + 0x50, 0xDEAD_BEEF); // SR (status) must not read back as BKP
+            assert_eq!(rd(rb + 0x50), 0, "{what} RTC SR@0x50 is status, not BKP0");
+            // TAMP BKP0R@0x100 storage (G0 backup regs live in TAMP).
+            wr(0x4000_B000 + 0x100, 0xCAFE_BABE);
+            assert_eq!(rd(0x4000_B000 + 0x100), 0xCAFE_BABE, "{what} TAMP BKP0R storage");
+            // IWDG KR gating.
+            let iw = 0x4000_3000u32;
+            wr(iw + 4, 5);
+            assert_eq!(rd(iw + 4) & 0x7, 0, "{what} IWDG PR locked");
+            wr(iw, 0x5555);
+            wr(iw + 4, 5);
+            assert_eq!(rd(iw + 4) & 0x7, 5, "{what} IWDG PR unlocked");
+            // WWDG CR store (composite-row watchdog subpart).
+            wr(0x4000_2C00, 0x7F);
+            assert_eq!(rd(0x4000_2C00) & 0x7F, 0x7F, "{what} WWDG CR store");
+        }
+        // G030 census negatives: no DAC/COMP/LPTIM/USART3 blocks.
+        let sys30 = sys_of(G030);
+        for b in [0x4000_7400u32, 0x4001_0200, 0x4000_7C00, 0x4000_4800] {
+            assert!(!has_slot(&sys30, b), "G030 has no slot at {b:#x} (SVD census)");
+        }
+        // Neighbour negative: F407 RCC/EXTI/RTC stay canonical.
+        let sys4 = sys_of(F427);
+        for (base, ty, what) in [(0x4001_3C00u32, 0u8, "EXTI"), (0x4000_2800, 1, "RTC")] {
+            let s = sys4.p.peripherals.iter().find(|x| x.start == base).unwrap();
+            let mut bd = s.peripheral.borrow_mut();
+            if ty == 0 {
+                let e = bd.as_any_mut().downcast_mut::<exti::Exti>().unwrap();
+                assert!(!e.g0_layout(), "F427 {what} stays canonical");
+            } else {
+                let r = bd.as_any_mut().downcast_mut::<rtc::Rtc>().unwrap();
+                assert!(!r.g0_layout(), "F427 {what} stays canonical");
+            }
+        }
+    }
+
+    // (4) G0 pair wire transfers: I2C1 wb-layout regfile peer txn,
+    // SPI1 MFRC regfile transfer, SD-over-SPI CMD0/55/41/17
+    // byte-exact (f0prove3 shapes (1)/(2)/(3) at G0 bases).
+    #[test]
+    fn finalboards1_g0_i2c_spi_sd_transfers_through_maps() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        use crate::ext_devices::sd_card::{SdCard, SdCardConfig};
+        use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig, FRAMING_MFRC};
+        for (svd, what, i2c, spi) in [
+            (G030, "G030", 0x4000_5400u32, 0x4001_3000u32),
+            (G070, "G070", 0x4000_5400, 0x4001_3000),
+        ] {
+            // I2C regfile pointer-write + data-write + read txn.
+            {
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                    I2cRegFile::new(I2cRegFileConfig {
+                        peripheral: "I2C1".into(), address: 0x50, size: 16,
+                        init: vec![0; 16], clear_on_read: vec![], ptr_bytes: 1,
+                    }),
+                )));
+                let sys = sys_ext(svd, &ext);
+                let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+                let rd = |a: u32| sys.p.read(&sys, a, 4);
+                let (cr1, cr2, isr, icr, rxdr, txdr) =
+                    (i2c, i2c + 4, i2c + 0x18, i2c + 0x1C, i2c + 0x24, i2c + 0x28);
+                wr(cr1, 1);
+                wr(cr2, 0xA0 | (1 << 13) | (1 << 16));
+                assert_ne!(rd(isr) & (1 << 3), 0, "{what} I2C ADDR after START");
+                wr(icr, 1 << 3);
+                assert_ne!(rd(isr) & 1, 0, "{what} I2C TXE after ADDRCF");
+                wr(txdr, 0x10);
+                assert_ne!(rd(isr) & (1 << 6), 0, "{what} I2C TC after pointer byte");
+                wr(cr2, 1 << 14);
+                assert_ne!(rd(isr) & (1 << 5), 0, "{what} I2C STOPF after STOP");
+                wr(icr, 1 << 5);
+                wr(cr2, 0xA0 | (1 << 13) | (3 << 16) | (1 << 25)); // ptr+2 data, AUTOEND
+                wr(icr, 1 << 3);
+                wr(txdr, 0x10);
+                wr(txdr, 0xAB);
+                assert_eq!(rd(isr) & (1 << 6), 0, "{what} I2C no TC before last byte");
+                wr(txdr, 0xCD);
+                let isr_now = rd(isr);
+                assert_ne!(isr_now & (1 << 5), 0, "{what} I2C AUTOEND STOPF");
+                wr(cr2, 0xA0 | (1 << 13) | (1 << 16));
+                wr(icr, 1 << 3);
+                wr(txdr, 0x10);
+                wr(cr2, 0xA1 | (1 << 10) | (1 << 13) | (2 << 16));
+                wr(icr, 1 << 3);
+                assert_ne!(rd(isr) & (1 << 2), 0, "{what} I2C RXNE on read");
+                assert_eq!(rd(rxdr) & 0xFF, 0xAB, "{what} I2C regfile[0x10] readback");
+                assert_eq!(rd(rxdr) & 0xFF, 0xCD, "{what} I2C regfile[0x11] readback");
+            }
+            // SPI MFRC regfile transfer.
+            {
+                let mut init = vec![0u8; 128];
+                init[0x10] = 0xA1; init[0x11] = 0xB2; init[0x12] = 0xC3;
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.spi_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                    SpiRegFile::new(SpiRegFileConfig {
+                        peripheral: "SPI1".into(), cs: None, size: 128,
+                        init, status: 0x00, framing: FRAMING_MFRC, ro_mask: vec![],
+                    }),
+                )));
+                let sys = sys_ext(svd, &ext);
+                let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+                let rd = |a: u32| sys.p.read(&sys, a, 4);
+                wr(spi, (1 << 6) | (1 << 2));
+                wr(spi + 0x0C, 0x80 | 0x10);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0x00, "{what} SPI addr-phase status");
+                wr(spi + 0x0C, 0x00);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0xA1, "{what} SPI reg[0x10]");
+                wr(spi + 0x0C, 0x00);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0xB2, "{what} SPI reg[0x11]");
+                wr(spi + 0x0C, 0x00);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0xC3, "{what} SPI reg[0x12]");
+            }
+            // SD over SPI: CMD0/55/41 ready + CMD17 byte-exact.
+            {
+                let card = std::rc::Rc::new(std::cell::RefCell::new(SdCard::new(SdCardConfig {
+                    peripheral: "SPI1".into(), blocks: 4, cs: None,
+                })));
+                let mut img = vec![0xFFu8; 4 * 512];
+                for i in 0..512 { img[i] = (i ^ 0x5A) as u8; }
+                card.borrow_mut().load_image(&img);
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.spi_sds.push(card);
+                let sys = sys_ext(svd, &ext);
+                let dr = spi + 0x0C;
+                sys.p.write(&sys, spi, 4, (1 << 6) | (1 << 2));
+                let xfer = |sys: &crate::system::System, b: u8| -> u8 {
+                    sys.p.write(&sys, dr, 4, b as u32);
+                    (sys.p.read(&sys, dr, 4) & 0xFF) as u8
+                };
+                let cmd = |sys: &crate::system::System, idx: u8, arg: u32| -> u8 {
+                    xfer(sys, 0x40 | idx);
+                    xfer(sys, (arg >> 24) as u8);
+                    xfer(sys, (arg >> 16) as u8);
+                    xfer(sys, (arg >> 8) as u8);
+                    xfer(sys, arg as u8);
+                    xfer(sys, 0x95);
+                    for _ in 0..16 {
+                        let r1 = xfer(sys, 0xFF);
+                        if r1 != 0xFF { return r1; }
+                    }
+                    0xFF
+                };
+                assert_eq!(cmd(&sys, 0, 0), 0x01, "{what} SD CMD0 R1");
+                assert_eq!(cmd(&sys, 55, 0), 0x01, "{what} SD CMD55 R1");
+                assert_eq!(cmd(&sys, 41, 0), 0x01, "{what} SD ACMD41 busy");
+                assert_eq!(cmd(&sys, 55, 0), 0x01, "{what} SD CMD55 R1 (2)");
+                assert_eq!(cmd(&sys, 41, 0), 0x00, "{what} SD ACMD41 ready");
+                assert_eq!(cmd(&sys, 17, 0), 0x00, "{what} SD CMD17 R1");
+                let mut tok = 0u8;
+                for _ in 0..16 {
+                    tok = xfer(&sys, 0xFF);
+                    if tok == 0xFE { break; }
+                }
+                assert_eq!(tok, 0xFE, "{what} SD CMD17 data token");
+                for i in 0..512 {
+                    assert_eq!(xfer(&sys, 0xFF), (i ^ 0x5A) as u8,
+                        "{what} SD block0 byte {i} byte-exact over SPI");
+                }
+            }
+        }
+    }
+
+    // (5) G070-only datapaths: DAC TEN/SWTRIG (f0prove3_dac shape),
+    // COMP1 DAC-vs-PA1 compare on G0 seats (EN|INMSEL=4<<4 DAC1|
+    // INPSEL=2<<8 PA1; m33_comp shape), LPTIM1 counter CMPM pend
+    // IRQ17 (CMSIS TIM6_DAC_LPTIM1 seat; the G0 LPTIM fallback
+    // predicate keys on RCC_CRRCR — FAIL-PRE on this bare-name SVD),
+    // HDMI_CEC TXEND exact-tick + RX decode (f0prove3_cec shape, IRQ30).
+    #[test]
+    fn finalboards1_g070_dac_comp_lptim_cec_through_map() {
+        let sys = sys_of(G070);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // DAC.
+        let d = 0x4000_7400u32;
+        wr(d, 1);
+        wr(d + 0x08, 0xABC);
+        assert_eq!(rd(d + 0x2C) & 0xFFF, 0xABC, "G070 DAC DOR1 loads (TEN=0)");
+        wr(d, 1 | (1 << 2));
+        wr(d + 0x08, 0x123);
+        assert_eq!(rd(d + 0x2C) & 0xFFF, 0xABC, "G070 DAC DOR1 holds (TEN stages)");
+        wr(d + 0x04, 1);
+        assert_eq!(rd(d + 0x2C) & 0xFFF, 0x123, "G070 DAC SWTRIG converts");
+        // COMP1 vs DAC1 (G0 seats).
+        let c = 0x4001_0200u32;
+        wr(c, 1 | (4 << 4) | (2 << 8)); // EN | INMSEL=DAC1 | INPSEL=PA1
+        assert_eq!((rd(c) >> 30) & 1, 0, "G070 COMP PA1 low vs DAC: 0");
+        sys.p.gpio.borrow_mut().set_input_pin(0, 1, true);
+        assert_eq!((rd(c) >> 30) & 1, 1, "G070 COMP PA1 high vs DAC: 1");
+        sys.p.gpio.borrow_mut().set_input_pin(0, 1, false);
+        // LPTIM1 counter: CMPM pends IRQ17 (G0 CMSIS seat).
+        let lb = 0x4000_7C00u32;
+        wr(lb + 0x18, 9); wr(lb + 0x14, 5); wr(lb + 0x08, 0x3);
+        wr(lb + 0x04, 0x18); wr(lb + 0x10, 0x5);
+        let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(7, Ordering::Relaxed);
+        tick_slot(&sys, lb, "G070 LPTIM1");
+        assert_eq!(rd(lb + 0x1C), 7, "G070 LPTIM CNT advanced 7");
+        assert_ne!(rd(lb) & 1, 0, "G070 LPTIM CMPM at CNT==CMP");
+        assert!(sys.p.nvic.borrow().irq_pending(17), "G070 LPTIM CMPM pends IRQ17");
+        sys.p.nvic.borrow_mut().clear_pending(17);
+        crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+        // HDMI_CEC exact-tick TXEND (f0prove3_cec shape).
+        let b = 0x4000_7800u32;
+        tick_slot(&sys, b, "G070 CEC");
+        wr(b + 0x14, (1 << 9) | (1 << 1)); // IER TXENDIE|RXENDIE (model seats)
+        wr(b + 0x08, 0xFF); // TXDR
+        wr(b + 0x00, 0x7); // CR CECEN|TXSOM|TXEOM
+        let total = cec::CEC_START_TICKS + 9 * cec::CEC_BIT1_TICKS + cec::CEC_BIT0_TICKS;
+        let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(total - 1, Ordering::Relaxed);
+        tick_slot(&sys, b, "G070 CEC");
+        let isr_early = rd(b + 0x10);
+        crate::system::INSTRUCTION_COUNT.fetch_add(1, Ordering::Relaxed);
+        tick_slot(&sys, b, "G070 CEC");
+        let isr_txend = rd(b + 0x10);
+        let pend_tx = sys.p.nvic.borrow().irq_pending(30);
+        sys.p.nvic.borrow_mut().clear_pending(30);
+        crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+        assert_eq!(isr_early & (1 << 9), 0, "G070 CEC TXEND not early");
+        assert_ne!(isr_txend & (1 << 9), 0, "G070 CEC TXEND at exact tick");
+        assert!(pend_tx, "G070 CEC TXEND pends IRQ30");
+    }
+
+    // (6) F4-trio wire transfers: SPI1 MFRC regfile + SD-over-SPI
+    // byte-exact (classic SPI seats identical to f0prove3 shape).
+    // I2C classic transfers stay ⚠️ (no pin this lane).
+    #[test]
+    fn finalboards1_f4_spi_sd_transfers_through_maps() {
+        use crate::ext_devices::sd_card::{SdCard, SdCardConfig};
+        use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig, FRAMING_MFRC};
+        for (svd, what) in [(F427, "F427"), (F439, "F439"), (F410, "F410")] {
+            let spi = 0x4001_3000u32;
+            {
+                let mut init = vec![0u8; 128];
+                init[0x10] = 0xA1; init[0x11] = 0xB2;
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.spi_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                    SpiRegFile::new(SpiRegFileConfig {
+                        peripheral: "SPI1".into(), cs: None, size: 128,
+                        init, status: 0x00, framing: FRAMING_MFRC, ro_mask: vec![],
+                    }),
+                )));
+                let sys = sys_ext(svd, &ext);
+                let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+                let rd = |a: u32| sys.p.read(&sys, a, 4);
+                wr(spi, (1 << 6) | (1 << 2));
+                wr(spi + 0x0C, 0x80 | 0x10);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0x00, "{what} SPI addr-phase status");
+                wr(spi + 0x0C, 0x00);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0xA1, "{what} SPI reg[0x10]");
+                wr(spi + 0x0C, 0x00);
+                assert_eq!(rd(spi + 0x0C) & 0xFF, 0xB2, "{what} SPI reg[0x11]");
+            }
+            {
+                let card = std::rc::Rc::new(std::cell::RefCell::new(SdCard::new(SdCardConfig {
+                    peripheral: "SPI1".into(), blocks: 4, cs: None,
+                })));
+                let mut img = vec![0xFFu8; 4 * 512];
+                for i in 0..512 { img[i] = (i ^ 0x5A) as u8; }
+                card.borrow_mut().load_image(&img);
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.spi_sds.push(card);
+                let sys = sys_ext(svd, &ext);
+                let dr = spi + 0x0C;
+                sys.p.write(&sys, spi, 4, (1 << 6) | (1 << 2));
+                let xfer = |sys: &crate::system::System, b: u8| -> u8 {
+                    sys.p.write(&sys, dr, 4, b as u32);
+                    (sys.p.read(&sys, dr, 4) & 0xFF) as u8
+                };
+                let cmd = |sys: &crate::system::System, idx: u8, arg: u32| -> u8 {
+                    xfer(sys, 0x40 | idx);
+                    xfer(sys, (arg >> 24) as u8);
+                    xfer(sys, (arg >> 16) as u8);
+                    xfer(sys, (arg >> 8) as u8);
+                    xfer(sys, arg as u8);
+                    xfer(sys, 0x95);
+                    for _ in 0..16 {
+                        let r1 = xfer(sys, 0xFF);
+                        if r1 != 0xFF { return r1; }
+                    }
+                    0xFF
+                };
+                assert_eq!(cmd(&sys, 0, 0), 0x01, "{what} SD CMD0 R1");
+                assert_eq!(cmd(&sys, 55, 0), 0x01, "{what} SD CMD55 R1");
+                assert_eq!(cmd(&sys, 41, 0), 0x01, "{what} SD ACMD41 busy");
+                assert_eq!(cmd(&sys, 55, 0), 0x01, "{what} SD CMD55 R1 (2)");
+                assert_eq!(cmd(&sys, 41, 0), 0x00, "{what} SD ACMD41 ready");
+                assert_eq!(cmd(&sys, 17, 0), 0x00, "{what} SD CMD17 R1");
+                let mut tok = 0u8;
+                for _ in 0..16 {
+                    tok = xfer(&sys, 0xFF);
+                    if tok == 0xFE { break; }
+                }
+                assert_eq!(tok, 0xFE, "{what} SD CMD17 data token");
+                for i in 0..512 {
+                    assert_eq!(xfer(&sys, 0xFF), (i ^ 0x5A) as u8,
+                        "{what} SD block0 byte {i} byte-exact over SPI");
+                }
+            }
+        }
+    }
+}
+
+// ── Final-boards wave-1 residuals (2026-12-16, .pw-scratch/
+// finalboards1b/): closes the §281 held ⚠️ cells for F427ZG/F439ZI/
+// F410RB plus the G0 FLASH ACR reset residual. Test-only module:
+// each datapath runs through the chip's OWN SVD map. Runtime fixes
+// landing with these pins: (1) DMA2D IRQ seat — SVD interrupt now
+// applies on every map (SDMMC1 gate dropped) + CMSIS-90 fallback
+// for the F427 SVD-omits-interrupt shape; (2) FLASH ACR reset
+// seeded from the SVD register resetValue (generic, all families).
+#[cfg(test)]
+mod finalboards1b_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn sys_of(svd: &'static str) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn sys_ext(
+        svd: &'static str,
+        ext: &crate::ext_devices::ExtDevices,
+    ) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(svd, crate::system::dummy_gpio(), ext);
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn tick_slot(sys: &crate::system::System, base: u32, what: &str) {
+        let s = sys.p.peripherals.iter().find(|s| s.start == base)
+            .unwrap_or_else(|| panic!("{what} slot must claim at {base:#x}"));
+        s.peripheral.borrow_mut().tick(sys);
+    }
+
+    fn has_slot(sys: &crate::system::System, base: u32) -> bool {
+        sys.p.peripherals.iter().any(|s| s.start == base)
+    }
+
+    const F427: &str = include_str!("../../../site/vendor/stm32f427.svd");
+    const F439: &str = include_str!("../../../site/vendor/stm32f439.svd");
+    const F410: &str = include_str!("../../../site/vendor/stm32f410.svd");
+    const F429: &str = include_str!("../../../site/vendor/stm32f429.svd");
+
+    // (1) DMA2D IRQ seat: SVDs (f427 CMSIS header) + every CMSIS
+    // header on disk put DMA2D at IRQ90 on all F4 DMA2D silicon
+    // (56 is DMA2_Stream0). FAIL-PRE: F427 (SVD omits the interrupt
+    // entry) and F439/F429 (SDMMC1 gate) all pend the default 56.
+    #[test]
+    fn finalboards1b_dma2d_irq90_seat_through_maps() {
+        for (svd, what) in [(F427, "F427"), (F439, "F439"), (F429, "F429")] {
+            dma2d::clear_job();
+            let sys = sys_of(svd);
+            let b = 0x4002_B000u32;
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            assert!(has_slot(&sys, b), "{what} DMA2D slot claims");
+            sys.p.nvic.borrow_mut().clear_pending(56);
+            sys.p.nvic.borrow_mut().clear_pending(90);
+            wr(b + 0x1C, 2); // FGPFCCR RGB565
+            wr(b + 0x34, 0); // OPFCCR ARGB8888
+            wr(b + 0x0C, 0x2000_0000); // FGMAR
+            wr(b + 0x3C, 0x2000_8000); // OMAR
+            wr(b + 0x44, (4 << 16) | 2); // NLR 4x2
+            wr(b, (1 << 16) | (1 << 9) | 1); // M2M+PFC|TCIE|START
+            let job = dma2d::take_job()
+                .unwrap_or_else(|| panic!("{what} DMA2D job staged at START"));
+            assert_eq!(job[0], 1, "{what} DMA2D job mode M2M+PFC");
+            {
+                let slot = sys.p.peripherals.iter().find(|s| s.start == b).unwrap();
+                let mut bd = slot.peripheral.borrow_mut();
+                bd.as_any_mut().downcast_mut::<dma2d::Dma2d>().unwrap().job_done(&sys);
+            }
+            let isr = rd(b + 0x04);
+            let pend90 = sys.p.nvic.borrow().irq_pending(90);
+            let pend56 = sys.p.nvic.borrow().irq_pending(56);
+            sys.p.nvic.borrow_mut().clear_pending(90);
+            sys.p.nvic.borrow_mut().clear_pending(56);
+            assert_ne!(isr & (1 << 1), 0, "{what} DMA2D TCIF after job_done");
+            assert!(pend90, "{what} DMA2D TC pends IRQ90 (SVD/CMSIS seat)");
+            assert!(!pend56, "{what} DMA2D must not pend 56 (DMA2_Stream0 seat)");
+        }
+    }
+
+    // (2) FLASH ACR reset seeding from SVD resetValue: nonzero
+    // resets read back at reset on every family that defines one;
+    // SVD-zero families stay 0. FAIL-PRE: canonical acr inits 0, so
+    // every nonzero row reads 0 (F103's 0x30 is the f1-flip control).
+    #[test]
+    fn finalboards1b_flash_acr_reset_from_svd_through_maps() {
+        let cases: &[(&str, &str, u32, u32)] = &[
+            ("../../../site/vendor/stm32g030.svd", "G030", 0x4002_2000, 0x600),
+            ("../../../site/vendor/stm32g070.svd", "G070", 0x4002_2000, 0x600),
+            ("../../../site/vendor/stm32g071.svd", "G071", 0x4002_2000, 0x600),
+            ("../../../site/vendor/stm32g431.svd", "G431", 0x4002_2000, 0x4_0601),
+            ("../../../site/vendor/stm32g474.svd", "G474", 0x4002_2000, 0x4_0601),
+            ("../../../site/vendor/stm32g491.svd", "G491", 0x4002_2000, 0x4_0601),
+            ("../../../site/vendor/stm32l432.svd", "L432", 0x4002_2000, 0x600),
+            ("../../../site/vendor/stm32l476.svd", "L476", 0x4002_2000, 0x600),
+            ("../../../site/vendor/stm32wb55xx.svd", "WB55", 0x5800_4000, 0x600),
+            ("../../../site/vendor/stm32h742.svd", "H742", 0x5200_2000, 0x37),
+            ("../../../site/vendor/stm32h743.svd", "H743", 0x5200_2000, 0x37),
+            ("../../../site/vendor/stm32h745.svd", "H745", 0x5200_2000, 0x600),
+            ("../../../site/vendor/stm32h750.svd", "H750", 0x5200_2000, 0x37),
+            ("../../../site/vendor/stm32h563.svd", "H563", 0x4002_2000, 0x13),
+            ("../../../site/vendor/stm32h573.svd", "H573", 0x4002_2000, 0x13),
+            ("../../../site/vendor/stm32f0x2.svd", "F0x2", 0x4002_2000, 0x30),
+            ("../../../site/vendor/stm32f303.svd", "F303", 0x4002_2000, 0x30),
+            ("../../../site/vendor/stm32f103cb.svd", "F103", 0x4002_2000, 0x30),
+            ("../../../site/vendor/stm32c031.svd", "C031", 0x4002_2000, 0x4_0600),
+            ("../../../site/vendor/stm32u031.svd", "U031", 0x4002_2000, 0x4_0600),
+            // SVD-zero controls.
+            ("../../../site/vendor/stm32f407.svd", "F407", 0x4002_3C00, 0),
+            ("../../../site/vendor/stm32f746.svd", "F746", 0x4002_3C00, 0),
+            ("../../../site/vendor/stm32u585.svd", "U585", 0x4002_2000, 0),
+            ("../../../site/vendor/stm32l552.svd", "L552", 0x4002_2000, 0),
+        ];
+        for (path, what, base, want) in cases {
+            let svd: &'static str = match *path {
+                p if p.ends_with("stm32g030.svd") => include_str!("../../../site/vendor/stm32g030.svd"),
+                p if p.ends_with("stm32g070.svd") => include_str!("../../../site/vendor/stm32g070.svd"),
+                p if p.ends_with("stm32g071.svd") => include_str!("../../../site/vendor/stm32g071.svd"),
+                p if p.ends_with("stm32g431.svd") => include_str!("../../../site/vendor/stm32g431.svd"),
+                p if p.ends_with("stm32g474.svd") => include_str!("../../../site/vendor/stm32g474.svd"),
+                p if p.ends_with("stm32g491.svd") => include_str!("../../../site/vendor/stm32g491.svd"),
+                p if p.ends_with("stm32l432.svd") => include_str!("../../../site/vendor/stm32l432.svd"),
+                p if p.ends_with("stm32l476.svd") => include_str!("../../../site/vendor/stm32l476.svd"),
+                p if p.ends_with("stm32wb55xx.svd") => include_str!("../../../site/vendor/stm32wb55xx.svd"),
+                p if p.ends_with("stm32h742.svd") => include_str!("../../../site/vendor/stm32h742.svd"),
+                p if p.ends_with("stm32h743.svd") => include_str!("../../../site/vendor/stm32h743.svd"),
+                p if p.ends_with("stm32h745.svd") => include_str!("../../../site/vendor/stm32h745.svd"),
+                p if p.ends_with("stm32h750.svd") => include_str!("../../../site/vendor/stm32h750.svd"),
+                p if p.ends_with("stm32h563.svd") => include_str!("../../../site/vendor/stm32h563.svd"),
+                p if p.ends_with("stm32h573.svd") => include_str!("../../../site/vendor/stm32h573.svd"),
+                p if p.ends_with("stm32f0x2.svd") => include_str!("../../../site/vendor/stm32f0x2.svd"),
+                p if p.ends_with("stm32f303.svd") => include_str!("../../../site/vendor/stm32f303.svd"),
+                p if p.ends_with("stm32f103cb.svd") => include_str!("../../../site/vendor/stm32f103cb.svd"),
+                p if p.ends_with("stm32c031.svd") => include_str!("../../../site/vendor/stm32c031.svd"),
+                p if p.ends_with("stm32u031.svd") => include_str!("../../../site/vendor/stm32u031.svd"),
+                p if p.ends_with("stm32f407.svd") => include_str!("../../../site/vendor/stm32f407.svd"),
+                p if p.ends_with("stm32f746.svd") => include_str!("../../../site/vendor/stm32f746.svd"),
+                p if p.ends_with("stm32u585.svd") => include_str!("../../../site/vendor/stm32u585.svd"),
+                _ => include_str!("../../../site/vendor/stm32l552.svd"),
+            };
+            let sys = sys_of(svd);
+            assert!(has_slot(&sys, *base), "{what} FLASH slot claims at {base:#x}");
+            assert_eq!(sys.p.read(&sys, *base, 4), *want,
+                "{what} FLASH ACR reset from SVD census");
+        }
+    }
+
+    // (3) Classic-I2C regfile transfer (f469_ft5336 shape + a
+    // multi-byte write phase): pointer + 2 data bytes land in the
+    // peer, per-byte pointer-write/read txns read them back.
+    #[test]
+    fn finalboards1b_i2c_classic_regfile_through_maps() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        for (svd, what) in [(F427, "F427"), (F439, "F439"), (F410, "F410")] {
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                I2cRegFile::new(I2cRegFileConfig {
+                    peripheral: "I2C1".into(), address: 0x50, size: 32,
+                    init: vec![0; 32], clear_on_read: vec![], ptr_bytes: 1,
+                }),
+            )));
+            let sys = sys_ext(svd, &ext);
+            let b = 0x4000_5400u32; // I2C1
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(b, 1); // CR1 PE
+            // Write txn: START, addr W, reg 0x10, data 0xAB 0xCD, STOP.
+            wr(b, 1 | (1 << 8));
+            wr(b + 0x10, 0x50 << 1);
+            assert_ne!(rd(b + 0x14) & (1 << 1), 0, "{what} I2C1 ADDR (write)");
+            let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+            wr(b + 0x10, 0x10); // pointer byte
+            tick_slot(&sys, b, what);
+            wr(b + 0x10, 0xAB);
+            tick_slot(&sys, b, what);
+            wr(b + 0x10, 0xCD);
+            wr(b, 1 | (1 << 9)); // STOP
+            // Read back reg 0x10 and 0x11 (f469 per-byte txn shape).
+            let mut got = [0u8; 2];
+            for (idx, reg) in [0x10u32, 0x11].into_iter().enumerate() {
+                wr(b, 1 | (1 << 8));
+                wr(b + 0x10, 0x50 << 1);
+                assert_ne!(rd(b + 0x14) & (1 << 1), 0, "{what} I2C1 ADDR (ptr)");
+                let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+                wr(b + 0x10, reg);
+                wr(b, 1 | (1 << 9)); // STOP
+                wr(b, 1 | (1 << 8));
+                wr(b + 0x10, (0x50 << 1) | 1);
+                assert_ne!(rd(b + 0x14) & (1 << 1), 0, "{what} I2C1 ADDR (read)");
+                let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+                assert_ne!(rd(b + 0x14) & (1 << 6), 0, "{what} I2C1 RXNE on read");
+                got[idx] = rd(b + 0x10) as u8;
+                wr(b, 1 | (1 << 9)); // STOP
+            }
+            assert_eq!(got, [0xAB, 0xCD],
+                "{what} I2C1 classic write+read round-trip exact");
+        }
+    }
+
+    // (4) SDIO CMD24 -> CMD17 round-trip (f7_sdmmc shape at the F4
+    // SDIO seats, driver-bound card, DATAEND + FIFO words exact).
+    #[test]
+    fn finalboards1b_sdio_cmd24_cmd17_through_maps() {
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            let sys = sys_of(svd);
+            let b = 0x4001_2C00u32; // SDIO
+            {
+                let slot = sys.p.peripherals.iter().find(|s| s.start == b)
+                    .unwrap_or_else(|| panic!("{what} SDIO slot must claim at {b:#x}"));
+                let mut bd = slot.peripheral.borrow_mut();
+                bd.as_any_mut().downcast_mut::<sdio::Sdio>()
+                    .unwrap_or_else(|| panic!("{what} SDIO slot is an Sdio"))
+                    .bind_card(4);
+            }
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let mut cmd = |idx: u32, arg: u32| {
+                wr(b + 0x08, arg);
+                wr(b + 0x0C, 0x40 | idx);
+            };
+            cmd(0, 0); cmd(2, 0); cmd(3, 0);
+            wr(b + 0x08, 0x01D0_0000);
+            cmd(7, 0x01D0_0000);
+            wr(b + 0x24, 0xFFFFF); // DTIMER
+            wr(b + 0x28, 512); // DLEN
+            wr(b + 0x2C, 0); // DCTRL
+            cmd(24, 2);
+            for w in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444] {
+                wr(b + 0x80, w);
+            }
+            let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+            crate::system::INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+            tick_slot(&sys, b, what);
+            let sta = rd(b + 0x34);
+            wr(b + 0x28, 512);
+            cmd(17, 2);
+            crate::system::INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+            tick_slot(&sys, b, what);
+            let _ = rd(b + 0x34);
+            let w0 = rd(b + 0x80);
+            let w1 = rd(b + 0x80);
+            crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+            assert_ne!(sta & (1 << 8), 0, "{what} SDIO DATAEND after CMD24, sta={sta:#x}");
+            assert_eq!(w0, 0x1111_1111, "{what} SDIO CMD17 round-trip word 0");
+            assert_eq!(w1, 0x2222_2222, "{what} SDIO CMD17 round-trip word 1");
+        }
+    }
+
+    // (5) DCMI fed-frame drain (f7_dcmi shape): 32 pixels in order,
+    // FRAME flag + IRQ78 pend.
+    #[test]
+    fn finalboards1b_dcmi_frame_through_maps() {
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            crate::system::dcmi_feed_frame(8, 4, &(1u8..=32).collect::<Vec<u8>>());
+            let sys = sys_of(svd);
+            let b = 0x5005_0000u32;
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            sys.p.nvic.borrow_mut().clear_pending(78);
+            wr(b + 0x0C, 1 << 2); // IER FRAMEIE
+            wr(b, 1); // CR CAPTURE
+            crate::system::set_dma_read_active(true);
+            let got: Vec<u8> = (0..32).map(|_| rd(b + 0x28) as u8).collect();
+            crate::system::set_dma_read_active(false);
+            tick_slot(&sys, b, what);
+            let ris = rd(b + 0x08);
+            let pend = sys.p.nvic.borrow().irq_pending(78);
+            sys.p.nvic.borrow_mut().clear_pending(78);
+            crate::system::dcmi_clear();
+            assert_eq!(got, (1u8..=32).collect::<Vec<u8>>(),
+                "{what} DCMI DMA-path pixels in order");
+            assert_ne!(ris & (1 << 2), 0, "{what} DCMI FRAME flag set");
+            assert!(pend, "{what} DCMI FRAMEIE pends IRQ78 (SVD)");
+        }
+    }
+
+    // (6) FMC register seats + bank0 tap events (h7prove3 shape at
+    // the F4 full-span base 0xA0000000).
+    #[test]
+    fn finalboards1b_fmc_tap_regs_through_maps() {
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.fsmc_taps.push(std::rc::Rc::new(std::cell::RefCell::new(
+                crate::ext_devices::fsmc_tap::FsmcTap::new(
+                    crate::ext_devices::fsmc_tap::FsmcTapConfig { bank: 0 }))));
+            let _ = crate::system::fsmc_tap_take_events(0);
+            let sys = sys_ext(svd, &ext);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(0xA000_0000, 0x1234_5678); // BCR1
+            let bcr1 = rd(0xA000_0000);
+            wr(0xA000_0004, 0xFFFF_FFFF); // BTR1 (30-bit mask)
+            let btr1 = rd(0xA000_0004);
+            wr(0x6000_0000, 0x2C);
+            wr(0x6002_0000, 0xF800);
+            let ev = crate::system::fsmc_tap_take_events(0);
+            assert_eq!(bcr1, 0x1234_5678, "{what} FMC BCR1 at 0xA0000000");
+            assert_eq!(btr1, 0x3FFF_FFFF, "{what} FMC BTR1 masked store");
+            assert_eq!(ev, vec![0x8000_0000, 0x2C, 0x8000_0000 | 0x2_0000, 0xF800],
+                "{what} FMC bank0 tapped writes carry offsets");
+        }
+    }
+
+    // (7) SAI1 audio capture (f7_sai shape): DR write reaches host
+    // capture, SR=0x13, IRQ87 pend (SVD on F439; CMSIS seat on F427
+    // whose SVD lists no SAI interrupt).
+    #[test]
+    fn finalboards1b_sai_capture_through_maps() {
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            let sys = sys_of(svd);
+            let _ = crate::system::audio_take_capture();
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            assert!(has_slot(&sys, 0x4001_5800), "{what} SAI slot claims");
+            sys.p.nvic.borrow_mut().clear_pending(87);
+            wr(0x4001_5800 + 0x14, 1); // IM OVRUDRIE
+            wr(0x4001_5800 + 0x20, 0xBEEF); // block A DR
+            let sr = rd(0x4001_5800 + 0x18);
+            let pend = sys.p.nvic.borrow().irq_pending(87);
+            let captured = crate::system::audio_take_capture();
+            sys.p.nvic.borrow_mut().clear_pending(87);
+            assert_eq!(sr, 0x13, "{what} SAI SR=0x13 after DR write");
+            assert!(pend, "{what} SAI DR write pends IRQ87");
+            assert_eq!(captured, vec![0xBEEFu16],
+                "{what} SAI sample reaches host audio capture");
+        }
+    }
+
+    // (8) Ethernet MACCR + MDIO PHY round-trip (m33_eth shape at
+    // the F4 MAC base): BMSR link/AN bits live, reg0 write+read.
+    #[test]
+    fn finalboards1b_eth_mdio_through_maps() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            let sys = sys_of(svd);
+            let b = 0x4002_8000u32; // Ethernet_MAC
+            {
+                let slot = sys.p.peripherals.iter().find(|s| s.start == b)
+                    .unwrap_or_else(|| panic!("{what} ETH slot must claim at {b:#x}"));
+                let mut bd = slot.peripheral.borrow_mut();
+                assert!(bd.as_any_mut().downcast_mut::<eth::EthernetMac>().is_some(),
+                    "{what} ETH slot is an EthernetMac");
+            }
+            eth::eth_set_link(&sys, true);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(b, (1 << 2) | (1 << 3)); // MACCR RE|TE
+            assert_eq!(rd(b) & 0xC, 0xC, "{what} ETH MACCR RE|TE readback");
+            let miiar = |ra: u32, mw: u32| (ra << 6) | (2 << 2) | (mw << 1) | 1;
+            wr(b + 0x10, miiar(1, 0)); // read BMSR
+            crate::system::INSTRUCTION_COUNT.fetch_add(1000, Ordering::Relaxed);
+            tick_slot(&sys, b, what);
+            assert_eq!(rd(b + 0x10) & 1, 0, "{what} ETH MII MB cleared after tick");
+            let bmsr = rd(b + 0x14);
+            assert_ne!(bmsr & (1 << 2), 0, "{what} ETH BMSR link bit ({bmsr:#x})");
+            assert_ne!(bmsr & (1 << 5), 0, "{what} ETH BMSR AN-done bit");
+            wr(b + 0x14, 0x1200); // MACMIIDR wdata
+            wr(b + 0x10, miiar(0, 1)); // write PHY reg0
+            crate::system::INSTRUCTION_COUNT.fetch_add(1000, Ordering::Relaxed);
+            tick_slot(&sys, b, what);
+            wr(b + 0x10, miiar(0, 0)); // read back
+            crate::system::INSTRUCTION_COUNT.fetch_add(1000, Ordering::Relaxed);
+            tick_slot(&sys, b, what);
+            assert_eq!(rd(b + 0x14) & 0xFFFF, 0x1200,
+                "{what} ETH PHY reg0 MDIO write+read round-trip");
+        }
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+    }
+
+    // (9) QUADSPI indirect read through the explicit 0xA0001000
+    // slot (F407 precedent: SVD omits the block on F427/F439).
+    #[test]
+    fn finalboards1b_qspi_indirect_read_through_maps() {
+        for (svd, what) in [(F427, "F427"), (F439, "F439")] {
+            qspi::qspi_register_flash("QUADSPI",
+                &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC]);
+            let sys = sys_of(svd);
+            let b = 0xA000_1000u32;
+            assert!(has_slot(&sys, b), "{what} QUADSPI explicit slot claims at {b:#x}");
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(b, 1); // CR EN
+            wr(b + 0x18, 0); // AR
+            wr(b + 0x10, 3); // DLR 4 bytes
+            wr(b + 0x14, (1 << 26) | (1 << 24) | 0xEB); // CCR indirect read
+            let sr = rd(b + 0x08);
+            let w0 = rd(b + 0x20);
+            qspi::qspi_clear_flash();
+            assert_ne!(sr & (1 << 1), 0, "{what} QSPI TC latched before DR drain");
+            assert_eq!(sr & (1 << 5), 0, "{what} QSPI BUSY clear at completion");
+            assert_eq!(w0, 0x4433_2211, "{what} QSPI indirect-read word exact");
+        }
+    }
+
+    // (10) F439 LTDC touch: FT5336 image over I2C3 classic seats
+    // (f469 shape) + LTDC SSCR store on the same map.
+    #[test]
+    fn finalboards1b_f439_ft5336_touch_through_map() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        let mut ext = crate::ext_devices::ExtDevices::default();
+        let mut init = vec![0u8; 16];
+        init[0x02] = 1;
+        init[0x03] = 0x01; init[0x04] = 0x23;
+        init[0x05] = 0x02; init[0x06] = 0xAB;
+        ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+            I2cRegFile::new(I2cRegFileConfig {
+                peripheral: "I2C3".into(), address: 0x38, size: 16,
+                init, clear_on_read: vec![], ptr_bytes: 1,
+            }),
+        )));
+        let sys = sys_ext(F439, &ext);
+        let b = 0x4000_5C00u32; // I2C3
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        wr(b, 1); // CR1 PE
+        let mut touch = [0u8; 5];
+        for (idx, reg) in [0x02u32, 0x03, 0x04, 0x05, 0x06].into_iter().enumerate() {
+            wr(b, 1 | (1 << 8));
+            wr(b + 0x10, 0x38 << 1);
+            assert_ne!(rd(b + 0x14) & (1 << 1), 0, "F439 I2C3 ADDR (ptr write)");
+            let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+            wr(b + 0x10, reg);
+            wr(b, 1 | (1 << 9)); // STOP
+            wr(b, 1 | (1 << 8));
+            wr(b + 0x10, (0x38 << 1) | 1);
+            assert_ne!(rd(b + 0x14) & (1 << 1), 0, "F439 I2C3 ADDR (read)");
+            let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+            assert_ne!(rd(b + 0x14) & (1 << 6), 0, "F439 I2C3 RXNE on read");
+            touch[idx] = rd(b + 0x10) as u8;
+            wr(b, 1 | (1 << 9)); // STOP
+        }
+        wr(0x4001_6808, 0x0007_0007); // LTDC SSCR
+        let sscr = rd(0x4001_6808);
+        assert_eq!(touch[0] & 0xF, 1, "F439 FT5336 TD_STAT = 1 touch");
+        let x = (((touch[1] & 0xF) as u32) << 8) | touch[2] as u32;
+        let y = (((touch[3] & 0xF) as u32) << 8) | touch[4] as u32;
+        assert_eq!(x, 0x123, "F439 FT5336 TOUCH1 X decode");
+        assert_eq!(y, 0x2AB, "F439 FT5336 TOUCH1 Y decode");
+        assert_eq!(sscr, 0x0007_0007, "F439 LTDC SSCR readback");
+    }
+}
+
+// ── Clone-map + CRS earn-out (2026-12-16, .pw-scratch/crsclone/):
+// (1) F103C8 clone-transfer pins: the C8 board record reuses
+// stm32f103cb.svd verbatim (site/boards.js stm32f103c8.svd =
+// 'stm32f103cb.svd', flash_size 64K is the ONLY record-level
+// difference) — so Peripherals::from_svd(stm32f103cb.svd) IS the
+// C8 record's exact map construction, and datapaths driven through
+// it are chip-specific to that map (the §152 twin rule: proof on
+// the clone's own map definition, not a sibling chip's). (2) CRS:
+// L052 carries a real CRS block in its SVD (@0x40006C00; CMSIS
+// stm32l052xx.h RCC_CRS_IRQn=4) — pin + IRQ-seat fix. F427/F439/
+// G030/G070 have NO CRS silicon (census-negative pin below):
+// F439 datasheet Table 13 maps 0x40024000 to BKPSRAM, CMSIS
+// f427xx/f439xx.h define no CRS_TypeDef/CRS_BASE (AHB1 bit12 is
+// CRCEN, CRCRST = CRC reset), G030/G070 have no HSI48/USB (contrast
+// G0B1 CMSIS: CRS_BASE + RCC_HSI48_SUPPORT) — matrix N/A-by-silicon.
+#[cfg(test)]
+mod crsclone_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn sys_of(svd: &'static str) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn sys_ext(
+        svd: &'static str,
+        ext: &crate::ext_devices::ExtDevices,
+    ) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(svd, crate::system::dummy_gpio(), ext);
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn tick_slot(sys: &crate::system::System, base: u32, what: &str) {
+        let s = sys.p.peripherals.iter().find(|s| s.start == base)
+            .unwrap_or_else(|| panic!("{what} slot must claim at {base:#x}"));
+        s.peripheral.borrow_mut().tick(sys);
+    }
+
+    fn has_slot(sys: &crate::system::System, base: u32) -> bool {
+        sys.p.peripherals.iter().any(|s| s.start == base)
+    }
+
+    const F103CB: &str = include_str!("../../../site/vendor/stm32f103cb.svd");
+    const L052: &str = include_str!("../../../site/vendor/stm32l052.svd");
+
+    // ── F103C8 clone map: GPIO/EXTI/watchdogs tier, TIM prescaled
+    // compare, ADC EOC+DR, RTC F1 counter, DMA1 MEM2MEM TC, CRC
+    // vector. All seats are the F103 SVD's own (F1 CRL/CRH GPIO,
+    // canonical EXTI, F1 RTC CNTH/CNTL/PRLH/PRLL, F1 DMA channel).
+    #[test]
+    fn f103c8_clone_map_datapaths() {
+        let sys = sys_of(F103CB);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // Slot census at F103 SVD bases (C8 silicon subset).
+        for b in [0x4001_0800u32, 0x4001_0400, 0x4000_3000, 0x4000_2C00,
+                  0x4000_0400, 0x4001_2400, 0x4000_2800, 0x4002_0000,
+                  0x4002_3000, 0x4002_2000, 0x4000_5400, 0x4001_3000,
+                  0x4000_6400, 0x4000_5C00] {
+            assert!(has_slot(&sys, b), "C8 clone slot claims at {b:#x}");
+        }
+        // GPIOA F1 CRL/CRH: PA5 (CRL nibble5) output 2MHz PP = 0x2,
+        // other nibbles kept at the 0x4 reset pattern (PC13 pin shape).
+        let ga = 0x4001_0800u32;
+        wr(ga + 0x00, (0x4444_4444 & !(0xFu32 << 20)) | (0x2 << 20)); // CRL PA5
+        assert_eq!(rd(ga + 0x00) & (0xF << 20), 0x2 << 20, "C8 GPIOA CRL PA5 nibble");
+        wr(ga + 0x04, (0x4444_4444 & !(0xFu32 << 0)) | 0x3); // CRH PA8 (PA13 would be SWJ-locked)
+        assert_eq!(rd(ga + 0x04) & 0xF, 0x3, "C8 GPIOA CRH PA8 nibble");
+        wr(ga + 0x0C, 1 << 5); // ODR PA5
+        assert_eq!(rd(ga + 0x0C) & (1 << 5), 1 << 5, "C8 GPIOA ODR PA5 set");
+        wr(ga + 0x10, 1 << (16 + 5)); // BSRR reset half
+        assert_eq!(rd(ga + 0x0C) & (1 << 5), 0, "C8 GPIOA BSRR reset PA5");
+        wr(ga + 0x10, 1 << 5); // BSRR set half
+        assert_eq!(rd(ga + 0x0C) & (1 << 5), 1 << 5, "C8 GPIOA BSRR set PA5");
+        wr(ga + 0x14, 1 << 5); // BRR clear
+        assert_eq!(rd(ga + 0x0C) & (1 << 5), 0, "C8 GPIOA BRR clear PA5");
+        // EXTI canonical seats: IMR@0, RTSR@8, SWIER@0x10, PR@0x14.
+        let ex = 0x4001_0400u32;
+        wr(ex, 1 << 5);
+        assert_eq!(rd(ex) & (1 << 5), 1 << 5, "C8 EXTI IMR5 readback");
+        wr(ex + 0x08, 1 << 5); // RTSR5
+        wr(ex + 0x10, 1 << 5); // SWIER5
+        assert_ne!(rd(ex + 0x14) & (1 << 5), 0, "C8 EXTI PR5 after SWIER");
+        wr(ex + 0x14, 1 << 5); // PR w1c
+        assert_eq!(rd(ex + 0x14) & (1 << 5), 0, "C8 EXTI PR5 w1c clears");
+        // IWDG KR gating + SR PVU|RVU (finalboards1 shape).
+        let iw = 0x4000_3000u32;
+        wr(iw + 0x04, 5); // PR while locked: ignored
+        assert_eq!(rd(iw + 0x04) & 0x7, 0, "C8 IWDG PR locked write ignored");
+        wr(iw, 0x5555); // unlock
+        wr(iw + 0x04, 5);
+        wr(iw + 0x08, 0x2AB);
+        assert_eq!(rd(iw + 0x04) & 0x7, 5, "C8 IWDG PR unlocked");
+        assert_eq!(rd(iw + 0x08) & 0xFFF, 0x2AB, "C8 IWDG RLR unlocked");
+        assert_eq!(rd(iw + 0x0C) & 0x3, 0x3, "C8 IWDG SR PVU|RVU");
+        // WWDG CR store (WDGA|T bits).
+        let ww = 0x4000_2C00u32;
+        wr(ww, 0xFF);
+        assert_eq!(rd(ww) & 0x7F, 0x7F, "C8 WWDG CR T store");
+        // TIM3 prescaled compare (f7_tim shape at F1 seats).
+        let tb = 0x4000_0400u32;
+        wr(tb + 0x28, 9); // PSC /10
+        wr(tb + 0x2C, 0xFFFF); // ARR
+        wr(tb + 0x34, 50); // CCR1
+        wr(tb, 1); // CEN
+        tick_slot(&sys, tb, "C8");
+        wr(tb + 0x24, 0); // CNT=0
+        let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(1000, Ordering::Relaxed);
+        tick_slot(&sys, tb, "C8");
+        let cnt = rd(tb + 0x24);
+        let sr = rd(tb + 0x10);
+        crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+        assert_eq!(cnt, 100, "C8 TIM3 CNT prescaled 1000/10");
+        assert_ne!(sr & (1 << 1), 0, "C8 TIM3 CC1IF at CNT==CCR1");
+        // ADC1 classic: CH5 override, SWSTART, EOC+DR.
+        let ab = 0x4001_2400u32;
+        crate::system::adc_set_override("ADC1", 5, 0x0ABC);
+        wr(ab + 0x34, 5); // SQR3 CH5
+        wr(ab + 0x08, (1 << 30) | 1); // CR2 SWSTART|ADON
+        let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(100_000, Ordering::Relaxed);
+        for _ in 0..4 { tick_slot(&sys, ab, "C8"); }
+        let (asr, dr) = (rd(ab), rd(ab + 0x4C));
+        crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+        crate::system::adc_clear_override("ADC1", 5);
+        assert_ne!(asr & (1 << 1), 0, "C8 ADC1 EOC after SWSTART");
+        assert_eq!(dr, 0x0ABC, "C8 ADC1 DR channel-5 sample");
+        // RTC F1 counter: PRL=10000 inst/tick, CNT advances 2 ticks.
+        let rb = 0x4000_2800u32;
+        assert_eq!(rd(rb + 0x0C) & 0xFFFF, 0x7FFF, "C8 RTC PRLL reset");
+        wr(rb + 0x08, 0); // PRLH
+        wr(rb + 0x0C, 10000); // PRLL
+        wr(rb + 0x18, 0); // CNTH
+        wr(rb + 0x1C, 0); // CNTL
+        let cb = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add(25_000, Ordering::Relaxed);
+        tick_slot(&sys, rb, "C8");
+        let cntl = rd(rb + 0x1C);
+        crate::system::INSTRUCTION_COUNT.store(cb, Ordering::Relaxed);
+        assert_eq!(cntl, 2, "C8 RTC F1 CNTL = 2 ticks (PRL=10000)");
+        // DMA1 CH1 MEM2MEM (F1 channel seats CCR1@8 CNDTR1@C CPAR1@10
+        // CMAR1@14): stage -> TCIF1 + IRQ11 pend.
+        let dm = 0x4002_0000u32;
+        sys.p.nvic.borrow_mut().clear_pending(11);
+        wr(dm + 0x10, 0x2000_0100); // CPAR1
+        wr(dm + 0x14, 0x2000_0200); // CMAR1
+        wr(dm + 0x0C, 16); // CNDTR1
+        wr(dm + 0x08, (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 1) | 1);
+        let t = sys.take_pending_dma_transfer(0)
+            .unwrap_or_else(|| panic!("C8 DMA1 CH1 staged at EN"));
+        assert_eq!(t.direction, crate::system::DmaDir::MemCopy,
+            "C8 DMA1 CH1 MemCopy staged");
+        sys.mark_dma_completed(0, true);
+        assert_ne!(rd(dm) & (1 << 1), 0, "C8 DMA1 ISR TCIF1 after completion");
+        assert!(sys.p.nvic.borrow().irq_pending(11), "C8 DMA1 TC pends IRQ11");
+        sys.p.nvic.borrow_mut().clear_pending(11);
+        // CRC32 vector ("1234" -> 0xA695C4AA).
+        wr(0x4002_3000, 0x3132_3334);
+        assert_eq!(rd(0x4002_3000), 0xA695_C4AA, "C8 CRC32 vector");
+    }
+
+    // ── F103C8 clone map transfers: SPI1 MFRC regfile, SD-over-SPI
+    // CMD17 byte-exact, I2C1 classic regfile round-trip, USB F1-style
+    // SETUP smoke (PMA at +0x400), CAN1 bxCAN loopback.
+    #[test]
+    fn f103c8_clone_map_transfers() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        use crate::ext_devices::sd_card::{SdCard, SdCardConfig};
+        use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig, FRAMING_MFRC};
+        // SPI1 MFRC regfile (finalboards1 shape).
+        let spi = 0x4001_3000u32;
+        {
+            let mut init = vec![0u8; 128];
+            init[0x10] = 0xA1; init[0x11] = 0xB2;
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.spi_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                SpiRegFile::new(SpiRegFileConfig {
+                    peripheral: "SPI1".into(), cs: None, size: 128,
+                    init, status: 0x00, framing: FRAMING_MFRC, ro_mask: vec![],
+                }),
+            )));
+            let sys = sys_ext(F103CB, &ext);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(spi, (1 << 6) | (1 << 2));
+            wr(spi + 0x0C, 0x80 | 0x10);
+            assert_eq!(rd(spi + 0x0C) & 0xFF, 0x00, "C8 SPI addr-phase status");
+            wr(spi + 0x0C, 0);
+            assert_eq!(rd(spi + 0x0C) & 0xFF, 0xA1, "C8 SPI reg[0x10]");
+            wr(spi + 0x0C, 0);
+            assert_eq!(rd(spi + 0x0C) & 0xFF, 0xB2, "C8 SPI reg[0x11]");
+        }
+        // SD-over-SPI CMD0/55/41/17 byte-exact (finalboards1 shape).
+        {
+            let card = std::rc::Rc::new(std::cell::RefCell::new(SdCard::new(SdCardConfig {
+                peripheral: "SPI1".into(), blocks: 4, cs: None,
+            })));
+            let mut img = vec![0xFFu8; 4 * 512];
+            for i in 0..512 { img[i] = (i ^ 0x5A) as u8; }
+            card.borrow_mut().load_image(&img);
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.spi_sds.push(card);
+            let sys = sys_ext(F103CB, &ext);
+            let dr = spi + 0x0C;
+            sys.p.write(&sys, spi, 4, (1 << 6) | (1 << 2));
+            let xfer = |sys: &crate::system::System, b: u8| -> u8 {
+                sys.p.write(&sys, dr, 4, b as u32);
+                (sys.p.read(&sys, dr, 4) & 0xFF) as u8
+            };
+            let cmd = |sys: &crate::system::System, idx: u8, arg: u32| -> u8 {
+                xfer(sys, 0x40 | idx);
+                xfer(sys, (arg >> 24) as u8);
+                xfer(sys, (arg >> 16) as u8);
+                xfer(sys, (arg >> 8) as u8);
+                xfer(sys, arg as u8);
+                xfer(sys, 0x95);
+                for _ in 0..16 {
+                    let r1 = xfer(sys, 0xFF);
+                    if r1 != 0xFF { return r1; }
+                }
+                0xFF
+            };
+            assert_eq!(cmd(&sys, 0, 0), 0x01, "C8 SD CMD0 R1");
+            assert_eq!(cmd(&sys, 55, 0), 0x01, "C8 SD CMD55 R1");
+            assert_eq!(cmd(&sys, 41, 0), 0x01, "C8 SD ACMD41 busy");
+            assert_eq!(cmd(&sys, 55, 0), 0x01, "C8 SD CMD55 R1 (2)");
+            assert_eq!(cmd(&sys, 41, 0), 0x00, "C8 SD ACMD41 ready");
+            assert_eq!(cmd(&sys, 17, 0), 0x00, "C8 SD CMD17 R1");
+            let mut tok = 0u8;
+            for _ in 0..16 {
+                tok = xfer(&sys, 0xFF);
+                if tok == 0xFE { break; }
+            }
+            assert_eq!(tok, 0xFE, "C8 SD CMD17 data token");
+            for i in 0..512 {
+                assert_eq!(xfer(&sys, 0xFF), (i ^ 0x5A) as u8,
+                    "C8 SD block0 byte {i} byte-exact over SPI");
+            }
+        }
+        // I2C1 classic regfile write+read (finalboards1b shape).
+        {
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                I2cRegFile::new(I2cRegFileConfig {
+                    peripheral: "I2C1".into(), address: 0x50, size: 32,
+                    init: vec![0; 32], clear_on_read: vec![], ptr_bytes: 1,
+                }),
+            )));
+            let sys = sys_ext(F103CB, &ext);
+            let b = 0x4000_5400u32; // I2C1
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(b, 1); // CR1 PE
+            wr(b, 1 | (1 << 8));
+            wr(b + 0x10, 0x50 << 1);
+            assert_ne!(rd(b + 0x14) & (1 << 1), 0, "C8 I2C1 ADDR (write)");
+            let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+            wr(b + 0x10, 0x10); // pointer byte
+            tick_slot(&sys, b, "C8");
+            wr(b + 0x10, 0xAB);
+            tick_slot(&sys, b, "C8");
+            wr(b + 0x10, 0xCD);
+            wr(b, 1 | (1 << 9)); // STOP
+            let mut got = [0u8; 2];
+            for (idx, reg) in [0x10u32, 0x11].into_iter().enumerate() {
+                wr(b, 1 | (1 << 8));
+                wr(b + 0x10, 0x50 << 1);
+                assert_ne!(rd(b + 0x14) & (1 << 1), 0, "C8 I2C1 ADDR (ptr)");
+                let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+                wr(b + 0x10, reg);
+                wr(b, 1 | (1 << 9)); // STOP
+                wr(b, 1 | (1 << 8));
+                wr(b + 0x10, (0x50 << 1) | 1);
+                assert_ne!(rd(b + 0x14) & (1 << 1), 0, "C8 I2C1 ADDR (read)");
+                let _ = rd(b + 0x14); let _ = rd(b + 0x18);
+                assert_ne!(rd(b + 0x14) & (1 << 6), 0, "C8 I2C1 RXNE on read");
+                got[idx] = rd(b + 0x10) as u8;
+                wr(b, 1 | (1 << 9)); // STOP
+            }
+            assert_eq!(got, [0xAB, 0xCD], "C8 I2C1 classic round-trip exact");
+        }
+        // USB F1-style SETUP smoke (L432 shape at F1 seats): PMA at
+        // +0x400 (base 0x40005C00 law), EPR0 CTR_RX/SETUP, SETUP bytes
+        // land in PMA, bus readback through the slot span.
+        {
+            fn r16(u: &mut usb_wb::UsbWb, sys: &crate::system::System, off: u32) -> u16 {
+                let w = u.read(sys, off & !3);
+                ((w >> ((off & 2) * 8)) & 0xFFFF) as u16
+            }
+            fn w16(u: &mut usb_wb::UsbWb, sys: &crate::system::System, off: u32, v: u16) {
+                let shift = (off & 2) * 8;
+                let word = u.read(sys, off & !3);
+                u.write(sys, off & !3, (word & !(0xFFFFu32 << shift)) | ((v as u32) << shift));
+            }
+            let sys = sys_of(F103CB);
+            let usb = 0x4000_5C00u32;
+            let (epr0, istr) = {
+                let slot = sys.p.peripherals.iter().find(|s| s.start == usb)
+                    .unwrap_or_else(|| panic!("C8 USB slot claims at {usb:#x}"));
+                let mut bd = slot.peripheral.borrow_mut();
+                let u = bd.as_any_mut().downcast_mut::<usb_wb::UsbWb>()
+                    .unwrap_or_else(|| panic!("C8 USB slot is a UsbWb"));
+                assert_eq!(u.pma_off(), 0x400, "C8 USB PMA at +0x400 (F1 law)");
+                let pma = u.pma_off();
+                w16(u, &sys, 0x50, 0); // BTABLE=0
+                w16(u, &sys, pma + 0x00, (0x80 >> 1) << 1);
+                w16(u, &sys, pma + 0x04, (0x40 >> 1) << 1);
+                w16(u, &sys, pma + 0x06, 0);
+                let cur = r16(u, &sys, 0x00);
+                w16(u, &sys, 0x00, (cur & !(3 << 9) & !(3 << 4) & !(3 << 12)) | (1 << 9));
+                w16(u, &sys, 0x40, 1 << 15); // CNTR CTRM
+                u.inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]);
+                let e0 = r16(u, &sys, 0x00);
+                assert_ne!(e0 & (1 << 15), 0, "C8 USB EPR0 CTR_RX after SETUP");
+                assert_ne!(e0 & (1 << 11), 0, "C8 USB EPR0 SETUP after SETUP");
+                assert_eq!(r16(u, &sys, pma + 0x40), 0x0680,
+                    "C8 USB SETUP bytes in PMA at +0x400");
+                (e0, r16(u, &sys, 0x44))
+            };
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            assert_eq!(rd(usb) & 0xFFFF, epr0 as u32, "C8 USB EPR0 bus readback");
+            assert_eq!(rd(usb + 0x44) & 0xFFFF, istr as u32, "C8 USB ISTR bus readback");
+            assert_ne!(istr & (1 << 15), 0, "C8 USB ISTR CTR set");
+            assert_eq!(rd(usb + 0x440) & 0xFFFF, 0x0680,
+                "C8 USB PMA SETUP bytes via bus at +0x440");
+            let _ = wr;
+        }
+        // CAN1 bxCAN: filter accept + internal-loopback TX complete
+        // (f7_bxcan shape at F103 seats; CAN2SB split via CAN1 FMR).
+        {
+            let sys = sys_of(F103CB);
+            let can1 = 0x4000_6400u32;
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(can1 + 0x200, (14 << 8) | 1); // FMR FINIT, CAN2SB=14
+            wr(can1 + 0x204, 0); // FM1R mask mode
+            wr(can1 + 0x20C, 0xFFFF_FFFF); // FS1R all 32-bit
+            wr(can1 + 0x214, 0); // FFA1R FIFO0
+            wr(can1 + 0x240, 0); // filter0 id
+            wr(can1 + 0x244, 0); // filter0 mask pass-all
+            wr(can1 + 0x21C, 1); // FA1R bank0
+            wr(can1 + 0x200, 14 << 8); // leave FINIT
+            wr(can1 + 0x014, 0x7F); // IER
+            can::can_inject(&sys, 0x2A5, 4, b"WAVE", false, false);
+            assert_eq!(rd(can1 + 0x00C) & 0x3, 1, "C8 CAN1 FMP0 after accept");
+            assert_eq!((rd(can1 + 0x1B0) >> 21) & 0x7FF, 0x2A5, "C8 CAN1 RX id");
+            assert_eq!(rd(can1 + 0x1B8), 0x4556_4157, "C8 CAN1 RX data 'WAVE'");
+            wr(can1 + 0x00C, 1 << 5); // RFOM0 release
+            wr(can1 + 0x01C, 1 << 30); // BTR LBKM
+            wr(can1 + 0x184, 8); // TDTR0 DLC=8
+            wr(can1 + 0x188, 0x4F4C_3746);
+            wr(can1 + 0x18C, 0x2121_504F);
+            wr(can1 + 0x180, (0x123 << 21) | 1); // TIR0 TXRQ
+            can::arbitrate_bus(&sys);
+            let tsr = rd(can1 + 0x008);
+            assert_ne!(tsr & (1 << 16), 0, "C8 CAN1 loopback TX completes (TME0)");
+            assert_ne!(tsr & (1 << 8), 0, "C8 CAN1 TXOK0 set");
+            assert_eq!(rd(can1 + 0x00C) & 0x3, 1, "C8 CAN1 loopback self-delivery");
+        }
+    }
+
+    // ── F103C8 clone FLASH (F1 page map): KEYR unlock, PER erase of
+    // the 1 KB page containing AR queues, JS-confirm drops BSY/sets
+    // EOP; AR outside the array latches PGERR and queues nothing.
+    // (flash.rs f1_tests shape driven through the clone map's bus.)
+    #[test]
+    fn f103c8_clone_flash_f1_page_erase() {
+        while crate::system::take_flash_erase().is_some() {}
+        let sys = sys_of(F103CB);
+        let fl = 0x4002_2000u32; // FLASH F1
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        wr(fl + 0x04, 0x4567_0123); // KEYR k1
+        wr(fl + 0x04, 0xCDEF_89AB); // KEYR k2 -> LOCK clears
+        assert_eq!(rd(fl + 0x0C) & (1 << 7), 0, "C8 FLASH LOCK cleared by keys");
+        wr(fl + 0x14, 0x0800_1234); // AR mid-page
+        wr(fl + 0x10, (1 << 6) | (1 << 2)); // CR STRT|PER
+        assert_eq!(crate::system::take_flash_erase(), Some((0x0800_1000, 0x400)),
+            "C8 FLASH PER queues the 1KB page containing AR");
+        assert_ne!(rd(fl + 0x0C) & 1, 0, "C8 FLASH SR.BSY while pending");
+        assert_eq!(rd(fl + 0x10) & (1 << 6), 0, "C8 FLASH STRT self-cleared");
+        {
+            let slot = sys.p.peripherals.iter().find(|s| s.start == fl).unwrap();
+            let mut bd = slot.peripheral.borrow_mut();
+            bd.as_any_mut().downcast_mut::<flash::Flash>().unwrap()
+                .flash_erase_applied();
+        }
+        let sr = rd(fl + 0x0C);
+        assert_eq!(sr & 1, 0, "C8 FLASH BSY drops on confirm");
+        assert_ne!(sr & (1 << 5), 0, "C8 FLASH SR.EOP sets on confirm");
+        // AR outside the array: PGERR latched, nothing queued.
+        wr(fl + 0x14, 0x0800_0000 + 0x20_0000); // beyond the 2MB window
+        wr(fl + 0x10, (1 << 6) | (1 << 2));
+        assert_eq!(crate::system::take_flash_erase(), None,
+            "C8 FLASH out-of-range AR queues nothing");
+        assert_ne!(rd(fl + 0x0C) & (1 << 1), 0, "C8 FLASH PGERR latched");
+    }
+
+    // ── L052 CRS through its own map (SVD block @0x40006C00): CFGR
+    // reset/mask store, SWSYNC latches SYNCOKF/ESYNCF + FECAP=RELOAD,
+    // IRQ pends at the CMSIS seat 4 (RCC_CRS_IRQn), ICR clears.
+    #[test]
+    fn l052_crs_swsync_fecap_through_map() {
+        let sys = sys_of(L052);
+        let base = 0x4000_6C00u32; // CRS (SVD)
+        assert!(has_slot(&sys, base), "L052 CRS slot claims at SVD base");
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        assert_eq!(rd(base + 0x04), 0x2022_BB7F, "L052 CRS CFGR reset (SVD)");
+        wr(base + 0x04, 0xFFFF_FFFF);
+        assert_eq!(rd(base + 0x04), 0xB7FF_FFFF, "L052 CRS CFGR defined bits only");
+        wr(base + 0x04, 0x2022_BB7F); // restore RELOAD
+        sys.p.nvic.borrow_mut().clear_pending(4);
+        sys.p.nvic.borrow_mut().clear_pending(42);
+        wr(base, (1 << 5) | (1 << 0) | (1 << 3)); // CR CEN|SYNCOKIE|ESYNCIE
+        {
+            let slot = sys.p.peripherals.iter().find(|s| s.start == base).unwrap();
+            let mut bd = slot.peripheral.borrow_mut();
+            let c = bd.as_any_mut().downcast_mut::<crs::Crs>()
+                .unwrap_or_else(|| panic!("L052 CRS slot is a Crs"));
+            c.sync_event(&sys);
+        }
+        let isr = rd(base + 0x08);
+        assert_ne!(isr & (1 << 0), 0, "L052 CRS SYNCOKF latched");
+        assert_ne!(isr & (1 << 3), 0, "L052 CRS ESYNCF latched");
+        assert_eq!(isr >> 16, 0xBB7F, "L052 CRS FECAP = RELOAD (perfect lock)");
+        assert!(sys.p.nvic.borrow().irq_pending(4),
+            "L052 CRS pends RCC_CRS_IRQn=4 (CMSIS seat)");
+        assert!(!sys.p.nvic.borrow().irq_pending(42),
+            "L052 CRS never pends the WB55 seat 42");
+        wr(base + 0x0C, (1 << 0) | (1 << 3)); // ICR SYNCOKC|ESYNCC
+        assert_eq!(rd(base + 0x08) & 0x9, 0, "L052 CRS ICR clears SYNCOKF/ESYNCF");
+        sys.p.nvic.borrow_mut().clear_pending(4);
+    }
+
+    // ── CRS census negatives: F427/F439/G030/G070 maps claim NO Crs
+    // instance (no CRS silicon — see module header). Supports the
+    // matrix ⚠️->N/A flips for those four columns.
+    #[test]
+    fn crs_absent_on_f427_f439_g030_g070_maps() {
+        for (svd, what) in [
+            (include_str!("../../../site/vendor/stm32f427.svd") as &str, "F427"),
+            (include_str!("../../../site/vendor/stm32f439.svd"), "F439"),
+            (include_str!("../../../site/vendor/stm32g030.svd"), "G030"),
+            (include_str!("../../../site/vendor/stm32g070.svd"), "G070"),
+        ] {
+            let sys = sys_of(svd);
+            for s in &sys.p.peripherals {
+                let mut bd = s.peripheral.borrow_mut();
+                assert!(bd.as_any_mut().downcast_ref::<crs::Crs>().is_none(),
+                    "{what} map must claim no Crs (no CRS silicon)");
+            }
+        }
+    }
+}
+
+// ── Final-boards wave 2 earn-out: L052 / U031 / C031 (2026-12-16,
+// .pw-scratch/finalboards2b/): test-only pins driving each datapath
+// through the chip's OWN SVD map (wave-2/3 bar §152: datapath pins
+// only). Model defects found by these pins are fixed in the same
+// lane with the pin as fail-pre evidence (see AGENTS record).
+#[cfg(test)]
+mod finalboards2b_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn sys_of(svd: &'static str) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn sys_ext(
+        svd: &'static str,
+        ext: &crate::ext_devices::ExtDevices,
+    ) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(svd, crate::system::dummy_gpio(), ext);
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn tick_slot(sys: &crate::system::System, base: u32, what: &str) {
+        let slot = sys.p.peripherals.iter().find(|s| s.start == base)
+            .unwrap_or_else(|| panic!("{what} slot must claim at {base:#x}"));
+        slot.peripheral.borrow_mut().tick(sys);
+    }
+
+    const L052: &str = include_str!("../../../site/vendor/stm32l052.svd");
+    const U031: &str = include_str!("../../../site/vendor/stm32u031.svd");
+    const C031: &str = include_str!("../../../site/vendor/stm32c031.svd");
+    const ALL3: [(&str, &str, &str); 3] = [
+        (L052, "L052", "I2C1"),
+        (U031, "U031", "I2C1"),
+        (C031, "C031", "I2C"),
+    ];
+
+    // (1) I2C wb-layout regfile transfers + SPI1 MFRC regfile
+    // transfer + SD-over-SPI CMD0/55/41/17 byte-exact (f0prove3
+    // shapes (1)/(2)/(3) at each chip's own seats: I2C1 @0x40005400
+    // TIMINGR/ISR layout in all three SVDs, SPI1 @0x40013000).
+    #[test]
+    fn finalboards2b_i2c_spi_sd_through_maps() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        use crate::ext_devices::sd_card::{SdCard, SdCardConfig};
+        use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig, FRAMING_MFRC};
+        for (svd, what, i2c_peer) in ALL3 {
+            let i2c = 0x4000_5400u32;
+            let spi = 0x4001_3000u32;
+            // I2C regfile pointer-write + data-write + read txn.
+            {
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                    I2cRegFile::new(I2cRegFileConfig {
+                        peripheral: i2c_peer.into(), address: 0x50, size: 16,
+                        init: vec![0; 16], clear_on_read: vec![], ptr_bytes: 1,
+                    }),
+                )));
+                let sys = sys_ext(svd, &ext);
+                let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+                let rd = |a: u32| sys.p.read(&sys, a, 4);
+                let (cr1, cr2, isr, icr, rxdr, txdr) =
+                    (i2c, i2c + 4, i2c + 0x18, i2c + 0x1C, i2c + 0x24, i2c + 0x28);
+                wr(cr1, 1); // PE
+                wr(cr2, 0xA0 | (1 << 13) | (1 << 16));
+                assert_ne!(rd(isr) & (1 << 3), 0, "{what} I2C ADDR after START");
+                wr(icr, 1 << 3);
+                assert_ne!(rd(isr) & 1, 0, "{what} I2C TXE after ADDRCF");
+                wr(txdr, 0x10);
+                assert_ne!(rd(isr) & (1 << 6), 0, "{what} I2C TC after pointer byte");
+                wr(cr2, 1 << 14); // STOP
+                assert_ne!(rd(isr) & (1 << 5), 0, "{what} I2C STOPF after STOP");
+                wr(icr, 1 << 5);
+                wr(cr2, 0xA0 | (1 << 13) | (3 << 16) | (1 << 25)); // ptr+2 data AUTOEND
+                wr(icr, 1 << 3);
+                wr(txdr, 0x10);
+                wr(txdr, 0xAB);
+                assert_eq!(rd(isr) & (1 << 6), 0, "{what} I2C no TC before last byte");
+                wr(txdr, 0xCD);
+                let isr_now = rd(isr);
+                assert_ne!(isr_now & (1 << 5), 0, "{what} I2C AUTOEND STOPF");
+                assert_eq!(isr_now & (1 << 15), 0, "{what} I2C BUSY clear after AUTOEND");
+                wr(cr2, 0xA0 | (1 << 13) | (1 << 16));
+                wr(icr, 1 << 3);
+                wr(txdr, 0x10);
+                wr(cr2, 0xA1 | (1 << 10) | (1 << 13) | (2 << 16)); // RD read 2
+                wr(icr, 1 << 3);
+                assert_ne!(rd(isr) & (1 << 2), 0, "{what} I2C RXNE on read");
+                assert_eq!(rd(rxdr) & 0xFF, 0xAB, "{what} I2C regfile[0x10] readback");
+                assert_eq!(rd(rxdr) & 0xFF, 0xCD, "{what} I2C regfile[0x11] readback");
+                assert_ne!(rd(isr) & (1 << 6), 0, "{what} I2C RX TC after NBYTES reads");
+            }
+            // SPI MFRC regfile transfer.
+            {
+                let mut init = vec![0u8; 128];
+                init[0x10] = 0xA1; init[0x11] = 0xB2; init[0x12] = 0xC3;
+                let mut ext = crate::ext_devices::ExtDevices:: default();
+                ext.spi_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                    SpiRegFile::new(SpiRegFileConfig {
+                        peripheral: "SPI1".into(), cs: None, size: 128,
+                        init, status: 0x00, framing: FRAMING_MFRC, ro_mask: vec![],
+                    }),
+                )));
+                let sys = sys_ext(svd, &ext);
+                let dr = spi + 0x0C;
+                let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+                let rd = |a: u32| sys.p.read(&sys, a, 4);
+                wr(spi, (1 << 6) | (1 << 2)); // CR1 SPE|MSTR
+                wr(dr, 0x80 | 0x10);
+                assert_eq!(rd(dr) & 0xFF, 0x00, "{what} SPI addr-phase status byte");
+                wr(dr, 0x00);
+                assert_eq!(rd(dr) & 0xFF, 0xA1, "{what} SPI reg[0x10] over MISO");
+                wr(dr, 0x00);
+                assert_eq!(rd(dr) & 0xFF, 0xB2, "{what} SPI reg[0x11] over MISO");
+                wr(dr, 0x00);
+                assert_eq!(rd(dr) & 0xFF, 0xC3, "{what} SPI reg[0x12] over MISO");
+            }
+            // SD over SPI: CMD0/55/41 ready + CMD17 byte-exact.
+            {
+                let card = std::rc::Rc::new(std::cell::RefCell::new(SdCard::new(SdCardConfig {
+                    peripheral: "SPI1".into(), blocks: 4, cs: None,
+                })));
+                let mut img = vec![0xFFu8; 4 * 512];
+                for i in 0..512 { img[i] = (i ^ 0x5A) as u8; }
+                card.borrow_mut().load_image(&img);
+                let mut ext = crate::ext_devices::ExtDevices::default();
+                ext.spi_sds.push(card);
+                let sys = sys_ext(svd, &ext);
+                let dr = spi + 0x0C;
+                sys.p.write(&sys, spi, 4, (1 << 6) | (1 << 2)); // CR1 SPE|MSTR
+                let xfer = |sys: &crate::system::System, b: u8| -> u8 {
+                    sys.p.write(&sys, dr, 4, b as u32);
+                    (sys.p.read(&sys, dr, 4) & 0xFF) as u8
+                };
+                let cmd = |sys: &crate::system::System, idx: u8, arg: u32| -> u8 {
+                    xfer(sys, 0x40 | idx);
+                    xfer(sys, (arg >> 24) as u8);
+                    xfer(sys, (arg >> 16) as u8);
+                    xfer(sys, (arg >> 8) as u8);
+                    xfer(sys, arg as u8);
+                    xfer(sys, 0x95);
+                    for _ in 0..16 {
+                        let r1 = xfer(sys, 0xFF);
+                        if r1 != 0xFF { return r1; }
+                    }
+                    0xFF
+                };
+                assert_eq!(cmd(&sys, 0, 0), 0x01, "{what} SD CMD0 idle R1");
+                assert_eq!(cmd(&sys, 55, 0), 0x01, "{what} SD CMD55 R1");
+                assert_eq!(cmd(&sys, 41, 0), 0x01, "{what} SD ACMD41 busy");
+                assert_eq!(cmd(&sys, 55, 0), 0x01, "{what} SD CMD55 R1 (2)");
+                assert_eq!(cmd(&sys, 41, 0), 0x00, "{what} SD ACMD41 ready");
+                assert_eq!(cmd(&sys, 17, 0), 0x00, "{what} SD CMD17 R1");
+                let mut tok = 0u8;
+                for _ in 0..16 {
+                    tok = xfer(&sys, 0xFF);
+                    if tok == 0xFE { break; }
+                }
+                assert_eq!(tok, 0xFE, "{what} SD CMD17 data token");
+                for i in 0..512 {
+                    assert_eq!(xfer(&sys, 0xFF), (i ^ 0x5A) as u8,
+                        "{what} SD block0 byte {i} byte-exact over SPI");
+                }
+            }
+        }
+    }
+
+    // (2) TIM prescaled count + wrap/UIF pend, ADC new-layout
+    // EOC+DR (override), DAC1 TEN/SWTRIG (L052/U031).
+    #[test]
+    fn finalboards2b_tim_adc_dac_through_maps() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        for (svd, what, tim, tim_irq) in [
+            (L052, "L052", 0x4000_0000u32, 15i32), // TIM2
+            (U031, "U031", 0x4000_0000u32, 15i32), // TIM2
+            (C031, "C031", 0x4000_0400u32, 16i32), // TIM3
+        ] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            // TIM prescaler law (PSC+1): PSC=0 counts 1:1, PSC=1 halves.
+            wr(tim + 0x28, 0); // PSC
+            wr(tim + 0x2C, 9999); // ARR
+            wr(tim + 0x24, 0); // CNT
+            wr(tim + 0x0C, 1); // DIER UIE
+            wr(tim, 1); // CR1 CEN
+            crate::system::INSTRUCTION_COUNT.fetch_add(50, Ordering::Relaxed);
+            assert_eq!(rd(tim + 0x24), 50, "{what} TIM PSC=0 counts 50 in 50 insts");
+            wr(tim + 0x28, 1); // PSC=1
+            let _ = rd(tim + 0x24); // drain under old PSC
+            wr(tim + 0x24, 0);
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            assert_eq!(rd(tim + 0x24), 50, "{what} TIM PSC=1 halves rate (PSC+1 law)");
+            // Wrap: ARR=9 at PSC=1, +100 insts -> >=5 wraps, UIF + pend.
+            wr(tim + 0x2C, 9);
+            sys.p.nvic.borrow_mut().clear_pending(tim_irq);
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            let sr = rd(tim + 0x10);
+            let pend = sys.p.nvic.borrow().irq_pending(tim_irq);
+            sys.p.nvic.borrow_mut().clear_pending(tim_irq);
+            assert_ne!(sr & 1, 0, "{what} TIM UIF latched at wrap");
+            assert!(pend, "{what} TIM UIE pends IRQ{tim_irq} (SVD vector)");
+            // ADC new layout: CHSELR CH5, ADEN|ADSTART, EOC + DR.
+            let ab = 0x4001_2400u32;
+            crate::system::adc_set_override("ADC", 0, 0x5A5);
+            wr(ab + 0x28, 1 << 5); // CHSELR CH5
+            wr(ab + 0x08, 1 | (1 << 2)); // CR ADEN|ADSTART
+            crate::system::INSTRUCTION_COUNT.fetch_add(1_000, Ordering::Relaxed);
+            let _ = rd(ab + 0x08); // CR read drives conversion
+            let eoc = rd(ab) & (1 << 2);
+            let dr = rd(ab + 0x40);
+            crate::system::adc_clear_override("ADC", 0);
+            assert_ne!(eoc, 0, "{what} ADC EOC after ADSTART");
+            assert_eq!(dr, 0x5A5, "{what} ADC DR driven sample");
+        }
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+        // DAC1 TEN law (f0prove3_dac shape) on L052/U031.
+        for (svd, what) in [(L052, "L052"), (U031, "U031")] {
+            let sys = sys_of(svd);
+            let d = 0x4000_7400u32;
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(d, 1); // CR EN1, TEN1 clear
+            wr(d + 0x08, 0xABC); // DHR12R1
+            assert_eq!(rd(d + 0x2C) & 0xFFF, 0xABC, "{what} DAC DOR1 loads (TEN=0)");
+            wr(d, 1 | (1 << 2)); // TEN1 set
+            wr(d + 0x08, 0x123);
+            assert_eq!(rd(d + 0x2C) & 0xFFF, 0xABC, "{what} DAC DOR1 holds (TEN stages)");
+            wr(d + 0x04, 1); // SWTRIGR SWTRIG1
+            assert_eq!(rd(d + 0x2C) & 0xFFF, 0x123, "{what} DAC DOR1 converted on SWTRIG");
+        }
+    }
+
+    // (3) CRC32 vector (all), FLASH seats, RTC calendar + BKP,
+    // RNG seeded drain (L052/U031).
+    #[test]
+    fn finalboards2b_rtc_crc_flash_rng_through_maps() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        for (svd, what, _,) in ALL3 {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            // CRC vector "1234" at the canonical DR seat.
+            wr(0x4002_3000, 0x3132_3334);
+            assert_eq!(rd(0x4002_3000), 0xA695_C4AA, "{what} CRC32 vector");
+        }
+        // FLASH U031/C031: G4 seat map (KEYR@0x08, SR@0x10, CR@0x14;
+        // SVD CR reset 0xC0000000 = LOCK|OPTLOCK). ACR reset seeded
+        // from the SVD (§282 census: 0x40600 on U0/C0).
+        for (svd, what) in [(U031, "U031"), (C031, "C031")] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let f = 0x4002_2000u32;
+            assert_eq!(rd(f) & 0xFFFF_FFFF, 0x40600, "{what} FLASH ACR reset seeded (SVD)");
+            assert_eq!(rd(f + 0x14) & 0xC000_0000, 0xC000_0000,
+                "{what} FLASH CR reset LOCK|OPTLOCK at seat 0x14");
+            wr(f + 0x08, 0x4567_0123); // KEYR key1 (seat 0x08)
+            wr(f + 0x08, 0xCDEF_89AB); // KEYR key2
+            let cr = rd(f + 0x14);
+            assert_eq!(cr & (1 << 31), 0, "{what} FLASH KEYR sequence clears LOCK");
+            assert_ne!(cr & (1 << 30), 0, "{what} FLASH OPTLOCK survives KEYR");
+            wr(f, 0x705); // ACR store
+            assert_eq!(rd(f) & 0x705, 0x705, "{what} FLASH ACR write/readback");
+        }
+        // FLASH L052: L0 seat map (ACR@0 PECR@4 PDKEYR@8 PEKEYR@0xC
+        // PRGKEYR@0x10 OPTKEYR@0x14 SR@0x18 OPTR@0x1C; PECR locks
+        // PELOCK@0/PRGLOCK@1/OPTLOCK@2, reset 0x7; keys per
+        // stm32l0xx_hal_flash.h).
+        {
+            let sys = sys_of(L052);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let f = 0x4002_2000u32;
+            assert_eq!(rd(f), 0, "L052 FLASH ACR reset 0 (SVD)");
+            wr(f, 0xFF);
+            assert_eq!(rd(f), 0x7F, "L052 FLASH ACR LATENCY|PRFTEN|ICEN|SLEEP_PD|RUN_PD|DISAB_BUF|PRE_READ mask");
+            assert_eq!(rd(f + 0x04) & 0x7, 0x7, "L052 FLASH PECR reset PELOCK|PRGLOCK|OPTLOCK");
+            assert_ne!(rd(f + 0x18) & (1 << 3), 0, "L052 FLASH SR READY@3 set at idle");
+            // OPTR gated by OPTLOCK (reset 0x00F80000 per SVD).
+            wr(f + 0x1C, 0x1234_5678);
+            assert_eq!(rd(f + 0x1C), 0x00F8_0000, "L052 FLASH OPTR write ignored while OPTLOCK");
+            // PDKEYR sequence (power-down unlock latch; EXEC of the
+            // sequence itself is the observable contract here).
+            wr(f + 0x08, 0x0415_2637);
+            wr(f + 0x08, 0xFAFB_FCFD);
+            assert_eq!(rd(f + 0x04) & 0x7, 0x7, "L052 FLASH PDKEYR leaves PECR locks");
+            // PEKEYR -> PELOCK clears; PRGKEYR -> PRGLOCK clears.
+            wr(f + 0x0C, 0x89AB_CDEF);
+            wr(f + 0x0C, 0x0203_0405);
+            assert_eq!(rd(f + 0x04) & 0x3, 0x2, "L052 FLASH PEKEYR clears PELOCK only");
+            wr(f + 0x10, 0x8C9D_AEBF);
+            wr(f + 0x10, 0x1314_1516);
+            assert_eq!(rd(f + 0x04) & 0x3, 0, "L052 FLASH PRGKEYR clears PRGLOCK");
+            // OPTKEYR -> OPTLOCK clears; OPTR stores.
+            wr(f + 0x14, 0xFBEA_D9C8);
+            wr(f + 0x14, 0x2425_2627);
+            assert_eq!(rd(f + 0x04) & 0x4, 0, "L052 FLASH OPTKEYR clears OPTLOCK");
+            wr(f + 0x1C, 0x1234_5678);
+            assert_eq!(rd(f + 0x1C), 0x1234_5678, "L052 FLASH OPTR stores after OPTKEYR unlock");
+        }
+        // RTC L052 canonical calendar (f7 shape) + BKP0R/BKP4R.
+        {
+            let sys = sys_of(L052);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let rb = 0x4000_2800u32;
+            wr(rb + 0x10, 999); // PRER 1000 ticks/sec
+            wr(rb + 0x0C, 1 << 7); // ISR INIT enter
+            wr(rb, 0x0012_3050); // TR 12:30:50
+            wr(rb + 0x04, 0x2601_8100); // DR
+            wr(rb + 0x0C, 0); // INIT exit
+            assert_eq!(rd(rb + 0x04), 0x2601_8100, "L052 RTC DR readback after INIT");
+            crate::system::INSTRUCTION_COUNT.fetch_add(10_000, Ordering::Relaxed);
+            assert_eq!(rd(rb), 0x0012_3100, "L052 RTC TR advances 10s to 12:31:00");
+            wr(rb + 0x50, 0xDEAD_BEEF); // BKP0R
+            assert_eq!(rd(rb + 0x50), 0xDEAD_BEEF, "L052 RTC BKP0R storage");
+            wr(rb + 0x60, 0x1234_5678); // BKP4R (5th catalog reg)
+            assert_eq!(rd(rb + 0x60), 0x1234_5678, "L052 RTC BKP4R storage");
+        }
+        // RTC U031/C031 G0 seats (ICSR@0x0C, SSR@0x08, CR@0x18) +
+        // calendar tick; U031 TAMP BKP0R/BKP8R storage.
+        for (svd, what) in [(U031, "U031"), (C031, "C031")] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let rb = 0x4000_2800u32;
+            {
+                let s = sys.p.peripherals.iter().find(|x| x.start == rb).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                let r = bd.as_any_mut().downcast_mut::<rtc::Rtc>()
+                    .unwrap_or_else(|| panic!("{what} RTC slot is an Rtc"));
+                assert!(r.g0_layout(), "{what} RTC takes the G0 flip (RTC_-prefixed SVD)");
+            }
+            wr(rb + 0x0C, 1 << 7); // ICSR INIT
+            assert_ne!(rd(rb + 0x0C) & (1 << 6), 0, "{what} RTC ICSR INITF");
+            wr(rb + 0x0C, 0); // INIT exit
+            wr(rb + 0x08, 0x123); // SSR store seat
+            assert_eq!(rd(rb + 0x08), 0x123, "{what} RTC SSR@0x08 seat");
+            wr(rb + 0x18, 0x1F3); // CR store seat
+            assert_eq!(rd(rb + 0x18), 0x1F3, "{what} RTC CR@0x18 seat");
+            wr(rb + 0x10, 999); // PRER
+            wr(rb, 0x0012_3050); // TR
+            wr(rb + 0x04, 0x0024_0215); // DR
+            crate::system::INSTRUCTION_COUNT.fetch_add(250, Ordering::Relaxed);
+            assert_eq!(rd(rb + 0x08), 749, "{what} RTC SSR counts down 999->749");
+            assert_eq!(rd(rb), 0x0012_3050, "{what} RTC TR holds in-second");
+            crate::system::INSTRUCTION_COUNT.fetch_add(1000, Ordering::Relaxed);
+            assert_eq!(rd(rb), 0x0012_3051, "{what} RTC TR +1s at boundary");
+        }
+        // U031 backup regs live in TAMP (BKP0R@+0x100 .. BKP8R@+0x120);
+        // C031 carries no BKP registers anywhere (SVD census).
+        {
+            let sys = sys_of(U031);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(0x4000_B000 + 0x100, 0xCAFE_BABE);
+            assert_eq!(rd(0x4000_B000 + 0x100), 0xCAFE_BABE, "U031 TAMP BKP0R storage");
+            wr(0x4000_B000 + 0x120, 0x0BAD_F00D);
+            assert_eq!(rd(0x4000_B000 + 0x120), 0x0BAD_F00D, "U031 TAMP BKP8R storage");
+            let sysc = sys_of(C031);
+            assert!(!sysc.p.peripherals.iter().any(|s| s.start == 0x4000_B000),
+                "C031 has no TAMP block (SVD census: no backup regs)");
+        }
+        // RNG seeded drain (L052/U031 @0x40025000).
+        for (svd, what) in [(L052, "L052"), (U031, "U031")] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let b = 0x4002_5000u32;
+            rng::rng_clear_entropy();
+            rng::rng_seed_entropy(&[0xCAFE_F00D]);
+            wr(b, 1 << 2); // CR RNGEN
+            crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+            tick_slot(&sys, b, what);
+            assert_eq!(rd(b + 0x08), 0xCAFE_F00D, "{what} RNG DR drains seeded entropy");
+            assert_eq!(rd(b + 0x04) & (1 << 2), 0, "{what} RNG SECS clear on entropy");
+            rng::rng_clear_entropy();
+        }
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+    }
+
+    // (4) DMA1 CH1 MEM2MEM stage -> TC IRQ9 (all three; F1 channel
+    // flip seats) + DMAMUX C1CR field stores (U031/C031).
+    #[test]
+    fn finalboards2b_dma_dmamux_through_maps() {
+        for (svd, what, _) in ALL3 {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let dm = 0x4002_0000u32;
+            sys.p.nvic.borrow_mut().clear_pending(9);
+            wr(dm + 0x10, 0x2000_0100); // CPAR1
+            wr(dm + 0x14, 0x2000_0200); // CMAR1
+            wr(dm + 0x0C, 16); // CNDTR1
+            wr(dm + 0x08, (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 1) | 1);
+            let t = sys.take_pending_dma_transfer(0)
+                .unwrap_or_else(|| panic!("{what} DMA CH1 staged at EN"));
+            assert_eq!(t.direction, crate::system::DmaDir::MemCopy,
+                "{what} DMA CH1 MemCopy staged");
+            assert_eq!((t.src, t.dst), (0x2000_0100, 0x2000_0200),
+                "{what} DMA CH1 src/dst staged");
+            assert_eq!(t.size, 64, "{what} DMA CH1 16x32-bit staged");
+            sys.mark_dma_completed(0, true);
+            assert!(sys.p.nvic.borrow().irq_pending(9), "{what} DMA TC pends IRQ9");
+            sys.p.nvic.borrow_mut().clear_pending(9);
+        }
+        // DMAMUX C1CR: DMAREQ_ID=42 | SOIE | SE | SYNC_ID=3 stores at
+        // the SVD seats (U031: ID[6:0] SYNC[28:24]; C031: ID[5:0]
+        // SYNC[28:24] — asserted bits are defined on both).
+        for (svd, what) in [(U031, "U031"), (C031, "C031")] {
+            let sys = sys_of(svd);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let dm = 0x4002_0800u32;
+            let v = 42 | (1 << 8) | (1 << 16) | (3 << 24);
+            wr(dm + 0x04, v);
+            let r = rd(dm + 0x04);
+            assert_eq!(r & 0x7F, 42, "{what} DMAMUX C1CR DMAREQ_ID store");
+            assert_eq!(r & (1 << 8), 1 << 8, "{what} DMAMUX C1CR SOIE store");
+            assert_eq!(r & (1 << 16), 1 << 16, "{what} DMAMUX C1CR SE store");
+            assert_eq!(r & (7 << 24), 3 << 24, "{what} DMAMUX C1CR SYNC_ID store");
+            assert_eq!(r & (1 << 7), 0, "{what} DMAMUX C1CR reserved bit7 dropped");
+            let rg = 3 | (1 << 8) | (1 << 16); // SIG_ID=3 | OIE | GE
+            wr(dm + 0x104, rg);
+            assert_eq!(rd(dm + 0x104) & 0x1FF, rg & 0x1FF,
+                "{what} DMAMUX RG1CR generator store");
+        }
+    }
+
+    // (5) L052 extras: USB F1-style SETUP/IN through the UsbWb model
+    // (USB_FS @0x40005C00, PMA at the separate +0x400 block), SPI1
+    // classic I2S TX capture (§275 shape), FIREWALL masked stores,
+    // COMP L0 compares (COMP1_CSR@0x18/COMP2_CSR@0x1C), digitless
+    // LPTIM counter (IRQ13), TSC acquisition (IRQ8).
+    #[test]
+    fn finalboards2b_l052_usb_i2s_firewall_comp_lptim_tsc() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        // USB F1-style (f0prove3 shape).
+        {
+            fn r16(u: &mut usb_wb::UsbWb, sys: &crate::system::System, off: u32) -> u16 {
+                let w = u.read(sys, off & !3);
+                ((w >> ((off & 2) * 8)) & 0xFFFF) as u16
+            }
+            fn w16(u: &mut usb_wb::UsbWb, sys: &crate::system::System, off: u32, v: u16) {
+                let shift = (off & 2) * 8;
+                let word = u.read(sys, off & !3);
+                u.write(sys, off & !3, (word & !(0xFFFFu32 << shift)) | ((v as u32) << shift));
+            }
+            let sys = sys_of(L052);
+            let usb = 0x4000_5C00u32;
+            let slot = sys.p.peripherals.iter().find(|s| s.start == usb)
+                .unwrap_or_else(|| panic!("L052 USB slot must claim at {usb:#x}"));
+            let mut bd = slot.peripheral.borrow_mut();
+            let u = bd.as_any_mut().downcast_mut::<usb_wb::UsbWb>()
+                .unwrap_or_else(|| panic!("L052 USB slot is a UsbWb"));
+            assert_eq!(u.pma_off(), 0x400, "L052 USB PMA window at +0x400 (separate USB_SRAM block)");
+            let pma = u.pma_off();
+            w16(u, &sys, 0x50, 0); // BTABLE=0
+            w16(u, &sys, pma + 0x00, (0x80 >> 1) << 1); // EP0 TX addr 0x80
+            w16(u, &sys, pma + 0x04, (0x40 >> 1) << 1); // EP0 RX addr 0x40
+            w16(u, &sys, pma + 0x06, 0); // COUNT0_TX=0
+            let cur = r16(u, &sys, 0x00);
+            w16(u, &sys, 0x00, (cur & !(3 << 9) & !(3 << 4) & !(3 << 12)) | (1 << 9));
+            w16(u, &sys, 0x40, 1 << 15); // CNTR CTRM
+            u.inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]);
+            let e0 = r16(u, &sys, 0x00);
+            assert_ne!(e0 & (1 << 15), 0, "L052 USB EPR0 CTR_RX after SETUP");
+            assert_ne!(e0 & (1 << 11), 0, "L052 USB EPR0 SETUP after SETUP");
+            assert_eq!(r16(u, &sys, pma + 0x40), 0x0680,
+                "L052 USB SETUP bytes land in PMA at +0x400");
+            w16(u, &sys, pma + 0x80, 0x0112);
+            w16(u, &sys, pma + 0x82, 0x0200);
+            w16(u, &sys, pma + 0x02, 4); // COUNT0_TX=4
+            let cur = r16(u, &sys, 0x00);
+            w16(u, &sys, 0x00, (cur & !(3 << 4)) | (1 << 4)); // STAT_TX -> VALID
+            assert_eq!(u.in_status(0), 1, "L052 USB EP0 IN ready at VALID");
+            assert_eq!(u.take_in(&sys, 0), vec![0x12u8, 0x01, 0x00, 0x02],
+                "L052 USB EP0 IN delivers staged descriptor bytes");
+            assert_ne!(r16(u, &sys, 0x00) & (1 << 7), 0, "L052 USB EPR0 CTR_TX on take");
+        }
+        let sys = sys_of(L052);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // I2S classic SPI1: I2SMOD (bit11) 16/16 Philips reaches capture.
+        {
+            let _ = crate::system::audio_take_capture();
+            wr(0x4001_3000 + 0x1C, 1 << 11); // I2SCFGR I2SMOD, 16/16 Philips
+            wr(0x4001_3000 + 0x0C, 0x4321); // DR
+            let captured = crate::system::audio_take_capture();
+            assert_eq!(captured, vec![0x4321u16],
+                "L052 SPI1 I2S TX sample reaches host audio capture");
+        }
+        // FIREWALL @0x40011C00 masked stores (L432 pin law).
+        {
+            let fw = 0x4001_1C00u32;
+            for off in [0x00u32, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20] {
+                assert_eq!(rd(fw + off), 0, "L052 FIREWALL reset 0 at +{off:#x}");
+                wr(fw + off, 0xFFFF_FFFF);
+            }
+            assert_eq!(rd(fw), 0x00FF_FF00, "L052 FIREWALL CSSA ADD[23:8]");
+            assert_eq!(rd(fw + 4), 0x003F_FF00, "L052 FIREWALL CSL LENG[21:8]");
+            assert_eq!(rd(fw + 0x10), 0x0000_FFC0, "L052 FIREWALL VDSSA ADD[15:6]");
+            assert_eq!(rd(fw + 0x20), 0x7, "L052 FIREWALL CR FPA|VDS|VDE");
+        }
+        // COMP L0: COMP1 plus fixed PA1, minus DAC_OUT1 (INNSEL=2);
+        // COMP2 plus PA5 (INPSEL=2), minus DAC_OUT1 (INNSEL=2).
+        {
+            let dac = 0x4000_7400u32;
+            wr(dac, 1); // CR EN1 TEN=0
+            wr(dac + 0x08, 0x800); // DOR1 = 0x800
+            let c1 = 0x4001_0000u32 + 0x18; // SYSCFG_COMP COMP1_CSR
+            wr(c1, 1 | (2 << 4)); // EN | INNSEL=2 (DAC_OUT1)
+            assert_eq!(rd(c1) & (1 << 30), 0, "L052 COMP1 PA1 low vs DAC 0x800: VALUE=0");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 1, true); // PA1 high
+            assert_ne!(rd(c1) & (1 << 30), 0, "L052 COMP1 PA1 high vs DAC 0x800: VALUE=1");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 1, false);
+            let c2 = 0x4001_0000u32 + 0x1C; // COMP2_CSR
+            wr(c2, 1 | (2 << 4) | (2 << 8)); // EN | INNSEL=2 DAC | INPSEL=2 PA5
+            assert_eq!(rd(c2) & (1 << 30), 0, "L052 COMP2 PA5 low vs DAC 0x800: VALUE=0");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 5, true); // PA5 high
+            assert_ne!(rd(c2) & (1 << 30), 0, "L052 COMP2 PA5 high vs DAC 0x800: VALUE=1");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 5, false);
+        }
+        // Digitless LPTIM @0x40007C00: ARR=9/CMP=5, CMPM/ARRM, IRQ13.
+        {
+            let lt = 0x4000_7C00u32;
+            wr(lt + 0x18, 9); // ARR
+            wr(lt + 0x14, 5); // CMP
+            wr(lt + 0x08, 0x3); // IER CMPM|ARRM
+            wr(lt + 0x04, 0x18); // ICR drop CMPOK|ARROK
+            wr(lt + 0x10, 0x5); // CR ENABLE|CNTSTRT
+            crate::system::INSTRUCTION_COUNT.fetch_add(7, Ordering::Relaxed);
+            tick_slot(&sys, lt, "L052 LPTIM");
+            let cnt1 = rd(lt + 0x1C);
+            let isr1 = rd(lt);
+            let pend1 = sys.p.nvic.borrow().irq_pending(13);
+            sys.p.nvic.borrow_mut().clear_pending(13);
+            crate::system::INSTRUCTION_COUNT.fetch_add(3, Ordering::Relaxed);
+            tick_slot(&sys, lt, "L052 LPTIM");
+            let cnt2 = rd(lt + 0x1C);
+            let isr2 = rd(lt);
+            let pend2 = sys.p.nvic.borrow().irq_pending(13);
+            sys.p.nvic.borrow_mut().clear_pending(13);
+            assert_eq!(cnt1, 7, "L052 LPTIM CNT advanced 7");
+            assert_ne!(isr1 & 1, 0, "L052 LPTIM CMPM at CNT==CMP");
+            assert!(pend1, "L052 LPTIM CMPM pends IRQ13 (SVD LPTIM1 vector)");
+            assert_eq!(cnt2, 0, "L052 LPTIM CNT wrapped to 0");
+            assert_ne!(isr2 & 2, 0, "L052 LPTIM ARRM at wrap");
+            assert!(pend2, "L052 LPTIM ARRM pends IRQ13");
+        }
+        // TSC acquisition (f0prove3 shape), IRQ8 SVD seat.
+        {
+            let b = 0x4002_4000u32;
+            {
+                let slot = sys.p.peripherals.iter().find(|s| s.start == b).unwrap();
+                let mut bd = slot.peripheral.borrow_mut();
+                let t = bd.as_any_mut().downcast_mut::<tsc::Tsc>().unwrap();
+                t.set_group_count(1, 100);
+                t.set_group_count(3, 200);
+            }
+            wr(b + 0x04, 1); // IER EOAIE
+            wr(b + 0x08, 1); // ICR drop stale EOAF
+            wr(b + 0x30, 0x5); // IOGCSR groups 1+3
+            wr(b, 0x3); // CR TSCE|START
+            assert_ne!(rd(b + 0x0C) & 1, 0, "L052 TSC EOAF set at completion");
+            assert_eq!(rd(b + 0x34), 100, "L052 TSC IOG1CR = injected 100");
+            assert_eq!(rd(b + 0x3C), 200, "L052 TSC IOG3CR = injected 200");
+            assert_eq!(rd(b) & (1 << 1), 0, "L052 TSC START self-cleared");
+            assert!(sys.p.nvic.borrow().irq_pending(8),
+                "L052 TSC EOAIE pends IRQ8 (SVD TSC vector)");
+            sys.p.nvic.borrow_mut().clear_pending(8);
+        }
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+    }
+
+    // (6) U031 extras: VREFBUF through the bus (SYSCFG window
+    // shadow law, seatfix2 shape), OPAMP CSR/OTR stores, COMP1
+    // U0-layout compares, TSC (IRQ21), LPTIM1 counter (IRQ17).
+    #[test]
+    fn finalboards2b_u031_vrefbuf_opamp_comp_tsc_lptim() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        let sys = sys_of(U031);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // VREFBUF @0x40010030 separate slot ahead of the SYSCFG window.
+        {
+            let vb = 0x4001_0030u32;
+            assert!(sys.p.peripherals.iter().any(|s| s.start == vb),
+                "U031 VREFBUF slot claims at 0x40010030");
+            assert_eq!(rd(vb), 0x2, "U031 VREFBUF CSR reset HIZ via bus");
+            wr(vb, 1 | (2 << 4)); // ENVR + VRS=2
+            wr(vb + 0x04, 0x2A); // CCR TRIM
+            assert_eq!(rd(vb), 1 | (2 << 4), "U031 VREFBUF CSR store via bus");
+            assert_eq!(rd(vb + 0x04), 0x2A, "U031 VREFBUF CCR TRIM via bus");
+        }
+        // OPAMP @0x40007800: CSR defined-field stores land (SVD mask
+        // 0x8000_471F + CALOUT@15 RO=0), OTR/LPOTR trim masks exact.
+        {
+            let op = 0x4000_7800u32;
+            let fields: u32 = (1 << 31) | (0x7 << 12) | (1 << 10) | (3 << 8) | (3 << 4) | 0xF;
+            wr(op, 0xFFFF_FFFF);
+            let r = rd(op);
+            assert_eq!(r & 0x8000_471Fu32, fields & 0x8000_471F,
+                "U031 OPAMP CSR defined fields store (SVD mask)");
+            assert_eq!(r & (1 << 15), 0, "U031 OPAMP CALOUT reads 0 (RO, no analog source)");
+            wr(op + 0x04, 0xFFFF_FFFF); // OTR
+            assert_eq!(rd(op + 0x04), 0x1F1F, "U031 OPAMP OTR trim mask");
+            wr(op + 0x08, 0xFFFF_FFFF); // LPOTR
+            assert_eq!(rd(op + 0x08), 0x1F1F, "U031 OPAMP LPOTR trim mask");
+        }
+        // COMP U0: COMP1 plus PA1 (INPSEL=2) vs DAC1 (INMSEL=4);
+        // COMP2 plus PA3 (INPSEL=2) vs DAC1 (INMSEL=4).
+        {
+            let dac = 0x4000_7400u32;
+            wr(dac, 1);
+            wr(dac + 0x08, 0x800); // DOR1 = 0x800
+            let comp = 0x4001_0200u32;
+            wr(comp, 1 | (4 << 4) | (2 << 8)); // COMP1 EN|INMSEL=DAC1|INPSEL=PA1
+            assert_eq!(rd(comp) & (1 << 30), 0, "U031 COMP1 PA1 low vs DAC 0x800: VALUE=0");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 1, true);
+            assert_ne!(rd(comp) & (1 << 30), 0, "U031 COMP1 PA1 high vs DAC 0x800: VALUE=1");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 1, false);
+            wr(comp + 0x04, 1 | (4 << 4) | (2 << 8)); // COMP2 EN|DAC1|PA3
+            assert_eq!(rd(comp + 0x04) & (1 << 30), 0, "U031 COMP2 PA3 low vs DAC: VALUE=0");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 3, true);
+            assert_ne!(rd(comp + 0x04) & (1 << 30), 0, "U031 COMP2 PA3 high vs DAC: VALUE=1");
+            sys.p.gpio.borrow_mut().set_input_pin(0, 3, false);
+        }
+        // LPTIM1 @0x40007C00 counter, CMPM/ARRM pend the shared
+        // TIM6_DAC_LPTIM1 vector 17 (U031 SVD TIM6 interrupt name).
+        {
+            let lt = 0x4000_7C00u32;
+            wr(lt + 0x18, 9);
+            wr(lt + 0x14, 5);
+            wr(lt + 0x08, 0x3);
+            wr(lt + 0x04, 0x18);
+            wr(lt + 0x10, 0x5);
+            crate::system::INSTRUCTION_COUNT.fetch_add(7, Ordering::Relaxed);
+            tick_slot(&sys, lt, "U031 LPTIM1");
+            let cnt1 = rd(lt + 0x1C);
+            let isr1 = rd(lt);
+            let pend1 = sys.p.nvic.borrow().irq_pending(17);
+            sys.p.nvic.borrow_mut().clear_pending(17);
+            crate::system::INSTRUCTION_COUNT.fetch_add(3, Ordering::Relaxed);
+            tick_slot(&sys, lt, "U031 LPTIM1");
+            let cnt2 = rd(lt + 0x1C);
+            let isr2 = rd(lt);
+            let pend2 = sys.p.nvic.borrow().irq_pending(17);
+            sys.p.nvic.borrow_mut().clear_pending(17);
+            assert_eq!(cnt1, 7, "U031 LPTIM1 CNT advanced 7");
+            assert_ne!(isr1 & 1, 0, "U031 LPTIM1 CMPM at CNT==CMP");
+            assert!(pend1, "U031 LPTIM1 CMPM pends IRQ17 (TIM6_DAC_LPTIM1)");
+            assert_eq!(cnt2, 0, "U031 LPTIM1 CNT wrapped to 0");
+            assert_ne!(isr2 & 2, 0, "U031 LPTIM1 ARRM at wrap");
+            assert!(pend2, "U031 LPTIM1 ARRM pends IRQ17");
+        }
+        // TSC acquisition, IRQ21 SVD seat.
+        {
+            let b = 0x4002_4000u32;
+            {
+                let slot = sys.p.peripherals.iter().find(|s| s.start == b).unwrap();
+                let mut bd = slot.peripheral.borrow_mut();
+                let t = bd.as_any_mut().downcast_mut::<tsc::Tsc>().unwrap();
+                t.set_group_count(2, 150);
+            }
+            wr(b + 0x04, 1);
+            wr(b + 0x08, 1);
+            wr(b + 0x30, 0x2); // IOGCSR group 2
+            wr(b, 0x3);
+            assert_ne!(rd(b + 0x0C) & 1, 0, "U031 TSC EOAF set at completion");
+            assert_eq!(rd(b + 0x38), 150, "U031 TSC IOG2CR = injected 150");
+            assert!(sys.p.nvic.borrow().irq_pending(21),
+                "U031 TSC EOAIE pends IRQ21 (SVD TSC vector)");
+            sys.p.nvic.borrow_mut().clear_pending(21);
+        }
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+    }
+
+    // (7) C031 SPI1 classic I2S TX capture (§275 shape).
+    #[test]
+    fn finalboards2b_c031_i2s_through_map() {
+        let sys = sys_of(C031);
+        let _ = crate::system::audio_take_capture();
+        sys.p.write(&sys, 0x4001_3000 + 0x1C, 4, 1 << 11); // I2SMOD 16/16 Philips
+        sys.p.write(&sys, 0x4001_3000 + 0x0C, 4, 0xBEEF); // DR
+        let captured = crate::system::audio_take_capture();
+        assert_eq!(captured, vec![0xBEEFu16],
+            "C031 SPI1 I2S TX sample reaches host audio capture");
+    }
+}
+
+// ── H7-layout I2S CGFR transforms through the H743 map (RM0433
+// §50.9.10 Fig.641 / §50.11.14): DATLEN/DATFMT register packing on
+// the 32-bit TXDR/RXDR words. Pins in spi.rs `i2s_h7_*` cover the
+// full Philips/MSB/LSB × 16/24/32 matrix at the unit level; this pin
+// proves the same datapath through Peripherals::from_svd seats
+// (SPI1 @0x40013000, CGFR@+0x50, TXDR@+0x20, RXDR@+0x30) including
+// the APB access-width plumbing (Peripherals::write publishes the
+// guest access size the H7 packing keys on).
+#[cfg(test)]
+mod i2sh7_tests {
+    use super::*;
+
+    fn sys_h743() -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(
+            include_str!("../../../site/vendor/stm32h743.svd"),
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn wav16(samples: &[i16]) -> Vec<u8> {
+        let data_len = samples.len() * 2;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes());
+        w.extend_from_slice(&88200u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for s in samples { w.extend_from_slice(&s.to_le_bytes()); }
+        w
+    }
+
+    const fn cgfr(std: u32, datlen: u32, chlen: u32, datfmt: u32) -> u32 {
+        1 | (2 << 1) | (std << 4) | (datlen << 8) | (chlen << 10) | (datfmt << 14)
+    }
+
+    #[test]
+    fn h743_spi1_i2s_h7_cgfr_transforms_through_map() {
+        const SPI1: u32 = 0x4001_3000;
+        let sys = sys_h743();
+        let wr = |a: u32, size: u8, v: u32| sys.p.write(&sys, a, size, v);
+        let rd = |a: u32, size: u8| sys.p.read(&sys, a, size);
+        // TX 16-bit data via 16-bit accesses (HAL shape): identity.
+        crate::system::audio_clear();
+        wr(SPI1 + 0x50, 4, cgfr(0, 0, 0, 0)); // Philips 16/16
+        wr(SPI1 + 0x20, 2, 0x1234); // TXDR halfword
+        assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16],
+            "H743 map: H7 16/16 TX halfword identity");
+        // TX 24-bit right-aligned word: capture = data24>>8.
+        wr(SPI1 + 0x50, 4, cgfr(0, 1, 1, 0));
+        wr(SPI1 + 0x20, 4, 0x008EAA33);
+        assert_eq!(crate::system::audio_take_capture(), vec![0x8EAAu16],
+            "H743 map: H7 24-right TX capture");
+        // TX 16-in-32 packed stereo word: L (low) then R (high).
+        wr(SPI1 + 0x50, 4, cgfr(2, 0, 1, 0)); // LSB-justified std, same packing
+        wr(SPI1 + 0x20, 4, 0xBEEF_1234);
+        assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16, 0xBEEFu16],
+            "H743 map: H7 16 packed-stereo TX word");
+        // RX 16-in-32 packed read consumes two source samples.
+        crate::system::audio_clear();
+        assert!(crate::system::audio_load_wav(&wav16(&[0x1111, 0x2222, 0x3333])).is_ok());
+        wr(SPI1 + 0x50, 4, cgfr(1, 0, 1, 0)); // MSB-justified, same packing
+        assert_eq!(rd(SPI1 + 0x30, 4), 0x2222_1111, "H743 map: H7 16 RX packed word");
+        // RX 32-bit: PCM16 MSB-placed in the top halfword.
+        crate::system::audio_clear();
+        assert!(crate::system::audio_load_wav(&wav16(&[0x1234])).is_ok());
+        wr(SPI1 + 0x50, 4, cgfr(0, 2, 1, 0));
+        assert_eq!(rd(SPI1 + 0x30, 4), 0x1234_0000, "H743 map: H7 32 RX word");
+        crate::system::audio_clear();
+    }
+}
+
+// ── STM32L496 board record pins (2026-12-16, L496 lane) ───────────
+// Test-only module: the L496 chip's OWN SVD map (site/vendor/
+// stm32l496.svd, ST STM32_SVD 1.20.0 vendored by §298; 77
+// peripherals = L476 census + CAN2/DMA2D/GPIOI/HASH/I2C4) exercised
+// through Peripherals::from_svd / the full test System bus,
+// wave-2/3 pin shapes. Earns matrix cells per the §152 bar
+// (datapath pins only; slot claims alone stay ⚠️).
+#[cfg(test)]
+mod l496record_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn sys_of(svd: &'static str) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        );
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn sys_ext(
+        svd: &'static str,
+        ext: &crate::ext_devices::ExtDevices,
+    ) -> std::rc::Rc<crate::system::System> {
+        let p = Peripherals::from_svd(svd, crate::system::dummy_gpio(), ext);
+        crate::system::test_system_with_peripherals(p)
+    }
+
+    fn from_svd_file(svd: &'static str) -> Peripherals {
+        Peripherals::from_svd(
+            svd,
+            crate::system::dummy_gpio(),
+            &crate::ext_devices::ExtDevices::default(),
+        )
+    }
+
+    fn slot<'a>(p: &'a Peripherals, base: u32, what: &str) -> std::cell::RefMut<'a, Box<dyn Peripheral>> {
+        let s = p.peripherals.iter().find(|s| s.start == base)
+            .unwrap_or_else(|| panic!("{what} slot must claim at {base:#x}"));
+        s.peripheral.borrow_mut()
+    }
+
+    fn tick_slot(sys: &crate::system::System, base: u32, what: &str) {
+        let s = sys.p.peripherals.iter().find(|s| s.start == base)
+            .unwrap_or_else(|| panic!("{what} slot must claim at {base:#x}"));
+        s.peripheral.borrow_mut().tick(sys);
+    }
+
+    fn has_slot(sys: &crate::system::System, base: u32) -> bool {
+        sys.p.peripherals.iter().any(|s| s.start == base)
+    }
+
+    const L496: &str = include_str!("../../../site/vendor/stm32l496.svd");
+
+    // (1) Census slot claims + core functional readbacks: CRC32
+    // vector, FLASH ACR reset (SVD 0x600, §282 seeding) + KEYR
+    // unlock, GPIOA PA5 + GPIOI MODER, EXTI bank-1 SWIER/PR,
+    // IWDG KR gating, WWDG CR, VREFBUF slot store, FMC BCR/BTR +
+    // bank0 tap events. Census negatives: no ETH/LTDC silicon.
+    #[test]
+    fn l496_claims_and_core_readbacks() {
+        let mut ext = crate::ext_devices::ExtDevices::default();
+        ext.fsmc_taps.push(std::rc::Rc::new(std::cell::RefCell::new(
+            crate::ext_devices::fsmc_tap::FsmcTap::new(
+                crate::ext_devices::fsmc_tap::FsmcTapConfig { bank: 0 }))));
+        let _ = crate::system::fsmc_tap_take_events(0);
+        let sys = sys_ext(L496, &ext);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        for b in [0x4800_0000u32, 0x4800_2000, 0x4002_1000, 0x4002_2000,
+                  0x4002_3000, 0x4001_0400, 0x4000_7000,
+                  0x4001_0030, 0x4001_0200, 0x4000_7800, 0x4000_3000,
+                  0x4000_2C00, 0x4000_2800, 0x5006_0800, 0x5006_0000,
+                  0x5006_0400, 0x5004_0000, 0x4000_7400, 0x4000_0000,
+                  0x4000_7C00, 0x4000_6400, 0x4000_6800, 0x4000_5400,
+                  0x4000_8400, 0x4001_3000, 0x4001_3800, 0x4000_4400,
+                  0x4001_2800, 0x5005_0000, 0x6000_0000, 0xA000_1000,
+                  0x4002_0000, 0x4002_0400, 0x4001_6000, 0x4001_5400,
+                  0x4001_5800, 0x4002_B000, 0x4000_6000, 0x4002_4000,
+                  0x4000_2400, 0x4000_8800, 0x4001_1C00, 0x5000_0000] {
+            assert!(has_slot(&sys, b), "L496 slot claims at {b:#x}");
+        }
+        // SYSCFG is a dispatch window (syscfg_base field), not a slot.
+        assert_eq!(sys.p.syscfg_base, 0x4001_0000, "L496 SYSCFG dispatch window follows SVD base");
+        assert!(!has_slot(&sys, 0x4002_8000), "L496 has no Ethernet MAC slot (SVD census)");
+        assert!(!has_slot(&sys, 0x4001_6800), "L496 has no LTDC slot (SVD census)");
+        // CRC32 vector ("1234" -> 0xA695C4AA, crc.rs canonical pin).
+        wr(0x4002_3000, 0x3132_3334);
+        assert_eq!(rd(0x4002_3000), 0xA695_C4AA, "L496 CRC32 vector");
+        // FLASH @0x40022000 (L4 seats): ACR reset 0x600 seeded from
+        // the SVD (§282); CR@0x14 LOCK|OPTLOCK at reset (SVD
+        // 0xC0000000); KEYR@0x08 two-key unlock clears LOCK.
+        let f = 0x4002_2000u32;
+        assert_eq!(rd(f), 0x600, "L496 FLASH ACR reset seeded from SVD (0x600)");
+        assert_eq!(rd(f + 0x14) & 0xC000_0000, 0xC000_0000, "L496 FLASH CR LOCK+OPTLOCK at reset");
+        wr(f + 0x08, 0x4567_0123); // KEYR key1
+        wr(f + 0x08, 0xCDEF_89AB); // KEYR key2
+        assert_eq!(rd(f + 0x14) & (1 << 31), 0, "L496 FLASH KEYR unlock clears LOCK");
+        wr(f, 0x705); // ACR store
+        assert_eq!(rd(f) & 0x70F, 0x705, "L496 FLASH ACR write/readback");
+        // GPIOA PA5: MODER output, ODR, BSRR both halves.
+        wr(0x4800_0000, 1 << 10);
+        assert_eq!(rd(0x4800_0000) & (3 << 10), 1 << 10, "L496 GPIOA MODER PA5");
+        wr(0x4800_0014, 1 << 5); // ODR
+        assert_eq!(rd(0x4800_0014) & (1 << 5), 1 << 5, "L496 GPIOA ODR PA5");
+        wr(0x4800_0018, 1 << (16 + 5)); // BSRR reset half
+        assert_eq!(rd(0x4800_0014) & (1 << 5), 0, "L496 GPIOA BSRR reset PA5");
+        wr(0x4800_0018, 1 << 5); // BSRR set half
+        assert_eq!(rd(0x4800_0014) & (1 << 5), 1 << 5, "L496 GPIOA BSRR set PA5");
+        // GPIOI (L496-only vs L476): MODER PI0 output store (bank 8).
+        wr(0x4800_2000, 1);
+        assert_eq!(rd(0x4800_2000) & 3, 1, "L496 GPIOI MODER PI0 readback");
+        // EXTI bank 1 (IMR1@0x00/RTSR1@0x08/SWIER1@0x10/PR1@0x14 —
+        // the L4 SVD seats; g4l4_wave2 core_readbacks shape).
+        wr(0x4001_0400, 1 << 5);
+        assert_eq!(rd(0x4001_0400) & (1 << 5), 1 << 5, "L496 EXTI IMR1 readback");
+        wr(0x4001_0408, 1 << 5);
+        assert_eq!(rd(0x4001_0408) & (1 << 5), 1 << 5, "L496 EXTI RTSR1 readback");
+        wr(0x4001_0410, 1 << 5); // SWIER1
+        assert_ne!(rd(0x4001_0414) & (1 << 5), 0, "L496 EXTI PR1 latched by SWIER1");
+        wr(0x4001_0414, 1 << 5); // PR1 w1c
+        assert_eq!(rd(0x4001_0414) & (1 << 5), 0, "L496 EXTI PR1 w1c clears");
+        // IWDG KR gating (wb0_iwdg shape) + WWDG CR store.
+        let iw = 0x4000_3000u32;
+        wr(iw + 4, 5);
+        assert_eq!(rd(iw + 4) & 0x7, 0, "L496 IWDG PR locked before unlock");
+        wr(iw, 0x5555);
+        wr(iw + 4, 5);
+        assert_eq!(rd(iw + 4) & 0x7, 5, "L496 IWDG PR after unlock");
+        wr(0x4000_2C00, 0x7F);
+        assert_eq!(rd(0x4000_2C00) & 0x7F, 0x7F, "L496 WWDG CR store");
+        // VREFBUF @0x40010030 slot instance (g4l4 shape): CSR reset
+        // HIZ=0x2, ENVR|VRS store, CCR TRIM mask.
+        {
+            let s = sys.p.peripherals.iter().find(|s| s.start == 0x4001_0030).unwrap();
+            let mut bd = s.peripheral.borrow_mut();
+            let v = bd.as_any_mut().downcast_mut::<vrefbuf::Vrefbuf>()
+                .unwrap_or_else(|| panic!("L496 VREFBUF slot is a Vrefbuf"));
+            assert_eq!(v.read(&sys, 0x00), 0x2, "L496 VREFBUF CSR reset HIZ");
+            v.write(&sys, 0x00, 1 | (2 << 4)); // ENVR + VRS=2
+            v.write(&sys, 0x04, 0x2A); // CCR TRIM
+            assert_eq!(v.read(&sys, 0x00), 1 | (2 << 4), "L496 VREFBUF CSR store");
+            assert_eq!(v.read(&sys, 0x04), 0x2A, "L496 VREFBUF CCR TRIM store");
+        }
+        // FMC full-span @0xA0000000 (finalboards1b shape): BCR1/BTR1
+        // stores + bank0 tap events at 0x60000000.
+        wr(0xA000_0000, 0x1234_5678); // BCR1
+        let bcr1 = rd(0xA000_0000);
+        wr(0xA000_0004, 0xFFFF_FFFF); // BTR1 (30-bit mask)
+        let btr1 = rd(0xA000_0004);
+        wr(0x6000_0000, 0x2C);
+        wr(0x6002_0000, 0xF800);
+        let ev = crate::system::fsmc_tap_take_events(0);
+        assert_eq!(bcr1, 0x1234_5678, "L496 FMC BCR1 at 0xA0000000");
+        assert_eq!(btr1, 0x3FFF_FFFF, "L496 FMC BTR1 masked store");
+        assert_eq!(ev, vec![0x8000_0000, 0x2C, 0x8000_0000 | 0x2_0000, 0xF800],
+            "L496 FMC bank0 tapped writes carry offsets");
+    }
+
+    // (2) TIM3 prescaled compare/IRQ, ADC1 new-layout conversion,
+    // DAC1 TEN-gated DOR (g4l4_wave2 L432 shapes at L496 seats:
+    // TIM3 @0x40000400 IRQ29, ADC1 @0x50040000, DAC @0x40007400).
+    #[test]
+    fn l496_tim_adc_dac_through_map() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        let sys = sys_of(L496);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // TIM3: PSC/ARR/CCR1 readbacks, CEN + tick -> UIF + IRQ29.
+        let tb = 0x4000_0400u32;
+        wr(tb + 0x28, 0); // PSC
+        wr(tb + 0x2C, 3); // ARR
+        wr(tb + 0x34, 2); // CCR1
+        assert_eq!(rd(tb + 0x2C), 3, "L496 TIM3 ARR readback");
+        assert_eq!(rd(tb + 0x34), 2, "L496 TIM3 CCR1 readback");
+        wr(tb + 0x0C, 1); // DIER UIE
+        wr(tb, 1); // CR1 CEN
+        crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        tick_slot(&sys, tb, "L496 TIM3");
+        let uif = rd(tb + 0x10) & 1;
+        let pend = sys.p.nvic.borrow().irq_pending(29);
+        sys.p.nvic.borrow_mut().clear_pending(29);
+        assert_ne!(uif, 0, "L496 TIM3 UIF after tick");
+        assert!(pend, "L496 TIM3 update pends IRQ29");
+        // ADC1 new layout (ISR@0x00/CR@0x08/SQR3@0x38/DR@0x40):
+        // override sample converts into DR with EOC.
+        let ab = 0x5004_0000u32;
+        crate::system::adc_set_override("ADC1", 5, 0xABC);
+        wr(ab + 0x38, 5); // SQR3: channel 5
+        wr(ab + 0x08, 1 | (1 << 2)); // CR: ADEN|ADSTART
+        crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        let _ = rd(ab + 0x08); // CR read drives conversion
+        let eoc = rd(ab) & (1 << 2);
+        let dr = rd(ab + 0x40);
+        crate::system::adc_clear_override("ADC1", 5);
+        assert_ne!(eoc, 0, "L496 ADC1 ISR EOC set");
+        assert_eq!(dr, 0xABC, "L496 ADC1 DR sample through map");
+        // DAC1: TEN=0 DHR write loads DOR; TEN=1 stages until SWTRIG.
+        let d = 0x4000_7400u32;
+        wr(d, 1); // CR EN1, TEN clear
+        wr(d + 0x08, 0xABC); // DHR12R1
+        assert_eq!(rd(d + 0x2C) & 0xFFF, 0xABC, "L496 DAC DOR1 loaded (TEN=0)");
+        wr(d, 1 | (1 << 2)); // TEN1 set
+        wr(d + 0x08, 0x123);
+        assert_eq!(rd(d + 0x2C) & 0xFFF, 0xABC, "L496 DAC DOR1 held (TEN=1)");
+        wr(d + 0x04, 1); // SWTRIGR SWTRIG1
+        assert_eq!(rd(d + 0x2C) & 0xFFF, 0x123, "L496 DAC DOR1 converted on SWTRIG");
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+    }
+
+    // (3) I2C1 wb-layout regfile transfer + SPI1 MFRC regfile
+    // transfer + SD-over-SPI CMD0/55/41/17 byte-exact
+    // (finalboards2b shapes at L496 seats: I2C1 @0x40005400
+    // TIMINGR/ISR layout, SPI1 @0x40013000 classic DR@+0x0C).
+    #[test]
+    fn l496_i2c_spi_sdspi_through_map() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        use crate::ext_devices::sd_card::{SdCard, SdCardConfig};
+        use crate::ext_devices::spi_regfile::{SpiRegFile, SpiRegFileConfig, FRAMING_MFRC};
+        let i2c = 0x4000_5400u32;
+        let spi = 0x4001_3000u32;
+        // I2C regfile pointer-write + data-write + read txn.
+        {
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                I2cRegFile::new(I2cRegFileConfig {
+                    peripheral: "I2C1".into(), address: 0x50, size: 16,
+                    init: vec![0; 16], clear_on_read: vec![], ptr_bytes: 1,
+                }),
+            )));
+            let sys = sys_ext(L496, &ext);
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let (cr1, cr2, isr, icr, rxdr, txdr) =
+                (i2c, i2c + 4, i2c + 0x18, i2c + 0x1C, i2c + 0x24, i2c + 0x28);
+            wr(cr1, 1); // PE
+            wr(cr2, 0xA0 | (1 << 13) | (1 << 16));
+            assert_ne!(rd(isr) & (1 << 3), 0, "L496 I2C ADDR after START");
+            wr(icr, 1 << 3);
+            assert_ne!(rd(isr) & 1, 0, "L496 I2C TXE after ADDRCF");
+            wr(txdr, 0x10);
+            assert_ne!(rd(isr) & (1 << 6), 0, "L496 I2C TC after pointer byte");
+            wr(cr2, 1 << 14); // STOP
+            assert_ne!(rd(isr) & (1 << 5), 0, "L496 I2C STOPF after STOP");
+            wr(icr, 1 << 5);
+            wr(cr2, 0xA0 | (1 << 13) | (3 << 16) | (1 << 25)); // ptr+2 data AUTOEND
+            wr(icr, 1 << 3);
+            wr(txdr, 0x10);
+            wr(txdr, 0xAB);
+            assert_eq!(rd(isr) & (1 << 6), 0, "L496 I2C no TC before last byte");
+            wr(txdr, 0xCD);
+            let isr_now = rd(isr);
+            assert_ne!(isr_now & (1 << 5), 0, "L496 I2C AUTOEND STOPF");
+            assert_eq!(isr_now & (1 << 15), 0, "L496 I2C BUSY clear after AUTOEND");
+            wr(cr2, 0xA0 | (1 << 13) | (1 << 16));
+            wr(icr, 1 << 3);
+            wr(txdr, 0x10);
+            wr(cr2, 0xA1 | (1 << 10) | (1 << 13) | (2 << 16)); // RD read 2
+            wr(icr, 1 << 3);
+            assert_ne!(rd(isr) & (1 << 2), 0, "L496 I2C RXNE on read");
+            assert_eq!(rd(rxdr) & 0xFF, 0xAB, "L496 I2C regfile[0x10] readback");
+            assert_eq!(rd(rxdr) & 0xFF, 0xCD, "L496 I2C regfile[0x11] readback");
+            assert_ne!(rd(isr) & (1 << 6), 0, "L496 I2C RX TC after NBYTES reads");
+        }
+        // SPI MFRC regfile transfer.
+        {
+            let mut init = vec![0u8; 128];
+            init[0x10] = 0xA1; init[0x11] = 0xB2; init[0x12] = 0xC3;
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.spi_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+                SpiRegFile::new(SpiRegFileConfig {
+                    peripheral: "SPI1".into(), cs: None, size: 128,
+                    init, status: 0x00, framing: FRAMING_MFRC, ro_mask: vec![],
+                }),
+            )));
+            let sys = sys_ext(L496, &ext);
+            let dr = spi + 0x0C;
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            wr(spi, (1 << 6) | (1 << 2)); // CR1 SPE|MSTR
+            wr(dr, 0x80 | 0x10);
+            assert_eq!(rd(dr) & 0xFF, 0x00, "L496 SPI addr-phase status byte");
+            wr(dr, 0x00);
+            assert_eq!(rd(dr) & 0xFF, 0xA1, "L496 SPI reg[0x10] over MISO");
+            wr(dr, 0x00);
+            assert_eq!(rd(dr) & 0xFF, 0xB2, "L496 SPI reg[0x11] over MISO");
+            wr(dr, 0x00);
+            assert_eq!(rd(dr) & 0xFF, 0xC3, "L496 SPI reg[0x12] over MISO");
+        }
+        // SD over SPI: CMD0/55/41 ready + CMD17 byte-exact.
+        {
+            let card = std::rc::Rc::new(std::cell::RefCell::new(SdCard::new(SdCardConfig {
+                peripheral: "SPI1".into(), blocks: 4, cs: None,
+            })));
+            let mut img = vec![0xFFu8; 4 * 512];
+            for i in 0..512 { img[i] = (i ^ 0x5A) as u8; }
+            card.borrow_mut().load_image(&img);
+            let mut ext = crate::ext_devices::ExtDevices::default();
+            ext.spi_sds.push(card);
+            let sys = sys_ext(L496, &ext);
+            let dr = spi + 0x0C;
+            sys.p.write(&sys, spi, 4, (1 << 6) | (1 << 2)); // CR1 SPE|MSTR
+            let xfer = |sys: &crate::system::System, b: u8| -> u8 {
+                sys.p.write(&sys, dr, 4, b as u32);
+                (sys.p.read(&sys, dr, 4) & 0xFF) as u8
+            };
+            let cmd = |sys: &crate::system::System, idx: u8, arg: u32| -> u8 {
+                xfer(sys, 0x40 | idx);
+                xfer(sys, (arg >> 24) as u8);
+                xfer(sys, (arg >> 16) as u8);
+                xfer(sys, (arg >> 8) as u8);
+                xfer(sys, arg as u8);
+                xfer(sys, 0x95);
+                for _ in 0..16 {
+                    let r1 = xfer(sys, 0xFF);
+                    if r1 != 0xFF { return r1; }
+                }
+                0xFF
+            };
+            assert_eq!(cmd(&sys, 0, 0), 0x01, "L496 SD CMD0 idle R1");
+            assert_eq!(cmd(&sys, 55, 0), 0x01, "L496 SD CMD55 R1");
+            assert_eq!(cmd(&sys, 41, 0), 0x01, "L496 SD ACMD41 busy");
+            assert_eq!(cmd(&sys, 55, 0), 0x01, "L496 SD CMD55 R1 (2)");
+            assert_eq!(cmd(&sys, 41, 0), 0x00, "L496 SD ACMD41 ready");
+            assert_eq!(cmd(&sys, 17, 0), 0x00, "L496 SD CMD17 R1");
+            let mut tok = 0u8;
+            for _ in 0..16 {
+                tok = xfer(&sys, 0xFF);
+                if tok == 0xFE { break; }
+            }
+            assert_eq!(tok, 0xFE, "L496 SD CMD17 data token");
+            for i in 0..512 {
+                assert_eq!(xfer(&sys, 0xFF), (i ^ 0x5A) as u8,
+                    "L496 SD block0 byte {i} byte-exact over SPI");
+            }
+        }
+    }
+
+    // (4) RTC canonical calendar + BKP0R/BKP31R (32-count census),
+    // DMA1 CH1 MEM2MEM stage->TC IRQ11, RNG seeded drain, LPTIM1
+    // counter CMPM/ARRM IRQ65 (smallprove/finalboards shapes).
+    #[test]
+    fn l496_rtc_dma_rng_lptim_through_map() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        let sys = sys_of(L496);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // RTC canonical INIT calendar (finalboards2b L052 shape).
+        let rb = 0x4000_2800u32;
+        wr(rb + 0x10, 999); // PRER 1000 ticks/sec
+        wr(rb + 0x0C, 1 << 7); // ISR INIT enter
+        wr(rb, 0x0012_3050); // TR 12:30:50
+        wr(rb + 0x04, 0x2601_8100); // DR
+        wr(rb + 0x0C, 0); // INIT exit
+        assert_eq!(rd(rb + 0x04), 0x2601_8100, "L496 RTC DR readback after INIT");
+        crate::system::INSTRUCTION_COUNT.fetch_add(10_000, Ordering::Relaxed);
+        assert_eq!(rd(rb), 0x0012_3100, "L496 RTC TR advances 10s to 12:31:00");
+        wr(rb + 0x50, 0xDEAD_BEEF); // BKP0R
+        assert_eq!(rd(rb + 0x50), 0xDEAD_BEEF, "L496 RTC BKP0R storage");
+        wr(rb + 0xCC, 0x1234_5678); // BKP31R (32nd catalog reg, SVD census)
+        assert_eq!(rd(rb + 0xCC), 0x1234_5678, "L496 RTC BKP31R storage (32 BKPR)");
+        // DMA1 CH1 MEM2MEM stage -> TC pend IRQ11 (F1 channel flip
+        // seats; finalboards2b_dma shape at the L496 CH1 vector).
+        let dm = 0x4002_0000u32;
+        sys.p.nvic.borrow_mut().clear_pending(11);
+        wr(dm + 0x10, 0x2000_0100); // CPAR1
+        wr(dm + 0x14, 0x2000_0200); // CMAR1
+        wr(dm + 0x0C, 16); // CNDTR1
+        wr(dm + 0x08, (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 1) | 1);
+        let t = sys.take_pending_dma_transfer(0)
+            .unwrap_or_else(|| panic!("L496 DMA1 CH1 staged at EN"));
+        assert_eq!(t.direction, crate::system::DmaDir::MemCopy,
+            "L496 DMA1 CH1 MemCopy staged");
+        assert_eq!((t.src, t.dst), (0x2000_0100, 0x2000_0200),
+            "L496 DMA1 CH1 src/dst staged");
+        assert_eq!(t.size, 64, "L496 DMA1 CH1 16x32-bit staged");
+        sys.mark_dma_completed(0, true);
+        assert!(sys.p.nvic.borrow().irq_pending(11), "L496 DMA1 TC pends IRQ11 (SVD DMA1_CH1)");
+        sys.p.nvic.borrow_mut().clear_pending(11);
+        // RNG seeded drain @0x50060800 (g4l4 rng_drain shape).
+        rng::rng_clear_entropy();
+        rng::rng_seed_entropy(&[0xCAFE_F00D]);
+        wr(0x5006_0800, 1 << 2); // CR RNGEN
+        crate::system::INSTRUCTION_COUNT.fetch_add(100, Ordering::Relaxed);
+        tick_slot(&sys, 0x5006_0800, "L496 RNG");
+        assert_eq!(rd(0x5006_0808), 0xCAFE_F00D, "L496 RNG DR drains seeded entropy");
+        assert_eq!(rd(0x5006_0804) & (1 << 2), 0, "L496 RNG SECS clear on entropy");
+        rng::rng_clear_entropy();
+        // LPTIM1 @0x40007C00 counter (smallprove shape), IRQ65.
+        let lt = 0x4000_7C00u32;
+        wr(lt + 0x18, 9); // ARR
+        wr(lt + 0x14, 5); // CMP
+        wr(lt + 0x08, 0x3); // IER CMPM|ARRM
+        wr(lt + 0x04, 0x18); // ICR drop CMPOK|ARROK
+        wr(lt + 0x10, 0x5); // CR ENABLE|CNTSTRT
+        crate::system::INSTRUCTION_COUNT.fetch_add(7, Ordering::Relaxed);
+        tick_slot(&sys, lt, "L496 LPTIM1");
+        let cnt1 = rd(lt + 0x1C);
+        let isr1 = rd(lt);
+        let pend1 = sys.p.nvic.borrow().irq_pending(65);
+        sys.p.nvic.borrow_mut().clear_pending(65);
+        crate::system::INSTRUCTION_COUNT.fetch_add(3, Ordering::Relaxed);
+        tick_slot(&sys, lt, "L496 LPTIM1");
+        let cnt2 = rd(lt + 0x1C);
+        let isr2 = rd(lt);
+        let pend2 = sys.p.nvic.borrow().irq_pending(65);
+        sys.p.nvic.borrow_mut().clear_pending(65);
+        assert_eq!(cnt1, 7, "L496 LPTIM1 CNT advanced 7");
+        assert_ne!(isr1 & 1, 0, "L496 LPTIM1 CMPM at CNT==CMP");
+        assert!(pend1, "L496 LPTIM1 CMPM pends IRQ65 (SVD LPTIM1 vector)");
+        assert_eq!(cnt2, 0, "L496 LPTIM1 CNT wrapped to 0");
+        assert_ne!(isr2 & 2, 0, "L496 LPTIM1 ARRM at wrap");
+        assert!(pend2, "L496 LPTIM1 ARRM pends IRQ65");
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+    }
+
+    // (5) bxCAN1 loopback, AES-128 ECB WB-layout vector, HASH
+    // SHA-256 vector, USB OTG FS enumeration smoke (finalboards1
+    // shapes at L496 seats: CAN1 @0x40006400, AES @0x50060000,
+    // HASH @0x50060400, OTG_FS @0x50000000).
+    #[test]
+    fn l496_can_crypto_hash_usb_through_map() {
+        fn enable_rx(p: &Peripherals, sys: &crate::system::System, base: u32) {
+            p.write(sys, base + 0x200, 4, (14 << 8) | 1);
+            p.write(sys, base + 0x204, 4, 0);
+            p.write(sys, base + 0x20C, 4, 0xFFFF_FFFF);
+            p.write(sys, base + 0x214, 4, 0);
+            p.write(sys, base + 0x240, 4, 0);
+            p.write(sys, base + 0x244, 4, 0);
+            p.write(sys, base + 0x21C, 4, 1);
+            p.write(sys, base + 0x200, 4, 14 << 8);
+            p.write(sys, base + 0x014, 4, 0x7F);
+        }
+        let sys = sys_of(L496);
+        let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let rd = |a: u32| sys.p.read(&sys, a, 4);
+        // bxCAN1 loopback.
+        let can1 = 0x4000_6400u32;
+        enable_rx(&sys.p, &sys, can1);
+        can::can_inject(&sys, 0x2A5, 4, b"WAVE", false, false);
+        assert_eq!(rd(can1 + 0x00C) & 0x3, 1, "L496 CAN1 FMP0 after accept");
+        assert_eq!((rd(can1 + 0x1B0) >> 21) & 0x7FF, 0x2A5, "L496 CAN1 RX id");
+        assert_eq!(rd(can1 + 0x1B8), 0x4556_4157, "L496 CAN1 RX data WAVE");
+        wr(can1 + 0x00C, 1 << 5); // RFOM0
+        wr(can1 + 0x01C, 1 << 30); // BTR LBKM
+        wr(can1 + 0x184, 8);
+        wr(can1 + 0x188, 0x4F4C_3746);
+        wr(can1 + 0x18C, 0x2121_504F);
+        wr(can1 + 0x180, (0x123 << 21) | 1);
+        can::arbitrate_bus(&sys);
+        let tsr = rd(can1 + 0x008);
+        assert_ne!(tsr & (1 << 16), 0, "L496 CAN1 loopback TX completes");
+        assert_eq!(rd(can1 + 0x00C) & 0x3, 1, "L496 CAN1 loopback self-delivery");
+        // AES-128 ECB WB-layout vector (g431_l432 shape: KEYR
+        // LSB-first @0x10, CR EN @0x00, DINR@0x08, DOUTR@0x0C).
+        {
+            let s = sys.p.peripherals.iter().find(|s| s.start == 0x5006_0000).unwrap();
+            let mut bd = s.peripheral.borrow_mut();
+            let c = bd.as_any_mut().downcast_mut::<cryp::Cryp>()
+                .unwrap_or_else(|| panic!("L496 AES slot is a Cryp"));
+            assert!(c.wb_layout(), "L496 AES slot flips to the WB layout");
+        }
+        let key = [0x2b7e1516u32, 0x28aed2a6, 0xabf71588, 0x09cf4f3c];
+        let pt = [0x6bc1bee2u32, 0x2e409f96, 0xe93d7e11, 0x739172a4];
+        let ct = [0x6ce7e133u32, 0xbe1a23da, 0xff495b40, 0x88ecd4d0];
+        for (i, &k) in key.iter().rev().enumerate() { // LSB-first KEYR0..
+            wr(0x5006_0000 + 0x10 + 4 * i as u32, k);
+        }
+        wr(0x5006_0000, 1); // CR EN, AES ECB
+        for &w in &pt {
+            wr(0x5006_0000 + 0x08, w); // DINR
+        }
+        assert_eq!(rd(0x5006_0000 + 0x04) & 1, 1, "L496 AES SR CCF set at completion");
+        let mut got = [0u32; 4];
+        for g in got.iter_mut() {
+            *g = rd(0x5006_0000 + 0x0C); // DOUTR
+        }
+        assert_eq!(got, ct, "L496 AES-128 ECB vector through map (openssl)");
+        // HASH SHA-256("abcd") vector (canonical seats).
+        wr(0x5006_0400, 1);
+        wr(0x5006_0400, 1 << 18);
+        wr(0x5006_0400 + 4, 0x6162_6364); // DIN
+        wr(0x5006_0400 + 8, 0x100); // DCAL
+        assert_eq!(rd(0x5006_0400 + 0x310), 0x88D4_266F, "L496 HASH SHA-256 HR0");
+        // USB OTG FS enumeration smoke (finalboards1 shape).
+        sys.p.usb_reset(&sys);
+        sys.p.usb_enumerated(&sys);
+        sys.p.usb_inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
+        assert_eq!(rd(0x5000_0020), (6 << 17) | (8 << 4), "L496 OTG GRXSTSP SETUP");
+        assert_eq!(rd(0x5000_1000), 0x0100_0680, "L496 OTG FIFO0 SETUP w0");
+    }
+
+    // (6) SDMMC1 CMD24->CMD17 round-trip, DCMI fed-frame capture,
+    // DFSDM1 sinc settle, QUADSPI indirect read (m33/l432 shapes
+    // at L496 seats: SDMMC1 @0x40012800, DCMI @0x50050000,
+    // DFSDM1 @0x40016000, QUADSPI @0xA0001000 SVD-claimed).
+    #[test]
+    fn l496_sdmmc_dcmi_dfsdm_qspi_through_map() {
+        let count_base = crate::system::INSTRUCTION_COUNT.load(Ordering::Relaxed);
+        // SDMMC CMD24 -> CMD17 FIFO round-trip (m33_sdmmc shape).
+        {
+            let sys = sys_of(L496);
+            let b = 0x4001_2800u32;
+            {
+                let s = sys.p.peripherals.iter().find(|s| s.start == b).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                let d = bd.as_any_mut().downcast_mut::<sdio::Sdio>()
+                    .unwrap_or_else(|| panic!("L496 SDMMC1 slot is an Sdio"));
+                d.bind_card(4);
+            }
+            let wr = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+            let rd = |a: u32| sys.p.read(&sys, a, 4);
+            let mut cmd = |idx: u32, arg: u32| {
+                wr(b + 0x08, arg);
+                wr(b + 0x0C, 0x40 | idx);
+            };
+            cmd(0, 0); cmd(2, 0); cmd(3, 0);
+            wr(b + 0x08, 0x01D0_0000); // RCA
+            cmd(7, 0x01D0_0000); // Tran
+            wr(b + 0x24, 0xFFFFF);
+            wr(b + 0x28, 512);
+            wr(b + 0x2C, 0);
+            cmd(24, 2);
+            for w in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444] {
+                wr(b + 0x80, w);
+            }
+            crate::system::INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+            let sta = rd(b + 0x34);
+            assert_ne!(sta & (1 << 8), 0, "L496 SDMMC DATAEND after CMD24, sta={sta:#x}");
+            wr(b + 0x28, 512);
+            cmd(17, 2);
+            crate::system::INSTRUCTION_COUNT.fetch_add(20000, Ordering::Relaxed);
+            let _ = rd(b + 0x34);
+            assert_eq!(rd(b + 0x80), 0x1111_1111, "L496 SDMMC round-trip word 0");
+            assert_eq!(rd(b + 0x80), 0x2222_2222, "L496 SDMMC round-trip word 1");
+            assert_eq!(rd(b + 0x80), 0x3333_3333, "L496 SDMMC round-trip word 2");
+            assert_eq!(rd(b + 0x80), 0x4444_4444, "L496 SDMMC round-trip word 3");
+        }
+        // DCMI fed-frame DMA-path capture (m33_dcmi shape).
+        {
+            crate::system::dcmi_feed_frame(8, 4, &(1u8..=32).collect::<Vec<u8>>());
+            let sys = sys_of(L496);
+            let b = 0x5005_0000u32;
+            sys.p.write(&sys, b, 4, 1); // CR CAPTURE rising: load the frame
+            crate::system::set_dma_read_active(true);
+            let mut got = Vec::new();
+            for _ in 0..32 { got.push((sys.p.read(&sys, b + 0x28, 4) & 0xFF) as u8); } // DR
+            crate::system::set_dma_read_active(false);
+            assert_eq!(got, (1u8..=32).collect::<Vec<u8>>(),
+                "L496 DCMI whole frame in order via DR");
+            let ris = sys.p.read(&sys, b + 0x08, 4);
+            assert_ne!(ris & (1 << 2), 0, "L496 DCMI FRAME flag set in RIS");
+            assert_eq!(ris & (1 << 3), 0, "L496 DCMI no OVR under DMA drain");
+            assert_eq!(sys.p.read(&sys, b, 4) & 1, 0, "L496 DCMI CAPTURE auto-clears at frame end");
+            crate::system::dcmi_clear();
+        }
+        crate::system::INSTRUCTION_COUNT.store(count_base, Ordering::Relaxed);
+        // DFSDM1 sinc3 ones settle (l432_dfsdm shape, dummy system).
+        {
+            let sys = crate::system::test_dummy_system();
+            let p = from_svd_file(L496);
+            let d = 0x4001_6000u32;
+            let sign24 = |v: u32| -> i32 { ((v & 0xFF_FFFF) << 8) as i32 >> 8 };
+            p.write(&sys, d, 4, (1 << 31) | (1 << 7));
+            p.write(&sys, d + 0x114, 4, (2 << 29) | (15 << 16)); // FLT0 FCR
+            p.write(&sys, d + 0x110, 4, 1); // JCHGR channel 0
+            p.write(&sys, d + 0x100, 4, 1 | (1 << 1)); // FLT0 CR1 DFEN|JSWSTART
+            let feed = |p: &Peripherals, sys: &crate::system::System| {
+                let mut b = slot(p, d, "DFSDM1");
+                let m = b.as_any_mut().downcast_mut::<dfsdm::Dfsdm>()
+                    .unwrap_or_else(|| panic!("L496 DFSDM1 slot is a Dfsdm"));
+                m.feed_bits(sys, 0, u64::MAX, 16); // 16 ones bits = 1 conversion
+            };
+            feed(&p, &sys);
+            assert_ne!(p.read(&sys, d + 0x108, 4) & 1, 0, "L496 DFSDM JEOCF set");
+            let _ = p.read(&sys, d + 0x118, 4); // drain JEOCF
+            for _ in 0..2 {
+                p.write(&sys, d + 0x100, 4, 1);
+                p.write(&sys, d + 0x100, 4, 1 | (1 << 1));
+                feed(&p, &sys);
+                let _ = p.read(&sys, d + 0x118, 4);
+            }
+            p.write(&sys, d + 0x100, 4, 1);
+            p.write(&sys, d + 0x100, 4, 1 | (1 << 1));
+            feed(&p, &sys);
+            let jd = p.read(&sys, d + 0x118, 4); // JDATAR0
+            let v = sign24(jd >> 8);
+            assert!((8388607 - v).abs() <= 2, "L496 DFSDM ones settle at +FS (got {v})");
+            assert_eq!(p.read(&sys, d + 0x108, 4) & 1, 0, "L496 DFSDM JEOCF clears on JDATAR read");
+        }
+        // QUADSPI indirect read (l432_qspi shape): image registered
+        // under the SVD name BEFORE map build; SVD-claimed slot.
+        {
+            let sys = crate::system::test_dummy_system();
+            qspi::qspi_register_flash("QUADSPI", &[
+                0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+            ]);
+            let p = from_svd_file(L496);
+            {
+                let mut b = slot(&p, 0xA000_1000, "QUADSPI");
+                assert!(b.as_any_mut().downcast_mut::<qspi::Qspi>().is_some(),
+                    "L496 QUADSPI slot is a Qspi (SVD-claimed)");
+            }
+            p.write(&sys, 0xA000_1000, 4, 1); // CR EN
+            p.write(&sys, 0xA000_1000 + 0x18, 4, 0); // AR=0
+            p.write(&sys, 0xA000_1000 + 0x10, 4, 3); // DLR=3 (4 bytes)
+            p.write(&sys, 0xA000_1000 + 0x14, 4, (1 << 26) | (1 << 24) | 0xEB); // CCR read
+            let sr = p.read(&sys, 0xA000_1000 + 0x08, 4);
+            assert_ne!(sr & (1 << 1), 0, "L496 QUADSPI TC set before DR drain");
+            assert_eq!(sr & (1 << 5), 0, "L496 QUADSPI BUSY clear at completion");
+            assert_eq!(p.read(&sys, 0xA000_1000 + 0x20, 4), 0x4433_2211,
+                "L496 QUADSPI indirect read word from flash image");
+            qspi::qspi_clear_flash();
+        }
+    }
+
+    // (7) SAI1+SAI2 capture (IRQ74/75), DMA2D R2M job (IRQ90),
+    // COMP DAC-vs-pin compare, OPAMP L4 masks, TSC injected
+    // counts, CRS sync (IRQ82), LCD CR/RAM, SWPMI LPBK echo,
+    // FIREWALL masked stores (m33/g4l4/l432 shapes at L496 seats).
+    #[test]
+    fn l496_sai_dma2d_comp_opamp_tsc_crs_lcd_swpmi_firewall() {
+        // SAI1+SAI2 audio capture (m33_sai shape).
+        {
+            let _ = crate::system::audio_take_capture(); // drain global queue
+            let sys = sys_of(L496);
+            let (s1, s2) = (0x4001_5400u32, 0x4001_5800u32);
+            sys.p.nvic.borrow_mut().clear_pending(74);
+            sys.p.nvic.borrow_mut().clear_pending(75);
+            sys.p.write(&sys, s1 + 0x14, 4, 1); // IM OVRUDRIE
+            sys.p.write(&sys, s1 + 0x20, 4, 0xBEEF); // DR block A
+            let sr1 = sys.p.read(&sys, s1 + 0x18, 4);
+            let pend1 = sys.p.nvic.borrow().irq_pending(74);
+            sys.p.write(&sys, s2 + 0x14, 4, 1);
+            sys.p.write(&sys, s2 + 0x20, 4, 0xCAFE);
+            let pend2 = sys.p.nvic.borrow().irq_pending(75);
+            let captured = crate::system::audio_take_capture();
+            sys.p.nvic.borrow_mut().clear_pending(74);
+            sys.p.nvic.borrow_mut().clear_pending(75);
+            assert_eq!(sr1, 0x13, "L496 SAI1 SR=0x13 after DR write");
+            assert!(pend1, "L496 SAI1 DR write pends IRQ74 (SVD)");
+            assert!(pend2, "L496 SAI2 DR write pends IRQ75 (SVD)");
+            assert_eq!(captured, vec![0xBEEFu16, 0xCAFE],
+                "L496 SAI1+SAI2 samples reach host audio capture");
+        }
+        // DMA2D R2M job staging + completion (m33_dma2d shape,
+        // SVD seat 90 on L496).
+        {
+            let sys = sys_of(L496);
+            let b = 0x4002_B000u32;
+            let _ = dma2d::take_job(); // drain any stale global job
+            sys.p.write(&sys, b, 4, (3 << 16) | 1); // R2M + START, NLR=0
+            assert_ne!(sys.p.read(&sys, b + 0x04, 4) & (1 << 5), 0,
+                "L496 DMA2D CEIF on zero-size START");
+            assert!(dma2d::take_job().is_none(), "L496 DMA2D nothing staged on CEIF");
+            sys.p.write(&sys, b + 0x08, 4, 1 << 5); // IFCR clear CEIF
+            sys.p.write(&sys, b + 0x3C, 4, 0x2000_1000); // OMAR
+            sys.p.write(&sys, b + 0x44, 4, (32 << 16) | 16); // NLR 32x16
+            sys.p.write(&sys, b + 0x34, 4, 0); // OPFCCR ARGB8888 out
+            sys.p.write(&sys, b + 0x38, 4, 0xFFFF_0000); // OCOLR red
+            sys.p.write(&sys, b, 4, (3 << 16) | (1 << 9) | 1); // R2M + TCIE + START
+            let job = dma2d::take_job().unwrap_or_else(|| panic!("L496 DMA2D job staged"));
+            assert_eq!(&job[0..3], &[3, 32, 16], "L496 DMA2D job mode/geometry");
+            assert_eq!(job[9], 0x2000_1000, "L496 DMA2D job OMAR");
+            assert_eq!(job[12], 0xFFFF_0000, "L496 DMA2D job OCOLR");
+            {
+                let s = sys.p.peripherals.iter().find(|s| s.start == b).unwrap();
+                let mut bd = s.peripheral.borrow_mut();
+                let d = bd.as_any_mut().downcast_mut::<dma2d::Dma2d>()
+                    .unwrap_or_else(|| panic!("L496 DMA2D slot is a Dma2d"));
+                d.job_done(&sys);
+            }
+            assert_ne!(sys.p.read(&sys, b + 0x04, 4) & (1 << 1), 0,
+                "L496 DMA2D TCIF after job_done");
+            assert!(sys.p.nvic.borrow().irq_pending(90),
+                "L496 DMA2D TCIE pends IRQ90 (SVD seat)");
+            sys.p.nvic.borrow_mut().clear_pending(90);
+            assert_eq!(sys.p.read(&sys, b, 4) & 1, 0, "L496 DMA2D START cleared at completion");
+        }
+        // COMP + OPAMP + TSC + CRS + LCD + SWPMI + FIREWALL
+        // (l432/g4l4/m33 shapes, dummy-system style).
+        let sys = crate::system::test_dummy_system();
+        let p = from_svd_file(L496);
+        // COMP1 DAC-vs-PA1 compare (l432_comp shape).
+        p.write(&sys, 0x4000_7400, 4, 1); // DAC CR EN1
+        p.write(&sys, 0x4000_7408, 4, 0x800); // DHR12R1
+        let csr = 1 | (7 << 4) | (2 << 7) | (2 << 25); // EN, INM=(2,7), INPSEL=2
+        p.write(&sys, 0x4001_0200, 4, csr);
+        assert_eq!(p.read(&sys, 0x4001_0200, 4) >> 30, 0,
+            "L496 COMP1 PA1 low vs DAC_OUT1 0x800: VALUE=0");
+        sys.p.gpio.borrow_mut().set_input_pin(0, 1, true);
+        assert_eq!(p.read(&sys, 0x4001_0200, 4) >> 30, 1,
+            "L496 COMP1 PA1 high vs DAC_OUT1 0x800: VALUE=1");
+        sys.p.gpio.borrow_mut().set_input_pin(0, 1, false);
+        p.write(&sys, 0x4000_7400, 4, 0);
+        // OPAMP L4 masked mode (m33 L5 shape): OPAMP1 keeps
+        // OPA_RANGE (bit31) + 0x77FF; OPAMP2 drops OPA_RANGE.
+        p.write(&sys, 0x4000_7800, 4, 0xFFFF_FFFF);
+        assert_eq!(p.read(&sys, 0x4000_7800, 4), 0x8000_77FF,
+            "L496 OPAMP1 CSR stores L4 mask incl. OPA_RANGE");
+        p.write(&sys, 0x4000_7800 + 0x10, 4, 0xFFFF_FFFF); // OPAMP2 CSR
+        assert_eq!(p.read(&sys, 0x4000_7800 + 0x10, 4), 0x77FF,
+            "L496 OPAMP2 CSR drops OPA_RANGE (L4 law)");
+        // TSC injected-count acquisition (l432 shape; IRQ77 SVD).
+        {
+            let tsc = 0x4002_4000u32;
+            p.write(&sys, tsc, 4, 1 << 0); // CR TSCE
+            {
+                let mut b = slot(&p, tsc, "TSC");
+                let t = b.as_any_mut().downcast_mut::<tsc::Tsc>()
+                    .unwrap_or_else(|| panic!("L496 TSC slot is a Tsc"));
+                t.set_group_count(1, 100);
+                t.set_group_count(3, 200);
+            }
+            p.write(&sys, tsc + 0x30, 4, 0x5); // IOGCSR groups 1+3 enable
+            p.write(&sys, tsc + 0x04, 4, 1 << 0); // IER EOAFIE
+            p.write(&sys, tsc + 0x08, 4, 1 << 0); // ICR drop stale EOAF
+            p.write(&sys, tsc, 4, (1 << 0) | (1 << 1)); // CR TSCE|START
+            assert_ne!(p.read(&sys, tsc + 0x0C, 4) & (1 << 0), 0, "L496 TSC EOAF set at completion");
+            assert_eq!(p.read(&sys, tsc, 4) & (1 << 1), 0, "L496 TSC START self-clears");
+            assert_eq!(p.read(&sys, tsc + 0x34, 4), 100, "L496 TSC IOG1CR = injected count");
+            assert_eq!(p.read(&sys, tsc + 0x3C, 4), 200, "L496 TSC IOG3CR = injected count");
+            assert_eq!(p.read(&sys, tsc + 0x38, 4), 0, "L496 TSC disabled group untouched");
+            let pend = sys.p.nvic.borrow().irq_pending(77);
+            sys.p.nvic.borrow_mut().clear_pending(77);
+            assert!(pend, "L496 TSC EOAIE pends IRQ77 (SVD TSC vector)");
+        }
+        // CRS sync datapath (m33 shape; IRQ82 SVD seat).
+        {
+            let base = 0x4000_6000u32;
+            assert_eq!(p.read(&sys, base + 0x04, 4), 0x2022_BB7F, "L496 CRS CFGR reset (SVD)");
+            p.write(&sys, base + 0x04, 4, 0xFFFF_FFFF);
+            assert_eq!(p.read(&sys, base + 0x04, 4), 0xB7FF_FFFF,
+                "L496 CRS CFGR stores defined bits only");
+            p.write(&sys, base + 0x04, 4, 0x2022_BB7F); // restore RELOAD
+            p.write(&sys, base, 4, (1 << 5) | (1 << 0) | (1 << 3)); // CEN|SYNCOKIE|ESYNCIE
+            {
+                let mut bd = slot(&p, base, "CRS");
+                let c = bd.as_any_mut().downcast_mut::<crs::Crs>()
+                    .unwrap_or_else(|| panic!("L496 CRS slot is a Crs"));
+                assert_eq!(c.irq(), 82, "L496 CRS IRQ seat from SVD census");
+                c.sync_event(&sys);
+            }
+            let isr = p.read(&sys, base + 0x08, 4);
+            assert_ne!(isr & (1 << 0), 0, "L496 CRS SYNCOKF latched");
+            assert_ne!(isr & (1 << 3), 0, "L496 CRS ESYNCF latched");
+            assert_eq!(isr >> 16, 0xBB7F, "L496 CRS FECAP = RELOAD (perfect lock)");
+            assert!(sys.p.nvic.borrow().irq_pending(82), "L496 CRS SYNCOKIE pends IRQ82 (SVD)");
+            sys.p.nvic.borrow_mut().clear_pending(82);
+            p.write(&sys, base + 0x0C, 4, (1 << 0) | (1 << 3)); // ICR SYNCOKC|ESYNCC
+            assert_eq!(p.read(&sys, base + 0x08, 4) & 0x9, 0, "L496 CRS ICR clears SYNCOKF/ESYNCF");
+        }
+        // LCD CR/RAM datapath (l432 shape): CR mask + ENS/RDY follow
+        // LCDEN, RAM round-trip, UDR-protected RAM, tick completes.
+        {
+            let lcd = 0x4000_2400u32;
+            let cr_mask = 1 | (1 << 1) | (0x7 << 2) | (0x3 << 5) | (1 << 7) | (1 << 8);
+            p.write(&sys, lcd, 4, 0xFFFF_FFFF);
+            assert_eq!(p.read(&sys, lcd, 4), cr_mask, "L496 LCD CR stores defined bits only");
+            let sr = p.read(&sys, lcd + 0x08, 4);
+            assert_ne!(sr & (1 << 0), 0, "L496 LCD SR ENS mirrors LCDEN");
+            assert_ne!(sr & (1 << 4), 0, "L496 LCD SR RDY mirrors LCDEN");
+            p.write(&sys, lcd + 0x04, 4, (1 << 1) | (1 << 3)); // FCR SOFIE|UDDIE
+            p.write(&sys, lcd + 0x14, 4, 0xDEAD_BEEF); // RAM0
+            assert_eq!(p.read(&sys, lcd + 0x14, 4), 0xDEAD_BEEF, "L496 LCD RAM0 round-trip");
+            p.write(&sys, lcd + 0x08, 4, 1 << 2); // SR: request UDR update
+            assert_ne!(p.read(&sys, lcd + 0x08, 4) & (1 << 2), 0, "L496 LCD UDR pending");
+            p.write(&sys, lcd + 0x14, 4, 0xFFFF_FFFF); // protected while UDR=1
+            assert_eq!(p.read(&sys, lcd + 0x14, 4), 0xDEAD_BEEF,
+                "L496 LCD RAM write protected while UDR=1");
+            {
+                let mut b = slot(&p, lcd, "LCD");
+                b.tick(&sys); // hardware completes the update
+            }
+            let sr = p.read(&sys, lcd + 0x08, 4);
+            assert_eq!(sr & (1 << 2), 0, "L496 LCD UDR cleared at completion");
+            assert_ne!(sr & (1 << 3), 0, "L496 LCD UDD set at completion");
+            assert_ne!(sr & (1 << 1), 0, "L496 LCD SOF set at frame boundary");
+            p.write(&sys, lcd + 0x0C, 4, (1 << 3) | (1 << 1)); // CLR UDDC|SOFC
+            assert_eq!(p.read(&sys, lcd + 0x08, 4) & 0xA, 0, "L496 LCD CLR drops UDD/SOF");
+        }
+        // SWPMI1 LPBK echo (l432 shape; IRQ76 SVD seat).
+        {
+            let sw = 0x4000_8800u32;
+            assert_eq!(p.read(&sys, sw + 0x0C, 4), 0x2C2, "L496 SWPMI ISR reset");
+            assert_eq!(p.read(&sys, sw + 0x04, 4), 1, "L496 SWPMI BRR reset 1");
+            p.write(&sys, sw + 0x1C, 4, 0xA5); // TDR while suspended
+            assert_ne!(p.read(&sys, sw + 0x0C, 4) & (1 << 4), 0, "L496 SWPMI TXUNRF latched");
+            p.write(&sys, sw + 0x10, 4, 1 << 4); // ICR clear TXUNRF
+            assert_eq!(p.read(&sys, sw + 0x0C, 4) & (1 << 4), 0, "L496 SWPMI TXUNRF cleared");
+            p.write(&sys, sw, 4, (1 << 5) | (1 << 3) | (1 << 4)); // SWPACT|TXMODE|LPBK
+            let isr = p.read(&sys, sw + 0x0C, 4);
+            assert_eq!(isr & (1 << 9), 0, "L496 SWPMI SUSP clears on SWPACT");
+            assert_ne!(isr & (1 << 8), 0, "L496 SWPMI SRF latched on activation");
+            p.write(&sys, sw + 0x14, 4, 1 << 5); // IER RXNEIE
+            p.write(&sys, sw + 0x1C, 4, 0xA5); // TDR -> LPBK echo
+            assert_eq!(p.read(&sys, sw + 0x18, 4), 1, "L496 SWPMI RFL=1 after echo");
+            assert_ne!(p.read(&sys, sw + 0x0C, 4) & (1 << 5), 0, "L496 SWPMI RXNE set");
+            assert_eq!(p.read(&sys, sw + 0x20, 4), 0xA5, "L496 SWPMI RDR pops echo byte");
+            {
+                let mut b = slot(&p, sw, "SWPMI1");
+                let s = b.as_any_mut().downcast_mut::<swpmi::Swpmi>()
+                    .unwrap_or_else(|| panic!("L496 SWPMI1 slot is a Swpmi"));
+                s.inject_byte(&sys, 0x3C); // harness peer byte
+            }
+            let pend = sys.p.nvic.borrow().irq_pending(76);
+            sys.p.nvic.borrow_mut().clear_pending(76);
+            assert!(pend, "L496 SWPMI RXNEIE pends IRQ76 (SVD SWPMI1 vector)");
+            assert_eq!(p.read(&sys, sw + 0x20, 4), 0x3C, "L496 SWPMI RDR pops peer byte");
+        }
+        // FIREWALL masked stores (l432 shape).
+        {
+            let fw = 0x4001_1C00u32;
+            for off in [0x00u32, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20] {
+                assert_eq!(p.read(&sys, fw + off, 4), 0, "L496 FIREWALL reset 0 at +{off:#x}");
+                p.write(&sys, fw + off, 4, 0xFFFF_FFFF);
+            }
+            assert_eq!(p.read(&sys, fw, 4), 0x00FF_FF00, "L496 FIREWALL CSSA ADD[23:8]");
+            assert_eq!(p.read(&sys, fw + 4, 4), 0x003F_FF00, "L496 FIREWALL CSL LENG[21:8]");
+            assert_eq!(p.read(&sys, fw + 0x10, 4), 0x0000_FFC0, "L496 FIREWALL VDSSA ADD[15:6]");
+            assert_eq!(p.read(&sys, fw + 0x20, 4), 0x7, "L496 FIREWALL CR FPA|VDS|VDE");
+        }
     }
 }

@@ -1,5 +1,5 @@
 use crate::{system::System, ext_devices::{ExtDevice, SpiDeviceEntry, ExtDevices}};
-use super::{Peripheral, gpio::{GpioPorts, Pin}};
+use super::{Peripheral, gpio::{GpioPorts, Pin}, i2s::{I2sFrame, I2sH7Frame, I2sTxHalf}};
 use std::{rc::Rc, cell::RefCell};
 
 #[derive(Default)]
@@ -103,6 +103,12 @@ pub struct Spi {
     /// (SPI4->35, SPI5->36, SPI6->51); explicit-slot claims on the
     /// F405/F415 maps (RM0090 seats 84/85/86) set this instead.
     irq_override: Option<i32>,
+    /// I2S frame-format state (classic layout: latched first
+    /// halfword of a two-access TX sample + pending second RX
+    /// access; H7 layout: stateless word packing per I2sH7Frame —
+    /// DATLEN/DATFMT/access-size transforms in the TXDR/RXDR arms).
+    i2s_tx_half: I2sTxHalf,
+    i2s_rx_second: Option<u32>,
 }
 
 impl Spi {
@@ -177,9 +183,15 @@ impl Spi {
     }
     fn is_i2s(&self) -> bool {
         if self.h7 {
-            self.cgfr & 1 != 0 // CGFR.I2SMOD
+            self.cgfr & 1 != 0 // CGFR.I2SMOD (H7 SVD bit0)
         } else {
-            self.i2scfgr & 1 != 0 // I2SMOD
+            // Silicon seat is I2SCFGR bit11 I2SMOD (RM0090 §28.5.2).
+            // Compat shim: bit0 (CHLEN on silicon) also selects the
+            // I2S path — in-tree guests audio_test/i2s_sai_test were
+            // written against the old bit0 seat (I2SCFGR=1) and their
+            // bundled binaries must keep streaming; that value decodes
+            // as CHLEN=1/DATLEN=00 (16-in-32 extended), identity at DR.
+            self.i2scfgr & (1 << 11) != 0 || self.i2scfgr & 1 != 0
         }
     }
     fn crc_enabled(&self) -> bool {
@@ -402,6 +414,14 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
         if idx & 1 != 0 { sample_16 } else { sample_16 ^ 0x8000 }
     }
 
+    /// Next H7-I2S RX host sample (PCM16): WAV source when loaded,
+    /// else the synthetic generator (same source law as classic).
+    fn i2s_h7_next_sample(&mut self) -> u16 {
+        crate::system::audio_source_next()
+            .map(|s| s as u16)
+            .unwrap_or_else(|| self.generate_i2s_audio() as u16)
+    }
+
     fn fire_interrupts(&mut self, sys: &System) {
         if self.h7 {
             if self.name.starts_with("SPI") && !self.is_i2s() {
@@ -444,8 +464,14 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
             };
             let irq = self.irq_override.filter(|&v| v >= 0).or(legacy);
             if let Some(irq) = irq {
-                let txeie = (self.cr2 >> 1) & 1;
-                let rxneie = self.cr2 & 1;
+                // CR2 interrupt-enable seats (RM0090 SPI_CR2): bit7 =
+                // TXEIE, bit6 = RXNEIE; bits 1/0 are TXDMAEN/RXDMAEN
+                // (DMA requests, never the IRQ line). Reading the DMAEN
+                // bits here pended SPI1 forever for a TXDMAEN guest
+                // with both IEs clear (Pybricks livelock, pin
+                // classic_cr2_ie_bits_gate_irq_pend_not_dmaen_bits).
+                let txeie = (self.cr2 >> 7) & 1;
+                let rxneie = (self.cr2 >> 6) & 1;
                 // Level flags as composed in SR: TXE is always set in the
                 // instant-completion model (TX buffer empty), RXNE while a
                 // received word waits unread. (The pre-fix ready_toggle
@@ -564,9 +590,21 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
             0x0020 => 0, // TXDR is write-only
             0x0030 => {
                 if self.is_i2s() {
-                    let v = crate::system::audio_source_next()
-                        .map(|s| s as u32 & 0xFFFF)
-                        .unwrap_or_else(|| self.generate_i2s_audio());
+                    // H7 I2S RX (RM0433 Fig.641): packing keyed by
+                    // CGFR DATLEN/DATFMT + APB access size. A
+                    // 32-bit access at DATLEN=16 consumes TWO host
+                    // samples (packed stereo, N low / N+1 high);
+                    // every other shape consumes one.
+                    let fmt = I2sH7Frame::decode_h7(self.cgfr);
+                    let width = crate::system::periph_access_width().unwrap_or(4) as u32;
+                    let v = if fmt.datlen == 0 && width >= 4 {
+                        let first = self.i2s_h7_next_sample();
+                        let second = self.i2s_h7_next_sample();
+                        I2sH7Frame::rx_packed16(first, second)
+                    } else {
+                        let sample = self.i2s_h7_next_sample();
+                        fmt.rx_access(sample, width)
+                    };
                     self.rx_buffer = 0;
                     self.rx_pending = false;
                     self.bsy_flight = false;
@@ -661,7 +699,22 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
             }
             0x0020 => {
                 if self.is_i2s() {
-                    crate::system::audio_capture_push(value as u16);
+                    // H7-layout I2S TX (RM0433 Fig.641): TXDR word
+                    // packing keyed by CGFR DATLEN/DATFMT + APB access
+                    // size — no classic halfword splitting. DATLEN=16
+                    // halfword accesses (the HAL shape) keep the
+                    // identity stream byte-identical; a 32-bit access
+                    // at DATLEN=16 carries packed stereo (L low, R
+                    // high), 24-bit extracts per DATFMT alignment,
+                    // 32-bit takes the top halfword (house PCM16 sink
+                    // law, §275).
+                    let fmt = I2sH7Frame::decode_h7(self.cgfr);
+                    let width = crate::system::periph_access_width().unwrap_or(4) as u32;
+                    let (first, second) = fmt.capture(value, width);
+                    crate::system::audio_capture_push(first);
+                    if let Some(pcm) = second {
+                        crate::system::audio_capture_push(pcm);
+                    }
                     self.rx_buffer = self.generate_i2s_audio();
                     self.rx_pending = true;
                     return;
@@ -713,7 +766,14 @@ pub fn register_cs_callbacks(&mut self, gpio: &mut GpioPorts) {
                 }
             }
             0x004C => {}
-            0x0050 => self.cgfr = value,
+            0x0050 => {
+                self.cgfr = value;
+                // Format bits configure while disabled (RM0433
+                // §50.11.14): clear the classic partial-access state
+                // for hygiene — the H7 packing itself is stateless.
+                self.i2s_tx_half.reset();
+                self.i2s_rx_second = None;
+            }
             _ => {}
         }
     }
@@ -776,10 +836,19 @@ impl Peripheral for Spi {
                 let v = if self.is_i2s() {
                     // I2S mode: consume the WAV source when loaded (DMA
                     // PERIPH->MEM reads go through this path), else the
-                    // synthetic generator.
-                    crate::system::audio_source_next()
-                        .map(|s| s as u32 & 0xFFFF)
-                        .unwrap_or_else(|| self.generate_i2s_audio())
+                    // synthetic generator. Two-access formats return
+                    // the pending second halfword without consuming a
+                    // new source sample (RM0090 Fig.266/267/275/276).
+                    if let Some(second) = self.i2s_rx_second.take() {
+                        second
+                    } else {
+                        let sample = crate::system::audio_source_next()
+                            .map(|s| s as u16)
+                            .unwrap_or_else(|| self.generate_i2s_audio() as u16);
+                        let (first, second) = I2sFrame::decode(self.i2scfgr).rx_accesses(sample);
+                        self.i2s_rx_second = second;
+                        first
+                    }
                 } else {
                     // Oldest queued byte first (DMA atomic servicing);
                     // empty queue falls back to the legacy single slot.
@@ -870,9 +939,16 @@ impl Peripheral for Spi {
             }
              0x000C => {
                 if self.is_i2s() {
-                    // I2S mode: TX data push to the capture FIFO; RX mirror
+                    // I2S mode: TX data push to the capture FIFO (one
+                    // PCM16 per completed sample — two DR accesses for
+                    // 24/32-bit data frames, RM0090 §28.4.3); RX mirror
                     // comes from the generator.
-                    crate::system::audio_capture_push(value as u16);
+                    if let Some(pcm) = self
+                        .i2s_tx_half
+                        .push(I2sFrame::decode(self.i2scfgr), value)
+                    {
+                        crate::system::audio_capture_push(pcm);
+                    }
                     self.rx_buffer = self.generate_i2s_audio();
                 } else if self.cr1 & (1 << 2) == 0 {
                     // Slave mode (MSTR=0): DR writes PRELOAD the slave TX
@@ -1006,7 +1082,11 @@ impl Peripheral for Spi {
              0x0010 => self.crcpr = value & 0xFFFF,
              0x0014 => self.rxcrcr = value & 0xFFFF,
              0x0018 => self.txcrcr = value & 0xFFFF,
-             0x001C => self.i2scfgr = value & 0xFFF,
+             0x001C => {
+                 self.i2scfgr = value & 0xFFF;
+                 self.i2s_tx_half.reset();
+                 self.i2s_rx_second = None;
+             },
              0x0020 => self.i2spr = value & 0x3FF,
             _ => {}
         }
@@ -1179,6 +1259,61 @@ mod tests {
         assert_eq!(rx, Some(0xFF), "paired-read loop must complete");
         // RXNE clears after the DR read.
         assert_eq!(spi.read(&sys, 0x08) & 0b01, 0, "RXNE cleared after DR read");
+    }
+
+    /// Classic CR2 interrupt-enable bit seats (Pybricks Prime Hub
+    /// livelock regression, §254 follow-up): RM0090 SPI_CR2 bit0 =
+    /// RXDMAEN, bit1 = TXDMAEN, bit5 = ERRIE, bit6 = RXNEIE, bit7 =
+    /// TXEIE. The guest runs SPI1 with CR2=0x22 (TXDMAEN|ERRIE,
+    /// RXNEIE/TXEIE both clear) and SR TXE|RXNE level-set — silicon
+    /// pends nothing. The pre-fix gate extracted TXEIE from bit1 and
+    /// RXNEIE from bit0 (the DMAEN bits), so TXDMAEN alone pended
+    /// IRQ35 permanently; the thread starved inside
+    /// HAL_SPI_IRQHandler (IPSR=51, handler never drains, level
+    /// re-pends) and boot died before USB enumeration (census:
+    /// CR2=0x22, SR=0x3 frozen, IPSR=51 always). Pre-§245 the
+    /// alternating ready_toggle gate let the thread progress between
+    /// spurious entries, masking the wrong seats.
+    #[test]
+    fn classic_cr2_ie_bits_gate_irq_pend_not_dmaen_bits() {
+        let sys = sys_with_flash();
+        let ext_devs = crate::system::get_ext_devices();
+        let mut ext = ext_devs.lock().unwrap();
+        let mut boxed = Spi::new_layout("SPI1", &ext, false).expect("SPI1");
+        drop(ext);
+        let spi = boxed.as_any_mut().downcast_mut::<Spi>().unwrap();
+        assert!(!spi.h7);
+        let pend35 = |sys: &System| sys.p.nvic.borrow().irq_pending(35);
+        let clear35 = |sys: &System| sys.p.nvic.borrow_mut().clear_pending(35);
+        spi.write(&sys, 0x00, 0x44); // CR1 SPE|MSTR
+        spi.rx_pending = true;
+        // Guest shape: TXDMAEN|ERRIE, both IE bits clear -> no pend.
+        spi.write(&sys, 0x04, 0x22);
+        spi.fire_interrupts(&sys);
+        assert!(!pend35(&sys), "CR2=0x22 (TXDMAEN|ERRIE) must not pend IRQ35");
+        // Both DMAEN bits alone -> still no pend.
+        spi.write(&sys, 0x04, 0x03);
+        spi.fire_interrupts(&sys);
+        assert!(!pend35(&sys), "CR2=0x03 (RXDMAEN|TXDMAEN) must not pend IRQ35");
+        // TXEIE (bit7): TXE is level-set in the instant model -> pend.
+        spi.write(&sys, 0x04, 0x80);
+        spi.fire_interrupts(&sys);
+        assert!(pend35(&sys), "CR2 TXEIE must pend IRQ35 at TXE level");
+        clear35(&sys);
+        // RXNEIE (bit6) gates on a waiting RX word.
+        spi.write(&sys, 0x04, 0x40);
+        spi.rx_pending = true;
+        spi.fire_interrupts(&sys);
+        assert!(pend35(&sys), "CR2 RXNEIE|RXNE must pend IRQ35");
+        clear35(&sys);
+        spi.rx_pending = false;
+        spi.fire_interrupts(&sys);
+        assert!(!pend35(&sys), "CR2 RXNEIE without RXNE must not pend");
+        // ERRIE (bit5) path unchanged: latched OVR pends.
+        spi.write(&sys, 0x04, 0x20);
+        spi.ovr_latched = true;
+        spi.fire_interrupts(&sys);
+        assert!(pend35(&sys), "CR2 ERRIE|OVR must pend IRQ35");
     }
 
     /// H7-layout pin (OpenMV4 stall, 2026-12-13): an SPI3 built with the
@@ -1504,5 +1639,275 @@ mod tests {
         w(&sys, 0x40020818, 1 << 2);
         wr(spi, 0x44);
         assert_eq!(crate::system::spi_tap_take_events("SPI1"), vec![0x44]);
+    }
+
+    // ── I2S frame-format transforms (RM0090 §28.4.3, §28.5.2) ─────────
+    // Classic-layout DR is 16-bit: 24/32-bit data frames take two DR
+    // accesses per sample; 16-in-32 extended takes one. I2SSTD:
+    // 00 Philips, 01 MSB, 10 LSB, 11 PCM. DATLEN bits2:1, CHLEN bit0.
+    #[test]
+    fn i2sframe_classic_spi_tx_rx_formats() {
+        fn cfgr(std: u32, datlen: u32, chlen: u32) -> u32 {
+            (1 << 11) | (std << 4) | (datlen << 1) | chlen
+        }
+        fn wav16(samples: &[i16]) -> Vec<u8> {
+            let data_len = samples.len() * 2;
+            let mut w = Vec::new();
+            w.extend_from_slice(b"RIFF");
+            w.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+            w.extend_from_slice(b"WAVE");
+            w.extend_from_slice(b"fmt ");
+            w.extend_from_slice(&16u32.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes());
+            w.extend_from_slice(&44100u32.to_le_bytes());
+            w.extend_from_slice(&88200u32.to_le_bytes());
+            w.extend_from_slice(&2u16.to_le_bytes());
+            w.extend_from_slice(&16u16.to_le_bytes());
+            w.extend_from_slice(b"data");
+            w.extend_from_slice(&(data_len as u32).to_le_bytes());
+            for s in samples { w.extend_from_slice(&s.to_le_bytes()); }
+            w
+        }
+        let ext = crate::ext_devices::ExtDevices::default();
+        let sys = crate::system::test_system_with(&ext);
+        let mk = |ext: &crate::ext_devices::ExtDevices| -> Box<dyn Peripheral> {
+            crate::system::audio_clear();
+            Spi::new("SPI1", ext).expect("SPI1")
+        };
+        // I2SMOD seat: bit11 alone (16/16 Philips, CHLEN=0) must enter
+        // the I2S path — pre-fix is_i2s keyed bit0 (CHLEN), so a
+        // silicon-correct 16/16 config ran the SPI device path.
+        {
+            let mut p = mk(&ext);
+            p.write(&sys, 0x1C, cfgr(0, 0, 0));
+            p.write(&sys, 0x0C, 0x4321);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x4321u16],
+                "I2SMOD(bit11) 16/16 Philips TX reaches audio capture");
+        }
+        // Philips 16-in-32 extended (the proven-firmware shape:
+        // audio_play/doom write bits 11|10|9|0): identity, one push.
+        {
+            let mut p = mk(&ext);
+            p.write(&sys, 0x1C, cfgr(0, 0, 1) | (1 << 10) | (1 << 9));
+            p.write(&sys, 0x0C, 0x1000 + 7);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x1007u16],
+                "Philips ext16 TX identity (byte-identical legacy path)");
+        }
+        // Legacy in-tree shape (audio_test/i2s_sai_test write I2SCFGR=1):
+        // bit0 set — compat seat keeps the I2S path; format decodes as
+        // CHLEN=1/DATLEN=00 extended Philips, identity.
+        {
+            let mut p = mk(&ext);
+            p.write(&sys, 0x1C, 1);
+            p.write(&sys, 0x0C, 0x1234);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16],
+                "legacy I2SCFGR=1 TX identity");
+        }
+        // Philips 24 (RM Fig.266): [0x8EAA, 0x33xx] -> one PCM 0x8EAA.
+        {
+            let mut p = mk(&ext);
+            p.write(&sys, 0x1C, cfgr(0, 1, 1));
+            p.write(&sys, 0x0C, 0x8EAA);
+            assert_eq!(crate::system::audio_take_capture(), Vec::<u16>::new(),
+                "Philips24 TX: no capture after first halfword");
+            p.write(&sys, 0x0C, 0x33AB);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x8EAAu16],
+                "Philips24 TX capture = data24>>8");
+        }
+        // LSB 24 (RM Fig.275): [0xXX34, 0x78AE] -> PCM 0x3478.
+        {
+            let mut p = mk(&ext);
+            p.write(&sys, 0x1C, cfgr(2, 1, 1));
+            p.write(&sys, 0x0C, 0xFF34);
+            p.write(&sys, 0x0C, 0x78AE);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x3478u16],
+                "LSB24 TX capture = 0x3478AE>>8");
+        }
+        // 32-bit: [top, low] -> PCM = top.
+        {
+            let mut p = mk(&ext);
+            p.write(&sys, 0x1C, cfgr(2, 2, 1));
+            p.write(&sys, 0x0C, 0x1234);
+            p.write(&sys, 0x0C, 0x5678);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16],
+                "32-bit TX capture = top halfword");
+        }
+        // RX LSB24 access pair from a PCM16 source (0x3478 -> data24
+        // 0x347800 -> reads [0x0034, 0x7800], Fig.276).
+        {
+            let mut p = mk(&ext);
+            assert!(crate::system::audio_load_wav(&wav16(&[0x3478, 0x1111])).is_ok());
+            p.write(&sys, 0x1C, cfgr(2, 1, 1));
+            assert_eq!(p.read(&sys, 0x0C), 0x0034, "LSB24 RX first access");
+            assert_eq!(p.read(&sys, 0x0C), 0x7800, "LSB24 RX second access");
+            assert_eq!(p.read(&sys, 0x0C), 0x0011, "LSB24 RX next sample (0x1111 -> data24 0x111100)");
+        }
+        // RX Philips ext16 identity (audio_test DMA shape, I2SCFGR=1):
+        // each read returns the next source sample whole.
+        {
+            let mut p = mk(&ext);
+            assert!(crate::system::audio_load_wav(&wav16(&[0x1111, 0x2222])).is_ok());
+            p.write(&sys, 0x1C, 1);
+            assert_eq!(p.read(&sys, 0x0C), 0x1111, "legacy ext16 RX sample 1");
+            assert_eq!(p.read(&sys, 0x0C), 0x2222, "legacy ext16 RX sample 2");
+        }
+        crate::system::audio_clear();
+    }
+
+    // ── H7-layout I2S frame formats (RM0433 Rev 9 §50.9.10 Fig.641,
+    // §50.11.14 CGFR) ─────────────────────────────────────────────────
+    // CGFR seats (H743/H5/N6 SVD census): I2SSTD bits5:4, DATLEN
+    // bits9:8, CHLEN bit10, DATFMT bit14, I2SMOD bit0. Register
+    // packing is governed by DATFMT + APB access size (Fig.641), NOT
+    // by I2SSTD — I2SSTD is wire timing vs WS only, so Philips/MSB/
+    // LSB-justified pack identically in TXDR/RXDR (asserted per std
+    // below). DATLEN=16: 16-bit access = one sample [15:0]; 32-bit
+    // access = packed stereo (N low = left, N+1 high = right).
+    // DATLEN=24 (32-bit access only): DATFMT=0 right-aligned
+    // [23:0], DATFMT=1 left-aligned [31:8]. DATLEN=32: [31:0].
+    fn h7_cgfr(std: u32, datlen: u32, chlen: u32, datfmt: u32) -> u32 {
+        1 | (2 << 1) | (std << 4) | (datlen << 8) | (chlen << 10) | (datfmt << 14)
+    }
+    fn h7_wav16(samples: &[i16]) -> Vec<u8> {
+        let data_len = samples.len() * 2;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes());
+        w.extend_from_slice(&88200u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for s in samples { w.extend_from_slice(&s.to_le_bytes()); }
+        w
+    }
+
+    #[test]
+    fn i2s_h7_tx_capture_per_format() {
+        let ext = crate::ext_devices::ExtDevices::default();
+        let sys = crate::system::test_system_with(&ext);
+        let mk = |ext: &crate::ext_devices::ExtDevices| -> Box<dyn Peripheral> {
+            crate::system::audio_clear();
+            crate::system::set_access_width(4);
+            Spi::new_layout("SPI1", ext, true).expect("SPI1 h7")
+        };
+        // Philips/MSB/LSB-justified (std 0/1/2) pack identically.
+        for std in [0u32, 1, 2] {
+            // 16-bit data, 16-bit access (HAL shape): one sample,
+            // identity — byte-identical to the pre-transform stream.
+            {
+                let mut p = mk(&ext);
+                p.write(&sys, 0x50, h7_cgfr(std, 0, 0, 0));
+                crate::system::set_access_width(2);
+                p.write(&sys, 0x20, 0x1234);
+                assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16],
+                    "H7 std={std} 16/16 TX halfword identity");
+            }
+            // 16-bit data, 32-bit access (Fig.641): packed stereo —
+            // low halfword = sample N (left), high = N+1 (right).
+            {
+                let mut p = mk(&ext);
+                p.write(&sys, 0x50, h7_cgfr(std, 0, 1, 0));
+                crate::system::set_access_width(4);
+                p.write(&sys, 0x20, 0xBEEF_1234);
+                assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16, 0xBEEFu16],
+                    "H7 std={std} 16-in-32 TX packed stereo L-then-R");
+            }
+            // 24-bit data, DATFMT=0 (right-aligned [23:0]): one word
+            // per sample; PCM16 capture = data24>>8 (house sink law).
+            {
+                let mut p = mk(&ext);
+                p.write(&sys, 0x50, h7_cgfr(std, 1, 1, 0));
+                crate::system::set_access_width(4);
+                p.write(&sys, 0x20, 0x008EAA33);
+                assert_eq!(crate::system::audio_take_capture(), vec![0x8EAAu16],
+                    "H7 std={std} 24-right TX capture = data24>>8");
+            }
+            // 24-bit data, DATFMT=1 (left-aligned [31:8]).
+            {
+                let mut p = mk(&ext);
+                p.write(&sys, 0x50, h7_cgfr(std, 1, 1, 1));
+                crate::system::set_access_width(4);
+                p.write(&sys, 0x20, 0x8EAA3300);
+                assert_eq!(crate::system::audio_take_capture(), vec![0x8EAAu16],
+                    "H7 std={std} 24-left TX capture = data24>>8");
+            }
+            // 32-bit data: whole word; PCM16 capture = top halfword.
+            {
+                let mut p = mk(&ext);
+                p.write(&sys, 0x50, h7_cgfr(std, 2, 1, 0));
+                crate::system::set_access_width(4);
+                p.write(&sys, 0x20, 0x1234_5678);
+                assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16],
+                    "H7 std={std} 32 TX capture = top halfword");
+            }
+        }
+        crate::system::audio_clear();
+        crate::system::set_access_width(4);
+    }
+
+    #[test]
+    fn i2s_h7_rx_placement_per_format() {
+        let ext = crate::ext_devices::ExtDevices::default();
+        let sys = crate::system::test_system_with(&ext);
+        let mk = |ext: &crate::ext_devices::ExtDevices| -> Box<dyn Peripheral> {
+            crate::system::audio_clear();
+            crate::system::set_access_width(4);
+            Spi::new_layout("SPI1", ext, true).expect("SPI1 h7")
+        };
+        for std in [0u32, 1, 2] {
+            // 16-bit data, 16-bit access: one sample per read (HAL).
+            {
+                let mut p = mk(&ext);
+                assert!(crate::system::audio_load_wav(&h7_wav16(&[0x1111, 0x2222])).is_ok());
+                p.write(&sys, 0x50, h7_cgfr(std, 0, 0, 0));
+                crate::system::set_access_width(2);
+                assert_eq!(p.read(&sys, 0x30), 0x1111, "H7 std={std} 16 RX halfword 1");
+                assert_eq!(p.read(&sys, 0x30), 0x2222, "H7 std={std} 16 RX halfword 2");
+            }
+            // 16-bit data, 32-bit access: packed stereo (N low, N+1 high).
+            {
+                let mut p = mk(&ext);
+                assert!(crate::system::audio_load_wav(&h7_wav16(&[0x1111, 0x2222, 0x3333, 0x4444])).is_ok());
+                p.write(&sys, 0x50, h7_cgfr(std, 0, 1, 0));
+                crate::system::set_access_width(4);
+                assert_eq!(p.read(&sys, 0x30), 0x2222_1111, "H7 std={std} 16 RX packed word");
+                assert_eq!(p.read(&sys, 0x30), 0x4444_3333, "H7 std={std} 16 RX packed next word");
+            }
+            // 24-bit, DATFMT=0 right-aligned: PCM16 0x8EAA MSB-placed
+            // into 24 bits (0x8EAA00) in [23:0], top byte zero.
+            {
+                let mut p = mk(&ext);
+                assert!(crate::system::audio_load_wav(&h7_wav16(&[0x8EAA_u16 as i16])).is_ok());
+                p.write(&sys, 0x50, h7_cgfr(std, 1, 1, 0));
+                crate::system::set_access_width(4);
+                assert_eq!(p.read(&sys, 0x30), 0x008EAA00, "H7 std={std} 24-right RX word");
+            }
+            // 24-bit, DATFMT=1 left-aligned: [31:8] = 0x8EAA00.
+            {
+                let mut p = mk(&ext);
+                assert!(crate::system::audio_load_wav(&h7_wav16(&[0x8EAA_u16 as i16])).is_ok());
+                p.write(&sys, 0x50, h7_cgfr(std, 1, 1, 1));
+                crate::system::set_access_width(4);
+                assert_eq!(p.read(&sys, 0x30), 0x8EAA0000, "H7 std={std} 24-left RX word");
+            }
+            // 32-bit: PCM16 MSB-placed into the top halfword.
+            {
+                let mut p = mk(&ext);
+                assert!(crate::system::audio_load_wav(&h7_wav16(&[0x1234])).is_ok());
+                p.write(&sys, 0x50, h7_cgfr(std, 2, 1, 0));
+                crate::system::set_access_width(4);
+                assert_eq!(p.read(&sys, 0x30), 0x1234_0000, "H7 std={std} 32 RX word");
+            }
+        }
+        crate::system::audio_clear();
+        crate::system::set_access_width(4);
     }
 }

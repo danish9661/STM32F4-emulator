@@ -61,6 +61,20 @@ pub struct Flash {
     /// readback for HAL drivers that only run one of them).
     g4_layout: bool,
     pdkeyr: u32,
+    /// STM32L0 layout (set_l0_layout, flipped by the mod.rs
+    /// SVD-content hook when the FLASH/"Flash" block defines
+    /// PEKEYR — L052-unique in the vendor census): seats ACR@0x00
+    /// PECR@0x04 PDKEYR@0x08 PEKEYR@0x0C PRGKEYR@0x10 OPTKEYR@0x14
+    /// SR@0x18 OPTR@0x1C. PECR lock bits compose on read from the
+    /// shared latches (PELOCK@0 = flash_locked, PRGLOCK@1 =
+    /// !prg_unlocked, OPTLOCK@2 = opt_locked; reset reads 0x7).
+    /// PECR.ERASE/PROG page programming is a documented store
+    /// (mode bits store; the CR-driven erase queues do not apply
+    /// to the L0 PECR matrix).
+    l0_layout: bool,
+    pecr: u32,
+    prgkeyr: u32,
+    prg_unlocked: bool,
     /// F1 layout flip (SVD-content detection in mod.rs: a FLASH block
     /// defining AR+WRPR and no OPTCR). F1 seats: CR@0x10 (LOCK7/STRT6/
     /// PER2/MER1/OPG0 — no PG/PSIZE/SNB), AR@0x14, OBR@0x1C, WRPR@0x20;
@@ -135,6 +149,7 @@ impl Default for Flash {
             pcrop_wrp: [0xFFFF_0000, 0x0FFF_0000, 0xFF00_FF00, 0xFF00_FF00,
                         0xFFFF_0000, 0xFFFF_0000, 0xFF00_FF00, 0xFF00_FF00],
             g4_layout: false, pdkeyr: 0,
+            l0_layout: false, pecr: 0, prgkeyr: 0, prg_unlocked: false,
             f1_layout: false, f1_ar: 0, f1_obr: 0, f1_wrpr: 0, f1_key_step: 0,
             h7_layout: false, h7_cr1: 0, h7_optcr: 0,
             h7_store: std::collections::HashMap::new(),
@@ -163,6 +178,21 @@ impl Flash {
         }
     }
     pub fn f1_layout(&self) -> bool { self.f1_layout }
+    /// Seed the ACR reset value from the map's SVD register
+    /// resetValue (generic census seeding in mod.rs from_svd):
+    /// most families reset ACR nonzero (G0/L4/WB55 0x600, G4
+    /// 0x40601, H7 0x37 — H745 0x600, H5 0x13, F0/F3/F1 0x30,
+    /// C0/U0 0x40600) while the canonical init is 0. No-op for a
+    /// zero seed or when a layout flip already seeded (F1 0x30).
+    /// U5-layout instances keep ACR in u5_store[0], seeded there.
+    pub fn seed_acr_reset(&mut self, v: u32) {
+        if v == 0 { return; }
+        if self.u5_layout {
+            if self.u5_store[0] == 0 { self.u5_store[0] = v; }
+        } else if self.acr == 0 {
+            self.acr = v;
+        }
+    }
     pub fn set_h7_layout(&mut self, v: bool) { self.h7_layout = v; }
     pub fn h7_layout(&self) -> bool { self.h7_layout }
     pub fn set_wb_layout(&mut self, v: bool) { self.wb_layout = v; }
@@ -232,6 +262,123 @@ impl Flash {
     /// Whether this instance speaks the L4 map (detection pin).
     pub fn l4_layout(&self) -> bool {
         self.l4_layout
+    }
+
+    /// SVD-content layout flip (mod.rs from_svd): the map's FLASH
+    /// block defines PEKEYR, so this instance speaks the L0 seat
+    /// map (stm32l052.svd Flash @0x40022000).
+    pub fn set_l0_layout(&mut self, v: bool) {
+        self.l0_layout = v;
+        if v {
+            // OPTR SVD resetValue on L052 (RDP/window fields).
+            self.optr = 0x00F8_0000;
+        }
+    }
+
+    /// Whether this instance speaks the L0 map (detection pin).
+    pub fn l0_layout(&self) -> bool {
+        self.l0_layout
+    }
+
+    fn read_l0(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x00 => self.acr,
+            0x04 => (self.pecr & 0x000F_0718)
+                | if self.flash_locked { 1 << 0 } else { 0 } // PELOCK
+                | if self.prg_unlocked { 0 } else { 1 << 1 } // PRGLOCK
+                | if self.opt_locked { 1 << 2 } else { 0 }, // OPTLOCK
+            0x08 => self.pdkeyr,
+            0x0C => self.keyr, // PEKEYR latch
+            0x10 => self.prgkeyr,
+            0x14 => self.optkeyr,
+            0x18 => {
+                // L0 SR: BSY@0 EOP@1 HVOFF@2 READY@3 WRPERR@8
+                // PGAERR@9 SIZERR@10 (canonical internal bits
+                // BSY16/EOP0/WRPERR4/PGAERR5/PGSERR7 translated).
+                let busy = self.sr & (1 << 16) != 0;
+                (if busy { 1 } else { 0 })
+                    | if self.sr & 1 != 0 { 1 << 1 } else { 0 }
+                    | if busy { 0 } else { (1 << 2) | (1 << 3) }
+                    | if self.sr & (1 << 4) != 0 { 1 << 8 } else { 0 }
+                    | if self.sr & (1 << 5) != 0 { 1 << 9 } else { 0 }
+                    | if self.sr & (1 << 7) != 0 { 1 << 10 } else { 0 }
+            }
+            0x1C => self.optr,
+            _ => 0,
+        }
+    }
+
+    fn write_l0(&mut self, offset: u32, value: u32) {
+        match offset {
+            0x00 => {
+                // ACR: LATENCY@0 PRFTEN@1 ICEN@2 SLEEP_PD@3 RUN_PD@4
+                // DISAB_BUF@5 PRE_READ@6 (stm32l052xx.h fields).
+                self.acr = value & 0x7F;
+                crate::system::publish_flash_acr(self.acr);
+            }
+            // PECR mode/interrupt bits store (PROG@3 DATA@4 FIX@8
+            // ERASE@9 FPRG@10 EOPIE@16 ERRIE@17 OBL_LAUNCH@18
+            // HALF_ARRAY@19); lock bits are hardware state.
+            0x04 => {
+                self.pecr = value & 0x000F_0718;
+            }
+            0x08 => {
+                // PDKEYR: 0x04152637 then 0xFAFBFCFD.
+                if self.pdkeyr == 0x0415_2637 && value == 0xFAFB_FCFD {
+                    self.pd_unlocked = true;
+                } else if value != 0x0415_2637 && self.pdkeyr == 0x0415_2637 {
+                    self.sr |= 1 << 7; // PGSERR (broken sequence)
+                }
+                self.pdkeyr = value;
+            }
+            0x0C => {
+                // PEKEYR: 0x89ABCDEF then 0x02030405 clears PELOCK.
+                if self.keyr == 0x89AB_CDEF && value == 0x0203_0405 {
+                    self.flash_locked = false;
+                } else if value != 0x89AB_CDEF && self.keyr == 0x89AB_CDEF {
+                    self.sr |= 1 << 7;
+                }
+                self.keyr = value;
+                self.refresh_programming();
+            }
+            0x10 => {
+                // PRGKEYR: 0x8C9DAEBF then 0x13141516 clears PRGLOCK.
+                if self.prgkeyr == 0x8C9D_AEBF && value == 0x1314_1516 {
+                    self.prg_unlocked = true;
+                } else if value != 0x8C9D_AEBF && self.prgkeyr == 0x8C9D_AEBF {
+                    self.sr |= 1 << 7;
+                }
+                self.prgkeyr = value;
+            }
+            0x14 => {
+                // OPTKEYR: 0xFBEAD9C8 then 0x24252627 (canonical
+                // broken-sequence discipline: wrong 2nd key relocks).
+                if self.optkeyr == 0xFBEA_D9C8 && value == 0x2425_2627 {
+                    self.opt_locked = false;
+                } else if value != 0xFBEA_D9C8 && self.optkeyr == 0xFBEA_D9C8 {
+                    self.sr |= 1 << 7;
+                    self.opt_locked = true;
+                }
+                self.optkeyr = value;
+            }
+            0x18 => {
+                // SR w1c translated to canonical internal bits.
+                if value & (1 << 1) != 0 { self.sr &= !1; }
+                if value & (1 << 8) != 0 { self.sr &= !(1 << 4); }
+                if value & (1 << 9) != 0 { self.sr &= !(1 << 5); }
+                if value & (1 << 10) != 0 { self.sr &= !(1 << 7); }
+                self.refresh_programming();
+            }
+            0x1C => {
+                if self.opt_locked {
+                    self.sr |= 1 << 4; // WRPERR
+                } else {
+                    self.optr = value;
+                    self.sr |= 1 << 0; // EOP
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Queue one erase range for the JS driver (shared F4/L4 tail
@@ -945,6 +1092,7 @@ impl Peripheral for Flash {
             };
         }
         if self.l4_layout { return self.read_l4(offset); }
+        if self.l0_layout { return self.read_l0(offset); }
         if self.f1_layout {
             return match offset {
                 0x00 => self.acr,
@@ -1023,6 +1171,7 @@ impl Peripheral for Flash {
             return;
         }
         if self.l4_layout { self.write_l4(offset, value); return; }
+        if self.l0_layout { self.write_l0(offset, value); return; }
         if self.f1_layout {
             self.f1_write(offset, value);
             return;

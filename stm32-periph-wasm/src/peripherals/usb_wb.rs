@@ -278,14 +278,25 @@ impl UsbWb {
         let i = self.istr_bits;
         let c = self.cntr;
         let ctr_live = self.ep.iter().any(|e| e.ctr_tx || e.ctr_rx);
-        let hp = (ctr_live && c & (1 << 15) != 0)
+        // HP = endpoint-dedicated line: CTR on isochronous or
+        // double-buffered-bulk endpoints, independent of CTRM (RM0440
+        // §45 USB_ISTR; rsemu usbfs `irq_hp_asserted`). The generic CTR
+        // (CTRM-gated) rides LP below for every endpoint, EP0 included —
+        // routing EP0 CTR only to HP deadlocked BF-on-G474, which enables
+        // only USB_LP (fwhunt11 lane-A7 census: ISPR19 pended, ISER19=0).
+        let hp_ctr = self.ep.iter().any(|e| {
+            (e.ctr_tx || e.ctr_rx)
+                && (e.ep_type == 2 || (e.ep_type == 0 && e.ep_kind))
+        });
+        let hp = hp_ctr
             || (i & (1 << 10) != 0 && c & (1 << 10) != 0)
             || (i & (1 << 9) != 0 && c & (1 << 9) != 0)
             || (i & (1 << 8) != 0 && c & (1 << 8) != 0);
         if hp {
             sys.p.nvic.borrow_mut().set_intr_pending(self.hp_irq);
         }
-        let lp = (i & (1 << 11) != 0 && c & (1 << 11) != 0)
+        let lp = (ctr_live && c & (1 << 15) != 0)
+            || (i & (1 << 11) != 0 && c & (1 << 11) != 0)
             || (i & (1 << 12) != 0 && c & (1 << 12) != 0)
             || (i & (1 << 13) != 0 && c & (1 << 13) != 0)
             || (i & (1 << 14) != 0 && c & (1 << 14) != 0)
@@ -705,7 +716,52 @@ mod tests {
         assert_ne!(istr & (1 << 15), 0, "ISTR.CTR set");
         assert_eq!(istr & 0xF, 0, "ISTR.EP_ID=0");
         assert_ne!(istr & (1 << 4), 0, "ISTR.DIR=RX(OUT)");
-        assert!(sys.p.nvic.borrow().irq_pending(USB_WB_HP_IRQ), "HP pended (CTRM)");
+        // Generic CTR rides LP (CTRM-gated); EP0 control is not a
+        // priority-class endpoint, so HP stays clear (see
+        // ctr_routing_ep0_to_lp_priority_eps_also_hp).
+        assert!(sys.p.nvic.borrow().irq_pending(USB_WB_LP_IRQ), "LP pended (CTRM)");
+        assert!(!sys.p.nvic.borrow().irq_pending(USB_WB_HP_IRQ), "EP0 control CTR does not pend HP");
+    }
+
+    #[test]
+    fn ctr_routing_ep0_to_lp_priority_eps_also_hp() {
+        // Silicon (RM0440 §45 USB_ISTR + rsemu usbfs law): the generic
+        // CTR interrupt rides LP (USB_LP, CTRM-gated) for every endpoint;
+        // HP (USB_HP) is the endpoint-dedicated line for isochronous /
+        // double-buffered-bulk endpoints only, independent of CTRM.
+        // BF-on-G474 enables only USB_LP for EP0 SETUP — routing EP0 CTR
+        // to HP left its handler dead (fwhunt11 lane-A7 census).
+        let (sys, mut u) = wb();
+        init_ep0(&mut u, &sys);
+        w16(&mut u, &sys, 0x40, 1 << 15); // CTRM
+        u.inject_setup(&sys, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]);
+        assert!(sys.p.nvic.borrow().irq_pending(USB_WB_LP_IRQ), "EP0 SETUP CTR pends LP");
+        assert!(!sys.p.nvic.borrow().irq_pending(USB_WB_HP_IRQ), "EP0 control CTR does not pend HP");
+        // Priority endpoint (isochronous EP1) CTR: HP too (CTRM-independent).
+        sys.p.nvic.borrow_mut().clear_pending(USB_WB_LP_IRQ);
+        u.ep[0].ctr_rx = false;
+        u.ep[1].ep_type = 2; // ISO
+        u.ep[1].ctr_rx = true;
+        u.update_irq(&sys);
+        assert!(sys.p.nvic.borrow().irq_pending(USB_WB_HP_IRQ), "ISO EP CTR pends HP");
+        // Double-buffered bulk EP2 CTR_TX: HP as well.
+        sys.p.nvic.borrow_mut().clear_pending(USB_WB_HP_IRQ);
+        u.ep[1].ctr_rx = false;
+        u.ep[2].ep_type = 0; // BULK
+        u.ep[2].ep_kind = true; // DBL_BUF
+        u.ep[2].ctr_tx = true;
+        u.update_irq(&sys);
+        assert!(sys.p.nvic.borrow().irq_pending(USB_WB_HP_IRQ), "DBL-bulk EP CTR_TX pends HP");
+        // Single bulk EP3 CTR_TX: LP only (generic CTR), no HP.
+        sys.p.nvic.borrow_mut().clear_pending(USB_WB_HP_IRQ);
+        sys.p.nvic.borrow_mut().clear_pending(USB_WB_LP_IRQ);
+        u.ep[2].ctr_tx = false;
+        u.ep[3].ep_type = 0;
+        u.ep[3].ep_kind = false;
+        u.ep[3].ctr_tx = true;
+        u.update_irq(&sys);
+        assert!(sys.p.nvic.borrow().irq_pending(USB_WB_LP_IRQ), "single-bulk CTR_TX pends LP (CTRM)");
+        assert!(!sys.p.nvic.borrow().irq_pending(USB_WB_HP_IRQ), "single-bulk CTR does not pend HP");
     }
 
     #[test]

@@ -93,6 +93,11 @@ pub struct Timer {
     /// the timer input clock, not the counter enable).
     tick_total: u64,
     last_tick: u64,
+    /// TRGO update/resets pulses emitted (MMS 0/2, pulse_trgo) since
+    /// construction. Consumer: HRTIM burst-clock/trigger sampling
+    /// (RM0440 Table 225/226: tim17_trgo clocks, tim7_trgo triggers) —
+    /// the internal trigger bus fan-out only reaches slave TIMs.
+    trgo_pulses: u64,
     irq_num: i32,
     name: String,
 }
@@ -111,6 +116,7 @@ impl Timer {
                 rep_count: 0, pwm_duty: [0; 4], oc_ref: [false; 4],
                 dt_rise_tick: [0; 4], dt_fall_tick: [0; 4], prev_ref: [false; 4],
                 tick_total: 0,
+                trgo_pulses: 0,
                 last_tick: instruction_count(),
                 irq_num: irq,
                 name: name.to_string(),
@@ -154,7 +160,39 @@ impl Timer {
             0 | 2 => {}
             _ => return,
         }
+        self.trgo_pulses += 1;
         sys.queue_trigger(self.name.clone());
+    }
+
+    /// OCxREF level in the reference domain (before polarity/MOE) —
+    /// pub(crate) seam for HRTIM burst-clock sampling of tim16_oc1 /
+    /// tim17_oc1 (RM0440 Table 225). Same level publish_pins uses.
+    pub(crate) fn oc_ref_level_pub(&self, ch: usize) -> bool {
+        self.oc_ref_level(ch)
+    }
+
+    /// TRGO pulses emitted so far (MMS 0/2 update/reset selections).
+    pub(crate) fn trgo_pulses(&self) -> u64 {
+        self.trgo_pulses
+    }
+
+    /// Level form of the TRGO signal for the level selections of CR2
+    /// MMS[6:4] (RM0090/RM0440 CR2 table: 001 enable, 100 OC1REF,
+    /// 101 OC2REF, 110 OC3REF, 111 OC4REF). MMS 0/2 are the counted
+    /// pulses (trgo_pulses); MMS 3 (compare pulse) stays unasserted,
+    /// the pre-existing TRGO compare-pulse limit. pub(crate) seam for
+    /// HRTIM tim17_trgo burst clocks / tim7_trgo OCHPEV triggers,
+    /// which sample this level + the pulse counter at tick-batch
+    /// granularity (the cross-timer-capture simplification class).
+    pub(crate) fn trgo_signal_level(&self) -> bool {
+        match (self.cr2 >> 4) & 0x7 {
+            1 => self.cr1 & 1 != 0,
+            4 => self.oc_ref_level(0),
+            5 => self.oc_ref_level(1),
+            6 => self.oc_ref_level(2),
+            7 => self.oc_ref_level(3),
+            _ => false,
+        }
     }
 
     /// ITR mapping: which master drives ITRx of `slave` (RM0090 tables
@@ -239,6 +277,16 @@ pub(crate) fn route_trgo(sys: &System, master: &str) {
             Timer::route_trigger_pub(sys, master, slave);
         }
     }
+    // DAC trigger inputs (RM0090 DAC_CR TSEL): TIM6=0, TIM8=1, TIM7=2,
+    // TIM5=3, TIM2=4, TIM4=5. The CubeF4 DAC_SignalsGeneration example
+    // runs entirely on TIM6 TRGO (triangle + escalator DMA); without
+    // this fan-out DOR never loads under TEN.
+    let dac_src = match master {
+        "TIM6" => 0, "TIM8" => 1, "TIM7" => 2, "TIM5" => 3, "TIM2" => 4, "TIM4" => 5,
+        _ => return,
+    };
+    sys.p.dac_hw_trigger_routed(1, dac_src);
+    sys.p.dac_hw_trigger_routed(2, dac_src);
 }
 
 impl Timer {
@@ -1965,5 +2013,42 @@ mod pin_tests {
         w(tim1 + 0x00, 0);
         w(gpioa + 0x00, 0);
         w(gpiob + 0x00, 0);
+    }
+
+    // CubeF4 DAC_SignalsGeneration law: TIM6 TRGO (update) is DAC
+    // trigger source 0 (TSEL1=000). Triangle phase: DOR follows the
+    // triangle counter per TIM6 update; escalator phase: a DMA-staged
+    // DHR8R1 sample loads DOR on the next TIM6 update, and a further
+    // update with nothing staged latches DMAUDR and holds DOR.
+    #[test]
+    fn tim6_trgo_routes_to_dac_trigger() {
+        use std::sync::atomic::Ordering;
+        let sys = crate::system::test_dummy_system();
+        const TIM6: u32 = 0x4000_1000;
+        const DAC: u32 = 0x4000_7400;
+        let w = |a: u32, v: u32| sys.p.write(&sys, a, 4, v);
+        let r = |a: u32| sys.p.read(&sys, a, 4);
+        // TIM6: ARR=9 (period 10 ticks), MMS=000 (update TRGO), CEN.
+        w(TIM6 + 0x2C, 9);
+        w(TIM6 + 0x00, 1);
+        sys.tick(); // anchor timebase
+        // Triangle phase: EN1|TEN1|TSEL1=TIM6(0)|WAVE1=10|MAMP1=9.
+        w(DAC + 0x00, 1 | (1 << 2) | (0b10 << 6) | (9 << 8));
+        w(DAC + 0x08, 0x100); // DHR12R1 staged (ignored by triangle)
+        crate::system::INSTRUCTION_COUNT.fetch_add(200, Ordering::Relaxed);
+        sys.tick();
+        let dor_tri = r(DAC + 0x2C) & 0xFFF;
+        assert_ne!(dor_tri, 0, "TIM6 TRGO advances DAC triangle DOR, got 0");
+        // Escalator phase: plain wave + DMAEN1; stage one 8-bit sample.
+        w(DAC + 0x00, 1 | (1 << 2) | (1 << 12)); // EN1|TEN1|DMAEN1, TSEL=TIM6
+        w(DAC + 0x10, 0x99); // DHR8R1 (the DMA beat)
+        crate::system::INSTRUCTION_COUNT.fetch_add(200, Ordering::Relaxed);
+        sys.tick();
+        assert_eq!(r(DAC + 0x2C) & 0xFFF, 0x990, "TIM6 TRGO loads DMA-staged escalator sample");
+        // Next update with nothing staged: DMAUDR latches, DOR holds.
+        crate::system::INSTRUCTION_COUNT.fetch_add(200, Ordering::Relaxed);
+        sys.tick();
+        assert_eq!(r(DAC + 0x2C) & 0xFFF, 0x990, "DOR holds on unstaged trigger");
+        assert_ne!(r(DAC + 0x34) & (1 << 13), 0, "DMAUDR1 latched");
     }
 }

@@ -45,6 +45,12 @@ pub struct Regs {
 
 impl Regs {
     pub fn new(sp: u32, pc: u32) -> Self {
+        // Reset vector SP[1:0] are dropped: DDI 0403E B1.5.5 reset
+        // pseudocode `SP_main = MemA[vectortable,4] AND 0xFFFFFFFC`
+        // (rsemu reset_sequence `r[13] = sp & !3` likewise). cf2 links
+        // `_estack = 0x2001FFFF` in production (Bitcraze DEF_CLOAD.ld)
+        // and boots on F405 silicon only because of this mask (§266).
+        let sp = sp & !3;
         let mut r = [0u32; 16];
         r[13] = sp;
         r[14] = 0xFFFFFFFD;

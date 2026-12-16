@@ -54,7 +54,14 @@ pub struct Usart {
     cr2: u32,
     cr3: u32,
     gtp: u32,
-    tx_data: Vec<u8>,
+    /// Cumulative emitted-byte count since instance creation (the
+    /// `uart_tx_len` scope probe). Bytes themselves are NOT retained:
+    /// census (§261 fix) found no byte-content consumer — the real sink
+    /// is the global UART_OUTPUT (take()-drained by the JS driver), and
+    /// only the length is ever observed externally (CTSE-hold delta
+    /// checks, Serial txLen display). Silicon's shifter retains nothing
+    /// either; a Vec here grew ~308 B/HTTP-round forever (§261 soak).
+    tx_count: u64,
     rx_buf: Vec<u8>,
     irq_num: i32,
     /// CTS input level from the harness (true = asserted, peer ready).
@@ -95,7 +102,7 @@ impl Usart {
             Box::new(Self {
                 sr: 0x00C0,
                 dr: 0, brr: 0, cr1: 0, cr2: 0, cr3: 0, gtp: 0,
-                tx_data: Vec::new(),
+                tx_count: 0,
                 rx_buf: Vec::new(),
                 irq_num: irq,
                 cts_asserted: true,
@@ -367,15 +374,13 @@ impl Usart {
         // polls `break_pending()` or just relies on the wire order).
         self.break_queued = false;
         let ch = (value & 0xFF) as u8;
-        self.tx_data.push(ch);
+        self.tx_count = self.tx_count.saturating_add(1);
         get_uart_output().lock().unwrap().push(ch as char);
         self.sr |= 0x00C0; // TXE=1, TC=1
         self.update_interrupt(sys);
         true
     }
 
-    /// Queued TX length (harness scope probe: how many bytes the guest
-    /// emitted — lets a test assert CTSE held bytes back, then released).
     /// Queued RX byte count (driver DMA-gating probe: a peri->mem DMA
     /// completion must wait until the guest's NDTR bytes actually
     /// arrived — phantom-zero completions desync byte-stream parsers).
@@ -383,8 +388,13 @@ impl Usart {
         self.rx_buf.len() as u32
     }
 
+    /// Cumulative TX bytes emitted by this instance since creation
+    /// (harness scope probe: lets a test assert CTSE held bytes back,
+    /// then released — held/dropped bytes never count). Monotonic for
+    /// the life of the instance; resets only on reinit (new instance),
+    /// exactly as the old Vec's length behaved.
     pub fn tx_len(&self) -> usize {
-        self.tx_data.len()
+        usize::try_from(self.tx_count).unwrap_or(usize::MAX)
     }
 
     /// Harness = the idle line: latch IDLE (SR bit 4, line idle one frame).
@@ -729,6 +739,49 @@ mod tests {
         (sys, u)
     }
 
+    // §261 retention fix: TX emission is a COUNTER, never retained bytes.
+    // Census: the only tx_data byte-content readers were the two test
+    // asserts above; every external consumer reads length only
+    // (uart_tx_len wasm export → facade uartTxLen → Serial txLen display
+    // + mock CTSE delta checks). Real bytes sink to the global
+    // UART_OUTPUT (take()-drained by the JS driver) — silicon's shifter
+    // likewise retains nothing. Pin: counter exact over bulk writes;
+    // CTS-held and smartcard-dropped bytes never count (parity with the
+    // old push placement after both gates); UART_OUTPUT gets exactly the
+    // counted bytes, byte-identical.
+    #[test]
+    fn tx_count_exact_cts_hold_and_sc_drop_do_not_count() {
+        let (sys, mut boxed) = usart();
+        let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
+        let out0 = crate::system::get_uart_output().lock().unwrap().len();
+        // Smartcard NACK loop: 8 retries then drop — none counted.
+        u.write(&sys, 0x14, (1 << 5) | (1 << 4)); // CR3 SCEN+NACK
+        for _ in 0..9 {
+            u.sc_nack_next();
+            u.write(&sys, 0x04, b'z' as u32);
+        }
+        assert_eq!(u.tx_len(), 0, "NACKed/dropped SC bytes must not count");
+        u.write(&sys, 0x14, 0);
+        // Bulk: counter exact, no per-byte storage to grow.
+        for _ in 0..1000 {
+            u.write(&sys, 0x04, b'x' as u32);
+        }
+        assert_eq!(u.tx_count, 1000);
+        assert_eq!(u.tx_len(), 1000);
+        // CTS hold: held byte uncounted; release + rewrite counts once.
+        u.write(&sys, 0x14, 1 << 9); // CR3 CTSE
+        u.set_cts(false);
+        u.write(&sys, 0x04, b'y' as u32);
+        assert_eq!(u.tx_len(), 1000, "CTS-held byte must not count");
+        u.set_cts(true);
+        u.write(&sys, 0x04, b'y' as u32);
+        assert_eq!(u.tx_len(), 1001);
+        // Sink parity: exactly the counted bytes, last byte 'y'.
+        let out = crate::system::get_uart_output().lock().unwrap().clone();
+        assert_eq!(out.len() - out0, 1001, "UART_OUTPUT grew by the counted bytes only");
+        assert!(out.ends_with('y'));
+    }
+
     // RX queue depth probe (driver DMA gate): counts queued bytes,
     // decrements on DR read — the JS driver holds UART RX DMA
     // completions until NDTR bytes are actually queued (Pybricks
@@ -874,8 +927,9 @@ mod tests {
         let (sys, mut boxed) = wb_usart();
         let u = boxed.as_any_mut().downcast_mut::<Usart>().unwrap();
         u.write(&sys, 0x28, b'A' as u32); // TDR
-        assert_eq!(u.tx_data, vec![b'A'], "TDR byte reaches the UART sink");
-        assert_eq!(u.tx_len(), 1);
+        assert_eq!(u.tx_len(), 1, "TDR byte counted");
+        assert!(crate::system::get_uart_output().lock().unwrap().ends_with('A'),
+            "TDR byte reaches the UART_OUTPUT sink byte-identical");
     }
 
     #[test]
@@ -947,7 +1001,9 @@ mod tests {
         assert!(!u.wb_layout(), "flag defaults off");
         assert_eq!(u.read(&sys, 0x00) & 0xC0, 0xC0, "SR TXE|TC defaults");
         u.write(&sys, 0x04, b'B' as u32); // DR
-        assert_eq!(u.tx_data, vec![b'B'], "DR write sinks on the F4 map");
+        assert_eq!(u.tx_len(), 1, "DR write counted on the F4 map");
+        assert!(crate::system::get_uart_output().lock().unwrap().ends_with('B'),
+            "DR byte sinks to UART_OUTPUT byte-identical");
         u.write(&sys, 0x0C, 1 << 13); // CR1 UE at F4 position
         assert_eq!(u.read(&sys, 0x0C) & (1 << 13), 1 << 13, "CR1 UE stored");
         u.write(&sys, 0x08, 0x2345); // BRR

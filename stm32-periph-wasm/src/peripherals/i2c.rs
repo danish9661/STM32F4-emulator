@@ -19,6 +19,10 @@ pub(crate) fn i2c_irqs(name: &str) -> Option<(i32, i32)> {
         // lone interrupt entry (76) is a misfile (same class as its
         // DFSDM2/LPTIM entries); the CMSIS pair seats the vectors.
         "FMPI2C" => Some((95, 96)),
+        // STM32C031 spells its sole I2C instance bare "I2C" with one
+        // combined vector (I2C_IRQn=23 in its SVD + CMSIS header):
+        // EV and ER share the line.
+        "I2C" => Some((23, 23)),
         _ => None,
     }
 }
@@ -32,6 +36,10 @@ pub(crate) fn i2c_irqs(name: &str) -> Option<(i32, i32)> {
 const SR1_SB: u32 = 1 << 0;
 const SR1_ADDR: u32 = 1 << 1;
 const SR1_BTF: u32 = 1 << 2;
+/// ADD10 (10-bit address ACK in master mode, RM0090 SR1 bit 3):
+/// set when the 11110xx0 header is ACKed, cleared by the SR1-read
+/// then SR2-read sequence (same clear law as ADDR).
+const SR1_ADD10: u32 = 1 << 3;
 const SR1_STOPF: u32 = 1 << 4;
 const SR1_RXNE: u32 = 1 << 6;
 const SR1_TXE: u32 = 1 << 7;
@@ -61,6 +69,10 @@ pub struct I2c {
     ccr: u32,
     trise: u32,
     state: I2cState,
+    /// Classic master 10-bit addressing: a 11110xx0 header-write ACK
+    /// latches ADD10 and arms this; the next DR write is the low
+    /// address byte (consumed, ACK -> ADDR), never device data.
+    addr10_low_pending: bool,
     sr1_read_with_addr: bool,
     /// STOPF clear sequence arm (RM0090: STOPF clears by reading SR1
     /// followed by writing CR1): set on an SR1 read that observes STOPF.
@@ -163,7 +175,7 @@ impl Default for I2c {
             name: String::new(), devices: Vec::new(), active_device: None,
             cr1: 0, cr2: 0, sr1: 0, sr2: 0, dr: 0,
             oar1: 0, oar2: 0, ccr: 0, trise: 2,
-            state: I2cState::Idle, sr1_read_with_addr: false, sr1_read_with_stopf: false,
+            state: I2cState::Idle, addr10_low_pending: false, sr1_read_with_addr: false, sr1_read_with_stopf: false,
             irq_ev: 0, irq_er: 0,
             pec_acc: 0,
             arb_lose_next: false,
@@ -208,9 +220,53 @@ impl I2c {
     pub fn set_irqs(&mut self, ev: i32, er: i32) { self.irq_ev = ev; self.irq_er = er; }
     pub fn irqs(&self) -> (i32, i32) { (self.irq_ev, self.irq_er) }
 
+    /// RX DMA enable, live bit: classic CR2.DMAEN (bit11 — SVD law:
+    /// stm32f407.svd CR2 DMAEN@11/LAST@12; CF's SPL I2C_DMACmd sets
+    /// 0x800) / WB CR1.RXDMAEN (bit15, wb55/f746 SVDs). Set = the DMA
+    /// engine owns RXNE beats (see the posting-suppression note at
+    /// `activate_addr`).
+    fn rx_dma_en(&self) -> bool {
+        if self.wb_layout { self.wb_cr1 & (1 << 15) != 0 } else { self.cr2 & (1 << 11) != 0 }
+    }
+
+    /// True when `offset` (guest addr − slot base) is this instance's
+    /// RX data seat (classic DR@0x10 / WB RXDR@0x24). The JS DMA
+    /// drain's I2C gate keys on the seat (slot-typed, like the UART
+    /// RX gate) so pre-START staged transfers stay queued until the
+    /// wire phase actually owns the beats.
+    pub fn is_dr_offset(&self, offset: u32) -> bool {
+        if self.wb_layout { offset == 0x24 } else { offset == 0x10 }
+    }
+
+    /// True when a classic-DMA RX transfer aimed at this instance's
+    /// DR seat (`offset` = peri_addr − slot base) can drain in-step:
+    /// DMAEN live, master-read address phase complete (byte0
+    /// prefetched in DR), no clock-stretch pending, and the active
+    /// slave serves beats synchronously. Tap slaves are excluded —
+    /// their fills land between steps, so their RX DMA stays with
+    /// the JS step-end drain (existing contract). Queried by the
+    /// memory owner (`service_sync_dma`, cpu/mem.rs) at every
+    /// peripheral-store boundary.
+    pub fn rx_dma_ready_at(&self, offset: u32) -> bool {
+        if self.rx_pending || self.slave_active.is_some() || !self.rx_dma_en() {
+            return false;
+        }
+        let read_phase = matches!(self.state,
+            I2cState::AddrSent { is_read: true } | I2cState::Active { is_read: true });
+        if !read_phase {
+            return false;
+        }
+        match self.active_device {
+            Some(idx) if !self.devices[idx].name.contains("i2c-tap") => {}
+            _ => return false,
+        }
+        if self.wb_layout { offset == 0x24 } else { offset == 0x10 }
+    }
+
     fn reset(&mut self) {
         self.sr1 = 0; self.sr2 = 0; self.dr = 0;
         self.active_device = None; self.state = I2cState::Idle;
+        self.addr10_low_pending = false;
         self.sr1_read_with_addr = false;
         self.sr1_read_with_stopf = false;
         self.smbus_gencall = false;
@@ -263,7 +319,8 @@ impl I2c {
             // Deferred tap byte aborted with the transaction (no tail).
             self.rx_pending = false;
         }
-        self.sr1 &= !(SR1_ADDR | SR1_TIMEOUT);
+        self.sr1 &= !(SR1_ADDR | SR1_ADD10 | SR1_TIMEOUT);
+        self.addr10_low_pending = false;
         self.sr1_read_with_addr = false;
         self.smbus_gencall = false;
         self.smbus_ticks = 0;
@@ -448,7 +505,17 @@ impl I2c {
             sys.p.nvic.borrow_mut().set_intr_pending(self.irq_ev);
         }
         if err_flags != 0 && iterren != 0 {
-            sys.p.nvic.borrow_mut().set_intr_pending(self.irq_er);
+            // ER pend deferred by bus time (flags stay instant for
+            // polling guests): on silicon AF/BERR latch only after the
+            // address byte's 9th SCL, so an ER pend cannot land inside
+            // the address-phase EV handler that is about to read the
+            // same SR1 capture. Instant pend let ER nest inside the EV
+            // handler at the same cycle (PX4 FMUv3: nested I2C1_ER take
+            // during I2C1_EV handler, handler stack descent overwrote
+            // the nested frame's stacked PC -> INVSTATE). Same deferral
+            // law as the WB layout above (i2c_defer_irq); tick()
+            // re-checks the level condition before the pend lands.
+            crate::system::i2c_defer_irq(self.irq_er);
         }
     }
 
@@ -457,6 +524,7 @@ impl I2c {
     /// The START tap event stays deferred to address match (dr_write).
     fn gen_start(&mut self, sys: &System) {
         self.state = I2cState::StartSent;
+        self.addr10_low_pending = false;
         self.sr1 = SR1_SB;
         // AF (acknowledge failure, SR1 bit 10) is sticky until firmware
         // clears it — but a fresh START begins a new transaction, so it
@@ -503,15 +571,22 @@ impl I2c {
     /// ADDR clear activation (F4 SR2-read sequence; WB ICR ADDRCF):
     /// AddrSent -> Active, first-byte RXNE/TXE posture.
     fn activate_addr(&mut self) {
-        self.sr1 &= !SR1_ADDR;
+        // SR1-read-then-SR2-read sequence clears ADDR and ADD10 alike
+        // (RM0090 SR1 descriptions). During a 10-bit write-header
+        // phase the state is still StartSent: only the flags clear,
+        // no TXE/RXNE posts until the low byte ACKs ADDR.
+        self.sr1 &= !(SR1_ADDR | SR1_ADD10);
         self.sr1_read_with_addr = false;
+        let mut was_addr_sent = false;
         let is_read = match std::mem::replace(&mut self.state, I2cState::Idle) {
             I2cState::AddrSent { is_read } => {
+                was_addr_sent = true;
                 self.state = I2cState::Active { is_read };
                 is_read
             }
             s => { self.state = s; false }
         };
+        if !was_addr_sent { return; }
         if is_read {
             // First byte was prefetched into DR at the address phase.
             // BTF (two bytes buffered) is claimed only for POS-positioned
@@ -521,7 +596,14 @@ impl I2c {
             // first byte (rx_pending) keeps RXNE clear until tick()
             // completes it — silicon holds RXNE low while SCL is
             // stretched waiting for the slave.
-            if !self.rx_pending {
+            // RX DMA ownership (Crazyflie cf2): with DMAEN live the DMA
+            // engine consumes the beat in hardware before the CPU EV
+            // ISR can re-enter, so RXNE/BTF never read set for the CPU.
+            // Posting them anyway let the EV ISR's ReceiveData branch
+            // steal bytes from the staged DMA transfer (deferred JS
+            // drain then read shifted/frozen DR). Suppression is keyed
+            // on the live DMAEN bit — clearing it restores CPU posting.
+            if !self.rx_pending && !self.rx_dma_en() {
                 self.sr1 |= SR1_RXNE;
                 if self.cr1 & (1 << 11) != 0 {
                     self.sr1 |= SR1_BTF;
@@ -552,12 +634,21 @@ impl I2c {
         // refill below re-asserts RXNE (+BTF per the BUF rule).
         self.sr1 &= !(SR1_RXNE | SR1_BTF);
         if let Some(idx) = self.active_device {
-            if matches!(self.state, I2cState::Active { is_read: true }) && self.tap_rx_empty(idx) {
+            // AddrSent counts too: the SR2-read activation is a
+            // software protocol state, not a wire state — silicon
+            // clocks the next byte whenever DR empties. The RX-DMA
+            // in-step drain (CR2.DMAEN write, before the guest's
+            // SR2 read activates) reads through here and must pull
+            // per beat, or every beat re-serves the prefetched
+            // byte0 (the stuck-byte delivery censused in cf2).
+            let in_read_phase = matches!(self.state,
+                I2cState::Active { is_read: true } | I2cState::AddrSent { is_read: true });
+            if in_read_phase && self.tap_rx_empty(idx) {
                 // Tap queue not filled yet (facade drains between
                 // steps): clock-stretch — RXNE stays clear and
                 // tick() completes the refill when data lands.
                 self.rx_pending = true;
-            } else if matches!(self.state, I2cState::Active { is_read: true }) {
+            } else if in_read_phase {
                 // Drop the device borrow before feeding PEC (both
                 // touch &mut self — the borrow checker sees the RefMut
                 // destructor as a use of the immutable borrow).
@@ -589,9 +680,14 @@ impl I2c {
                 // guest waits on. One extra device pull per transfer
                 // tail may occur (prefetch); pointer devices advance
                 // past the last read byte like silicon does.
-                self.sr1 |= SR1_RXNE;
-                if self.cr2 & (1 << 10) == 0 {
-                    self.sr1 |= SR1_BTF;
+                // Under RX DMAEN the pull still happens (the DMA drain
+                // reads through here) but RXNE/BTF do not post for the
+                // CPU — DMA owns the beats (see activate_addr).
+                if !self.rx_dma_en() {
+                    self.sr1 |= SR1_RXNE;
+                    if self.cr2 & (1 << 10) == 0 {
+                        self.sr1 |= SR1_BTF;
+                    }
                 }
             }
         }
@@ -602,8 +698,32 @@ impl I2c {
     fn dr_write(&mut self, sys: &System, value: u32) {
         match self.state {
             I2cState::StartSent => {
+                // 10-bit second address byte: the low 8 bits after a
+                // 11110xx0 header-write ACK (ADD10 phase). The slave
+                // ACKs a matching low byte -> ADDR latches and the
+                // address phase completes (state AddrSent); the byte
+                // is consumed here, never delivered as data. The
+                // device matched on the header (registry key = the
+                // header-derived (byte>>1)&0x7F over the reserved
+                // 11110xx range — no legit 7-bit slave owns it).
+                if self.addr10_low_pending {
+                    self.addr10_low_pending = false;
+                    if self.cr1 & (1 << 5) != 0 {
+                        self.pec_feed(value as u8);
+                    }
+                    self.sr1 = SR1_ADDR;
+                    self.sr2 = SR2_MSL | SR2_BUSY | SR2_TRA;
+                    self.state = I2cState::AddrSent { is_read: false };
+                    self.fire_interrupts(sys);
+                    return;
+                }
                 let addr = ((value >> 1) & 0x7F) as u8;
                 let is_read = (value & 1) != 0;
+                // 10-bit header prefix 11110 A9 A8 R/W (RM0090 §27.5):
+                // write headers (R/W=0) ACK with ADD10 only and expect
+                // the low byte next; read headers (R/W=1, after the
+                // repeated START) complete the address phase at once.
+                let is10_header = (value & 0xF8) == 0xF0;
 
                 // Multi-master arbitration: an armed loss aborts
                 // here — ARLO latches, no device selected, bus
@@ -652,7 +772,23 @@ impl I2c {
                     if self.cr1 & (1 << 5) != 0 {
                         self.pec_feed(value as u8);
                     }
-                    self.sr1 = SR1_ADDR;
+                    if is10_header && !is_read {
+                        // 10-bit write header ACK: ADD10 only (ADDR
+                        // follows the low byte); stay in StartSent so
+                        // the next DR write is consumed as that byte.
+                        // PEC covers the low byte too when ENPEC: it is
+                        // fed at consumption time below via pec_feed in
+                        // the pending arm (header already fed here).
+                        self.sr1 = SR1_ADD10;
+                        self.sr2 = SR2_MSL | SR2_BUSY | SR2_TRA;
+                        self.addr10_low_pending = true;
+                        self.state = I2cState::StartSent;
+                        self.fire_interrupts(sys);
+                        return;
+                    }
+                    // Read headers also latch ADD10 (cleared with ADDR
+                    // by the SR1->SR2 sequence at activation).
+                    self.sr1 = SR1_ADDR | if is10_header { SR1_ADD10 } else { 0 };
                     // TRA (SR2 bit 2) selects the HAL EV dispatch
                     // branch: transmitter for writes, receiver for
                     // reads. Without it the HAL takes the receiver
@@ -715,7 +851,7 @@ impl I2c {
                     // the SR2-read ADDR-clear sequence (AddrSent).
                     if self.wb_layout {
                         if is_read {
-                            if !self.rx_pending { self.sr1 |= SR1_RXNE; }
+                            if !self.rx_pending && !self.rx_dma_en() { self.sr1 |= SR1_RXNE; }
                         } else {
                             self.sr1 |= SR1_TXE;
                         }
@@ -733,7 +869,7 @@ impl I2c {
                         // I2C state machine mask 0x70082 timed out
                         // forever). activate_addr re-asserts both.
                         if is_read {
-                            if !self.rx_pending { self.sr1 |= SR1_RXNE; }
+                            if !self.rx_pending && !self.rx_dma_en() { self.sr1 |= SR1_RXNE; }
                         } else {
                             self.sr1 |= SR1_TXE;
                         }
@@ -983,7 +1119,7 @@ impl I2c {
                     // New segment ready: TXE (write) / RXNE (byte already
                     // prefetched in DR by the refill) assert again.
                     if is_read {
-                        if matches!(self.state, I2cState::Active { is_read: true }) { self.sr1 |= SR1_RXNE; }
+                        if matches!(self.state, I2cState::Active { is_read: true }) && !self.rx_dma_en() { self.sr1 |= SR1_RXNE; }
                     } else if matches!(self.state, I2cState::Active { is_read: false }) {
                         self.sr1 |= SR1_TXE;
                     }
@@ -1137,7 +1273,8 @@ impl Peripheral for I2c {
             0x0C => self.oar2,
             0x10 => self.dr_read(sys),
             0x14 => {
-                self.sr1_read_with_addr = (self.sr1 & SR1_ADDR) != 0;
+                // ADDR or ADD10 observed: arms the SR2-read clear.
+                self.sr1_read_with_addr = (self.sr1 & (SR1_ADDR | SR1_ADD10)) != 0;
                 self.sr1_read_with_stopf = (self.sr1 & SR1_STOPF) != 0;
                 self.sr1
             }
@@ -1210,7 +1347,11 @@ impl Peripheral for I2c {
             }
             0x04 => {
                 let prev_cr2 = self.cr2;
-                self.cr2 = value & 0x07FF;
+                // CR2 seats (stm32f407.svd): FREQ[5:0], ITERREN@8,
+                // ITEVTEN@9, ITBUFEN@10, DMAEN@11, LAST@12. The old
+                // 0x07FF mask silently dropped DMAEN+LAST — the RX-DMA
+                // ownership arbitration below keys on the live bit.
+                self.cr2 = value & 0x1FFF;
                 // Level-sensitive IRQ lines: silicon pends the event/
                 // buffer/error IRQ whenever flag AND enable are set,
                 // regardless of order. The HAL Seq_* IT drivers enable
@@ -1277,8 +1418,19 @@ impl Peripheral for I2c {
     }
 
     fn tick(&mut self, sys: &System) {
-        // Land WB-layout IRQ pends whose bus-time delay has elapsed.
+        // Land deferred IRQ pends whose bus-time delay has elapsed.
         crate::system::i2c_drain_due_irqs(sys);
+        // Classic ER is level-triggered on silicon: a deferred pend
+        // whose error flags the guest already cleared (e.g. AF handled
+        // in the EV handler) must not land. WB-layout pends keep the
+        // drain-verbatim behavior above.
+        if !self.wb_layout {
+            let iterren = (self.cr2 >> 8) & 1;
+            let err_live = self.sr1 & (SR1_BERR | SR1_ARLO | SR1_AF | SR1_OVR);
+            if iterren == 0 || err_live == 0 {
+                sys.p.nvic.borrow_mut().clear_pending(self.irq_er);
+            }
+        }
         // Clock-stretch completion: a tap-backed read byte was deferred
         // because the JS fill had not landed at pull time. Once data is
         // queued, complete the byte here (RXNE + the same BTF posture as
@@ -1297,29 +1449,39 @@ impl Peripheral for I2c {
                             let mut d = self.devices[idx].device.borrow_mut();
                             d.read(sys, ()) as u8
                         };
+                        // RX DMAEN live: byte lands in DR for the DMA
+                        // drain but RXNE/BTF do not post for the CPU
+                        // (ownership arbitration, see activate_addr).
+                        let post_rx = !self.rx_dma_en();
                         if from_addr {
                             self.dr = nb as u32;
-                            self.sr1 |= SR1_RXNE;
-                            if self.cr1 & (1 << 11) != 0 {
-                                self.sr1 |= SR1_BTF;
+                            if post_rx {
+                                self.sr1 |= SR1_RXNE;
+                                if self.cr1 & (1 << 11) != 0 {
+                                    self.sr1 |= SR1_BTF;
+                                }
                             }
                         } else if self.cr1 & (1 << 5) != 0 && self.cr1 & (1 << 12) != 0 {
                             self.cr1 &= !(1 << 12);
                             if nb != self.pec_acc {
                                 self.sr1 |= SR1_PECERR;
                             }
-                            self.sr1 |= SR1_RXNE;
-                            if self.cr2 & (1 << 10) == 0 {
-                                self.sr1 |= SR1_BTF;
+                            if post_rx {
+                                self.sr1 |= SR1_RXNE;
+                                if self.cr2 & (1 << 10) == 0 {
+                                    self.sr1 |= SR1_BTF;
+                                }
                             }
                         } else {
                             if self.cr1 & (1 << 5) != 0 {
                                 self.pec_feed(nb);
                             }
                             self.dr = nb as u32;
-                            self.sr1 |= SR1_RXNE;
-                            if self.cr2 & (1 << 10) == 0 {
-                                self.sr1 |= SR1_BTF;
+                            if post_rx {
+                                self.sr1 |= SR1_RXNE;
+                                if self.cr2 & (1 << 10) == 0 {
+                                    self.sr1 |= SR1_BTF;
+                                }
                             }
                         }
                         self.fire_interrupts(sys);
@@ -1677,7 +1839,17 @@ mod tests {
         w(&sys, I2C1, 1 | (1 << 8)); // START
         w(&sys, I2C1 + 0x10, 0x00); // general-call address, write
         assert_eq!(r(&sys, I2C1 + 0x14), 1 << 10, "AF only");
-        assert!(sys.p.nvic.borrow().irq_pending(32), "ER pended by ERRIE");
+        // ER pend is bus-time deferred (AF latches at the 9th SCL on
+        // silicon): flag reads back instantly, pend lands after the
+        // delay + a tick with the error still live.
+        assert!(!sys.p.nvic.borrow().irq_pending(32), "ER pend deferred by bus time");
+        let save = crate::system::INSTRUCTION_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.store(save + 4096, std::sync::atomic::Ordering::Relaxed);
+        for s in sys.p.peripherals.iter() {
+            if s.start == I2C1 { s.peripheral.borrow_mut().tick(&sys); }
+        }
+        crate::system::INSTRUCTION_COUNT.store(save, std::sync::atomic::Ordering::Relaxed);
+        assert!(sys.p.nvic.borrow().irq_pending(32), "ER pended by ERRIE after bus-time delay");
         w(&sys, I2C1, 1 | (1 << 9)); // STOP
 
         let sys = system_with_regfile();
@@ -1688,6 +1860,30 @@ mod tests {
         let _ = r(&sys, I2C1 + 0x14);
         assert_ne!(r(&sys, I2C1 + 0x18) & (1 << 4), 0, "GENCALL in SR2");
         w(&sys, I2C1, 1 | (1 << 6) | (1 << 9)); // STOP
+    }
+
+    /// Classic ER level semantics under bus-time deferral: if the guest
+    /// clears AF (NACKCF) inside the delay window (the EV-handler shape),
+    /// the deferred pend must not land. Fail-pre: instant pend fired at
+    /// the AF latch itself (and a defer without the tick recheck would
+    /// land spuriously after the clear).
+    #[test]
+    fn classic_er_deferred_pend_dropped_when_af_cleared_in_window() {
+        let sys = system_with_regfile();
+        w(&sys, I2C1 + 4, 1 << 8); // CR2 ERRIE
+        w(&sys, I2C1, 1); // PE
+        w(&sys, I2C1, 1 | (1 << 8)); // START
+        w(&sys, I2C1 + 0x10, 0x7e); // absent slave address, write -> AF
+        assert_eq!(r(&sys, I2C1 + 0x14), 1 << 10, "AF latched (flag instant)");
+        assert!(!sys.p.nvic.borrow().irq_pending(32), "ER not yet pended (bus-time deferral)");
+        w(&sys, I2C1 + 0x14, 0); // SR1 write-0 clears AF (guest handles in window)
+        let save = crate::system::INSTRUCTION_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.store(save + 4096, std::sync::atomic::Ordering::Relaxed);
+        for s in sys.p.peripherals.iter() {
+            if s.start == I2C1 { s.peripheral.borrow_mut().tick(&sys); }
+        }
+        crate::system::INSTRUCTION_COUNT.store(save, std::sync::atomic::Ordering::Relaxed);
+        assert!(!sys.p.nvic.borrow().irq_pending(32), "ER pend dropped: AF cleared in window");
     }
 
     /// Master read seats: RXNE at bit6 after ADDR clear; BTF joins only
@@ -2304,5 +2500,115 @@ mod gap10_tests {
         w(&sys, 0x00, 0); // PE clear
         assert!(!sys.p.i2c_slave_address(&sys, B, 0x42, false), "PE=0 answers nothing");
         assert_eq!(sys.p.i2c_slave_status(B), 0, "still idle");
+    }
+
+    /// RX DMA ownership arbitration (Crazyflie cf2 hunt-6 follow-up):
+    /// with CR2.DMAEN (bit11, SVD) set the DMA engine consumes each
+    /// RXNE beat in hardware before the CPU EV ISR can re-enter — so
+    /// the CPU-visible RXNE/BTF flags must not post while DMAEN is
+    /// live, or the EV ISR's ReceiveData branch steals bytes from the
+    /// staged DMA transfer (the deferred JS drain then reads shifted/
+    /// frozen DR). Fail-pre: CR2 mask 0x07FF drops DMAEN (readback 0)
+    /// and RXNE posts at ACK/activate/refill regardless.
+    #[test]
+    fn rx_dmaen_stores_and_suppresses_cpu_rxne_posting() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        let mut ext = crate::ext_devices::ExtDevices::default();
+        ext.i2c_regfiles.push(std::rc::Rc::new(std::cell::RefCell::new(
+            I2cRegFile::new(I2cRegFileConfig {
+                peripheral: "I2C1".into(),
+                address: 0x50,
+                size: 16,
+                init: (0..16u8).map(|i| 0xA0 + i).collect(),
+                clear_on_read: vec![],
+                ptr_bytes: 1,
+            }),
+        )));
+        let sys = crate::system::test_system_with(&ext);
+        let ev_pending = |sys: &std::rc::Rc<crate::system::System>| sys.p.nvic.borrow().irq_pending(31);
+        w(&sys, 0x00, 1); // PE
+        // CR2: DMAEN(11) + BUF(10) + EVT(9) — the cf2 i2cdrv posture
+        // (SPL I2C_DMACmd sets 0x800; SVD DMAEN@11).
+        w(&sys, 0x04, (1 << 11) | (1 << 10) | (1 << 9));
+        assert_ne!(r(&sys, 0x04) & (1 << 11), 0, "CR2 DMAEN stores (bit11 readback)");
+        w(&sys, 0x00, 1 | (1 << 8)); // START
+        w(&sys, 0x10, 0xA1); // addr 0x50 read -> ACK, byte0 prefetched
+        let sr1 = r(&sys, 0x14);
+        assert_ne!(sr1 & (1 << 1), 0, "ADDR set at ACK");
+        assert_eq!(sr1 & (1 << 6), 0, "RXNE suppressed at ACK while DMAEN owns RX");
+        sys.p.nvic.borrow_mut().clear_pending(31); // ADDR handler entry consumed
+        let _ = r(&sys, 0x18); // SR2 latch -> activate
+        assert_eq!(r(&sys, 0x14) & (1 << 6), 0, "RXNE still clear after activation");
+        assert!(!ev_pending(&sys), "no BUF re-pend under DMAEN (EV ISR must not steal bytes)");
+        // A DMA beat (DR read) returns byte0; the refill pull must not
+        // re-post RXNE for the CPU while DMAEN is live.
+        assert_eq!(r(&sys, 0x10) & 0xFF, 0xA0, "DMA beat reads reg0");
+        assert_eq!(r(&sys, 0x14) & (1 << 6), 0, "refill pull does not post RXNE under DMAEN");
+        // DMAEN cleared: CPU posting restored (suppression is keyed on
+        // the live bit, not a latch).
+        w(&sys, 0x04, (1 << 10) | (1 << 9));
+        assert_eq!(r(&sys, 0x10) & 0xFF, 0xA1, "CPU read returns reg1");
+        assert_ne!(r(&sys, 0x14) & (1 << 6), 0, "RXNE posts again with DMAEN off");
+        w(&sys, 0x00, 1 | (1 << 9)); // STOP
+    }
+
+    // CubeF4 I2C_TwoBoards_ComPolling is a 10-bit master (0x30F):
+    // header-write byte (11110 A9 A8 0 = 0xF6) ACK sets ADD10 (SR1
+    // bit3) with ADDR still clear; the low address byte (0x0F) is
+    // consumed (ACK -> ADDR), never delivered as data; data bytes
+    // then land at the device. Header-read (0xF7) after a restart
+    // ACK sets ADDR and the slave transmits.
+    #[test]
+    fn classic_10bit_header_add10_low_byte_then_data() {
+        use crate::ext_devices::i2c_regfile::{I2cRegFile, I2cRegFileConfig};
+        use std::rc::Rc;
+        let dev = Rc::new(std::cell::RefCell::new(I2cRegFile::new(I2cRegFileConfig {
+            peripheral: "I2C1".into(),
+            // Header-derived registry key: (0xF6 >> 1) & 0x7F = 0x7B
+            // (11110xxR is the reserved 10-bit header prefix range,
+            // so no legit 7-bit slave owns this key).
+            address: 0x7B,
+            size: 32,
+            init: vec![0; 32],
+            clear_on_read: vec![],
+            ptr_bytes: 1,
+        })));
+        let mut ext = crate::ext_devices::ExtDevices::default();
+        ext.i2c_regfiles.push(dev.clone());
+        let sys = crate::system::test_system_with(&ext);
+        w(&sys, 0x00, 1); // PE on (HAL init order: PE before START)
+        w(&sys, 0x00, 1 | (1 << 8)); // START
+        w(&sys, 0x10, 0xF6); // 10-bit header write (0x30F)
+        let sr1 = r(&sys, 0x14);
+        assert_ne!(sr1 & (1 << 3), 0, "ADD10 set on header ACK, SR1={sr1:#X}");
+        assert_eq!(sr1 & (1 << 1), 0, "ADDR still clear until low byte, SR1={sr1:#X}");
+        let _ = r(&sys, 0x18); // SR1+SR2 sequence clears ADD10
+        w(&sys, 0x10, 0x0F); // low address byte
+        assert_ne!(r(&sys, 0x14) & (1 << 1), 0, "ADDR set after low byte ACK");
+        let _ = r(&sys, 0x18); // activate -> TXE
+        w(&sys, 0x10, 0x05); // ptr byte
+        w(&sys, 0x10, 0xAB); // data -> regs[5]
+        w(&sys, 0x00, 1 | (1 << 9)); // STOP
+        {
+            let d = dev.borrow();
+            assert_eq!(d.get(5), 0xAB, "data landed at ptr 5 (low byte consumed, not delivered)");
+            assert_eq!(d.get(0x0F), 0x00, "low byte 0x0F never became a data/ptr byte");
+        }
+        // Pointer-set write (header + low byte + ptr byte only), the
+        // HAL_Mem_Read shape: rewinds the regfile pointer to 5.
+        w(&sys, 0x00, 1 | (1 << 8)); // START
+        w(&sys, 0x10, 0xF6); // header write
+        w(&sys, 0x10, 0x0F); // low byte
+        let _ = r(&sys, 0x14);
+        let _ = r(&sys, 0x18); // activate
+        w(&sys, 0x10, 0x05); // ptr byte
+        w(&sys, 0x00, 1 | (1 << 9)); // STOP
+        // Read phase: RESTART + header-read -> ADDR -> byte from ptr.
+        w(&sys, 0x00, 1 | (1 << 8)); // START
+        w(&sys, 0x10, 0xF7); // 10-bit header read
+        assert_ne!(r(&sys, 0x14) & (1 << 1), 0, "ADDR set on header-read ACK");
+        let _ = r(&sys, 0x18); // activate (prefetched byte0)
+        w(&sys, 0x00, 1 | (1 << 9)); // STOP (POS not set; byte already in DR)
+        assert_eq!(r(&sys, 0x10) & 0xFF, 0xAB, "slave returns regs[ptr] on header-read");
     }
 }

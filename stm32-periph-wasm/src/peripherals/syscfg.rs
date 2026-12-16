@@ -89,6 +89,14 @@ pub struct Syscfg {
     /// F0 packed COMP halves (stored masked; OUT composed on read).
     comp_f0: [u32; 2],
     comp_f0_out: [bool; 2],
+    /// STM32L0 SYSCFG_COMP layout flip (SVD-content detection: the
+    /// SYSCFG_COMP block carries full-word COMP1_CSR@0x18 /
+    /// COMP2_CSR@0x1C registers — NOT the F0 packed word. Distinct
+    /// from f0_layout by register name (COMP1_CSR vs COMP_CSR)).
+    l0_layout: bool,
+    /// L0 COMP CSR words (stored masked; VALUE@30 composed on read).
+    comp_l0: [u32; 2],
+    comp_l0_out: [bool; 2],
     /// OPAMP1..4 CSR config words.
     opamp_csr: [u32; 4],
 }
@@ -178,6 +186,7 @@ impl Default for Syscfg {
                f3_layout: false, cfgr1: 0, rcr: 0, cfgr2: 0, cfgr3: 0,
                cfgr4: 0, comp_csr: [0; 7], comp_out: [false; 7],
                f0_layout: false, comp_f0: [0; 2], comp_f0_out: [false; 2],
+               l0_layout: false, comp_l0: [0; 2], comp_l0_out: [false; 2],
                opamp_csr: [0; 4] }
     }
 }
@@ -211,6 +220,76 @@ impl Syscfg {
     /// F0 SYSCFG_COMP flip (mod.rs: the SYSCFG_COMP peripheral name).
     pub fn set_f0_layout(&mut self, v: bool) { self.f0_layout = v; }
     pub fn f0_layout(&self) -> bool { self.f0_layout }
+
+    /// L0 SYSCFG_COMP flip (mod.rs: SYSCFG_COMP carrying COMP1_CSR).
+    pub fn set_l0_layout(&mut self, v: bool) { self.l0_layout = v; }
+    pub fn l0_layout(&self) -> bool { self.l0_layout }
+
+    /// L0 COMP CSR masks (stm32l052.svd fields).
+    fn l0_mask(i: usize) -> u32 {
+        if i == 0 {
+            // COMP1_CSR: EN0 INNSEL[5:4] WM8 LPTIMIN1@12 POL@15 LOCK@31
+            (1 << 0) | (0x3 << 4) | (1 << 8) | (1 << 12) | (1 << 15) | (1 << 31)
+        } else {
+            // COMP2_CSR: EN0 SPEED@3 INNSEL[6:4] INPSEL[10:8]
+            // LPTIMIN1@12 LPTIMIN2@13 POL@15 LOCK@31
+            (1 << 0) | (1 << 3) | (0x7 << 4) | (0x7 << 8) | (1 << 12) | (1 << 13)
+                | (1 << 15) | (1 << 31)
+        }
+    }
+
+    /// L0 evaluate (stm32l0xx_ll_comp.h pin tables): COMP1 plus is
+    /// fixed PA1; COMP1 minus INNSEL[1:0]: 0=VREFINT (assumption),
+    /// 1=PA0, 2=DAC_OUT1, 3=DAC_OUT2. COMP2 plus INPSEL[2:0]:
+    /// 0=PA3 1=PB4 2=PA5 3=PB6 4=PB7 5=PA7; COMP2 minus INNSEL[2:0]:
+    /// 0=VREFINT, 1=PA2, 2=DAC_OUT1, 3=DAC_OUT2, 4/5/6=VREFINT
+    /// fractions (assumption), 7=PB3. VALUE@30 = raw ^ POLARITY@15
+    /// when EN. COMP1 WM (window mode) and EXTI delivery are
+    /// documented stores (F0 evaluate precedent).
+    fn evaluate_l0(&mut self, sys: &System) {
+        for i in 0..2 {
+            let csr = self.comp_l0[i];
+            let v = if csr & 1 == 0 {
+                false
+            } else {
+                let plus = if i == 0 {
+                    Some(Self::pin_level(sys, 0, 1)) // PA1 fixed
+                } else {
+                    match (csr >> 8) & 7 {
+                        0 => Some(Self::pin_level(sys, 0, 3)), // PA3
+                        1 => Some(Self::pin_level(sys, 1, 4)), // PB4
+                        2 => Some(Self::pin_level(sys, 0, 5)), // PA5
+                        3 => Some(Self::pin_level(sys, 1, 6)), // PB6
+                        4 => Some(Self::pin_level(sys, 1, 7)), // PB7
+                        5 => Some(Self::pin_level(sys, 0, 7)), // PA7
+                        _ => None,
+                    }
+                };
+                let minus = if i == 0 {
+                    match (csr >> 4) & 3 {
+                        1 => Some(Self::pin_level(sys, 0, 0)), // PA0
+                        2 => crate::peripherals::dac::dac_out1_level(),
+                        3 => crate::peripherals::dac::dac_out2_level(),
+                        _ => None, // VREFINT: no model source
+                    }
+                } else {
+                    match (csr >> 4) & 7 {
+                        1 => Some(Self::pin_level(sys, 0, 2)), // PA2
+                        2 => crate::peripherals::dac::dac_out1_level(),
+                        3 => crate::peripherals::dac::dac_out2_level(),
+                        7 => Some(Self::pin_level(sys, 1, 3)), // PB3
+                        _ => None, // VREFINT fractions: assumption
+                    }
+                };
+                let raw = match (plus, minus) {
+                    (Some(p), Some(m)) => p > m,
+                    _ => false,
+                };
+                raw ^ ((csr >> 15) & 1 != 0)
+            };
+            self.comp_l0_out[i] = v;
+        }
+    }
 
     /// F0 COMP half masks (CMSIS stm32f072xb.h COMP_CSR positions):
     /// COMP1 has SW1@1 (plus = DAC_OUT1 switch), COMP2 has MODE@2:1
@@ -465,6 +544,16 @@ impl Peripheral for Syscfg {
                 self.cmpc_read = true;
                 v
             }
+            // L0 full-word COMP CSRs (+0x18/+0x1C): live-evaluate,
+            // VALUE@30 composed on read.
+            0x18 if self.l0_layout => {
+                self.evaluate_l0(sys);
+                self.comp_l0[0] | ((self.comp_l0_out[0] as u32) << 30)
+            }
+            0x1C if self.l0_layout => {
+                self.evaluate_l0(sys);
+                self.comp_l0[1] | ((self.comp_l0_out[1] as u32) << 30)
+            }
             // F0 packed COMP_CSR (+0x1C): live-evaluate, then compose
             // halves with OUT bits @14 (COMP1) / @30 (COMP2).
             0x1C if self.f0_layout => {
@@ -541,6 +630,19 @@ impl Peripheral for Syscfg {
             0x10 => self.exticr[2] = value,
             0x14 => self.exticr[3] = value,
             0x20 => self.cmpc_read = false,
+            // L0 COMP CSRs: LOCK (bit31) freezes writes until reset.
+            0x18 if self.l0_layout => {
+                if self.comp_l0[0] & (1 << 31) == 0 {
+                    self.comp_l0[0] = value & Self::l0_mask(0);
+                }
+                self.evaluate_l0(sys);
+            }
+            0x1C if self.l0_layout => {
+                if self.comp_l0[1] & (1 << 31) == 0 {
+                    self.comp_l0[1] = value & Self::l0_mask(1);
+                }
+                self.evaluate_l0(sys);
+            }
             // F0 packed COMP_CSR: per-half LOCK (bit15 of the half)
             // freezes that half's writes until reset.
             0x1C if self.f0_layout => {

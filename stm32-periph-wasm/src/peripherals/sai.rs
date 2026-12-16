@@ -14,14 +14,81 @@ pub const SAI4_IRQ: i32 = 146; // H743 SVD SAI4 interrupt
 struct SaiBlock {
     cr1: u32, cr2: u32, frcr: u32, slotr: u32,
     im: u32, sr: u32, clrfr: u32, dr: u32,
+    /// Set on any CR1 write: arms the DS decode (see ds_bits).
+    ds_programmed: bool,
 }
 
 impl SaiBlock {
+    /// Effective data size in bits (RM0090 §29.6: CR1 DS[2:0] at
+    /// bits7:5 — 010=8, 011=10, 100=16, 101=20, 110=24, 111=32;
+    /// 000/001 are "not used" and fall back to 16).
+    ///
+    /// Compat shim (§225 MDMA precedent): an UNWRITTEN CR1 keeps the
+    /// pre-existing 16-bit stream. The silicon reset value 0x40 reads
+    /// DS=010 (8-bit), but every pre-existing pin/guest streams
+    /// 16-bit samples at reset config (RM: DS must be configured
+    /// while disabled; no guest can depend on the reset field).
+    /// Any explicit CR1 write arms the silicon decode.
+    fn ds_bits(&self) -> u32 {
+        if !self.ds_programmed {
+            return 16;
+        }
+        match (self.cr1 >> 5) & 0x7 {
+            2 => 8,
+            3 => 10,
+            4 => 16,
+            5 => 20,
+            6 => 24,
+            7 => 32,
+            _ => 16,
+        }
+    }
+
+    fn ds_mask(&self) -> u32 {
+        let ds = self.ds_bits();
+        if ds >= 32 { u32::MAX } else { (1u32 << ds) - 1 }
+    }
+
+    /// Place a host PCM16 sample into the DS-bit data field
+    /// (right-aligned in DR, §29.10), amplitude-preserving:
+    /// sample << (DS-16) for DS>=16, arithmetic >> below.
+    fn data_from_pcm(&self, s: i16) -> u32 {
+        let ds = self.ds_bits();
+        let v = s as i32;
+        let placed = if ds > 16 {
+            v << (ds - 16)
+        } else if ds < 16 {
+            v >> (16 - ds)
+        } else {
+            v
+        };
+        placed as u32 & self.ds_mask()
+    }
+
+    /// Derive the 16-bit PCM capture sample from a guest DR write:
+    /// the DS-bit data (right-aligned) sign-extended to i32, then
+    /// scaled to 16-bit (>> (DS-16) above 16, << below).
+    fn pcm_from_data(&self, value: u32) -> u16 {
+        let ds = self.ds_bits();
+        if ds == 16 {
+            return value as u16;
+        }
+        let data = value & self.ds_mask();
+        // Sign-extend the DS-bit field to i32 (ds<32; ds==32 is raw).
+        let v = if ds >= 32 {
+            data as i32
+        } else {
+            ((data << (32 - ds)) as i32) >> (32 - ds)
+        };
+        let pcm = if ds > 16 { v >> (ds - 16) } else { v << (16 - ds) };
+        pcm as u16
+    }
+
     fn read(&mut self, sys: &System, offset: u32, irq: i32) -> u32 {
         if offset == 0x1C {
             let v = crate::system::audio_source_next()
-                .map(|s| s as u32 & 0xFFFF)
-                .unwrap_or(self.dr);
+                .map(|s| self.data_from_pcm(s))
+                .unwrap_or_else(|| self.dr & self.ds_mask());
             self.sr = 0x08;
             self.fire_interrupts(sys, irq);
             v
@@ -41,7 +108,10 @@ impl SaiBlock {
 
     fn write(&mut self, sys: &System, offset: u32, value: u32, irq: i32) {
         match offset {
-            0x00 => self.cr1 = value & 0x3F3F_FFFF,
+            0x00 => {
+                self.cr1 = value & 0x3F3F_FFFF;
+                self.ds_programmed = true;
+            }
             0x04 => self.cr2 = value & 0x7FFF,
             0x08 => self.frcr = value & 0x7_FFFF,
             0x0C => self.slotr = value & 0x1F_FFFF,
@@ -53,7 +123,10 @@ impl SaiBlock {
             }
             0x1C => {
                 self.dr = value;
-                crate::system::audio_capture_push(value as u16);
+                // Capture = PCM16 scaled from the DS-bit data field
+                // (right-aligned in DR; identity at DS=16).
+                let pcm = self.pcm_from_data(value);
+                crate::system::audio_capture_push(pcm);
                 self.sr = 0x13;
                 self.fire_interrupts(sys, irq);
             }
@@ -181,5 +254,109 @@ mod tests {
         assert!(Sai::new("SAI3").is_some(), "SAI3 H7 claim");
         assert!(Sai::new("SAI4").is_some(), "SAI4 H7 claim");
         assert!(Sai::new("SAI2ext").is_none(), "exact-name claim");
+    }
+
+    // ── SAI data-size transforms (RM0090 §29.6/§29.8/§29.10) ──────────
+    // DS (CR1 bits7:5): 010=8, 011=10, 100=16, 101=20, 110=24, 111=32.
+    // DR data is RIGHT-aligned in the DS field (§29.10) for every
+    // protocol: MSB/Philips vs LSB justification on the wire is the
+    // FBOFF slot offset (§29.8), never a DR shift. The 16-bit host
+    // stream scales to DS (RX: sample << (DS-16); TX capture: data
+    // >> (DS-16), arithmetic) so amplitude is preserved.
+    // Compat shim (§225 MDMA precedent): an UNWRITTEN CR1 keeps the
+    // pre-existing 16-bit stream (reset DS field reads 010=8-bit, but
+    // every pre-existing pin/guest streams 16-bit at reset config);
+    // any explicit CR1 write arms the DS decode.
+    fn wav16(samples: &[i16]) -> Vec<u8> {
+        let data_len = samples.len() * 2;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes());
+        w.extend_from_slice(&88200u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for s in samples { w.extend_from_slice(&s.to_le_bytes()); }
+        w
+    }
+
+    #[test]
+    fn sai_frame_ds_transforms_block_a() {
+        let sys = crate::system::test_dummy_system();
+        let mk = || {
+            crate::system::audio_clear();
+            Sai::new("SAI1").unwrap()
+        };
+        // Legacy reset config (CR1 never written): 16-bit identity.
+        {
+            let mut p = mk();
+            p.write(&sys, 0x20, 0xBEEF); // block A DR
+            assert_eq!(crate::system::audio_take_capture(), vec![0xBEEFu16],
+                "SAI reset-config TX identity (pre-existing path)");
+        }
+        // DS=16 programmed (100<<5): identity both ways.
+        {
+            let mut p = mk();
+            p.write(&sys, 0x04, 4 << 5); // ACR1 DS=16
+            p.write(&sys, 0x20, 0xBEEF);
+            assert_eq!(crate::system::audio_take_capture(), vec![0xBEEFu16],
+                "SAI DS16 TX identity");
+            assert!(crate::system::audio_load_wav(&wav16(&[-1])).is_ok());
+            assert_eq!(p.read(&sys, 0x20), 0x0000_FFFF, "SAI DS16 RX = sample");
+        }
+        // DS=24 (110<<5): TX data24 0x3478AE -> PCM 0x3478; RX sample
+        // 0x3478 -> DR 0x347800 (right-aligned data24 = sample<<8).
+        {
+            let mut p = mk();
+            p.write(&sys, 0x04, 6 << 5);
+            p.write(&sys, 0x20, 0x3478AE);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x3478u16],
+                "SAI DS24 TX capture = data24>>8");
+            assert!(crate::system::audio_load_wav(&wav16(&[0x3478])).is_ok());
+            assert_eq!(p.read(&sys, 0x20), 0x0034_7800, "SAI DS24 RX right-aligned");
+        }
+        // DS=24 + SLOTSZ=32 + FBOFF=8 (slot32-data24): wire LSB-justified
+        // (§29.8 Fig.288) — DR placement UNCHANGED (right-aligned law).
+        {
+            let mut p = mk();
+            p.write(&sys, 0x04, 6 << 5);
+            p.write(&sys, 0x10, (2 << 6) | 8); // SLOTR: SLOTSZ=32b, FBOFF=8
+            assert!(crate::system::audio_load_wav(&wav16(&[0x3478])).is_ok());
+            assert_eq!(p.read(&sys, 0x20), 0x0034_7800,
+                "SAI DS24 FBOFF=8 RX still right-aligned (wire-only offset)");
+            p.write(&sys, 0x20, 0x3478AE);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x3478u16],
+                "SAI DS24 FBOFF=8 TX capture unchanged");
+        }
+        // DS=32 (111<<5): TX 0x12345678 -> PCM top16; RX -> sample<<16.
+        {
+            let mut p = mk();
+            p.write(&sys, 0x04, 7 << 5);
+            p.write(&sys, 0x20, 0x1234_5678);
+            assert_eq!(crate::system::audio_take_capture(), vec![0x1234u16],
+                "SAI DS32 TX capture = data>>16");
+            assert!(crate::system::audio_load_wav(&wav16(&[0x1234])).is_ok());
+            assert_eq!(p.read(&sys, 0x20), 0x1234_0000, "SAI DS32 RX = sample<<16");
+        }
+        // DS=8 (010<<5): TX data byte sign-extends <<8; RX truncates
+        // arithmetically (0x1234 -> 0x12).
+        {
+            let mut p = mk();
+            p.write(&sys, 0x04, 2 << 5);
+            p.write(&sys, 0x20, 0xEF); // -17 as i8
+            assert_eq!(crate::system::audio_take_capture(), vec![0xEF00u16],
+                "SAI DS8 TX capture sign-extends to PCM16");
+            assert!(crate::system::audio_load_wav(&wav16(&[0x1234, -1])).is_ok());
+            assert_eq!(p.read(&sys, 0x20), 0x12, "SAI DS8 RX = 0x1234>>8");
+            assert_eq!(p.read(&sys, 0x20), 0xFF, "SAI DS8 RX = -1>>8 (sign)");
+        }
+        crate::system::audio_clear();
     }
 }

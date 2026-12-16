@@ -594,7 +594,11 @@ impl Stream {
         };
         // ADC-DR pacing record (system.rs mark_dma_completed gate):
         // element count = bytes / PSIZE for peripheral-read streams.
-        if peripheral && dma_dir == crate::system::DmaDir::Read {
+        // Write-direction streams record too (elems unused there —
+        // the gate keys on ADC DR addresses only): mark_dma_completed
+        // needs the peri port for the SDIO TX DATAEND ordering gate
+        // (sdio.rs), whose streams are Write direction.
+        if peripheral {
             let elems = (size / p_size.max(1)) as u32;
             crate::system::set_dma_peri_info(
                 xfer.stream_idx, peri_addr, elems, xfer.clone());
