@@ -119,18 +119,24 @@ impl Code {
     pub fn i64_shr_u(&mut self) -> &mut Self { self.op(0x87) }
     pub fn i64_mul(&mut self) -> &mut Self { self.op(0x7E) }
     pub fn i64_const(&mut self, v: u64) -> &mut Self {
+        // Signed LEB128 (wasm i64.const semantics): the previous
+        // unsigned encoding decoded wrong whenever the final group's
+        // sign bit was set — kind>=4 return codes (4<<32) sign-extended
+        // to negative, so kind-4 exits read back as kind -4 in the
+        // driver and never took the IRQ-stop branch (latent until the
+        // latch delivery exit reused kind 4 in every block).
         self.code.push(0x42);
-        let mut x = v;
+        let mut x = v as i64;
         loop {
-            let mut c = (x & 0x7F) as u8;
-            x >>= 7;
-            if x != 0 {
-                c |= 0x80;
-            }
-            self.code.push(c);
-            if x == 0 {
+            let mut byte = (x & 0x7F) as u8;
+            x >>= 7; // arithmetic shift preserves sign
+            let sign_bit = byte & 0x40 != 0;
+            if (x == 0 && !sign_bit) || (x == -1 && sign_bit) {
+                self.code.push(byte);
                 break;
             }
+            byte |= 0x80;
+            self.code.push(byte);
         }
         self
     }

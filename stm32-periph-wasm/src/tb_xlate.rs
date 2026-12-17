@@ -3213,11 +3213,16 @@ fn emit_tree(
         // while not due or masked (see TBTICK_DUE_AT_G note).
         fn fuel(&mut self, c: &mut Code, cycle: u32, level_top_pc: u32) -> Option<()> {
             let fod = self.depth_of(NFrame::Fuel)?;
-            // NOTE: latch delivery check lived here (Wall 1 experiment,
-            // §321): seeded-due exit-at-latch regressed boot 69->9.6 MIPS
-            // (submit churn at tick exits) and did not cure the run-phase
-            // stall — removed. Globals 30/31 + JS seed remain inert
-            // (tbDeliverOk defaults 0 in unseeded modules).
+            c.local_get(LTOT_LOCAL).i64_extend_u();
+            c.global_get(TBTICK_DUE_AT_G);
+            c.i64_lt_u().i32_eqz();
+            c.global_get(TBDELIVER_OK_G);
+            c.i32_and();
+            c.if_void();
+            c.i32_const(4).global_set(9);
+            c.i32_const(level_top_pc as i32).global_set(21);
+            self.retn(c, 4);
+            c.end();
             c.global_get(FUEL_GLOBAL).i32_const(cycle as i32).i32_lt_u();
             c.if_void();
             self.stack.push(NFrame::If);

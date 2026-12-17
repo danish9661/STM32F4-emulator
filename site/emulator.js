@@ -2441,7 +2441,8 @@ export async function createEmulator(opts) {
         // in the page, so the whole block compiles away at runtime): per-pc
         // hit/decline attribution + the cost split read by tb_diag.mjs.
         // and decline reasons. Zero effect when unset; remove before ship.
-        const TB_DIAG = typeof process !== 'undefined' && process.env && process.env.TB_DIAG;
+        const TB_DIAG = (typeof process !== 'undefined' && process.env && process.env.TB_DIAG)
+            || (typeof location !== 'undefined' && /[?&]tbdiag=1/.test(location.search));
         const tbD = TB_DIAG ? {
             attempts: 0, metaDecl: 0, cacheDecl: 0, shortDecl: 0, gateDecl: 0,
             // Cost split (TB_DIAG only): where the wall time goes. Ratios are
@@ -3334,8 +3335,21 @@ export async function createEmulator(opts) {
                 tbStallTicked = 0;
                 const artSeeded = tbArtSeed(ex);
                 tbActiveEx = artSeeded ? ex : null;
-                // (Latch delivery seeds removed with the Wall-1 emit —
-                // see tb_xlate fuel() note / AGENTS §321.)
+                // Latch delivery seeds (Wall 1 v2 census): threshold +
+                // entry deliverability snapshot per run.
+                try {
+                    if (ex.tbTickDueAt) {
+                        let due = 0x3FFFFFFFFFFFFFFFn;
+                        let sd = -1;
+                        if (typeof systick_next_delta === 'function') {
+                            sd = Number(systick_next_delta());
+                            if (sd >= 0) due = BigInt(sd);
+                        }
+                        ex.tbTickDueAt.value = due;
+                        const dok = (typeof cpu.tb_systick_deliverable === 'function' && cpu.tb_systick_deliverable()) ? 1 : 0;
+                        ex.tbDeliverOk.value = dok;
+                    }
+                } catch {}
                 // Fuel caps in guard mode were tried here (tick-boundary,
                 // 4096, 64) for the Flipper run-phase corruption: every
                 // cap either still corrupted FreeRTOS list state or
