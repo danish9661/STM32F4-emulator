@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>Flipper Zero on an emulated STM32WB55 — in your browser</title>
+<link rel="icon" href="data:,">
+<meta name="description" content="The official Flipper Zero firmware 1.5.1 (CM4) running on an emulated STM32WB55RG in WebAssembly: live ST756x LCD, D-pad/OK/Back buttons wired to the real GPIOs, piezo speaker, vibration motor and battery peers.">
+<style>
+  :root { color-scheme: dark; }
+  html, body { min-height: 100%; }
+  body { background: #08080a; color: #ccc; font: 14px/1.4 monospace; margin: 0; padding: 0;
+         display: flex; flex-direction: column; box-sizing: border-box; }
+  #topbar { display: flex; align-items: center; gap: 8px 14px; padding: 6px 12px;
+            border-bottom: 1px solid #222; flex: none; flex-wrap: wrap; }
+  h1 { font-size: 15px; color: #f90; margin: 0; white-space: nowrap; }
+  #status { color: #8c8; white-space: nowrap; }
+  #status.error { color: #f66; }
+  #status.warn { color: #fc6; }
+  #stats { color: #8c8; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .btns { display: flex; gap: 6px; align-items: center; flex: none; margin-left: auto; }
+  button { background: #222; color: #ccc; border: 1px solid #444; padding: 3px 10px;
+           cursor: pointer; font: 12px monospace; border-radius: 3px; }
+  button:hover { background: #333; border-color: #666; }
+  button:active { background: #444; }
+  button[aria-pressed="true"] { background: #3a2c12; border-color: #f90; color: #fc6; }
+  /* ── device shell ("big UI"): the whole page is the physical Flipper ── */
+  #deviceWrap { flex: 1; display: flex; justify-content: center; align-items: flex-start;
+                padding: 18px 10px 8px; box-sizing: border-box; }
+  #device { width: min(560px, 96vw); background: linear-gradient(180deg, #1d1f24 0%, #131419 100%);
+            border: 1px solid #33363f; border-radius: 30px; padding: 18px 20px 20px;
+            box-shadow: 0 18px 50px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.06); }
+  #deviceName { display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+                color: #e8e8e8; font-weight: bold; letter-spacing: .06em; margin-bottom: 4px; }
+  #deviceName .orange { color: #ff8c1a; }
+  #deviceSub { color: #777; font-size: 11px; margin-bottom: 12px; }
+  #lcdBezel { background: #050505; border: 1px solid #000; border-radius: 14px; padding: 14px;
+              box-shadow: inset 0 0 0 1px #1c1c1c; }
+  canvas#screen { display: block; width: 100%; height: auto; aspect-ratio: 2 / 1;
+                  image-rendering: pixelated; image-rendering: crisp-edges;
+                  background: #b7c0a4; border-radius: 4px; }
+  #lcdMeta { display: flex; justify-content: space-between; color: #666; font-size: 11px; margin-top: 8px; }
+  /* controls: Back (left) · D-pad cross with centre OK · vibro/speaker (right) */
+  #controls { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-top: 18px; }
+  .ctlCol { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 10px; min-width: 0; }
+  .keybtn { touch-action: none; user-select: none; -webkit-user-select: none;
+            -webkit-tap-highlight-color: transparent; cursor: pointer;
+            background: #26282f; color: #ddd; border: 1px solid #3c3f49;
+            box-shadow: 0 3px 0 #0b0b0d, inset 0 1px 0 rgba(255,255,255,.08); }
+  .keybtn:active, .keybtn.on { background: #3a2c12; border-color: #f90; color: #fc6;
+                               box-shadow: 0 1px 0 #0b0b0d; transform: translateY(2px); }
+  #btn-back { width: 84px; height: 44px; border-radius: 22px; font-size: 13px; }
+  #dpad { display: grid; grid-template-columns: repeat(3, 56px); grid-template-rows: repeat(3, 56px);
+          gap: 4px; }
+  #dpad .keybtn { width: 56px; height: 56px; font-size: 19px; }
+  #dpad .corner { background: transparent; border: none; box-shadow: none; cursor: default; }
+  #btn-ok { border-radius: 50%; border-color: #6b4a1f; color: #ffb35c; font-weight: bold; }
+  #grille { color: #3d4048; letter-spacing: 4px; font-size: 12px; line-height: 1.1; text-align: center; }
+  .indRow { display: flex; gap: 14px; align-items: center; color: #999; font-size: 11px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #333;
+         border: 1px solid #111; vertical-align: -1px; margin-right: 5px; }
+  .dot.on-green { background: #4f4; box-shadow: 0 0 8px #4f4; }
+  .dot.on-orange { background: #f90; box-shadow: 0 0 8px #f90; }
+  #battInfo { margin-top: 14px; border-top: 1px solid #26282f; padding-top: 10px;
+              display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px;
+              color: #9a9; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #battBarWrap { display: inline-block; width: 110px; height: 10px; border: 1px solid #555; border-radius: 2px; align-self: center; vertical-align: middle; }
+  #battBar { display: block; height: 100%; width: 75%; background: #6c6; }
+  #guide { flex: none; border-top: 1px solid #222; padding: 5px 12px; font-size: 12px;
+           color: #999; display: flex; flex-wrap: wrap; gap: 3px 22px; line-height: 1.5; }
+  #guide b { color: #eee; }
+  pre#uart { height: 92px; overflow-y: auto; background: #000; border-top: 1px solid #222;
+             padding: 4px 12px; margin: 0; white-space: pre-wrap; font-size: 12px; flex: none; }
+  body.nolog pre#uart { display: none; }
+  body.noguide #guide { display: none; }
+  #screenWrap:fullscreen { background: #08080a; display: flex; align-items: center; justify-content: center; }
+  #screenWrap:fullscreen #device { width: min(640px, 96vw); }
+  @media (max-width: 480px) {
+    #dpad { grid-template-columns: repeat(3, 48px); grid-template-rows: repeat(3, 48px); }
+    #dpad .keybtn { width: 48px; height: 48px; }
+    h1 { font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <h1>FLIPPER ZERO — STM32WB55 emulator</h1>
+  <a href="index.html" style="color:#8c8;font-size:12px;">⌂ Home</a>
+  <a href="console.html" style="color:#8c8;font-size:12px;">Console</a>
+  <div id="status">booting…</div>
+  <div id="stats">—</div>
+  <div class="btns">
+    <button id="btnReset" title="Reboot the device (reloads the page)">Reset</button>
+    <button id="btnPause" title="Pause/resume emulation">Pause</button>
+    <button id="btnFull" title="Fullscreen the device (Esc to exit)">Fullscreen</button>
+    <button id="btnSound" aria-pressed="true" title="Piezo speaker on/off (starts on first key/button press)">Sound: On</button>
+    <button id="btnLog" title="Show/hide the UART log and control guide">Hide log</button>
+    <button id="btnClear" title="Clear the UART log">Clear</button>
+  </div>
+</div>
+
+<div id="screenWrap">
+  <div id="device">
+    <div id="deviceName"><span>FLIPPER <span class="orange">ZERO</span></span><span id="clockLed" title="guest running clock"><span class="dot" id="runDot"></span></span></div>
+    <div id="deviceSub">official firmware 1.5.1 (CM4) · STM32WB55RG @ 64 MHz · ST756x LCD 128×64 · peers: BQ27220 gauge · BQ25896 charger · CC1101 Sub-GHz</div>
+    <div id="lcdBezel">
+      <!-- Backing store is the native LCD size (128x64); CSS scales it up. -->
+      <canvas id="screen" width="128" height="64"></canvas>
+      <div id="lcdMeta"><span id="lcdFrames">LCD frames: 0</span><span id="speakerInfo">speaker: —</span></div>
+    </div>
+    <div id="controls">
+      <div class="ctlCol">
+        <button class="keybtn" id="btn-back" data-key="back" title="Back (PC13)">⤺ Back</button>
+        <div class="indRow"><span><span class="dot" id="vibroDot"></span>vibro</span></div>
+      </div>
+      <div class="ctlCol">
+        <div id="dpad" role="group" aria-label="D-pad">
+          <span class="corner"></span>
+          <button class="keybtn" id="btn-up" data-key="up" title="Up (PB10)">▲</button>
+          <span class="corner"></span>
+          <button class="keybtn" id="btn-left" data-key="left" title="Left (PB11)">◀</button>
+          <button class="keybtn" id="btn-ok" data-key="ok" title="OK (PH3)">OK</button>
+          <button class="keybtn" id="btn-right" data-key="right" title="Right (PB12)">▶</button>
+          <span class="corner"></span>
+          <button class="keybtn" id="btn-down" data-key="down" title="Down (PC6)">▼</button>
+          <span class="corner"></span>
+        </div>
+      </div>
+      <div class="ctlCol">
+        <div id="grille">• • •<br>• • •<br>• • •</div>
+        <div class="indRow"><span><span class="dot" id="chargeDot"></span>charge</span></div>
+      </div>
+    </div>
+    <div id="battInfo">
+      <span id="battText">battery: —</span>
+      <span id="battBarWrap"><span id="battBar"></span></span>
+      <span id="gaugeText">gauge: —</span>
+    </div>
+  </div>
+</div>
+
+<div id="guide">
+  <span><b>D-pad</b>: arrow keys or on-screen · <b>OK</b>: Enter · <b>Back</b>: Backspace / Esc</span>
+  <span>Buttons are wired to the real guest GPIOs (active-low, pull-up idle)</span>
+  <span>Speaker beeps start after the first press (browser audio unlock)</span>
+</div>
+<pre id="uart"></pre>
+
+<!-- Main-thread driver (chunked setTimeout/rAF slices keep the UI live).
+     Bump ?v= on every flipper.js edit: module scripts cache hard. -->
+<script type="module" src="flipper.js?v=4"></script>
+</body>
+</html>

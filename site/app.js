@@ -2,7 +2,7 @@
 // Preset + custom (.bin/.hex/.elf/.map) firmware loading, Run/Stop/Reset,
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=322';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=323';
 import { createEmulator } from './emulator.js?v=75';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
@@ -769,7 +769,7 @@ const bootWorker = async (id) => {
     setStatus('booting (worker)…', 'stop');
     let svdXml = '';
     try {
-        svdXml = await fetch('vendor/' + board.svd + '?v=322').then((r) => r.text());
+        svdXml = await fetch('vendor/' + board.svd + '?v=323').then((r) => r.text());
     } catch (e) { setStatus('boot: SVD fetch failed', 'err'); return false; }
     if (id !== session) return false;
     try { if (emuWorker) emuWorker.terminate(); } catch {}
@@ -945,7 +945,7 @@ const boot = async () => {
         // NOTE (VENDOR_V): vendor asset versions (?v=165) must be bumped together
         // after every wasm-pack rebuild, or browsers keep the stale model.
         const { key: boardKey, board } = boardForSelection(image.name, boardSelectEl ? boardSelectEl.value : 'all');
-        const svdXml = await fetch('vendor/' + board.svd + '?v=322').then((r) => r.text());
+        const svdXml = await fetch('vendor/' + board.svd + '?v=323').then((r) => r.text());
         if (id !== session) return;
 
         netsim = gw.connected ? null : createNetSim();
@@ -974,7 +974,7 @@ const boot = async () => {
             ram_size: board.ram_size,
             flash_base: board.flash_base || null,
             vector_table: board.flash_base || 0x08000000,
-            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=322',
+            wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=323',
             extra_mem: image.extraMem,
             extra_ram: board.extra_ram || [],
             fpDp: !!board.fp_dp, strictCm3: !!board.strict_cm3, strictCm0: !!board.strict_cm0, v8m: !!board.v8m, tz: !!board.tz,

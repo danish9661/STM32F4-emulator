@@ -7957,3 +7957,65 @@ at 2x). Matrix cells NOT edited (busyrows lane owns surgery):
 proposed F401CE pace1 ~84-class quiet / storm 60.3 measured,
 pace2 storm 68.7; F446RE pace1 59.7 / pace2 66.1 storm-measured.
 Nothing committed (ban).
+
+## 315. Flipper Zero demo page landed: full 1.5.1 CM4 boot + live LCD on WB55 map; WB55 SYSCFG_VREFBUF window defect blocks key EXTI (2026-12-16)
+
+New files only (`site/flipper.html` + `site/flipper.js` +
+`firmware/flipper_zero.bin`, official 1.5.1 full bin sha256
+5fcf348c…; no console/index/make_firmware edits, no shared-file
+?v= touches — imports emulator.js?v=75 + vendor ?v=322 as-is;
+test_versions PASS 26 refs/12 groups @v322). Device-shaped page
+(mirror of doom.html topbar/status/UART): live ST756x canvas from
+emu.st756x.fb, D-pad/OK/Back buttons, TIM16 speaker tap -> WebAudio,
+vibro PA8 poll, battery/charge from peers. Peers ported verbatim
+from `.pw-scratch/fwhunt5d2/probe_cc1101.mjs`: BQ27220 stateful
+gauge (26 DF commits, sealed, SOC75/3.84V/25C/1300mAh), BQ25896
+charger (87 writes), CC1101 SpiRegFile size64 SPI1/PD0 + GDO0 PA1
+02 6F drive, WB RNG 200k seed. Boot recipe (§247): step(200000)
+to Startup complete, step(1)x400000, then step(1000) bursts —
+with a new cadence refinement proven A/B in Chrome: boot slices
+must be ONE 200k step per UART check; batching 8 overshoots the
+Startup-complete point by up to 1.6M inst and re-enters the
+corrupted state (frames=1 blank through 1.2B inst) while 1-step
+slices boot clean (frames=4, Loader hooks + L1_Tv animation UART,
+shot_run/shot_ok PASS, zero pageerrors, system Chrome 154
+headless RAM-gated). Key GPIOs censused from ELF gpio_button_*
+structs {port,mask}: up PB10, down PC6, left PB11, right PB12,
+ok PH3, back PC13 (undriven IDR pullup bits match PB=0x5cc3/
+PC=0x3c42; PH3 reads 0 undriven); page drives idle-high/press-low
+(proven at IDR: PH=0x8 after drive). Speaker: TIM16_CH1/PB8
+(0x40014400) polled per slice — 1276 polls in diag2, AudioContext
+"running" after first press, zero guest beeps in boot/menu flows
+(CR1=0 idle throughout; counter proof per fallback).
+MODEL DEFECT (probe-verified, fix lane for parent): buttons do
+not reach the guest. Node discrimination (inputtest x4: both
+polarities, 12M-60M inst holds, early pulse in settle, fine
+re-window — fb hash frozen, InputSrv 0/1000 task samples) +
+minimal model test (exticrtest on blinky_wb55): WB55 SYSCFG is
+named SYSCFG_VREFBUF in the SVD and mod.rs:2210 enables the
+syscfg_base dispatch window only for SYSCFG/AFIO/SYSCFG_COMP/
+SYSCFG_COMP_OPAMP, so the window never points at 0x40010000 —
+guest CFGR1/EXTICR1-4 writes vanish (write 0x401 -> read 0),
+EXTI port routing stays port-A, key lines never fire, InputSrv
+blocks forever. C1IMR1/RTSR1/PR1 seats themselves work. Fix
+prescription: add "SYSCFG_VREFBUF" to the mod.rs:2210 window-name
+list (§210 precedent) + EXTICR-through-WB55-map pin; not landed
+here (brief bounded this lane to the 3 new files). Full record
+`.pw-scratch/flipperdemo/REPORT.md`. Nothing committed (ban).
+
+## 316. WB55 SYSCFG_VREFBUF dispatch window fixed (§315 defect): EXTICR routing live (2026-12-16)
+
+Parent fix lane for the §315 Flipper-demo defect. mod.rs window-name
+list gained "SYSCFG_VREFBUF" (WB55 combined SYSCFG+VREFBUF block):
+pre-fix the dispatch window never pointed at 0x40010000 on WB55 maps,
+EXTICR1-4 writes vanished (probe-verified 0x401 -> read 0) and key
+EXTI lines never routed off port A. Pin
+wb55_syscfg_vrefbuf_window_exticr_through_map (seat + EXTICR1/4 bus
+store through the stm32wb55xx map). Both wasm targets rebuilt
+(flock, LTO=off, wasm-opt -O4), 50 SVDs backup/restore cmp-identical,
+vendor v322->v323 (9 refs), test_versions PASS; test_blinky_f407g
+PASS. Flipper demo buttons need a Chrome re-verify on v323 bytes
+(guest IDR/drive proven §315; EXTI route now live in-model).
+Flight-lane partial files (boards.js/console.html/firmware.js/
+usbhost.js/make_firmware.mjs/betaflight bin) deliberately NOT in
+this commit — audit on resume. Nothing else committed here.

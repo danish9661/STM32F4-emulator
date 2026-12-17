@@ -2207,9 +2207,13 @@ impl Peripherals {
             // window block under their COMP-carrying names: without
             // them the window stayed disabled on F0x2/F303 maps and
             // EXTICR + COMP CSRs read 0 over the bus (wave-3 probe).
+            // SYSCFG_VREFBUF (WB55 combined block) is the same window
+            // again: without it WB55 EXTICR writes vanished and key
+            // EXTI lines never routed off port A (§315 flipperdemo).
             if name.as_str() == "SYSCFG" || name.as_str() == "AFIO"
                 || name.as_str() == "SYSCFG_COMP"
-                || name.as_str() == "SYSCFG_COMP_OPAMP" {
+                || name.as_str() == "SYSCFG_COMP_OPAMP"
+                || name.as_str() == "SYSCFG_VREFBUF" {
                 peripherals.syscfg_base = start;
                 seen_syscfg = true;
                 // F1 AFIO block: the named-field Syscfg speaks the
@@ -15546,6 +15550,23 @@ mod f0prove3_tests {
         sys.p.write(&sys, 0x4001_0030, 4, 1 | (2 << 16)); // COMP6 EN|HYST=2
         assert_eq!(sys.p.read(&sys, 0x4001_0030, 4), 1 | (2 << 16),
             "F303 COMP6_CSR still SYSCFG-window-served at +0x30");
+    }
+
+    // (4) WB55 SYSCFG_VREFBUF window (§315): the combined block's
+    // SVD name missed the dispatch-window list, so EXTICR writes
+    // vanished (probe-verified write 0x401 -> read 0) and key EXTI
+    // lines never routed off port A (Flipper buttons dead).
+    #[test]
+    fn wb55_syscfg_vrefbuf_window_exticr_through_map() {
+        let sys = seatfix2_sys_of(include_str!("../../../site/vendor/stm32wb55xx.svd"));
+        assert_eq!(sys.p.syscfg_base, 0x4001_0000,
+            "WB55 SYSCFG_VREFBUF dispatch window seated");
+        sys.p.write(&sys, 0x4001_0008, 4, 0x0401); // EXTICR1: EXTI1 -> port B
+        assert_eq!(sys.p.read(&sys, 0x4001_0008, 4), 0x0401,
+            "WB55 EXTICR1 store via bus");
+        sys.p.write(&sys, 0x4001_0014, 4, 0x3210); // EXTICR4
+        assert_eq!(sys.p.read(&sys, 0x4001_0014, 4), 0x3210,
+            "WB55 EXTICR4 store via bus");
     }
 }
 
