@@ -4045,7 +4045,16 @@ export async function createEmulator(opts) {
                 // While backed off (no translation happening), step native
                 // at the same 64K granularity as the tb-off path instead
                 // of 4K probe chunks — the chunking itself was measurable.
-                const chunk = Math.min(n - done, tbDeclines >= 200 ? 65536 : 4096);
+                // Decline-adaptive slicing (§322 census): after a decline,
+                // interp-step in SMALL slices probing for loop tops
+                // (callee loops sit ~100s of insts past fn entries the
+                // submits land on — a blind 4096 chunk overshoots them
+                // every call). Slice grows with consecutive declines
+                // (128/256/512 -> 4096, backoff >=200 unchanged) and
+                // resets on any hit, so never-translating stretches pay
+                // at most ~7 extra probes per hit-less burst segment.
+                const chunk = Math.min(n - done, tbDeclines >= 200 ? 65536
+                    : tbDeclines <= 1 ? 128 : tbDeclines <= 3 ? 256 : tbDeclines <= 7 ? 512 : 4096);
                 let c;
                 if (tbD) {
                     const _i0 = performance.now();

@@ -8427,3 +8427,48 @@ TB-MPU PASS, matrix filtered pass=60 fail=0, versions PASS
 (vendor v327, emulator v79, flipper v10; both targets rebuilt
 identical sha 0be1b396...). NOT committed (parent holds).
 
+## 323. Driver-chunking lane: adaptive slicing neutral; run-phase stall is phase-class, acceptance not met (2026-12-17)
+
+Scratch .pw-scratch/tbdeliver/. Continuation on 491dc96 (parent
+swept the §322 latch/encoder fixes). Census first: run-state
+tbDiag (page, ?tbdiag=1 opt-in added to emulator.js TB_DIAG gate):
+attempts 8629, metaDecl 675, cacheDecl 27272, execCalls 8538,
+interpCalls 413793 (~400k = fine-window step(1)s), assistTop 7687,
+assistMid 233, entries 127 blocks ever. Decline tops unchanged:
+fn entries 0x8007ee4/0x8009b0a/0x801894c (~6-7k cached declines
+each) — submits land at fn entries, meta-decline (no loop),
+4096-chunk interp overshoots callee loops. PC hist at run state
+(step(1) sampling): boot poll block still dominates samples when
+busy; at stall, broad distribution (no tight spin this time —
+guest alive, GUI event path inert).
+
+Decline-adaptive slicing landed in tbRun (chunk 128/256/512 by
+consecutive declines since last hit, then 4096; >=200 backoff to
+65536 unchanged; resets on any hit): page sustain profile
+UNCHANGED (frames freeze at 8, presses inert, 4.7 MIPS flat) —
+overshoot was not the binding cost; guest state divergence from
+TB execution itself is. Latch checks (correct condition since
+§322) prevent the list-cycle corruption but the GUI still stalls
+within seconds of run-phase TB execution at every cadence tried
+(uncapped/tickbound/4096/64/sliced). Translator coverage census
+for completeness: emit_tree caps (<=2 sibling nests depth-1,
+<=1 call) are NOT what declines at the trio PCs (fn entries, no
+loop) — raising them would not move run-phase delivered rate;
+the limiter is driver landing + guest phase tolerance.
+
+Acceptance (>=64 MIPS every run sample, frames advancing,
+presses responsive, 2-min navigation): NOT met in any
+configuration (interp: frames advance at ~5 MIPS; TB+latch:
+frames freeze ~7-8 presses inert ~5 MIPS; TB uncapped: list
+corruption). flipper.js tb:false stands (only configuration
+with advancing frames). Slicing retained (bounded overhead,
+helps overshoot class generally; matrix spot pass=60 fail=0,
+tb suites 252 PASS incl. strict16 — the §322 census-counter
+window bug in the seed block was caught by strict16 hits=0 and
+stripped). No commit (parent holds); dirty: emulator.js
+(slicing + tbdiag URL opt-in), flipper.js (posture comment),
+this record. Reopen: delivery-exact needs per-insn-boundary
+delivery for ALL irq sources inside blocks (not just SysTick
+latch) plus coverage — a translator/driver co-design lane, not
+a cap tweak.
+

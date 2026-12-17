@@ -575,7 +575,7 @@ async function runPhases(firmware, token) {
       flash_size: 0x100000, ram_size: 0x40000,
       uart_addr: 0x48008000,
       enable_irqs: true,
-      tb: false, // interp: TB run-phase corruption/stall at every delivery regime tried (§319-322); admission serves node/other guests
+      tb: false, // interp: TB corrupts/stalls FreeRTOS run phase at every delivery regime tried (§319-323); admission serves node/other guests
       ext_devices: {
         i2cDevices: [gauge, charger],
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },
