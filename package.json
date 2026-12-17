@@ -59,7 +59,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/danish9661/stm32-emu.git"
+    "url": "git+https://github.com/danish9661/STM32-emulator.git"
   },
   "homepage": "https://danish9661.github.io/stm32-emu/",
   "bugs": {
