@@ -21,11 +21,14 @@
   #status.error { color: #f66; }
   #status.warn { color: #fc6; }
   #stats { color: #8c8; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #speed { font-size: 12px; font-weight: bold; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .btns { display: flex; gap: 6px; align-items: center; flex: none; margin-left: auto; }
   button { background: #222; color: #ccc; border: 1px solid #444; padding: 3px 10px;
            cursor: pointer; font: 12px monospace; border-radius: 3px; }
   button:hover { background: #333; border-color: #666; }
   button:active { background: #444; }
+  #fwSel { background: #222; color: #ccc; border: 1px solid #444; padding: 3px 6px;
+           font: 12px monospace; border-radius: 3px; max-width: 200px; cursor: pointer; }
   button[aria-pressed="true"] { background: #3a2c12; border-color: #f90; color: #fc6; }
   /* ── device shell ("big UI"): the whole page is the physical Flipper ── */
   #deviceWrap { flex: 1; display: flex; justify-content: center; align-items: flex-start;
@@ -91,8 +94,18 @@
   <a href="index.html" style="color:#8c8;font-size:12px;">⌂ Home</a>
   <a href="console.html" style="color:#8c8;font-size:12px;">Console</a>
   <div id="status">booting…</div>
+  <div id="speed" title="Delivered instruction throughput vs the real WB55 CM4 clock (64 MHz = 1.00× realtime)">— MIPS</div>
   <div id="stats">—</div>
   <div class="btns">
+    <label for="fwSel" title="Community builds are third-party software, not affiliated with Flipper Devices">Firmware</label>
+    <select id="fwSel" title="Choose firmware to run (switching reboots the device)">
+      <option value="official" selected>Official 1.5.1</option>
+      <option value="momentum">Momentum mntm-012</option>
+      <option value="unleashed">Unleashed unlshd-097</option>
+      <option value="rogue">RogueMaster RM1128</option>
+    </select>
+    <button id="btnFwUpload" title="Run your own firmware image (.bin raw flash image at 0x08000000, or .dfu)">Upload…</button>
+    <input type="file" id="fwFile" accept=".bin,.dfu" hidden>
     <button id="btnReset" title="Reboot the device (reloads the page)">Reset</button>
     <button id="btnPause" title="Pause/resume emulation">Pause</button>
     <button id="btnFull" title="Fullscreen the device (Esc to exit)">Fullscreen</button>
@@ -151,6 +164,6 @@
 
 <!-- Main-thread driver (chunked setTimeout/rAF slices keep the UI live).
      Bump ?v= on every flipper.js edit: module scripts cache hard. -->
-<script type="module" src="flipper.js?v=4"></script>
+<script type="module" src="flipper.js?v=7"></script>
 </body>
 </html>

@@ -27,8 +27,8 @@
 // Main-thread driver: stepping is chunked into setTimeout/rAF slices so
 // the page (buttons, LCD paint, UART log) stays responsive. No worker —
 // the peer handlers above are plain closures over emulator.js taps.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=323';
-import { createEmulator } from './emulator.js?v=75';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=324';
+import { createEmulator } from './emulator.js?v=76';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen');
@@ -192,6 +192,32 @@ let startupSeen = false;
 let fineDone = 0;
 const FINE_TOTAL = 400000;     // §247 post-boot fine window (step(1) count)
 const stats = { slices: 0, speakerPolls: 0, speakerChanges: 0, beeps: 0, vibroChanges: 0, presses: 0 };
+// Firmware picker: official + community builds ship as raw flash
+// images (DFU bundles converted at package time; see parseDfuToBin
+// for uploaded .dfu). Community builds are third-party software.
+const FIRMWARES = {
+  official: { label: 'Official 1.5.1', paths: ['../firmware/flipper_zero.bin', 'firmware/flipper_zero.bin'] },
+  momentum: { label: 'Momentum mntm-012', paths: ['../firmware/flipper_momentum.bin', 'firmware/flipper_momentum.bin'] },
+  unleashed: { label: 'Unleashed unlshd-097', paths: ['../firmware/flipper_unleashed.bin', 'firmware/flipper_unleashed.bin'] },
+  rogue: { label: 'RogueMaster RM1128', paths: ['../firmware/flipper_rogue.bin', 'firmware/flipper_rogue.bin'] },
+};
+let bootToken = 0; // stale-run guard: switching firmware bumps it; phase loops bail
+// Live delivered throughput vs the real device clock (WB55 CM4 @64 MHz:
+// 1.00x = realtime, >1 = faster than hardware, <1 = slow-motion).
+const REAL_MHZ = 64;
+let spdLastT = performance.now(), spdLastInst = 0, spdMips = 0;
+function tickSpeed() {
+  const now = performance.now(), dt = (now - spdLastT) / 1000;
+  if (dt < 0.25) return;
+  const inst = (instTotal - spdLastInst) / dt / 1e6;
+  spdMips = spdMips ? spdMips * 0.6 + inst * 0.4 : inst;
+  spdLastT = now; spdLastInst = instTotal;
+  const ratio = spdMips / REAL_MHZ, el = $('speed');
+  if (el) {
+    el.textContent = `${spdMips.toFixed(1)} MIPS · ${ratio.toFixed(2)}× real device (1× = ${REAL_MHZ} MIPS)`;
+    el.style.color = ratio >= 1 ? '#8c8' : ratio >= 0.5 ? '#fc6' : '#f66';
+  }
+}
 const speaker = { freq: 0, duty: 0, on: false };
 let vibroOn = false;
 
@@ -219,9 +245,14 @@ function drainUart() {
 // ── LCD: ST756x page framebuffer -> 128x64 canvas (bit0 = top of page) ──
 const LCD_ON = [26, 29, 24, 255];       // dark ink
 const LCD_OFF = [183, 192, 164, 255];   // pale LCD glass
+let lcdHash = -1;
 function paintLcd() {
   if (!emu || !emu.st756x) return;
   const fb = emu.st756x.fb;
+  let h = 0;
+  for (let i = 0; i < fb.length; i++) h = (h * 31 + fb[i]) | 0;
+  if (h === lcdHash) return;
+  lcdHash = h;
   const d = img.data;
   for (let y = 0; y < 64; y++) {
     const pageBase = (y >> 3) * 128;
@@ -475,28 +506,64 @@ function maybeTopUpRng() {
   } catch {}
 }
 
-async function boot() {
+let svdTextCache = null;
+// DfuSe (.dfu update image) -> raw flash bin. Flipper bundles use the
+// ST DfuSe container: 11B file prefix, per-target 274B prefix (element
+// count at +270 in Flipper's generated files), then (addr,size,data)
+// elements. Segments are rebased to the lowest address (the CM4 image
+// is one element at 0x08000000 in every bundle checked).
+function parseDfuToBin(raw) {
+  const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const sig = (o, n) => String.fromCharCode(...u8.slice(o, o + n));
+  if (u8.length < 300 || sig(0, 5) !== 'DfuSe') throw new Error('not a DFU image');
+  let off = 11;
+  const segs = [];
+  const ntargets = u8[10];
+  for (let t = 0; t < ntargets; t++) {
+    if (sig(off, 6) !== 'Target') throw new Error('bad DFU target header');
+    const nelem = dv.getUint32(off + 270, true);
+    off += 274;
+    for (let e = 0; e < nelem; e++) {
+      const addr = dv.getUint32(off, true), size = dv.getUint32(off + 4, true);
+      off += 8;
+      segs.push([addr, u8.slice(off, off + size)]);
+      off += size;
+    }
+  }
+  if (!segs.length) throw new Error('empty DFU image');
+  const base = Math.min(...segs.map((s) => s[0]));
+  const end = Math.max(...segs.map((s) => s[0] + s[1].length));
+  if (end - base > 0x100000) throw new Error('DFU image larger than 1MB flash');
+  const img = new Uint8Array(end - base);
+  for (const [a, b] of segs) img.set(b, a - base);
+  return img;
+}
+
+async function runPhases(firmware, token) {
   phase = 'load';
   setStatus('loading firmware + SVD…');
-  let firmware, svdXml;
+  let svdXml = svdTextCache;
   try {
-    [firmware, svdXml] = await Promise.all([
-      fetchFirst(['../firmware/flipper_zero.bin', 'firmware/flipper_zero.bin']),
-      fetch('vendor/stm32wb55xx.svd').then((r) => { if (!r.ok) throw new Error('SVD HTTP ' + r.status); return r.text(); }),
-    ]);
+    if (!svdXml) {
+      svdXml = await fetch('vendor/stm32wb55xx.svd').then((r) => { if (!r.ok) throw new Error('SVD HTTP ' + r.status); return r.text(); });
+      svdTextCache = svdXml;
+    }
   } catch (e) {
     phase = 'fault';
     setStatus('load failed: ' + e.message, 'error');
     appendUart('\n[flipper-demo] load failed: ' + e.message + '\n');
     return;
   }
+  if (token !== bootToken) return;
   try {
     emu = await createEmulator({
       firmware, bindings, svdXml, svdFile: 'stm32wb55xx.svd',
-      wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=323',
+      wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=324',
       flash_size: 0x100000, ram_size: 0x40000,
       uart_addr: 0x48008000,
       enable_irqs: true,
+      tb: false, // TB-under-MPU admission exists (node 4x) but blocks fault the fine window deterministically (delivery quantization, §317); interp boots clean
       ext_devices: {
         i2cDevices: [gauge, charger],
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },
@@ -510,6 +577,7 @@ async function boot() {
     appendUart('\n[flipper-demo] boot failed: ' + e.message + '\n');
     return;
   }
+  if (token !== bootToken) { try { emu.close(); } catch {} emu = null; return; }
   // CC1101 GDO0 low at start; buttons idle high (pull-up); vibro pin handle.
   try { bindings.gpio_set_input(0, 1, false); } catch {}
   for (const [name, [port, num]] of Object.entries(KEYPINS)) {
@@ -533,12 +601,14 @@ async function boot() {
   let bootInst = 0;
   while (!startupSeen) {
     await waitUnpaused();
+    if (token !== bootToken) return;
     const r = emu.step(200000);
     stepCount(r, 200000);
     bootInst += 200000;
     drainUart();
     stats.slices++;
     $('stats').textContent = `boot ${(bootInst / 1e6).toFixed(0)}M inst`;
+    tickSpeed();
     if (r && r.stopped) break;
     if (checkFault()) return;
     await yieldNow();
@@ -550,6 +620,7 @@ async function boot() {
   setStatus('post-boot fine window: step(1)…');
   while (fineDone < FINE_TOTAL) {
     await waitUnpaused();
+    if (token !== bootToken) return;
     const n = Math.min(4000, FINE_TOTAL - fineDone);
     for (let i = 0; i < n; i++) {
       const r = emu.step(1);
@@ -562,6 +633,7 @@ async function boot() {
     pollVibro();
     stats.slices++;
     $('stats').textContent = `fine ${fineDone}/${FINE_TOTAL} · frames ${emu.st756x ? emu.st756x.frame() : 0}`;
+    tickSpeed();
     if (checkFault()) return;
     await yieldNow();
   }
@@ -572,10 +644,11 @@ async function boot() {
   let lastStatsAt = performance.now(), lastInstSnap = instTotal, mips = 0;
   for (;;) {
     await waitUnpaused();
+    if (token !== bootToken) return;
     const t0 = performance.now();
     let guard = 0;
-    while (performance.now() - t0 < 32 && guard++ < 20000) {
-      const r = emu.step(1000);
+    while (performance.now() - t0 < 32 && guard++ < 100) {
+      const r = emu.step(100000);
       if (r && typeof r.instCount === 'number') instTotal = r.instCount;
       if (r && r.stopped) break;
     }
@@ -585,11 +658,12 @@ async function boot() {
     pollSpeaker();
     pollVibro();
     stats.slices++;
+    tickSpeed();
     const now = performance.now();
     if (now - lastStatsAt >= 1000) {
       mips = (instTotal - lastInstSnap) / ((now - lastStatsAt) / 1000) / 1e6;
       lastInstSnap = instTotal; lastStatsAt = now;
-      $('stats').textContent = `run ${mips.toFixed(1)} MIPS · frames ${emu.st756x ? emu.st756x.frame() : 0} · fb ${fbNonzero()}/1024 nz · ${(instTotal / 1e6).toFixed(1)}M inst`;
+      $('stats').textContent = `run ${mips.toFixed(1)} MIPS (${(mips / REAL_MHZ).toFixed(2)}× real) · frames ${emu.st756x ? emu.st756x.frame() : 0} · fb ${fbNonzero()}/1024 nz · ${(instTotal / 1e6).toFixed(1)}M inst`;
       $('lcdFrames').textContent = `LCD frames: ${emu.st756x ? emu.st756x.frame() : 0} · bytes ${emu.st756x ? emu.st756x.bytes() : 0}`;
       pollBattery();
     }
@@ -598,8 +672,67 @@ async function boot() {
   }
 }
 
-boot().catch((e) => {
+function startFirmware(firmware, label) {
+  const token = ++bootToken;
+  try { if (emu) emu.close(); } catch {}
+  emu = null;
+  startupSeen = false; fineDone = 0; instTotal = 0; uartBuf = ''; lcdHash = -1;
+  spdLastInst = 0; spdMips = 0; stats.slices = 0;
+  const ue = $('uart'); if (ue) ue.textContent = '';
+  setStatus(label + ' — loading…');
+  runPhases(firmware, token).catch((e) => {
+    if (token !== bootToken) return;
+    phase = 'fault';
+    setStatus('boot failed: ' + (e && e.message || e), 'error');
+    console.error(e);
+  });
+}
+
+async function fetchFirmware(key) {
+  const fw = FIRMWARES[key];
+  const buf = await fetchFirst(fw.paths);
+  return { bytes: buf instanceof Uint8Array ? buf : new Uint8Array(buf), label: fw.label };
+}
+
+$('fwSel').addEventListener('change', async (e) => {
+  const key = e.target.value;
+  if (key === '__upload__' || key === '__custom__') return;
+  try {
+    const { bytes, label } = await fetchFirmware(key);
+    startFirmware(bytes, label);
+  } catch (err) {
+    setStatus('load failed: ' + err.message, 'error');
+    appendUart('\n[flipper-demo] load failed: ' + err.message + '\n');
+  }
+});
+$('btnFwUpload').addEventListener('click', () => $('fwFile').click());
+$('fwFile').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const raw = new Uint8Array(await file.arrayBuffer());
+    let bytes = raw;
+    if (raw.length >= 5 && String.fromCharCode(raw[0], raw[1], raw[2], raw[3], raw[4]) === 'DfuSe') {
+      bytes = parseDfuToBin(raw);
+    }
+    if (bytes.length > 0x100000) throw new Error('image larger than 1MB flash (' + bytes.length + ' bytes)');
+    const sel = $('fwSel');
+    const old = sel.querySelector('option[value="__custom__"]');
+    if (old) old.remove();
+    const opt = document.createElement('option');
+    opt.value = '__custom__';
+    opt.textContent = 'Custom: ' + file.name;
+    sel.appendChild(opt);
+    sel.value = '__custom__';
+    startFirmware(bytes, 'Custom ' + file.name);
+  } catch (err) {
+    setStatus('upload failed: ' + err.message, 'error');
+    appendUart('\n[flipper-demo] upload failed: ' + err.message + '\n');
+  }
+});
+
+fetchFirmware('official').then(({ bytes, label }) => startFirmware(bytes, label)).catch((e) => {
   phase = 'fault';
-  setStatus('boot failed: ' + (e && e.message || e), 'error');
-  console.error(e);
+  setStatus('load failed: ' + e.message, 'error');
 });

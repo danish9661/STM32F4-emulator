@@ -879,6 +879,8 @@ export const BOARD_OF_FIRMWARE = {
     arduino_nucleo_l432kc: 'stm32l432kc',
     arduino_nucleo_g431kb: 'stm32g431kb',
     arduino_generic_f405rg: 'stm32f405rg',
+    // Flight Controller demo (Betaflight unified F405, USB-CDC CLI).
+    betaflight_f405: 'stm32f405rg',
     arduino_generic_f405vg: 'stm32f405vg',
     arduino_generic_f415og: 'stm32f415og',
     arduino_nucleo_f756zg: 'stm32f756zg',
@@ -1544,6 +1546,9 @@ export const BOARDS_OF_FIRMWARE = {
     timer_test: ['stm32f407', 'stm32f407ve'],
     usb_cdc_test: ['stm32f407', 'stm32f407ve'],
     usb_cdc_live: ['stm32f407', 'stm32f407ve'],
+    // Flight Controller demo: Betaflight 2026.12.2 unified STM32F405 on its
+    // own stm32f405rg map (1M/128K+CCM; CLI over USB-CDC, AGENTS §231 shape).
+    betaflight_f405: ['stm32f405rg'],
     watchdog_demo: ['stm32f407', 'stm32f407ve'],
     wwdg_demo: ['stm32f407', 'stm32f407ve'],
     wwdg_window_demo: ['stm32f407', 'stm32f407ve'],

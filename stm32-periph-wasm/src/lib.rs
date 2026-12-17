@@ -301,6 +301,36 @@ pub fn tick_n(delta: u32) {
     sys().tick();
 }
 
+/// Publish-only clock advance for the TB time-register flush: advances
+/// INSTRUCTION_COUNT by `delta` WITHOUT the peripheral tick sweep.
+/// The flush exists so a DWT CYCCNT / SysTick VAL access inside a
+/// translated block observes mid-run virtual time — both values
+/// compose from INSTRUCTION_COUNT, so publishing alone is exact; the
+/// deferred sweep catches up at the next tick_n with the identical
+/// total delta (peripherals partition INSTRUCTION_COUNT deltas
+/// exactly). A full sweep per poll iteration cost ~1us/access on
+/// Flipper's CYCCNT busy-wait (3.6M flushes in 20M insts).
+#[wasm_bindgen]
+pub fn tb_publish(delta: u32) {
+    use std::sync::atomic::Ordering;
+    system::INSTRUCTION_COUNT.fetch_add(delta as u64, Ordering::Relaxed);
+}
+
+/// Fast time-register read for translated blocks (`env.tbtime`):
+/// publish `delta` executed instructions (the driver-side flush
+/// quantum), then compose the register read. CYCCNT/SysTick VAL
+/// derive from INSTRUCTION_COUNT, so the published value is exact;
+/// no status packing crosses the boundary (the block continues;
+/// any latch the publish crossed surfaces at the run-exit sweep).
+#[wasm_bindgen]
+pub fn tb_time_read(addr: u32, delta: u32) -> i32 {
+    if delta != 0 {
+        use std::sync::atomic::Ordering;
+        system::INSTRUCTION_COUNT.fetch_add(delta as u64, Ordering::Relaxed);
+    }
+    sys().p.read(sys(), addr, 4) as i32
+}
+
 /// Oscillator tolerance in ppm, applied only to the cycle publication
 /// in the CPU run loop (INSTRUCTION_COUNT): +100000 = virtual clock
 /// runs 10% fast vs instruction pace, -100000 = 10% slow. 0 (default,
@@ -357,6 +387,60 @@ pub fn is_mpu_enabled() -> bool {
 pub fn tb_mem_clean() -> bool {
     !crate::system::is_mpu_enabled()
         && !(crate::system::gtzc_enforcement() && crate::system::gtzc_tzen())
+}
+
+/// TB submission mode for drivers (packed: mode in bits[1:0], an FNV
+/// hash of the MPU region state + privilege context in bits[31:2] —
+/// any change invalidates cached translated entries):
+/// 0 = memory-clean direct (identical to `tb_mem_clean`),
+/// 1 = MPU-on deny-guarded (direct translation over segments with the
+///     `tb_mpu_deny_ranges` intervals subtracted; accesses into denied
+///     ranges miss-exit to the interpreter, which raises precisely),
+/// 2 = blocked (GTZC enforcement live, or PMSAv8 with the MPU enabled
+///     — the §306/§307 surface, unchanged).
+/// Privilege/HFNMI are folded into the hash (they change the deny set).
+#[wasm_bindgen]
+pub fn tb_mode() -> i32 {
+    let mpu_on = crate::system::is_mpu_enabled();
+    let gtzc_block = crate::system::gtzc_enforcement() && crate::system::gtzc_tzen();
+    let mode: u32 = if gtzc_block || (mpu_on && crate::system::v8m_active()) {
+        2
+    } else if mpu_on {
+        1
+    } else {
+        0
+    };
+    let mut h = sys().p.mpu_state_hash();
+    h ^= (crate::system::current_privileged() as u32) * 0x9E37_79B9;
+    h ^= (crate::system::current_hfnmi() as u32) * 0x85EB_CA6B;
+    h = h.wrapping_mul(0x0100_0193);
+    (((h & 0x3FFF_FFFF) << 2) | mode) as i32
+}
+
+/// Merged data-deny ranges [start, end) flat pairs for the CURRENT
+/// privilege (end == 2^32 wraps to 0). Empty when MPU off/absent.
+#[wasm_bindgen]
+pub fn tb_mpu_deny_ranges() -> Vec<u32> {
+    sys().p.mpu_deny_ranges(
+        crate::system::current_privileged(),
+        crate::system::current_hfnmi(),
+    )
+}
+
+/// Would fetching at `pc` be MPU-denied right now (execute check with
+/// the current privilege)? Drivers decline the submit so the
+/// interpreter raises the precise fetch fault itself.
+#[wasm_bindgen]
+pub fn tb_fetch_denied(pc: u32) -> bool {
+    sys().p.mpu_check_priv(
+        pc,
+        2,
+        false,
+        true,
+        crate::system::current_privileged(),
+        crate::system::current_hfnmi(),
+    )
+    .is_some()
 }
 
 /// Run one peripheral-model tick WITHOUT advancing the instruction clock.

@@ -1670,6 +1670,13 @@ export function swpmi_take_tx(name: string): Uint8Array;
 export function systick_next_delta(): bigint;
 
 /**
+ * Would fetching at `pc` be MPU-denied right now (execute check with
+ * the current privilege)? Drivers decline the submit so the
+ * interpreter raises the precise fetch fault itself.
+ */
+export function tb_fetch_denied(pc: number): boolean;
+
+/**
  * QSPI memory-mapped window live (scope probe: FMODE=11 switch settled).
  * Flat whole-program translation (pilot): build the module for `image`
  * against the driver's direct segment table. Returns None when the image
@@ -1704,12 +1711,55 @@ export function tb_mem_clean(): boolean;
 export function tb_mem_kind(addr: number): number;
 
 /**
+ * TB submission mode for drivers (packed: mode in bits[1:0], an FNV
+ * hash of the MPU region state + privilege context in bits[31:2] —
+ * any change invalidates cached translated entries):
+ * 0 = memory-clean direct (identical to `tb_mem_clean`),
+ * 1 = MPU-on deny-guarded (direct translation over segments with the
+ *     `tb_mpu_deny_ranges` intervals subtracted; accesses into denied
+ *     ranges miss-exit to the interpreter, which raises precisely),
+ * 2 = blocked (GTZC enforcement live, or PMSAv8 with the MPU enabled
+ *     — the §306/§307 surface, unchanged).
+ * Privilege/HFNMI are folded into the hash (they change the deny set).
+ */
+export function tb_mode(): number;
+
+/**
+ * Merged data-deny ranges [start, end) flat pairs for the CURRENT
+ * privilege (end == 2^32 wraps to 0). Empty when MPU off/absent.
+ */
+export function tb_mpu_deny_ranges(): Uint32Array;
+
+/**
+ * Publish-only clock advance for the TB time-register flush: advances
+ * INSTRUCTION_COUNT by `delta` WITHOUT the peripheral tick sweep.
+ * The flush exists so a DWT CYCCNT / SysTick VAL access inside a
+ * translated block observes mid-run virtual time — both values
+ * compose from INSTRUCTION_COUNT, so publishing alone is exact; the
+ * deferred sweep catches up at the next tick_n with the identical
+ * total delta (peripherals partition INSTRUCTION_COUNT deltas
+ * exactly). A full sweep per poll iteration cost ~1us/access on
+ * Flipper's CYCCNT busy-wait (3.6M flushes in 20M insts).
+ */
+export function tb_publish(delta: number): void;
+
+/**
  * Mirror scratch reserve in bytes (dirty trailer + validity bitmap
  * live below it; segments start here). Exported so drivers and tests
  * share the exact layout instead of hardcoding it (a stale constant
  * silently desyncs every load — caught twice).
  */
 export function tb_scratch_bytes(): number;
+
+/**
+ * Fast time-register read for translated blocks (`env.tbtime`):
+ * publish `delta` executed instructions (the driver-side flush
+ * quantum), then compose the register read. CYCCNT/SysTick VAL
+ * derive from INSTRUCTION_COUNT, so the published value is exact;
+ * no status packing crosses the boundary (the block continues;
+ * any latch the publish crossed surfaces at the run-exit sweep).
+ */
+export function tb_time_read(addr: number, delta: number): number;
 
 /**
  * Static-translation entry (test/driver helper, binary-translation
@@ -2279,9 +2329,13 @@ export interface InitOutput {
     readonly swpmi_inject_byte: (a: number, b: number, c: number) => void;
     readonly swpmi_take_tx: (a: number, b: number, c: number) => void;
     readonly systick_next_delta: () => bigint;
+    readonly tb_fetch_denied: (a: number) => number;
     readonly tb_flat_build: (a: number, b: number, c: number, d: number) => number;
     readonly tb_mem_clean: () => number;
     readonly tb_mem_kind: (a: number) => number;
+    readonly tb_mode: () => number;
+    readonly tb_mpu_deny_ranges: (a: number) => void;
+    readonly tb_publish: (a: number) => void;
     readonly tb_scratch_bytes: () => number;
     readonly tb_translate: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly tb_translate_at: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
@@ -2463,6 +2517,7 @@ export interface InitOutput {
     readonly eth_get_maccr: () => number;
     readonly tick: () => void;
     readonly audio_source_remaining: () => number;
+    readonly tb_time_read: (a: number, b: number) => number;
     readonly set_intr_pending: (a: number) => void;
     readonly i2c_slave_stop: (a: number) => void;
     readonly spdifrx_feed_bits: (a: bigint, b: number) => void;

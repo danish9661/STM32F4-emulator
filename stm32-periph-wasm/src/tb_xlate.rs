@@ -774,6 +774,11 @@ fn is_direct(segs: &[(u32, u32, u32)]) -> bool {
 /// It is always the first imported function in direct modules.
 const DEVICE_IMPORT_IDX: u32 = 0;
 
+/// Function index of the fast time-register read service (second
+/// import in tree/legacy direct modules; flat modules never emit
+/// calls to it — see emit_mmio_fallback).
+const TB_TIME_IMPORT_IDX: u32 = 1;
+
 /// Mirror-miss guard over a segment table: l3 holds the guest byte
 /// address. Each segment (guest_base, size, mirror_off) is tried in
 /// order; the first with (addr-base) < size-len wins and sets l4 to the
@@ -964,6 +969,29 @@ fn emit_mmio_fallback(
     // return) — the driver flushes the shared instruction clock to it
     // before time-register reads (CYCCNT/SysTick VAL) so in-block polls
     // observe progressing time instead of the run-boundary value.
+    // Fast path (reads of the CYCCNT/SysTick window only): route to
+    // env.tbtime, which publishes the clock and returns the composed
+    // value with no status packing — a busy-wait poll on CYCCNT would
+    // otherwise pay a full JS device call + tick sweep per iteration
+    // (Flipper measured ~1us/iter). Status is reported clean: a
+    // pending latch the publish crosses surfaces at the run-exit sweep
+    // and delivers between blocks, the same quantization TB already
+    // applies to non-device code. Flat modules keep the device path
+    // (their func indices are literal — no second import there).
+    let fast_time = !is_store && size == 4 && !matches!(exec, ExecCount::Flat);
+    if fast_time {
+        c.local_get(3).i32_const(0xE000_1004u32 as i32).i32_sub().i32_const(4).i32_lt_u();
+        c.local_get(3).i32_const(0xE000_E010u32 as i32).i32_sub().i32_const(0x10).i32_lt_u();
+        c.i32_or();
+        c.if_void();
+        c.local_get(3);
+        emit_exec_count_at(c, exec);
+        c.call(TB_TIME_IMPORT_IDX);
+        c.i64_extend_u();
+        c.local_set(10);
+        c.i32_const(0).local_set(8);
+        c.else_();
+    }
     c.local_get(3);
     c.i32_const(size as i32);
     c.i32_const(is_store as i32);
@@ -981,6 +1009,9 @@ fn emit_mmio_fallback(
     c.i64_const(32u64).i64_shr_u();
     c.i32_wrap_i64();
     c.local_set(8);
+    if fast_time {
+        c.end();
+    }
 
     // NOT_DEVICE: plain miss, no side effects.
     c.local_get(8).i32_const(0x8).i32_and();
@@ -3579,6 +3610,9 @@ fn emit_tree(
         let device_ty = m.functype(&[I32, I32, I32, I32, 0x7E], &[0x7E]);
         let device_idx = m.import_func("env", "device", device_ty);
         debug_assert_eq!(device_idx, DEVICE_IMPORT_IDX);
+        let time_ty = m.functype(&[I32, 0x7E], &[I32]);
+        let time_idx = m.import_func("env", "tbtime", time_ty);
+        debug_assert_eq!(time_idx, TB_TIME_IMPORT_IDX);
     }
     m.func(run_ty);
     let run_idx = m.imported_func_count();
@@ -4451,6 +4485,9 @@ fn translate_at_impl(
         let device_ty = m.functype(&[I32, I32, I32, I32, 0x7E], &[0x7E]);
         let device_idx = m.import_func("env", "device", device_ty);
         debug_assert_eq!(device_idx, DEVICE_IMPORT_IDX);
+        let time_ty = m.functype(&[I32, 0x7E], &[I32]);
+        let time_idx = m.import_func("env", "tbtime", time_ty);
+        debug_assert_eq!(time_idx, TB_TIME_IMPORT_IDX);
     }
     m.func(run_ty);
     let run_idx = m.imported_func_count();

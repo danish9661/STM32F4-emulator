@@ -1606,6 +1606,45 @@ impl Peripherals {
         None
     }
 
+    /// TB-under-MPU support: merged data-deny ranges for the given
+    /// privilege as flat [start, end) u32 pairs (end == 2^32 wraps to
+    /// 0). Empty when the MPU is off or absent (fail-open, like
+    /// `mpu_check`); whole-space when v8m (the gate blocks v8m+MPU-on
+    /// anyway — see `tb_mode` in lib.rs).
+    pub fn mpu_deny_ranges(&self, priv_: bool, hfnmi: bool) -> Vec<u32> {
+        if !crate::system::is_mpu_enabled() {
+            return Vec::new();
+        }
+        for slot in &self.peripherals {
+            if slot.start == 0xE000_ED90 {
+                if let Some(mpu) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Mpu>() {
+                    let mut out = Vec::new();
+                    for (a, b) in mpu.deny_ranges(priv_, hfnmi) {
+                        out.push(a as u32);
+                        out.push(b as u32);
+                    }
+                    return out;
+                }
+                break;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Region-state hash for TB cache invalidation (see
+    /// `Mpu::state_hash`); 0 when slotless.
+    pub fn mpu_state_hash(&self) -> u32 {
+        for slot in &self.peripherals {
+            if slot.start == 0xE000_ED90 {
+                if let Some(mpu) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Mpu>() {
+                    return mpu.state_hash();
+                }
+                break;
+            }
+        }
+        0
+    }
+
     /// PMSAv8 permit query for `TT` (S2): explicit privilege and
     /// negative-priority (in-handler) from the caller. Slotless (no
     /// MPU silicon) answers the default map only, like rsemu's

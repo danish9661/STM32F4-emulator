@@ -2345,7 +2345,35 @@ export async function createEmulator(opts) {
         // secureOnly stays excluded (no proven guest shape); flat mode
         // keeps its v8m/TZ exclusion below (whole-program surface).
         const tbMemCleanFn = typeof bindings.tb_mem_clean === 'function' ? bindings.tb_mem_clean : null;
-        const tbMemDirty = () => tbMemCleanFn !== null && !tbMemCleanFn();
+        // TB-under-MPU admission (eth62, Flipper WB55): tb_mode packs
+        // (mode, MPU-state hash). Mode 2 (GTZC enforcing / v8m+MPU on)
+        // declines exactly like the old tb_mem_clean gate; mode 1
+        // (MPU on, GTZC clean, PMSAv7) translates over segments with
+        // the current privilege's data-deny ranges subtracted
+        // (tbSegsDirect) — denied accesses miss-exit to the
+        // interpreter, which raises the precise fault. The hash folds
+        // region programming + privilege, so any change drops cached
+        // entries (tbSegsDirect key). Older bundles without tb_mode
+        // keep the tb_mem_clean gate byte-identical.
+        let tbModeFn = typeof bindings.tb_mode === 'function' ? bindings.tb_mode : null;
+        let tbModeVal = 0;
+        const tbMemDirty = () => {
+            if (tbModeFn) {
+                try {
+                    tbModeVal = tbModeFn() | 0;
+                } catch {
+                    // Glue/binary mismatch (new glue over an older
+                    // binary): latch off and keep the legacy gate.
+                    tbModeFn = null;
+                    return tbMemCleanFn !== null && !tbMemCleanFn();
+                }
+                // Guard mode needs the direct segment translation;
+                // mirror mode keeps the old clean-only gate.
+                if ((tbModeVal & 3) === 1 && !tbDirectAuto) return true;
+                return (tbModeVal & 3) === 2;
+            }
+            return tbMemCleanFn !== null && !tbMemCleanFn();
+        };
         const tbV8mLegacyBlock = !tbMemCleanFn && (v8m || tz);
         const tbEnabled = !!tb && !caches && !strictCm3 && !secureOnly && !tbV8mLegacyBlock && tbIrqGate && typeof bindings.tb_translate === 'function'
             && (!strictCm0 || (typeof cpu.tb_translate_leaf === 'function' && typeof cpu.tb_translate_leaf_meta === 'function'));
@@ -2551,16 +2579,22 @@ export async function createEmulator(opts) {
             && typeof cpu.layout_version === 'function');
         const tbDirect = (tb_direct !== false) && tbDirectAuto;
         let tbLayout = -1;
+        let tbSegsModeKey = 0;
         let tbSegsDirectCache = null;
         const tbSegsDirect = () => {
             let v;
             try { v = cpu.layout_version() >>> 0; } catch { return null; }
-            if (tbSegsDirectCache && tbLayout === v) return tbSegsDirectCache;
-            if (tbLayout !== -1) { tbCache.clear(); tbFast.clear(); } // baked offsets just died
+            // Mode-1 (guard) segment sets depend on the MPU deny hash:
+            // any change (reprogramming, privilege flip) rebuilds the
+            // segments and drops every cached entry built under the
+            // old deny set. Mode 0 keys on layout alone (unchanged).
+            const mk = (tbModeVal & 3) === 1 ? tbModeVal : 0;
+            if (tbSegsDirectCache && tbLayout === v && tbSegsModeKey === mk) return tbSegsDirectCache;
+            if (tbLayout !== -1 || tbSegsModeKey !== mk) { tbCache.clear(); tbFast.clear(); } // baked offsets just died
             tbLayout = v;
+            tbSegsModeKey = mk;
             let t;
             try { t = Array.from(cpu.region_offsets()); } catch { return null; }
-            const flat = [];
             const list = [];
             let k = 0;
             for (let i = 0; i + 2 < t.length; i += 3) {
@@ -2570,11 +2604,50 @@ export async function createEmulator(opts) {
                 // the model's semantics (ignored, or programmed only while
                 // unlocked), so mark it read-only (bit31) — translated
                 // stores miss-exit and the interpreter handles them.
-                flat.push(base, size, (k === 0 ? (off | 0x80000000) : off) >>> 0);
-                list.push({ base, size, off });
+                list.push({ base, size, off, ro: k === 0 });
                 k++;
             }
-            tbSegsDirectCache = { flat, list };
+            // Guard mode: subtract the current privilege's MPU data-deny
+            // ranges. Accesses into the holes miss-exit through the
+            // existing device path and the interpreter raises the
+            // precise fault there — the translated body never touches
+            // denied addresses directly. Pieces inherit the source
+            // segment's read-only mark and wasm offset.
+            let segsList = list;
+            if (mk !== 0 && typeof bindings.tb_mpu_deny_ranges === 'function') {
+                try {
+                    const raw = bindings.tb_mpu_deny_ranges();
+                    const deny = [];
+                    for (let i = 0; i + 1 < raw.length; i += 2) {
+                        deny.push([raw[i] >>> 0, raw[i + 1] === 0 ? 0x100000000 : raw[i + 1]]);
+                    }
+                    if (deny.length) {
+                        const cut = [];
+                        for (const sg of list) {
+                            let pieces = [[sg.base, sg.base + sg.size, sg.off]];
+                            for (const [ds, de] of deny) {
+                                const next = [];
+                                for (const [ps, pe, po] of pieces) {
+                                    if (de <= ps || ds >= pe) { next.push([ps, pe, po]); continue; }
+                                    if (ps < ds) next.push([ps, ds, po]);
+                                    if (de < pe) next.push([de, pe, po + (de - ps)]);
+                                }
+                                pieces = next;
+                                if (!pieces.length) break;
+                            }
+                            for (const [ps, pe, po] of pieces) {
+                                if (pe > ps) cut.push({ base: ps, size: pe - ps, off: po, ro: sg.ro });
+                            }
+                        }
+                        segsList = cut;
+                    }
+                } catch { segsList = list; }
+            }
+            const flat = [];
+            for (const sg of segsList) {
+                flat.push(sg.base, sg.size, ((sg.ro ? (sg.off | 0x80000000) : sg.off) >>> 0));
+            }
+            tbSegsDirectCache = { flat, list: segsList };
             return tbSegsDirectCache;
         };
         const tbSegsFor = () => (tbDirect ? tbSegsDirect() : tbSegs());
@@ -2689,13 +2762,35 @@ export async function createEmulator(opts) {
                     } catch {}
                     const delta = (target - tbClockTicked) + (stallNow - tbStallTicked);
                     if (delta > 0) {
-                        tick_n(delta >>> 0);
+                        // Publish-only flush (tb_publish): CYCCNT/VAL
+                        // compose from INSTRUCTION_COUNT, so advancing
+                        // the count is exact without the peripheral
+                        // sweep (which catches up at the next tick_n
+                        // with the identical partitioned delta). A full
+                        // sweep per poll access dominated Flipper's
+                        // CYCCNT busy-wait (~1us/iter). Old bundles fall
+                        // back to tick_n.
+                        if (typeof bindings.tb_publish === 'function') bindings.tb_publish(delta >>> 0);
+                        else tick_n(delta >>> 0);
                         tbClockFlushed += (target - tbClockTicked);
                         tbClockTicked = target;
                         tbStallTicked = stallNow;
                         tbClockFlushes++;
                     }
                 } catch {}
+            }
+            // Time-register READ fast path: the value composes from
+            // INSTRUCTION_COUNT (just published above), the address is
+            // a known device window (kind 1 by construction), and no
+            // IRQ/reset can latch from the read itself — skip the kind
+            // probe and the two status wasm calls. Status 0 keeps the
+            // block running; any SysTick pending the publish crossed
+            // latches at the run-exit sweep and delivers between
+            // blocks (the existing TB delivery quantization). Flipper's
+            // CYCCNT busy-wait polls this path per iteration.
+            if (!mode && tbIsTimeReg(addr >>> 0)) {
+                try { return pack(periph_read(addr >>> 0, width >>> 0) >>> 0, 0); }
+                catch (e) { tbDeviceErr++; return pack(0, ERROR); }
             }
             try {
                 const kind = (typeof bindings.tb_mem_kind === 'function')
@@ -2730,7 +2825,42 @@ export async function createEmulator(opts) {
                 return pack(0, ERROR);
             }
         };
-        const tbImports = tbDirect ? { env: { memory: tbMem, device: tbDevice } } : {};
+        // env.tbtime fast import (CYCCNT/SysTick reads in translated
+        // blocks): publish the executed-prefix delta and return the
+        // composed value — no status packing, no kind probe, no tick
+        // sweep (tb_time_read publishes + reads in Rust). Flush
+        // accounting mirrors tbDevice's A-narrow flush exactly.
+        const tbTimeReadFn = typeof bindings.tb_time_read === 'function' ? bindings.tb_time_read : null;
+        let tbTimeCacheEx = null;
+        let tbTimeStallObj = null;
+        const tbTime = (addr, execBefore) => {
+            if (tbActiveEx !== tbTimeCacheEx) {
+                tbTimeCacheEx = tbActiveEx;
+                tbTimeStallObj = (tbActiveEx && tbActiveEx.tbArtStall) || null;
+            }
+            const stallNow = tbTimeStallObj ? Number(tbTimeStallObj.value) : tbStallTicked;
+            const target = Number(execBefore);
+            const delta = (target - tbClockTicked) + (stallNow - tbStallTicked);
+            if (tbTimeReadFn) {
+                if (delta > 0) {
+                    tbClockFlushed += (target - tbClockTicked);
+                    tbClockTicked = target;
+                    tbStallTicked = stallNow;
+                    tbClockFlushes++;
+                }
+                return tbTimeReadFn(addr >>> 0, delta > 0 ? delta >>> 0 : 0) >>> 0;
+            }
+            if (delta > 0) {
+                if (typeof bindings.tb_publish === 'function') bindings.tb_publish(delta >>> 0);
+                else tick_n(delta >>> 0);
+                tbClockFlushed += (target - tbClockTicked);
+                tbClockTicked = target;
+                tbStallTicked = stallNow;
+                tbClockFlushes++;
+            }
+            return periph_read(addr >>> 0, 4) >>> 0;
+        };
+        const tbImports = tbDirect ? { env: { memory: tbMem, device: tbDevice, tbtime: tbTime } } : {};
         // (No per-submit tracing: tbTryLoop runs hot; stats stay counters.)
         // Try one translated loop at pc. Returns insts executed, else 0
         // (caller falls back to a native chunk). Never throws.
@@ -2919,6 +3049,10 @@ export async function createEmulator(opts) {
             // after entries were cached must stop translating at once.
             if (tbMemDirty()) { if (tbD) tbD.gateDecl++; return 0; }
             const pcU = pc >>> 0;
+            // Guard mode fetch law: a fetch-denied pc must fault in the
+            // interpreter (the submit read itself bypasses the MPU).
+            if ((tbModeVal & 3) === 1 && typeof bindings.tb_fetch_denied === 'function'
+                && bindings.tb_fetch_denied(pcU)) { if (tbD) tbD.gateDecl++; return 0; }
             if (tbFast.size !== 0) {
                 const f = tbFast.get(pcU);
                 if (f) {
@@ -2976,7 +3110,9 @@ export async function createEmulator(opts) {
                 tbFastSet(pcU, e, pcU, meta);
             } else {
                     try {
-                    if (typeof bindings.is_mpu_enabled === 'function' && bindings.is_mpu_enabled()) { if (tbD) tbD.gateDecl++; return 0; }
+                    // (MPU-on submits reach here only in guard mode: the
+                    // per-submit gate above already declined mode 2 /
+                    // legacy-dirty, and segments carry the deny holes.)
                     // Predicated stretches stay interpreted (flag semantics
                     // for in-IT-block ALU live in the interpreter).
                     if (typeof cpu.get_it_n === 'function' && cpu.get_it_n() !== 0) { if (tbD) tbD.gateDecl++; return 0; }
@@ -3060,6 +3196,8 @@ export async function createEmulator(opts) {
         // never collide with the numeric top-path keys).
         const tbTryEntry = (top, pc, budget) => {
             if (tbMemDirty()) { if (tbD) tbD.eMpu++; return 0; }
+            if ((tbModeVal & 3) === 1 && typeof bindings.tb_fetch_denied === 'function'
+                && bindings.tb_fetch_denied(top >>> 0)) { if (tbD) tbD.eMpu++; return 0; }
             // Wide enough for call/nested discovery from the top (VDP L1
             // needs ~31 halfwords) and for the traffic wait loops (the
             // eth_http RX latch sits 64 halfwords past the top): matches
@@ -3084,7 +3222,8 @@ export async function createEmulator(opts) {
                 tbFastSet(pc, e, top >>> 0, meta);
             } else {
                 try {
-                    if (typeof bindings.is_mpu_enabled === 'function' && bindings.is_mpu_enabled()) { if (tbD) tbD.eMpu++; return 0; }
+                    // MPU-on reaches here only via the guard-mode gate
+                    // at tbTryEntry's top (see tbTryLoop note).
                     if (typeof cpu.get_it_n === 'function' && cpu.get_it_n() !== 0) { if (tbD) tbD.eIt++; return 0; }
                     if (typeof bindings.tb_translate_meta_at !== 'function') { if (tbD) tbD.eNoFn++; return 0; }
                     meta = tbTrMetaAt(ops, segs.flat, top >>> 0, pc >>> 0);

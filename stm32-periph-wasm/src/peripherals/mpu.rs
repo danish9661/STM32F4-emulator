@@ -476,6 +476,88 @@ impl Mpu {
         }
         None
     }
+
+    /// Data-denied address ranges for `priv_` (read OR write denied),
+    /// as merged [start, end) u64 intervals covering the whole 4GB
+    /// space. Elementary intervals are cut at every enabled region's
+    /// edges (and SRD subregion edges) and probed with the exact
+    /// `check_range` predicate the interpreter uses, so the result is
+    /// the precise deny set for this privilege — the TB driver's
+    /// segment subtraction consumes it (accesses into these ranges
+    /// miss-exit to the interpreter, which raises precisely).
+    /// PMSAv7 only; under the v8m latch the whole space reports denied
+    /// (the TB gate keeps v8m+MPU-on blocked — see `tb_mode`).
+    pub fn deny_ranges(&self, priv_: bool, hfnmi: bool) -> Vec<(u64, u64)> {
+        if crate::system::v8m_active() {
+            return vec![(0, 1u64 << 32)];
+        }
+        let mut cuts: Vec<u64> = vec![0, 1u64 << 32];
+        for idx in 0..8 {
+            let rasr = self.rasr[idx];
+            if rasr & 1 == 0 {
+                continue;
+            }
+            let sizef = ((rasr >> 1) & 0x1F) as u64;
+            if sizef < 4 {
+                continue;
+            }
+            let size = 1u64 << (sizef + 1);
+            let base = (self.rbar[idx] & 0xFFFF_FFE0) as u64 & !(size - 1);
+            let end = (base + size).min(1u64 << 32);
+            cuts.push(base);
+            cuts.push(end);
+            if size >= 256 {
+                let sub = size / 8;
+                for k in 1..8u64 {
+                    cuts.push(base + k * sub);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b <= a {
+                continue;
+            }
+            let denied = self.check_range(a as u32, 1, false, false, priv_, hfnmi).is_some()
+                || self.check_range(a as u32, 1, true, false, priv_, hfnmi).is_some();
+            if denied {
+                if let Some(last) = out.last_mut() {
+                    if last.1 == a {
+                        last.1 = b;
+                        continue;
+                    }
+                }
+                out.push((a, b));
+            }
+        }
+        out
+    }
+
+    /// FNV-1a hash over the region-programming state (all 16 slots,
+    /// both banks where present) for TB cache invalidation: any MPU
+    /// reprogramming changes the hash, so cached translated entries
+    /// built under a previous deny set are dropped by the driver.
+    pub fn state_hash(&self) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        let mut mix = |v: u32| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0193);
+        };
+        mix(self.ctrl);
+        for i in 0..16 {
+            mix(self.rbar[i]);
+            mix(self.rasr[i]);
+        }
+        mix(self.bank_ctrl);
+        for i in 0..16 {
+            mix(self.bank_rbar[i]);
+            mix(self.bank_rasr[i]);
+        }
+        h
+    }
 }
 
 impl Peripheral for Mpu {
@@ -608,6 +690,67 @@ mod tests {
         assert!(m.region_covers(0, 0x3C), "1MB region covers 0x3C");
         assert!(m.region_covers(0, 0x80000), "SRD=0 covers 0x80000");
         assert!(!m.region_covers(0, 0x100000), "past 1MB end");
+    }
+
+    // ---- deny_ranges (TB-under-MPU segment subtraction) ----
+
+    #[test]
+    fn deny_ranges_background_law() {
+        set_v8(false);
+        // No regions: privileged + PRIVDEFENA -> nothing denied;
+        // unprivileged -> whole space denied; PRIVDEFENA=0 denies
+        // privileged background too.
+        let m = mpu_with(0x5, 0, 0);
+        assert_eq!(m.deny_ranges(true, false), Vec::<(u64, u64)>::new());
+        assert_eq!(m.deny_ranges(false, false), vec![(0, 1u64 << 32)]);
+        let m2 = mpu_with(0x1, 0, 0);
+        assert_eq!(m2.deny_ranges(true, false), vec![(0, 1u64 << 32)]);
+        // HFNMIENA=0 in HardFault: bypass denies nothing.
+        assert_eq!(m.deny_ranges(false, true), Vec::<(u64, u64)>::new());
+    }
+
+    #[test]
+    fn deny_ranges_region_ap_and_overlap() {
+        set_v8(false);
+        // Region0: 256KB SRAM @0x20000000 AP=011 (SIZE=17, EN).
+        // Region1: 4KB @0x20001000 AP=000 (SIZE=11, EN), higher wins.
+        let mut m = mpu_with(0x5, 0x2000_0000, 0x0300_0023);
+        m.rbar[1] = 0x2000_1000;
+        m.rasr[1] = 0x17;
+        // Privileged + PRIVDEFENA: only the AP=0 window is denied.
+        assert_eq!(
+            m.deny_ranges(true, false),
+            vec![(0x2000_1000, 0x2000_2000)]
+        );
+        // Unprivileged: background denied outside region0's RW window,
+        // AP=0 window still denied, region0's remainder allowed.
+        assert_eq!(
+            m.deny_ranges(false, false),
+            vec![
+                (0, 0x2000_0000),
+                (0x2000_1000, 0x2000_2000),
+                (0x2004_0000, 1u64 << 32)
+            ]
+        );
+        // State hash tracks reprogramming (TB cache invalidation).
+        let h0 = m.state_hash();
+        m.rasr[1] = 0x19;
+        assert_ne!(m.state_hash(), h0);
+    }
+
+    #[test]
+    fn deny_ranges_srd_hole_falls_to_background() {
+        set_v8(false);
+        // Region0: 256B @0x20000000 AP=011, SRD bit0 (first 32B off).
+        let m = mpu_with(0x5, 0x2000_0000, 0x0300_010F);
+        // Privileged: hole falls to the privileged background (allowed).
+        assert_eq!(m.deny_ranges(true, false), Vec::<(u64, u64)>::new());
+        // Unprivileged: hole denied with the background, the enabled
+        // subregions [0x20000020, 0x20000100) allowed.
+        assert_eq!(
+            m.deny_ranges(false, false),
+            vec![(0, 0x2000_0020), (0x2000_0100, 1u64 << 32)]
+        );
     }
 
     // ---- PMSAv8 + SAU pins (S2/S3, transcribed from rsemu-cpu-arm

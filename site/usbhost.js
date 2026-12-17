@@ -11,7 +11,13 @@
 // phase advance until the firmware answers; status-stage ZLPs are
 // fire-and-forget (the firmware consumes them without replying).
 //
-// Class scripts by opts.kind ('cdc' default | 'hid' | 'msc'): HID adds
+// Class scripts by opts.kind ('cdc' default | 'hid' | 'msc' | 'betaflight'):
+// 'betaflight' plays the Betaflight unified-F405 enumeration (AGENTS §231:
+// register-gated USB-core-on wait via opts.probe, cfg9->cfgFull dynamic
+// length, CDC line coding, then auto-'#' on EP1 OUT) and FORWARDS EP1..3 IN
+// text to the caller (frame() returns it) so the CLI lands in the Serial
+// area; typed bytes (bulkOut) go to EP1 OUT once 'Entering CLI' is seen.
+// HID adds
 // the report-descriptor fetch + SET_PROTOCOL/SET_IDLE + interrupt-IN
 // reports; MSC adds bulk-only transport (CBW EP1 OUT, data+CSW EP1 IN:
 // TEST UNIT READY / INQUIRY / REQUEST SENSE / READ CAPACITY(10) /
@@ -84,7 +90,19 @@ export function createUsbHost(bindings, opts = {}) {
     // waits for status 2 (STALL handshake asserted), `waitClear` waits
     // for the matching UART marker then for status to leave 2 (handshake
     // cleared) — the STALL set/clear round-trip mirror of test_usb.mjs.
-    const kind = opts.kind === 'hid' ? 'hid' : opts.kind === 'msc' ? 'msc' : 'cdc';
+    const kind = opts.kind === 'hid' ? 'hid' : opts.kind === 'msc' ? 'msc' : opts.kind === 'betaflight' ? 'betaflight' : 'cdc';
+    // Betaflight-kind state: captured descriptor bytes (cfg9 total length),
+    // all CDC IN text seen (waitCdc marker), text drained this frame (the
+    // returned value the runners append to Serial), CLI-entry flag gating
+    // the live bulk-OUT tap, and per-op frame counters (delay/probe waits).
+    const cap = {};
+    let cdcAll = '', fwdText = '', cliEntered = false;
+    const opCounts = new Map();
+    const BF_LINE_STATE = [0x21, 0x22, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
+    const bfRetryHash = () => {
+        try { api.injectSetup(U8(BF_LINE_STATE)); } catch (e) {}
+        try { api.injectOut(1, U8([0x23])); } catch (e) {}
+    };
     const enumHead = [
         { waitUart: 'USB init done' },
         { fire: () => api.reset() },
@@ -127,6 +145,35 @@ export function createUsbHost(bindings, opts = {}) {
         { out: { ep: 1, data: cbwBytes(0x44444444, 0x80, 8, [0x25]) } }, { take: 1 }, { take: 1 }, // READ CAPACITY
         { out: { ep: 1, data: cbwBytes(0x01020304, 0x80, 1024, [0x28, 0, 0, 0, 0, 2, 0, 0, 2, 0]) } }, { take: 1 }, { take: 1 }, // READ(10) data+CSW
         { waitUart: 'USB msc done' },
+    ] : kind === 'betaflight' ? [
+        // §231 probe queue (STEP=400 cadence there; frame() here is called
+        // per 100k-inst step in both runners, so frame delays are calibrated
+        // in ~100k-inst units: reset settle 1500*400=600k -> 6 frames, the
+        // post-enum settle before '#' 2000*400=800k -> 8 frames).
+        { waitProbe: true, fallbackFrames: 300 },
+        { fire: () => api.reset() },
+        { delayFrames: 6 },
+        { fire: () => api.enumerated() },
+        // >=2: delayFrames:1 would advance in the SAME frame enumerated()
+        // fired, injecting the first SETUP before the guest processes
+        // ENUMDONE (node diag: RXFLVL queued but never serviced; the §231
+        // inline probe's 1-step settle responds instantly).
+        { delayFrames: 2 },
+        { setup: [0x80, 0x06, 0x00, 0x01, 0, 0, 64, 0] }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: [0x80, 0x06, 0x00, 0x02, 0, 0, 9, 0] }, { take: 0, capture: 'cfg9' }, { out: { ep: 0, data: [] } },
+        { setupDyn: (s) => { const t = s.cfg9; if (!t || t.length < 4) return null; const n = t[2] | (t[3] << 8); return [0x80, 0x06, 0x00, 0x02, 0, 0, n & 0xff, (n >> 8) & 0xff]; } },
+        { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: [0x80, 0x06, 0x00, 0x03, 0, 0, 0xFF, 0] }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: [0x00, 0x05, 0x05, 0, 0, 0, 0, 0] }, { take: 0 },
+        { setup: [0x80, 0x06, 0x01, 0x03, 0x09, 0x04, 0xFF, 0] }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: [0x80, 0x06, 0x02, 0x03, 0x09, 0x04, 0xFF, 0] }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { setup: [0x00, 0x09, 0x01, 0, 0, 0, 0, 0] }, { take: 0 },
+        { setup: BF_LINE_STATE }, { take: 0 },
+        { setup: SETUPS.lineCoding }, { out: { ep: 0, data: LINE_CODING_BYTES } }, { take: 0 },
+        { setup: [0xA1, 0x21, 0, 0, 0, 0, 7, 0] }, { take: 0 }, { out: { ep: 0, data: [] } },
+        { delayFrames: 8 },
+        { out: { ep: 1, data: [0x23] } }, // '#' -> Entering CLI Mode (EP1 OUT, §231)
+        { waitCdc: 'Entering CLI', timeoutFrames: 2000, retry: bfRetryHash },
     ] : [
         ...enumHead,
         { setup: SETUPS.str9 }, { takeStall: 0 },
@@ -152,11 +199,29 @@ export function createUsbHost(bindings, opts = {}) {
         for (const b of bytes) liveBulk.push(b & 0xFF);
     };
 
-    const frame = (uartText) => {
+    // Betaflight bulk-IN drain: EP1..3 IN blobs (§231 probe drained 1-3)
+    // decode into cdcAll (waitCdc marker source) and fwdText (this frame's
+    // return value — the Serial area). EP0 stays script-owned.
+    const drainBulkIn = () => {
+        for (const ep of [1, 2, 3]) {
+            for (;;) {
+                let st = 0;
+                try { st = api.inStatus(ep); } catch (e) { break; }
+                if (st !== 1) break;
+                let b;
+                try { b = api.takeIn(ep); } catch (e) { break; }
+                if (!b || !b.length) break;
+                const t = new TextDecoder().decode(b instanceof Uint8Array ? b : Uint8Array.from(b));
+                cdcAll += t; fwdText += t;
+            }
+        }
+    };
+
+    const frameBody = (uartText) => {
         // Live tap first: typed bytes go to EP1 OUT as soon as the
         // firmware is past enumeration (else injectOut has no endpoint
         // to land on). Runs even when the script is done.
-        if (kind === 'cdc' && liveBulk.length && uartText.includes('USB enum done')) {
+        if (((kind === 'cdc' && uartText.includes('USB enum done')) || (kind === 'betaflight' && cliEntered)) && liveBulk.length) {
             try { api.injectOut(1, U8(liveBulk.splice(0))); } catch (e) {}
         }
         // Drain-through: advance every immediately-satisfiable op in
@@ -183,6 +248,39 @@ export function createUsbHost(bindings, opts = {}) {
                 pc++; continue;
             }
             if (op.fire) { try { op.fire(); } catch (e) {} pc++; continue; }
+            if (op.waitProbe) {
+                // Betaflight waits for the guest USB core to come up
+                // (GAHBCFG/DMAEN + GINTMSK, §231 probe) via opts.probe;
+                // without a provider, fall back to a frame-count wait.
+                let ready = false;
+                if (opts.probe) { try { ready = !!opts.probe(); } catch (e) {} }
+                if (ready) { opCounts.delete(pc); pc++; continue; }
+                if (!opts.probe) {
+                    const n = (opCounts.get(pc) || 0) + 1; opCounts.set(pc, n);
+                    if (n >= (op.fallbackFrames || 300)) { opCounts.delete(pc); pc++; continue; }
+                }
+                return;
+            }
+            if (op.delayFrames) {
+                const n = (opCounts.get(pc) || 0) + 1; opCounts.set(pc, n);
+                if (n >= op.delayFrames) { opCounts.delete(pc); pc++; continue; }
+                return;
+            }
+            if (op.setupDyn) {
+                const s = op.setupDyn(cap);
+                if (!s) return;
+                try { api.injectSetup(U8(s)); } catch (e) {}
+                pc++; continue;
+            }
+            if (op.waitCdc) {
+                if (cdcAll.includes(op.waitCdc)) { cliEntered = true; opCounts.delete(pc); pc++; continue; }
+                const n = (opCounts.get(pc) || 0) + 1; opCounts.set(pc, n);
+                if (op.timeoutFrames && n >= op.timeoutFrames) {
+                    opCounts.delete(pc);
+                    if (op.retry) { try { op.retry(); } catch (e) {} }
+                }
+                return;
+            }
             if (op.setup) {
                 try { api.injectSetup(U8(op.setup)); } catch (e) {}
                 pc++; continue;
@@ -196,7 +294,15 @@ export function createUsbHost(bindings, opts = {}) {
                 try { st = api.inStatus(op.take); } catch (e) {}
                 if (st === 2) { done = true; return; } // STALL: stop driving
                 if (st !== 1) return;
-                try { api.takeIn(op.take); } catch (e) {}
+                try {
+                    const b = api.takeIn(op.take);
+                    if (op.capture && b && b.length) {
+                        const prev = cap[op.capture] || new Uint8Array(0);
+                        const nxt = new Uint8Array(prev.length + b.length);
+                        nxt.set(prev); nxt.set(b instanceof Uint8Array ? b : Uint8Array.from(b), prev.length);
+                        cap[op.capture] = nxt;
+                    }
+                } catch (e) {}
                 pc++; continue;
             }
             if (op.takeStall !== undefined) {
@@ -226,5 +332,15 @@ export function createUsbHost(bindings, opts = {}) {
         }
     };
 
-    return { frame, bulkOut, get done() { return done; } };
+    // Wrapper: drain CDC IN before the script sees this frame (so waitCdc
+    // and the returned Serial text are current), run the script body, and
+    // return this frame's forwarded text ('' for every other kind).
+    const frame = (uartText) => {
+        fwdText = '';
+        if (kind === 'betaflight') { try { drainBulkIn(); } catch (e) {} }
+        try { frameBody(uartText); } catch (e) {}
+        return fwdText;
+    };
+
+    return { frame, bulkOut, get done() { return done; }, get cliEntered() { return cliEntered; } };
 }

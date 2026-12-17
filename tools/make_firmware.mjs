@@ -229,6 +229,9 @@ const firmwares = [
     ['usb_msc_test', 'firmware/usb_msc_test/usb_msc_test.bin', 'usb_msc_test.bin'],
     // USB CDC LIVE echo: same enum, echo loop never ends (console serial-input peer)
     ['usb_cdc_live', 'firmware/usb_cdc_live/usb_cdc_live.bin', 'usb_cdc_live.bin'],
+    // Flight Controller demo: Betaflight 2026.12.2 unified STM32F405 (prebuilt
+    // release hex converted to bin; CLI over USB-CDC EP1, see firmware/betaflight_f405.notes.md)
+    ['betaflight_f405', 'firmware/betaflight_f405.bin', 'betaflight_f405.bin'],
     // board-family builds (matrix-verified; see site/test_board_matrix.mjs)
     ['adc_demo_f401', 'firmware/adc_demo/adc_demo_f401.bin', 'adc_demo_f401.bin'],
     ['adc_demo_f411', 'firmware/adc_demo/adc_demo_f411.bin', 'adc_demo_f411.bin'],

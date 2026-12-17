@@ -3588,6 +3588,18 @@ export function systick_next_delta() {
 }
 
 /**
+ * Would fetching at `pc` be MPU-denied right now (execute check with
+ * the current privilege)? Drivers decline the submit so the
+ * interpreter raises the precise fetch fault itself.
+ * @param {number} pc
+ * @returns {boolean}
+ */
+export function tb_fetch_denied(pc) {
+    const ret = wasm.tb_fetch_denied(pc);
+    return ret !== 0;
+}
+
+/**
  * QSPI memory-mapped window live (scope probe: FMODE=11 switch settled).
  * Flat whole-program translation (pilot): build the module for `image`
  * against the driver's direct segment table. Returns None when the image
@@ -3641,6 +3653,59 @@ export function tb_mem_kind(addr) {
 }
 
 /**
+ * TB submission mode for drivers (packed: mode in bits[1:0], an FNV
+ * hash of the MPU region state + privilege context in bits[31:2] —
+ * any change invalidates cached translated entries):
+ * 0 = memory-clean direct (identical to `tb_mem_clean`),
+ * 1 = MPU-on deny-guarded (direct translation over segments with the
+ *     `tb_mpu_deny_ranges` intervals subtracted; accesses into denied
+ *     ranges miss-exit to the interpreter, which raises precisely),
+ * 2 = blocked (GTZC enforcement live, or PMSAv8 with the MPU enabled
+ *     — the §306/§307 surface, unchanged).
+ * Privilege/HFNMI are folded into the hash (they change the deny set).
+ * @returns {number}
+ */
+export function tb_mode() {
+    const ret = wasm.tb_mode();
+    return ret;
+}
+
+/**
+ * Merged data-deny ranges [start, end) flat pairs for the CURRENT
+ * privilege (end == 2^32 wraps to 0). Empty when MPU off/absent.
+ * @returns {Uint32Array}
+ */
+export function tb_mpu_deny_ranges() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.tb_mpu_deny_ranges(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU32FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 4, 4);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * Publish-only clock advance for the TB time-register flush: advances
+ * INSTRUCTION_COUNT by `delta` WITHOUT the peripheral tick sweep.
+ * The flush exists so a DWT CYCCNT / SysTick VAL access inside a
+ * translated block observes mid-run virtual time — both values
+ * compose from INSTRUCTION_COUNT, so publishing alone is exact; the
+ * deferred sweep catches up at the next tick_n with the identical
+ * total delta (peripherals partition INSTRUCTION_COUNT deltas
+ * exactly). A full sweep per poll iteration cost ~1us/access on
+ * Flipper's CYCCNT busy-wait (3.6M flushes in 20M insts).
+ * @param {number} delta
+ */
+export function tb_publish(delta) {
+    wasm.tb_publish(delta);
+}
+
+/**
  * Mirror scratch reserve in bytes (dirty trailer + validity bitmap
  * live below it; segments start here). Exported so drivers and tests
  * share the exact layout instead of hardcoding it (a stale constant
@@ -3650,6 +3715,22 @@ export function tb_mem_kind(addr) {
 export function tb_scratch_bytes() {
     const ret = wasm.tb_scratch_bytes();
     return ret >>> 0;
+}
+
+/**
+ * Fast time-register read for translated blocks (`env.tbtime`):
+ * publish `delta` executed instructions (the driver-side flush
+ * quantum), then compose the register read. CYCCNT/SysTick VAL
+ * derive from INSTRUCTION_COUNT, so the published value is exact;
+ * no status packing crosses the boundary (the block continues;
+ * any latch the publish crossed surfaces at the run-exit sweep).
+ * @param {number} addr
+ * @param {number} delta
+ * @returns {number}
+ */
+export function tb_time_read(addr, delta) {
+    const ret = wasm.tb_time_read(addr, delta);
+    return ret;
 }
 
 /**
