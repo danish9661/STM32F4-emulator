@@ -3334,6 +3334,8 @@ export async function createEmulator(opts) {
                 tbStallTicked = 0;
                 const artSeeded = tbArtSeed(ex);
                 tbActiveEx = artSeeded ? ex : null;
+                // (Latch delivery seeds removed with the Wall-1 emit —
+                // see tb_xlate fuel() note / AGENTS §321.)
                 // Fuel caps in guard mode were tried here (tick-boundary,
                 // 4096, 64) for the Flipper run-phase corruption: every
                 // cap either still corrupted FreeRTOS list state or

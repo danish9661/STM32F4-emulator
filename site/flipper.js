@@ -27,8 +27,8 @@
 // Main-thread driver: stepping is chunked into setTimeout/rAF slices so
 // the page (buttons, LCD paint, UART log) stays responsive. No worker —
 // the peer handlers above are plain closures over emulator.js taps.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=325';
-import { createEmulator } from './emulator.js?v=78';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=326';
+import { createEmulator } from './emulator.js?v=79';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen');
@@ -571,11 +571,11 @@ async function runPhases(firmware, token) {
   try {
     emu = await createEmulator({
       firmware, bindings, svdXml, svdFile: 'stm32wb55xx.svd',
-      wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=325',
+      wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=326',
       flash_size: 0x100000, ram_size: 0x40000,
       uart_addr: 0x48008000,
       enable_irqs: true,
-      tb: false, // interp: TB blocks corrupt FreeRTOS list state in run phase at every fuel cap tried (§319); admission serves node/other guests
+      tb: false, // interp: TB corrupts/stalls FreeRTOS run phase at every delivery regime tried (§319-321); admission serves node/other guests
       ext_devices: {
         i2cDevices: [gauge, charger],
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },

@@ -456,6 +456,14 @@ export class WasmCpu {
     swd_select(): number;
     take_trace(): Uint32Array;
     /**
+     * TB latch delivery snapshot: would SysTick deliver if due right
+     * now (armed + TICKINT + unmasked + priority beats current)?
+     * The driver seeds this + systick_next_delta() into TB module
+     * globals at run entry; in-module latch checks exit kind-4
+     * exactly at the tick boundary when set (Wall 1, §320).
+     */
+    tb_systick_deliverable(): boolean;
+    /**
      * Leaf-inline translation (driver methods): peek every BL target
      * in the submitted window (plus its tail target, one level) from
      * live memory via peek16 (side-effect-free) and translate with
@@ -2495,6 +2503,7 @@ export interface InitOutput {
     readonly wasmcpu_swd_reg_write: (a: number, b: number, c: number) => number;
     readonly wasmcpu_swd_select: (a: number) => number;
     readonly wasmcpu_take_trace: (a: number, b: number) => void;
+    readonly wasmcpu_tb_systick_deliverable: (a: number) => number;
     readonly wasmcpu_tb_translate_leaf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly wasmcpu_tb_translate_leaf_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
     readonly wasmcpu_trace_start: (a: number) => void;

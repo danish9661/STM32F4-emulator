@@ -1079,6 +1079,18 @@ export class WasmCpu {
         }
     }
     /**
+     * TB latch delivery snapshot: would SysTick deliver if due right
+     * now (armed + TICKINT + unmasked + priority beats current)?
+     * The driver seeds this + systick_next_delta() into TB module
+     * globals at run entry; in-module latch checks exit kind-4
+     * exactly at the tick boundary when set (Wall 1, §320).
+     * @returns {boolean}
+     */
+    tb_systick_deliverable() {
+        const ret = wasm.wasmcpu_tb_systick_deliverable(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Leaf-inline translation (driver methods): peek every BL target
      * in the submitted window (plus its tail target, one level) from
      * live memory via peek16 (side-effect-free) and translate with

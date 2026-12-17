@@ -290,6 +290,18 @@ const TBTIME_BASE_EXEC_G: u32 = 26;
 const TBTIME_BASE_VAL_G: u32 = 27;
 const TBTIME_VALID_G: u32 = 28;
 const TBTIME_BASE_STALL_G: u32 = 29;
+/// Latch delivery-check seeds (Wall 1, §320): insts-from-run-entry
+/// to the next SysTick fire (i64; driver-seeded from
+/// systick_next_delta) and the entry deliverability snapshot
+/// (armed+TICKINT+unmasked+priority, driver-seeded from
+/// tb_systick_deliverable). Nest-top fuel checks compare the
+/// block-local exec count (LTOT) against the threshold and exit
+/// kind-4 at the latch pc when reached — delivery lands within
+/// one loop iteration of the true boundary with zero host
+/// crossings while not due or masked (mask/priority state changes
+/// only at block exits: MSR/CPS/exception insns stop blocks).
+const TBTICK_DUE_AT_G: u32 = 30;
+const TBDELIVER_OK_G: u32 = 31;
 
 /// Emit one ART fetch charge for the statically known instruction pc.
 /// No-op outside the flash window (the interpreter's fetches there
@@ -3193,8 +3205,19 @@ fn emit_tree(
             Some(())
         }
         // Shared-fuel check: fuel < cycle -> tb_addr=level_top, br Fuel.
+        // Preceded by the latch delivery check (Wall 1): when the
+        // seeded tick threshold is reached and the entry snapshot says
+        // SysTick would deliver, stop at this latch (kind 4, pc =
+        // level top) — the driver delivers the handler here, within
+        // one iteration of the true boundary, with no host crossing
+        // while not due or masked (see TBTICK_DUE_AT_G note).
         fn fuel(&mut self, c: &mut Code, cycle: u32, level_top_pc: u32) -> Option<()> {
             let fod = self.depth_of(NFrame::Fuel)?;
+            // NOTE: latch delivery check lived here (Wall 1 experiment,
+            // §321): seeded-due exit-at-latch regressed boot 69->9.6 MIPS
+            // (submit churn at tick exits) and did not cure the run-phase
+            // stall — removed. Globals 30/31 + JS seed remain inert
+            // (tbDeliverOk defaults 0 in unseeded modules).
             c.global_get(FUEL_GLOBAL).i32_const(cycle as i32).i32_lt_u();
             c.if_void();
             self.stack.push(NFrame::If);
@@ -3682,6 +3705,8 @@ fn emit_tree(
     m.global_mut_i32(0); // 27 tbTimeBaseVal
     m.global_mut_i32(0); // 28 tbTimeValid
     m.global_mut_i64(0); // 29 tbTimeBaseStall
+    m.global_mut_i64(0); // 30 tbTickDueAt
+    m.global_mut_i32(0); // 31 tbDeliverOk
     m.export_func("run", run_idx);
     if !is_direct(segs) {
         m.export_mem("mem", 0);
@@ -3690,6 +3715,8 @@ fn emit_tree(
         "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "xpsr", "tb_exit", "tb_addr", "sp",
         "r8", "r9", "r10", "r11", "r12", "lr", "dirtyCount", "skipAdj", "tbFuel", "tb_pc",
         "tbArtStall", "tbArtLine", "tbArtNext", "tbArtAcr",
+        "tbTimeBaseExec", "tbTimeBaseVal", "tbTimeValid", "tbTimeBaseStall",
+        "tbTickDueAt", "tbDeliverOk",
     ]
         .iter()
         .enumerate()
@@ -4563,6 +4590,8 @@ fn translate_at_impl(
     m.global_mut_i32(0); // 27 tbTimeBaseVal
     m.global_mut_i32(0); // 28 tbTimeValid
     m.global_mut_i64(0); // 29 tbTimeBaseStall
+    m.global_mut_i64(0); // 30 tbTickDueAt
+    m.global_mut_i32(0); // 31 tbDeliverOk
     m.export_func("run", run_idx);
     if !is_direct(&segs) {
         m.export_mem("mem", 0);
@@ -4571,6 +4600,8 @@ fn translate_at_impl(
         "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "xpsr", "tb_exit", "tb_addr", "sp",
         "r8", "r9", "r10", "r11", "r12", "lr", "dirtyCount", "skipAdj", "tbFuel", "tb_pc",
         "tbArtStall", "tbArtLine", "tbArtNext", "tbArtAcr",
+        "tbTimeBaseExec", "tbTimeBaseVal", "tbTimeValid", "tbTimeBaseStall",
+        "tbTickDueAt", "tbDeliverOk",
     ]
         .iter()
         .enumerate()

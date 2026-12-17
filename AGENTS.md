@@ -8246,6 +8246,54 @@ flakes (§318 bisect stands). emulator v77->v78, flipper v8->v9
 (parent holds commit this round per instruction). Scratch
 .pw-scratch/tbmpu/ (ab/stuck/sustain logs + probes).
 
+## 321. Delivery-exact TB lane (Wall 1 latch checks): implemented, measured, REVERTED — acceptance still not met; Wall 2 census next (2026-12-17)
+
+Scratch .pw-scratch/tbdeliver/. User-ordered both-walls lane on
+491dc96. Wall 1 implemented as designed: seeded tick-due threshold
+(tbTickDueAt i64 global, JS-seeded from systick_next_delta at run
+entry) + entry deliverability snapshot (tbDeliverOk, Rust
+Cpu::systick_deliverable_now: armed+TICKINT+exception_masked+
+priority-beats-current via exc_group_inst/execution_priority —
+exact model gates, no JS replication) checked at nest-top fuel
+points in tb_xlate NestEmit::fuel: LTOT >= due && deliverOk ->
+kind-4 exit at latch pc (driver delivers handler there, stacked
+frame = interp entry by construction). Zero host crossings while
+not due/masked; masks change only at block exits (MSR/CPS stop
+blocks in classify). Globals 30/31 added to tree+legacy
+assemblies (flat untouched, its indices are literal).
+
+Measured: page boot REGRESSED 69 -> 9.6 MIPS (latch exits at tick
+boundaries churn submits during boot bursts — every tick exit
+pays tbRun resubmit + register seed/takeback, and due==0 seeds
+fire at the first latch of nearly every block while SysTick is
+armed+due-pending at submit cadence); run phase still stalls
+(frames 7, presses inert, 4.7 MIPS — same stall shape as the
+tick-boundary cap). Node synthetic latency ruler abandoned:
+model SysTick coalesces per tick() sweep in BOTH paths (handler
+counts 69 interp vs 240 TB per 2M insts at RVR=99 — sweep
+granularity, not delivery latency, dominates; CYCCNT stamps
+unusable as shipped). Verdict: latch checks as built do not
+achieve acceptance and regress boot — emit + JS seed REVERTED
+(globals/Rust helper remain inert: tbDeliverOk defaults 0,
+unseeded modules never fire). flipper.js tb:false stands.
+
+Wall 2 (translator coverage) NOT started: run-phase GUI code
+declines emit_tree caps (<=2 sibling nests depth-1, <=1 call) —
+page census at stuck state: entries=9 blocks total, translated
+share in run phase is boot-poll residue; delivered interp-rate
+~5 MIPS regardless of leaf on/off (leaf-off experiment §320).
+Raising caps without Wall-1 delivery exactness would only
+execute more code at wrong delivery phase (corruption risk
+up, speed up) — order matters and Wall 1 needs a churn-free
+design (e.g. in-module masked-continue refill instead of
+exit-per-tick, or delivery only checked when the latch's loop
+is a known tick-wait shape). Recorded as reopen trigger with
+measurements; nothing half-fixed shipped. Gates on final tree:
+tb suites (xlate 252 / fetch 17 / flat 28 / runinst) PASS,
+TB-MPU PASS, matrix filtered pass=60 fail=0, versions PASS
+(vendor v326, emulator v79, flipper v10; both targets rebuilt
+identical sha 228f1611...). NOT committed (parent holds).
+
 ## 320. Delivery-exact TB lane: census complete, acceptance NOT met — run-phase corruption is delivery-phase class at every cap; translator coverage is the wall (2026-12-17)
 
 Scratch .pw-scratch/tbdeliver/ + .pw-scratch/tbmpu/. User-ordered

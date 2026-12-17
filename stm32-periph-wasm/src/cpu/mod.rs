@@ -1008,6 +1008,31 @@ impl Cpu {
     /// Returns (irq, ns_instance). Enabled gate per rsemu
     /// `enabled_for`: the NS HardFault exists only under BFHFNMINS,
     /// MemManage/UsageFault need their instance's SHCSR enable.
+    /// Would SysTick deliver if it became due RIGHT NOW (armed +
+    /// TICKINT + unmasked + priority beats current execution)?
+    /// The TB driver's in-module latch check seeds this snapshot at
+    /// block entry (masks/priority change only at block exits —
+    /// MSR/CPS/exception insns stop blocks), so the snapshot stays
+    /// valid for the whole translated run.
+    pub(crate) fn systick_deliverable_now(&self, sys: &WasmSystem) -> bool {
+        let (armed, tickint) = {
+            let n = self.nvic_cell(sys).borrow();
+            (n.systick_period.is_some(), n.systick_tickint)
+        };
+        if !armed || !tickint {
+            return false;
+        }
+        const SYSTICK_IRQ: i32 = -1;
+        if self.exception_masked(sys, SYSTICK_IRQ) {
+            return false;
+        }
+        let group = self.exc_group_inst(sys, SYSTICK_IRQ, self.inst_ns_of(SYSTICK_IRQ));
+        if group < 0 {
+            return false;
+        }
+        self.execution_priority(sys) > group
+    }
+
     fn select_pending_inst(&self, sys: &WasmSystem) -> Option<(i32, bool)> {
         let exec_prio = self.execution_priority(sys);
         let mut best: Option<(i32, u32, i32, bool)> = None; // (group, sub, irq, ns)

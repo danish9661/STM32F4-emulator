@@ -2969,6 +2969,14 @@ impl WasmCpu {
         crate::system::set_gtzc_tzen(v);
         crate::sys().p.gtzc_reseed_mpcbb();
     }
+    /// TB latch delivery snapshot: would SysTick deliver if due right
+    /// now (armed + TICKINT + unmasked + priority beats current)?
+    /// The driver seeds this + systick_next_delta() into TB module
+    /// globals at run entry; in-module latch checks exit kind-4
+    /// exactly at the tick boundary when set (Wall 1, §320).
+    pub fn tb_systick_deliverable(&self) -> bool {
+        self.cpu.systick_deliverable_now(crate::sys())
+    }
     /// SecureOnly tier (S3): the Security Extension is present and the
     /// PE stays Secure — SAU storage feeds `TT`'s security half and
     /// EXC_RETURN carries S/ES; nothing is enforced (no SecureFault,

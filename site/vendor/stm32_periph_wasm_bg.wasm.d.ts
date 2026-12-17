@@ -336,6 +336,7 @@ export const wasmcpu_swd_dp_write: (a: number, b: number, c: number) => void;
 export const wasmcpu_swd_reg_write: (a: number, b: number, c: number) => number;
 export const wasmcpu_swd_select: (a: number) => number;
 export const wasmcpu_take_trace: (a: number, b: number) => void;
+export const wasmcpu_tb_systick_deliverable: (a: number) => number;
 export const wasmcpu_tb_translate_leaf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
 export const wasmcpu_tb_translate_leaf_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
 export const wasmcpu_trace_start: (a: number) => void;
