@@ -8019,3 +8019,179 @@ PASS. Flipper demo buttons need a Chrome re-verify on v323 bytes
 Flight-lane partial files (boards.js/console.html/firmware.js/
 usbhost.js/make_firmware.mjs/betaflight bin) deliberately NOT in
 this commit — audit on resume. Nothing else committed here.
+
+## 317. TB-under-MPU admission landed: deny-segment subtraction + tbtime fast path; Flipper page stays interp (fine-window fault) (2026-12-17)
+
+Scratch .pw-scratch/tbmpu/ + .pw-scratch/eth62/. Vendor v323 at start
+-> v324 (9+2 refs incl flipper.js; re-checked at bump); emulator.js
+v75->v76, flipper.js v6->v7; test_versions PASS (26 refs/12 groups).
+Committed+pushed 8da79de per owner emergency instruction (parent
+squash supersedes lane-local (ban) for this slice).
+
+Design (chosen (c)+(b) hybrid, smallest sound): Rust computes the
+exact data-deny set for the current privilege by sweeping elementary
+intervals (region edges + SRD edges) probed with the interpreter's
+own `Mpu::check_range` (`deny_ranges`, mpu.rs) — semantics identical
+by construction incl. background/PRIVDEFENA/subregion holes. JS
+subtracts those intervals from the TB direct segments
+(tbSegsDirect): accesses into holes take the EXISTING device
+miss-exit path, so the interpreter re-executes the faulting insn and
+raises precisely (stacked PC/Rd/S6 class-2 law untouched). Fetch
+denial is a per-submit gate (`tb_fetch_denied`); GTZC-enforcing and
+v8m+MPU-on stay blocked (mode 2, §307 surface unchanged); mirror
+mode keeps the clean-only gate. Cache invalidation folds an FNV
+hash of region state + privilege into tb_mode (packed with mode) —
+any reprogramming/privilege flip drops cached entries; segment
+cache follows the same key. tb_xlate emit unchanged for this layer.
+
+Fast paths (the admission alone was a REGRESSION on Flipper: TB on
+4.3 vs interp 8.2 MIPS steady — the hot block is a CYCCNT busy-wait
+and every poll iteration paid a full tick sweep):
+(1) tb_publish export: publish-only clock advance for the A-narrow
+flush (CYCCNT/VAL compose from INSTRUCTION_COUNT; peripherals
+partition count deltas exactly, sweep catches up at run exit).
+(2) env.tbtime fast import (tree/legacy direct modules; flat keeps
+the device path — its func indices are literal): CYCCNT/SysTick
+window reads (size==4) route to a thin JS wrapper -> Rust
+tb_time_read (publish + compose, no BigInt status packing). Status
+clean by construction; any latch the publish crosses surfaces at
+the run-exit sweep (existing TB delivery quantization, documented
+in emit_mmio_fallback).
+Measured (node, STEP=200k, Flipper WB55, steady = 20M warmup + 40M
+window): interp 8.2-8.8 MIPS; admission-only TB 4.3 (sweep-bound);
++publish-only flush 25.4; +tbDevice time-read fast path 30.5;
++env.tbtime import 34.8-35.9 MIPS (translShare 97.94%, execCalls
+200, fallbacks 214). Page boot phase (interp recipe, tb:false
+default now): 13-20 MIPS vs 7 baseline... see below.
+
+Pins: Rust deny_ranges x3 (background law incl HFNMI bypass,
+AP/overlap exact pairs, SRD hole) + state_hash sensitivity;
+node site/test_tb_mpu.mjs (MPU-on guest: region0 RW + region1 AP=0
+window; TB hits=21 with gateDecl=0, allowed stores land mem0=3,
+denied ldr.w -> MemManage handler once, Rd sentinel preserved and
++1 after pc-skip return; fail-pre on v323 bytes: hits=0/gateDecl=200
+with identical guest semantics). Full lib flock single-threaded:
+1472 pass / 2 fail / 1 ign — adc_dr_completion solo PASS (§291
+flake class) and dualcore_cpu2_delivery_systick_pendsv_svc_via_vtor2
+solo-RED also at ae2f49d in a clean worktree (pre-existing
+solo-red/full-order-green pin, NOT this lane — bisected). Board
+matrix filtered (mpu_test/blinky/eth_http/fpu_test) pass=60 fail=0.
+Both wasm targets rebuilt (flock, LTO=off, wasm-opt -O4; identical
+sha acdacf66...), 50 SVDs backup/restore byte-identical.
+
+PAGE VERDICT (superseded by the addendum below — the fault was
+cured in-lane): with admission ON, the Flipper page boot phase ran
+11-20 MIPS (base interp 7) and reached the fine window, then
+faulted DETERMINISTICALLY at fine step 172000, PC 0x806d4a6
+(stm r7!,{r0,r1}) — reproduced 2/2. Discrimination then: publish
+flush restored -> identical fault (not the flush); deny subtraction
+disabled -> identical fault (not segment holes); mode-1 submits
+force-declined -> clean; tb:false -> clean. (Addendum: phase-bisect
+proved boot-phase TB innocent and fine-phase TB necessary; the
+cure is the budget<64 submit decline below, flipper.js tb:true
+restored. Per-access MPU semantics were exact throughout — pin
+above + 600M-inst node boots fault-free both arms.)
+
+ADDENDUM (2026-12-17, same lane): (1) Small-budget submit decline:
+tbTryLoop/tbTryEntry return 0 when budget < 64, so step(1) fine
+windows step exactly in the interpreter (mid-body entry blocks can
+overshoot tiny budgets via unfueled straight prefixes, silently
+breaking the §247 1-inst cadence law). With it, the page fine
+window completes 400000/400000 clean and the run phase goes live
+(frames accumulating, real LCD content). A tick-boundary fuel cap
+was tried first and REMOVED (did not cure; churned submits 40x).
+(2) CYCCNT in-block delta reads (tb_xlate emit): after the first
+tbtime read in a block, later CYCCNT reads compute
+base + (execNow - execBase) + (stallNow - stallBase) in-module
+(stall-inclusive — Flipper runs FLASH_ACR LATENCY=3, ACR=0x703;
+an initial LATENCY==0-gated version never engaged and measured
+SLOWER, 20.2 vs 35.9). Node steady: 35.9 -> 213 MIPS (3.3x real
+64MHz clock; translShare 97.94%). test_tb_xlate section 5 rewritten
+for the delta law (one tbtime crossing, exact counts) — suite PASS
+252. (3) Page slice overhead (the remaining page-side wall):
+appendUart DOM paint throttled to 250ms (buffer unchanged), boot
+stats DOM write every 10th slice, yieldNow every 4th slice (UART
+check still per step — the §315 overshoot law is about step
+batching, preserved). Page boot phase: 68-70 MIPS = 1.07-1.09x
+realtime (was 13-20 with TB-on pre-throttle, 7 interp); run phase
+delivered rate is guest-idle-bound (~6 MIPS at UI idle, frames
+advancing) — busy-phase delivery exceeds realtime, idle delivery
+is the guest waiting, as on silicon. flipper.js ships tb:true.
+Final gates: full lib 1472 pass / 2 documented flakes (above);
+matrix filtered pass=60 fail=0; TB-MPU/TB-XLATE/mpu-guest/blinky
+PASS on v325 bytes; both targets rebuilt (identical site sha
+5285a68a..., pkg resynced), 50 SVDs byte-identical, vendor
+v324->v325 + emulator v76->v77 + flipper v7->v8, test_versions
+PASS (26 refs/12 groups). Matrix cells untouched (busyrows lane).
+
+## 318. eth62 census close: generic backedge fusion evaluated + REVERTED (~0% A/B); post-§§304/308/311/313 guest census; community Flipper firmwares in dropdown (2026-12-17)
+
+Scratch .pw-scratch/eth62/ + .pw-scratch/tbmpu/. Census first (node
+TB_DIAG, STEP=100k, v319-era bytes, load ~5):
+- eth_http_f407: sustained 293.0 MIPS, translated share 95.87%,
+  execOnly 650 MIPS, interpOnly 28.2 MIPS; wall split execMs 5186 /
+  interpMs 5157 per 12s window (interp fallback ~43% of wall for
+  4.13% of insts). cacheDeclD 196,198/12s, decline@0x8000902
+  140,652 (72% — the §313 driver-precedence short-inner-loop shape,
+  sibling-owned; translator admits both shapes, enclosing assist
+  was page-negative and stands reverted). Interp-only arm 28.9 MIPS.
+  PC hist (interp, STEP=1000): outer eth loop ~15%, counted polls
+  0x1214/0x1378 ~19%, checksum loop 0x494 ~15% — no single poll PC.
+- blinky_h743: 845.1 MIPS sustained, transl 99.83%, execOnly 1005
+  MIPS, interpMs 1229 vs execMs 10071 (~11% wall; declines tiny:
+  uart_puts family 0x1b2/292/224 x2112). Page pace2 shortfall is
+  burst-wall/service, not interp.
+- n657_blinky: 1037.6 MIPS, transl 99.92%, execOnly 1254 MIPS
+  (re-verified post-§311 on shipped bytes: 1062 MIPS under load
+  10.6 same-window class — ceiling ~1201-1254 stands; §308's 1201
+  confirmed, pace2 1600 unreachable: binder is TB exec rate itself;
+  v8m fusions are off by gate so interp-side fixes cannot apply).
+
+Generic straight-line backedge fusion (the §311-not-landed shape)
+was prototyped properly: body scan + direct-mapped cache, execution
+through ordinary exec16/exec32 arms per insn, ART fetched per insn,
+per-iteration pending_ready yield, per-insn PreciseSnap + FAULT_SEQ
+deferred-fault stop with pend-preserve records (mod.rs), SP bank
+sync on r13 change, !ok restore-and-reexecute-unfused. Six pins
+(counted loop, wide MMIO body, delivery yield, deferred-fault Rd/pc
+restore, ART exactness, engagement on the real eth guest) all green;
+full lib then 1472/1 (adc_dr flake). Flag-off interleaved node A/B
+ eth TB arm x2 pairs: fixed-vs-base interp wall IDENTICAL (interpMs
+~5300 both arms, interpOnly 23.7-24.4 vs 24.1-25.3 MIPS, sustained
+within noise) — direct exec-arm calls cost what the run loop costs;
+the per-insn snapshot/checks cancel the dispatch savings. Below
+the >=10% page bar by measurement -> REVERTED ENTIRELY (thumb.rs/
+mod.rs/tests.rs backedge refs = 0 verified; §314's bespoke
+arm-for-arm audioloop precedent (3x interp) is the viable fusion
+class, generic exec-arm looping is not). Census-only record for
+the shape; eth pace2 binder remaining = §313 driver precedence
+(memoized enclosing-top discovery is the tbstretch reopen path) +
+interp rate itself.
+
+Community Flipper firmwares (user steering): dropdown + upload on
+site/flipper.html/js. Bundles fetched from official GitHub releases
+(Momentum mntm-012 Next-Flip, Unleashed unlshd-097 DarkFlippers,
+RogueMaster RM1128-1643-8b29aaa1; Xtreme is ARCHIVED 2024-11-19,
+Momentum is its continuation — not shipped). firmware.dfu in each
+update bundle converted to raw bins (parser validated byte-identical
+against the official 1.5.1 DFU->bin extraction);
+firmware/flipper_{momentum,unleashed,rogue}.bin committed.
+Dropdown switching reboots via token-guarded phase loops
+(bootToken; stale runs bail at slice tops); Upload accepts raw
+.bin (<=1MB) or .dfu (parsed in-page by parseDfuToBin, same
+offsets). Page verdicts (headless Chrome, interp/default):
+Official 1.5.1 boots (124M inst at watch cut). Unleashed unlshd-097
+COMPLETE: boot -> fine (392k) -> run phase clean (frames>=1).
+Momentum mntm-012 COMPLETE via both dropdown and .dfu upload path
+(boot ~460M insts — longer init than OFW — fine -> run, frames=7,
+fb 62/1024 nz real UI content, 5.4 MIPS interp).
+RogueMaster RM1128: HAL init banner proven (RTC/Interrupt/
+Resources/SPI/iButton/Speaker/Crypto/I2C OK), executes fault-free
+past 1.5B insts on page without reaching Startup-complete (gauge
+peer data mismatches in bare node; on page it sits in boot phase —
+SD/apps-scan or radio-stack wait class, no fault; recorded as
+harness-peer gap, not a crash). All switching/upload transitions
+fault-free (zero pageerrors).
+Nothing committed by this record itself (8da79de carried the code;
+this lane's remaining deltas are package.json test wiring +
+pkg-target resync, committed with the record).

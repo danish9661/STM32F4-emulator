@@ -27,8 +27,8 @@
 // Main-thread driver: stepping is chunked into setTimeout/rAF slices so
 // the page (buttons, LCD paint, UART log) stays responsive. No worker —
 // the peer handlers above are plain closures over emulator.js taps.
-import * as bindings from './vendor/stm32_periph_wasm.js?v=324';
-import { createEmulator } from './emulator.js?v=76';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=325';
+import { createEmulator } from './emulator.js?v=77';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen');
@@ -234,7 +234,18 @@ function appendUart(chunk) {
   if (text.includes('Startup complete')) startupSeen = true;
   uartBuf += text.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r/g, '');
   if (uartBuf.length > 200000) uartBuf = uartBuf.slice(-100000);
+  paintUart(false);
+}
+// DOM paint throttled (250ms ceiling, console-style): the buffer is
+// the truth; a full textContent rewrite per boot slice cost more
+// wall than the guest executed in it. Forced at phase transitions.
+let lastUartPaint = 0;
+function paintUart(force) {
+  const now = performance.now();
+  if (!force && now - lastUartPaint < 250) return;
+  lastUartPaint = now;
   const el = $('uart');
+  if (!el) return;
   el.textContent = uartBuf;
   el.scrollTop = el.scrollHeight;
 }
@@ -559,11 +570,11 @@ async function runPhases(firmware, token) {
   try {
     emu = await createEmulator({
       firmware, bindings, svdXml, svdFile: 'stm32wb55xx.svd',
-      wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=324',
+      wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=325',
       flash_size: 0x100000, ram_size: 0x40000,
       uart_addr: 0x48008000,
       enable_irqs: true,
-      tb: false, // TB-under-MPU admission exists (node 4x) but blocks fault the fine window deterministically (delivery quantization, §317); interp boots clean
+      tb: true, // TB-under-MPU guard mode (admission + budget<64 decline + CYCCNT delta reads, §317)
       ext_devices: {
         i2cDevices: [gauge, charger],
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },
@@ -607,13 +618,17 @@ async function runPhases(firmware, token) {
     bootInst += 200000;
     drainUart();
     stats.slices++;
-    $('stats').textContent = `boot ${(bootInst / 1e6).toFixed(0)}M inst`;
+    if (stats.slices % 10 === 0) $('stats').textContent = `boot ${(bootInst / 1e6).toFixed(0)}M inst`;
     tickSpeed();
     if (r && r.stopped) break;
     if (checkFault()) return;
-    await yieldNow();
+    // Yield every 4th slice: the UART check above still runs per step
+    // (the §315 overshoot law is about step batching, not yields);
+    // setTimeout(0) yields cost ~1-4ms each and dominated boot wall.
+    if ((stats.slices & 3) === 0) await yieldNow();
   }
   appendUart('\n[flipper-demo] Startup complete seen — fine window step(1) x' + FINE_TOTAL + ' (§247)\n');
+  paintUart(true);
 
   // Phase 2: step(1) through the post-boot fine window (§247 cadence law).
   phase = 'fine';

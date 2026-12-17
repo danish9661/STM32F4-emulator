@@ -279,6 +279,17 @@ const ART_STALL_G: u32 = 22;
 const ART_LINE_G: u32 = 23;
 const ART_NEXT_G: u32 = 24;
 const ART_ACR_G: u32 = 25;
+/// In-block CYCCNT delta cache (tree/legacy direct modules; flat keeps
+/// globals 22-26 for its accumulator scheme and never emits the fast
+/// path): first CYCCNT read in a block goes through env.tbtime and
+/// records (value, exec-count, stall-count); later reads in the same
+/// block compute value + (execNow - execBase) + (stallNow -
+/// stallBase) with no host crossing — stall-inclusive, so FLASH_ACR
+/// LATENCY>0 (Flipper runs LATENCY=3) stays exact.
+const TBTIME_BASE_EXEC_G: u32 = 26;
+const TBTIME_BASE_VAL_G: u32 = 27;
+const TBTIME_VALID_G: u32 = 28;
+const TBTIME_BASE_STALL_G: u32 = 29;
 
 /// Emit one ART fetch charge for the statically known instruction pc.
 /// No-op outside the flash window (the interpreter's fetches there
@@ -980,9 +991,40 @@ fn emit_mmio_fallback(
     // (their func indices are literal — no second import there).
     let fast_time = !is_store && size == 4 && !matches!(exec, ExecCount::Flat);
     if fast_time {
-        c.local_get(3).i32_const(0xE000_1004u32 as i32).i32_sub().i32_const(4).i32_lt_u();
+        // CYCCNT exact-address arm: in-block delta after the first
+        // tbtime read (see TBTIME globals note). VAL window below
+        // keeps the per-access tbtime call.
+        c.local_get(3).i32_const(0xE000_1004u32 as i32).i32_eq();
+        c.if_void();
+        c.global_get(TBTIME_VALID_G);
+        c.if_void();
+        // l10 = baseVal + (execNow - baseExec) + (stallNow - stallBase)
+        emit_exec_count_at(c, exec);
+        c.global_get(TBTIME_BASE_EXEC_G).i64_sub();
+        c.global_get(ART_STALL_G);
+        c.global_get(TBTIME_BASE_STALL_G).i64_sub();
+        c.i64_add();
+        c.global_get(TBTIME_BASE_VAL_G).i64_extend_u().i64_add();
+        c.local_set(10);
+        c.i32_const(0).local_set(8);
+        c.else_();
+        // First CYCCNT read in this block: tbtime publishes + composes;
+        // record (value, exec-at-read) for the delta path.
+        c.local_get(3);
+        emit_exec_count_at(c, exec);
+        c.call(TB_TIME_IMPORT_IDX);
+        c.i64_extend_u();
+        c.local_set(10);
+        c.local_get(10).i32_wrap_i64().global_set(TBTIME_BASE_VAL_G);
+        emit_exec_count_at(c, exec);
+        c.global_set(TBTIME_BASE_EXEC_G);
+        c.global_get(ART_STALL_G).global_set(TBTIME_BASE_STALL_G);
+        c.i32_const(1).global_set(TBTIME_VALID_G);
+        c.i32_const(0).local_set(8);
+        c.end();
+        c.else_();
+        // SysTick window: per-access tbtime (VAL is a countdown, no delta form).
         c.local_get(3).i32_const(0xE000_E010u32 as i32).i32_sub().i32_const(0x10).i32_lt_u();
-        c.i32_or();
         c.if_void();
         c.local_get(3);
         emit_exec_count_at(c, exec);
@@ -1010,7 +1052,8 @@ fn emit_mmio_fallback(
     c.i32_wrap_i64();
     c.local_set(8);
     if fast_time {
-        c.end();
+        c.end(); // VAL-window if
+        c.end(); // CYCCNT if
     }
 
     // NOT_DEVICE: plain miss, no side effects.
@@ -3635,6 +3678,10 @@ fn emit_tree(
     for _ in 0..3 {
         m.global_mut_i32(0); // 23 tbArtLine, 24 tbArtNext, 25 tbArtAcr
     }
+    m.global_mut_i64(0); // 26 tbTimeBaseExec
+    m.global_mut_i32(0); // 27 tbTimeBaseVal
+    m.global_mut_i32(0); // 28 tbTimeValid
+    m.global_mut_i64(0); // 29 tbTimeBaseStall
     m.export_func("run", run_idx);
     if !is_direct(segs) {
         m.export_mem("mem", 0);
@@ -3697,6 +3744,7 @@ fn emit_tree(
         crun.local_get(0);
         crun.global_set(FUEL_GLOBAL);
         crun.i32_const(0).global_set(ADJ_GLOBAL);
+        crun.i32_const(0).global_set(TBTIME_VALID_G);
         crun.i32_const(0).local_set(LTOT_LOCAL);
         // Mid-entry partial (empty for top-entry): straight walk from
         // entry to the top latch, then fallthrough into the full loop.
@@ -4511,6 +4559,10 @@ fn translate_at_impl(
     for _ in 0..3 {
         m.global_mut_i32(0); // 23 tbArtLine, 24 tbArtNext, 25 tbArtAcr
     }
+    m.global_mut_i64(0); // 26 tbTimeBaseExec
+    m.global_mut_i32(0); // 27 tbTimeBaseVal
+    m.global_mut_i32(0); // 28 tbTimeValid
+    m.global_mut_i64(0); // 29 tbTimeBaseStall
     m.export_func("run", run_idx);
     if !is_direct(&segs) {
         m.export_mem("mem", 0);
@@ -4535,6 +4587,7 @@ fn translate_at_impl(
     c.local_get(0).local_set(5);
     c.i32_const(0).local_set(6);
     c.i32_const(0).global_set(ADJ_GLOBAL);
+    c.i32_const(0).global_set(TBTIME_VALID_G);
     // Split emitted items into straight prefix (halfword starts < t, or
     // everything when no loop) vs loop body. A 32-bit item straddling
     // the latch target invalidates the loop (prefix must END at/before t

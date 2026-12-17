@@ -208,36 +208,37 @@ const DOOM_SEGS = new Uint32Array([0x08000000, 0x100000, 0]);
     check('synthetic-loop-at-top', (good & 1) === 1, `meta=0x${good.toString(16)}`);
 }
 
-// ── 5. Device-access executed_before accounting (TB frozen clock) ──────
-// Direct loop: ldr r0,[r1,#0] ; subs r0,r0,#1 ; bne back to ldr. r1 points
-// at a (simulated) time register; the host device service returns 3 on
-// every read, so the loop runs exactly 3 iterations (9 instructions).
-// The 5th import argument must be the exact executed-before count at
-// each device access: 0, 3, 6 — that is what lets the driver flush the
-// shared instruction clock mid-run so CYCCNT/SysTick polls inside a
-// translated loop observe progressing time (pre-fix: frozen at the
-// run-boundary value, MICROS500 read ~990 under TB).
+// ── 5. CYCCNT in-block delta reads (TB frozen clock) ────────────────────
+// Direct loop: ldr r0,[r1,#0] ; cmp r0,#9 ; blo back to ldr. r1 points
+// at CYCCNT (0xE0001004). The env.tbtime service publishes the clock
+// and returns a monotonic fake CYCCNT (= executed-before count); only
+// the FIRST read in the block crosses to the host — later reads are
+// computed in-module as base + (execNow - execBase) + stall delta, so
+// the loop still observes progressing time (0, 3, 6, 9) with exactly
+// one crossing (pre-fix law: a device call per read with the exact
+// executed-before count 0, 3, 6 — see emit_mmio_fallback history).
 {
-    const ops = new Uint16Array([0x6808, 0x3801, 0xD1FC]);
+    const ops = new Uint16Array([0x6808, 0x2809, 0xD3FC]);
     const segs = new Uint32Array([0x20000000, 0x1000, 0]);
     const bytes = bindings.tb_translate_direct(ops, segs, 0x08001000);
     const seen = [];
-    let reads = 0;
-    const device = (addr, width, mode, value, executedBefore) => {
+    let deviceCalls = 0;
+    const tbtime = (addr, executedBefore) => {
         seen.push(Number(executedBefore));
-        return BigInt(3 - reads++); // status 0; values 3, 2, 1 -> exit on 3rd
+        return Number(executedBefore) | 0; // monotonic fake CYCCNT
     };
+    const device = () => { deviceCalls++; return 0n; };
     const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), {
-        env: { memory: new WebAssembly.Memory({ initial: 1 }), device },
+        env: { memory: new WebAssembly.Memory({ initial: 1 }), device, tbtime },
     });
     inst.exports.r1.value = 0xE0001004;
     inst.exports.r0.value = 0;
     const r = inst.exports.run(1000);
     const insts = Number(r & 0xFFFFFFFFn), kind = Number(r >> 32n);
-    check('clock-device-executed-before', JSON.stringify(seen) === '[0,3,6]',
-        `seen=${JSON.stringify(seen)}`);
-    check('clock-device-count-exact', kind === 0 && insts === 9, `kind=${kind} insts=${insts}`);
-    check('clock-device-final-reg', (inst.exports.r0.value >>> 0) === 0,
+    check('clock-tbtime-first-read-only', JSON.stringify(seen) === '[0]' && deviceCalls === 0,
+        `seen=${JSON.stringify(seen)} deviceCalls=${deviceCalls}`);
+    check('clock-delta-count-exact', kind === 0 && insts === 12, `kind=${kind} insts=${insts}`);
+    check('clock-delta-final-reg', (inst.exports.r0.value >>> 0) === 9,
         `r0=${inst.exports.r0.value}`);
 }
 

@@ -49,8 +49,8 @@
 //     status {text,cls} .. status line updates (same text as page setStatus)
 //     measureResult {id,mips,runs} reply to measure
 //     fault {info} ....... guest fault (faultInfo, for the fault panel)
-import * as bindings from './vendor/stm32_periph_wasm.js?v=324';
-import { createEmulator } from './emulator.js?v=76';
+import * as bindings from './vendor/stm32_periph_wasm.js?v=325';
+import { createEmulator } from './emulator.js?v=77';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
 
@@ -184,7 +184,7 @@ async function boot(c) {
         ram_size: c.ram_size,
         flash_base: c.flashBase || null,
         vector_table: c.flashBase || 0x08000000,
-        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=324',
+        wasmUrl: 'vendor/stm32_periph_wasm_bg.wasm?v=325',
         extra_mem: c.extraMem || [],
         extra_ram: c.extraRam || [],
         fpDp: !!c.fpDp,

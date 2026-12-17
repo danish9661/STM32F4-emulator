@@ -3048,6 +3048,13 @@ export async function createEmulator(opts) {
             // below too — a guest that enabled MPU (or TZEN enforcement)
             // after entries were cached must stop translating at once.
             if (tbMemDirty()) { if (tbD) tbD.gateDecl++; return 0; }
+            // Small-budget submits (step(1) fine windows, §247 cadence
+            // law): mid-body entry blocks can overshoot the budget via
+            // unfueled straight prefixes, silently breaking the 1-inst
+            // step contract cadence-sensitive guests rely on. Decline
+            // so the interpreter steps exactly; large-budget phases
+            // (boot/run bursts) are unaffected.
+            if (budget < 64) return 0;
             const pcU = pc >>> 0;
             // Guard mode fetch law: a fetch-denied pc must fault in the
             // interpreter (the submit read itself bypasses the MPU).
@@ -3198,6 +3205,7 @@ export async function createEmulator(opts) {
             if (tbMemDirty()) { if (tbD) tbD.eMpu++; return 0; }
             if ((tbModeVal & 3) === 1 && typeof bindings.tb_fetch_denied === 'function'
                 && bindings.tb_fetch_denied(top >>> 0)) { if (tbD) tbD.eMpu++; return 0; }
+            if (budget < 64) return 0; // small-budget law (see tbTryLoop)
             // Wide enough for call/nested discovery from the top (VDP L1
             // needs ~31 halfwords) and for the traffic wait loops (the
             // eth_http RX latch sits 64 halfwords past the top): matches
@@ -3326,7 +3334,12 @@ export async function createEmulator(opts) {
                 tbStallTicked = 0;
                 const artSeeded = tbArtSeed(ex);
                 tbActiveEx = artSeeded ? ex : null;
-                const ret = ex.run(budget | 0);
+                // (Tick-boundary fuel cap tried here during the Flipper
+                // fine-window investigation: it churned submits 40x and
+                // did not cure the fault — the budget<64 decline in
+                // tbTryLoop is the actual cure. Removed.)
+                const capBudget = budget | 0;
+                const ret = ex.run(capBudget);
                 const insts = Number(ret & 0xFFFFFFFFn);
                 const kind = Number(ret >> 32n);
                 // ART readback (executed prefix on miss paths too):
