@@ -5,13 +5,15 @@
 // layout @0x42001000, GPIOA @0x46020000. Asserts banner, ticks,
 // PA5 toggles, and DBGMCU DEV_ID 0x486 at the APB seat.
 import { readFileSync, writeSync } from 'node:fs';
-import * as bindings from '../stm32-periph-wasm/pkg/stm32_periph_wasm.js';
+import * as bindings from './vendor/stm32_periph_wasm.js';
 import { createEmulator } from './emulator.js';
+
+const wasmBytes = new Uint8Array(readFileSync(new URL('./vendor/stm32_periph_wasm_bg.wasm', import.meta.url)));
 
 const fw = new Uint8Array(readFileSync(new URL('../firmware/n657_blinky/n657_blinky.bin', import.meta.url)));
 const svdXml = readFileSync(new URL('./vendor/stm32n657.svd', import.meta.url), 'utf8');
 const emu = await createEmulator({
-  firmware: fw, bindings, svdXml, svdFile: 'stm32n657.svd', chipHint: 'stm32n657x0',
+  firmware: fw, bindings, wasmInit: wasmBytes, svdXml, svdFile: 'stm32n657.svd', chipHint: 'stm32n657x0',
   flash_size: 0x200000, ram_size: 0x20000,
   flash_base: 0x70000000, vector_table: 0x70000000,
   extra_ram: [{ addr: 0x34000000, size: 0x200000 }],
