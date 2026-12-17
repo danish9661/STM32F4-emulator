@@ -8245,3 +8245,70 @@ flakes (§318 bisect stands). emulator v77->v78, flipper v8->v9
 (JS-only since v325 wasm); test_versions PASS. NOT committed
 (parent holds commit this round per instruction). Scratch
 .pw-scratch/tbmpu/ (ab/stuck/sustain logs + probes).
+
+## 320. Delivery-exact TB lane: census complete, acceptance NOT met — run-phase corruption is delivery-phase class at every cap; translator coverage is the wall (2026-12-17)
+
+Scratch .pw-scratch/tbdeliver/ + .pw-scratch/tbmpu/. User-ordered
+"proper speed so it is usable" lane on top of 491dc96 (tree clean,
+vendor v325, emulator v78, flipper v9). Acceptance bar was:
+sustained >=64 MIPS every run-phase sample (sustain_probe shape,
+presses included) + frames advancing + fb nz>0. NOT met by any
+configuration; shipped posture unchanged (flipper tb:false).
+No commit (parent holds).
+
+Mechanism census (page + node, same bytes):
+- Delivery latency synthetic (SysTick stamp guest, F407): model
+  SysTick coalesces per tick() sweep (interp count 69 vs TB 240
+  handler entries per 2M insts at RVR=99) — synthetic stamps are
+  not a usable latency ruler on this model (CYCCNT scaling +
+  sweep coalescing dominate); abandoned as discriminator.
+- Page A/B (Official 1.5.1, 80s windows): tb:true uncapped ->
+  frames frozen at 1 (1024 bytes), 6.4 MIPS steady; tb:false ->
+  frames 4->16 advancing, fb 231->863 nz, 5.0 MIPS. Tap path
+  innocent (boot frame flushes 1024B under TB; deviceCalls=58
+  total at stuck state — guest never reaches flush code).
+- Stuck state (uncapped): PC hist = vListInsert walk cycle
+  (0x80175a8 loop, LR pinned) = delayed-list corruption (§247
+  class). Translator innocent on that function (meta-declines
+  from entry; walk loop read-only; differential module test vs
+  hand-computed surgery passes).
+- Fuel-cap experiments (guard mode, page full-profile each):
+  tick-boundary cap -> frames reach 7 with content, then GUI
+  stalls (presses inert, 4.6 MIPS); flat 4096 cap -> wild-PC
+  fault at run entry (0x1810f27c); cap 64 -> clean so far but
+  ~6 MIPS (submit churn eats the gain). Uncapped -> list cycle.
+  Node busy ceilings: uncapped 213 MIPS, tickcap 62.5, cap4096
+  57.1 — caps cost most of the gain AND still corrupt/stall.
+- Leaf-expansion off (tbLeaf=false): frames advance like interp
+  (4->9, fb 863) — but delivered stays ~5 MIPS: run-phase GUI
+  code declines TB almost entirely either way (emit_tree v1 caps:
+  <=2 sibling nests depth-1, <=1 call; GUI trees exceed both).
+  Leaf-off ≈ interp trajectory, so corruption-trigger attribution
+  to leaf expansion specifically is NOT proven (only that TB
+  block execution in run bursts is necessary for the fault).
+
+Root cause statement: FreeRTOS-MPU guest tolerates no measurable
+delivery-phase shift — block-boundary delivery at any cap that
+preserves speed lands interrupts inside guest critical windows
+often enough to corrupt list state deterministically. This is
+the §247 cadence family, now proven across four independent
+block-cadence regimes (uncapped/tickbound/4096/64) plus phase
+bisection (boot-phase TB innocent; fine CPU-phase TB innocent
+under budget<64 gate; run-phase TB necessary+sufficient).
+
+Reopen path (design recorded, not landed): in-module latch
+delivery checks — seeded tick-delta + PRIMASK/BASEPRI-aware
+continue-vs-exit at backedges (zero host crossings when masked or
+not due; exit kind-4 only when deliverable), PLUS translator
+coverage for call-heavy shapes (raise emit_tree nest/call caps
+with fail-pre pins per shape). Either alone is insufficient:
+coverage without exact delivery corrupts; exact delivery without
+coverage leaves run phase at interp 5 MIPS. Until both land,
+flipper.js tb:false stands (frames advancing, fb nz>0, ~5 MIPS
+busy / idle-bound delivered — honest ceiling, gate not weakened).
+Gates re-run this lane: tb suites 252 PASS (section 5 rewritten
+for tbtime delta law in §317 lane), matrix filtered pass=60
+fail=0 on final JS, test_versions PASS. No Rust changed this
+lane (JS experiments only, all reverted except the §319 posture
+already committed at 491dc96); tree clean at 491dc96 except
+this record.
