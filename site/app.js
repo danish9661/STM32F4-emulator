@@ -3,7 +3,7 @@
 // an optional WebSocket gateway (real network stack) with a netsim fallback,
 // live UART terminal, GPIO/peripheral register readout, and packet viewer.
 import * as bindings from './vendor/stm32_periph_wasm.js?v=325';
-import { createEmulator } from './emulator.js?v=77';
+import { createEmulator } from './emulator.js?v=78';
 import { createNetSim } from './netsim.js';
 import { createUsbHost } from './usbhost.js?v=2';
 import { boardsOf, boardForSelection, BOARDS, boardLed } from './boards.js?v=23';

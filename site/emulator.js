@@ -3334,10 +3334,12 @@ export async function createEmulator(opts) {
                 tbStallTicked = 0;
                 const artSeeded = tbArtSeed(ex);
                 tbActiveEx = artSeeded ? ex : null;
-                // (Tick-boundary fuel cap tried here during the Flipper
-                // fine-window investigation: it churned submits 40x and
-                // did not cure the fault — the budget<64 decline in
-                // tbTryLoop is the actual cure. Removed.)
+                // Fuel caps in guard mode were tried here (tick-boundary,
+                // 4096, 64) for the Flipper run-phase corruption: every
+                // cap either still corrupted FreeRTOS list state or
+                // killed the speed gain (submit churn). The corruption
+                // is delivery-quantization-class (§247 family), not
+                // per-access semantics — see AGENTS §319. Runs uncapped.
                 const capBudget = budget | 0;
                 const ret = ex.run(capBudget);
                 const insts = Number(ret & 0xFFFFFFFFn);

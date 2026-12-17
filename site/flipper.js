@@ -28,7 +28,7 @@
 // the page (buttons, LCD paint, UART log) stays responsive. No worker —
 // the peer handlers above are plain closures over emulator.js taps.
 import * as bindings from './vendor/stm32_periph_wasm.js?v=325';
-import { createEmulator } from './emulator.js?v=77';
+import { createEmulator } from './emulator.js?v=78';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen');
@@ -451,6 +451,7 @@ $('btnLog').addEventListener('click', () => {
 
 // ── debug/test surface ──
 window.__flipper = {
+  get emu() { return emu; },
   get phase() { return phase; },
   get ready() { return startupSeen; },
   get paused() { return paused; },
@@ -574,7 +575,7 @@ async function runPhases(firmware, token) {
       flash_size: 0x100000, ram_size: 0x40000,
       uart_addr: 0x48008000,
       enable_irqs: true,
-      tb: true, // TB-under-MPU guard mode (admission + budget<64 decline + CYCCNT delta reads, §317)
+      tb: false, // interp: TB blocks corrupt FreeRTOS list state in run phase at every fuel cap tried (§319); admission serves node/other guests
       ext_devices: {
         i2cDevices: [gauge, charger],
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },

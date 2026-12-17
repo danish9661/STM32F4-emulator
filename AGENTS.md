@@ -8195,3 +8195,53 @@ fault-free (zero pageerrors).
 Nothing committed by this record itself (8da79de carried the code;
 this lane's remaining deltas are package.json test wiring +
 pkg-target resync, committed with the record).
+
+## 319. Flipper sustain regression: TB run-phase corruption is delivery quantization, not tap bypass; page ships interp (2026-12-17)
+
+Parent sustain acceptance (headed probe, v325 bytes): boot 69-90
+MIPS (1.08-1.41x) + fine completes, then run pinned 6.2-6.5 MIPS,
+frames=1, fb 0/1024, presses inert. Discriminated in-lane:
+- Page A/B same bytes: tb:true frames frozen at 1 (bytes stuck
+  1024) vs tb:false frames 4->16 advancing, fb 231->863 nz
+  (dolphin animation), delivered 5.0 MIPS (interp busy rate).
+- Tap path innocent: SPI DR writes under TB reach tap_observe
+  via env.device->periph_write identically (boot frame flushes
+  1024 bytes under TB; node pin byte-stream guest passes);
+  deviceCalls=58 total at stuck state because the guest never
+  reaches flush code — it is not that flush bytes are lost.
+- Translator innocent on the corruption site: vListInsert
+  (0x8017586) meta-declines from entry (walk loop is read-only;
+  splice executes interpreted) — differential module test passes
+  hand-computed list surgery.
+- Stuck state (uncapped TB): PC hist = vListInsert walk cycle
+  (0x80175a8 loop, 20% per PC x5), LR in caller — FreeRTOS delayed
+  list corrupted into a cycle (§247 class): tick/insert
+  interleaving shifted by block-boundary delivery.
+- Fuel-cap experiments (all guard-mode, page full-profile):
+  tick-boundary cap -> frames reach 7 with content, then GUI
+  stalls (presses inert, 4.6 MIPS); flat 4096 cap -> wild-PC
+  fault at run entry (0x1810f27c); cap 64 -> too slow to verdict
+  (~6 MIPS boot). Uncapped -> list cycle. Every cap either
+  corrupts or kills the gain: delivery must land within the
+  guest's ~10s-of-instructions critical sections, which no
+  block-granular submit cadence at usable speed achieves.
+- Node busy ceiling stands: uncapped TB steady 213 MIPS
+  (translShare 97.94%), tickcap 62.5, flat4096 57.1 — exec
+  machinery is not the wall; guest phase tolerance is.
+
+Landing posture: flipper.js tb:false (interp: frames advance,
+fb nz>0, delivered ~5 MIPS busy / idle-bound in run phase — the
+§315 stable behavior at 0.08-0.11x). TB-under-MPU admission +
+budget<64 decline + CYCCNT delta reads REMAIN landed for
+node/other guests (213 MIPS busy where delivery quantization is
+tolerable; boot phases of this very guest run 1.07x under TB).
+The >=64 MIPS sustained run-phase bar for THIS guest needs a
+delivery-exact TB lane (per-insn-boundary delivery inside blocks
+or translator coverage for run-phase shapes at interp cadence) —
+recorded as the reopen trigger, not weakened. Gates: tb suites
+252 PASS, TB-MPU pin PASS, mpu guest PASS, matrix filtered
+(mpu/blinky/eth/fpu) pass=60 fail=0, full lib 1472/2 documented
+flakes (§318 bisect stands). emulator v77->v78, flipper v8->v9
+(JS-only since v325 wasm); test_versions PASS. NOT committed
+(parent holds commit this round per instruction). Scratch
+.pw-scratch/tbmpu/ (ab/stuck/sustain logs + probes).
