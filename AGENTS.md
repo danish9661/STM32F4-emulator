@@ -8472,3 +8472,38 @@ delivery for ALL irq sources inside blocks (not just SysTick
 latch) plus coverage — a translator/driver co-design lane, not
 a cap tweak.
 
+## 324. Co-design lane census: leaf x mid-entry interaction implicated; acceptance not met, no half-fix shipped (2026-12-17)
+
+Scratch .pw-scratch/tbdeliver/. On 99292dc (tree clean at start,
+vendor v327). Discriminator experiments (page sustain profile,
+tb:true temp, Official 1.5.1, latch checks live from §322):
+- E1 leaf-expansion OFF: frames advance clean (4->9, fb 863 nz)
+  at ~5 MIPS interp-identical rate.
+- E2 mid-entry assist OFF (leaf ON): frames advance clean
+  (4->9, fb 863 nz) at ~5 MIPS.
+- Baseline (both ON): corruption/stall (frames frozen 1-8,
+  presses inert) at every delivery regime (§§319-323).
+Either disabling ONE of {leaf expansion, mid-entry assist}
+avoids corruption — implicating their interaction (mid-entry
+entry into leaf-expanded blocks: partial-walk entry assumes
+top-entry state for inlined call slots) OR trajectory luck
+(each run's phase differs; n=1 per arm — not proven defect).
+Translator differential on vListInsert (§320) stays innocent.
+Synthetic SysTick latency ruler abandoned: model SysTick
+coalesces per tick() sweep in both paths (69 interp vs 240 TB
+entries per 2M insts at RVR=99), stamps dominated by sweep
+granularity + CYCCNT bank-on-access — not a delivery ruler.
+
+Acceptance (>=64 MIPS every run sample incl. presses, frames
+advancing): NOT met in any arm — clean arms run interp-identical
+(~5 MIPS, run-phase code declines TB: 127 blocks ever formed,
+decline tops are fn entries not loops). flipper.js tb:false
+stands (parent-swept posture at 99292dc verified intact).
+Next lane needs: (1) differential pins for mid-entry x leaf
+blocks (exec equivalence from mid-entry with inlined calls:
+regs/mem/flags/cycles vs interp oracle) to prove/refute the
+interaction defect, (2) driver landing redesign for call-heavy
+code (chunk overshoot §323), (3) only then coverage raises.
+Gates on final tree: tb suites 252 PASS, TB-MPU PASS, versions
+PASS (v327). No commit (parent holds); dirty: this record only.
+
