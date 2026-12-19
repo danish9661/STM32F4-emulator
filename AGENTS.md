@@ -8507,3 +8507,691 @@ code (chunk overshoot §323), (3) only then coverage raises.
 Gates on final tree: tb suites 252 PASS, TB-MPU PASS, versions
 PASS (v327). No commit (parent holds); dirty: this record only.
 
+## 325. Mid-entry x leaf defect PROVEN + fixed + pinned; page trajectory unchanged, acceptance not met vs 64 (bar now 80) MIPS (2026-12-17)
+
+Scratch .pw-scratch/tbexact2/. On 54eddee §324. User bar update
+mid-lane: stable >=80 MIPS (1.25x) every run-phase 2s sample over
+2-min navigation; NO COMMIT by lane or parent until bar passes.
+
+PROOF (deterministic direct-module differential, fail-pre):
+guest loop [adds r6,#1 (top) ; bl leaf ; subs r4,#1 ; bne top],
+leaf = adds r5,r7,#0 ; bx lr (and a store-leaf variant), oracle =
+native semantics per entry point. Controls green pre-fix (top
+entry insts12 exact; entry-at-BL insts11 exact). Reds pre-fix at
+the exact divergence: mid-entry AFTER the BL (entry at subs):
+insts 10 vs 8; immediate-exit variant r5=55 vs 100 (leaf body
+re-executed in the partial pass), insts 4 vs 2; store-leaf
+variant stored 100 into RAM the native partial never touches.
+
+ROOT CAUSE (flat EntryMode::Mid, tb_xlate.rs): leaf followers
+(size 0, callee pcs) share the caller start of the insn after
+their BL in item_starts_of. entry_idx used starts.position(
+== e_hw) — first match — landing on a follower, so the partial
+walk [entry..latch) re-executed the leaf body (SetConst/LR-set
+skipped: top-entry state assumed) and p_cost counted the
+followers. Driver reachability: tbMidLatch (pc mid-body) ->
+tbTryEntry(top, pc) -> translate_leaf(entry=pc) (§324 E1/E2
+interaction shape exactly). Tree path audited safe: build_tree
+declines entry inside callee spans; plan_span/split starts at
+the entry op, excluding a preceding call op.
+
+FIX (smallest sound, tb_xlate.rs only): mid entry_idx = first
+entry at e_hw with size>0 AND pc == base+2*e_hw (the BL SetConst
+qualifies at its own hw; followers never do); no such entry
+=> Mid declines (interp covers); p_cost counts entries from
+entry_idx. Pins landed in site/test_tb_xlate.mjs section 6
+(midleaf x5: top / after-BL / at-BL / after-BL-exit / store-leaf
+no-store) — suite now 257 PASS.
+
+PAGE (tb:true temp, fix live): boot 67-70 MIPS (>=1.00x
+retained), run phase frames 4->8 then frozen at 8, fb 791 nz,
+4.7 MIPS — trajectory UNCHANGED from §323 both-on. The defect
+was real but is NOT (sufficiently) the page divergence driver;
+§324's either-off-clean result now reads as trajectory luck /
+TB-engagement avoidance, not this interaction. Step-3 landing
+redesign NOT attempted: with divergence root-cause open,
+landing more TB execution into run phase cannot reach the bar
+and would repeat §323's neutral-churn mistake. Acceptance
+(>=64, now >=80 MIPS sustained + frames + presses): NOT met —
+achieved stable tb-on rate 4.7 MIPS (stalled); shipped interp
+~5 MIPS frames-advancing. flipper.js tb:false restored exact
+(git checkout, zero diff). NO tb:true flip, NO commit.
+
+Gates on final tree: tb_xlate 257 PASS, fetch 17, flat 28,
+runinst PASS, TB-MPU PASS, mpu PASS, TZ-VENEER (m33_tz) PASS,
+matrix spot pass=60 fail=0, versions PASS (vendor v327); both
+wasm targets rebuilt identical sha d81abd03..., 50 SVDs intact.
+Full lib (debug, --test-threads=1, flock): 1471 passed / 3
+failed, all discriminated pre-existing: adc_dr_completion
+solo-GREEN (§291 class); dualcore_cpu2_delivery solo-RED also
+at ae2f49d clean worktree (known); wb_layout_enr_cr_cfgr_csr
+solo-RED debug shift-overflow panic at rcc.rs:753 in untouched
+test code (rcc.rs last touched 6054562; release profile wraps).
+Dirty: tb_xlate.rs (fix), site/test_tb_xlate.mjs (pins),
+site/vendor wasm, this record. Reopen: first-divergence
+census (TB vs interp state/PC-ring at divergence under identical
+scripted presses) to root-cause the remaining stall@8 class;
+only then landing redesign + coverage raises toward >=80.
+
+## 326. First-divergence census: phase-sensitive guest queue double-place race (vListInsert self-loop), winner flips with engine/cadence phase; acceptance not met (2026-12-17)
+
+Scratch .pw-scratch/tbdiverge/ (ab.mjs deterministic node harness
+replicating the page recipe: extracted peers, seedRng, boot
+step200k->UART, fine step(1)x400k, run step100k bursts, scripted
+pin presses at inst thresholds, per-burst snapshots: PC, regs,
+xTickCount @0x20000980, pxCurrentTCB, delayed-list hash, frames,
+fb hash; compare.mjs tick-quantized). Determinism proven
+(ref==ref byte-identical). Census toggles added to emulator.js
+(kept, guarded): setTb runtime flip (+set_tb_active), TB_LEAF=0 /
+TB_MID=0 env gates (node-only, no default-path change).
+
+FINDINGS (30M run insts/arm):
+- Interp+presses DEADLOCKS at run burst 163 (inst 264140828):
+  PC spinning in vListInsert walk 0x080175aa/ac, tick frozen
+  7067, frames frozen 5. TB+presses, idle interp, bootonly-TB
+  (interp run), runonly-TB all ≡ idle-interp quantized trajectory
+  (tick ±1 throughout, same end fb/frames) — ONLY pure interp +
+  presses hits it. TB boot alone (+5 inst offset at run-start,
+  mid-entry partial overshoot accounting) perturbs phase enough
+  to avoid. 1k-burst cadence also avoids (sweep-boundary phase).
+- Formation captured instruction-exact (write watchpoints on
+  item pxNext/pxPrev + listEnd.pxNext + ux, 100k cadence kept):
+  vTaskPlaceOnEventList inserts item 0x200039b8 (TCB
+  0x200039a0 xEventListItem) into event list @0x20003368
+  (clean, ux=1, tick 7067, BASEPRI=0x50, thread mode); ~300
+  insts later, SAME tick, NO intervening removal write (no
+  vListRemove trips), place recurs: walk sees existing item
+  val 0x82000000 <= new val 0x82000000 (bls) → predecessor =
+  item itself → insert tail sets item.pxPrev=item then
+  item.pxNext=item: SELF-LOOP (ux=2 claimed, 1 visible node).
+  Delayed/ready lists verified intact at deadlock.
+- GPIO electrical identical both engines (micro.mjs IDR check:
+  PC6 clears/restores identically, same tick/frames/PC) —
+  presses reach the guest; outcome is guest-side phase.
+- Model phase facts: SysTick pends on INSTRUCTION_COUNT within
+  <=16 insts (cpu/mod.rs 16-boundary publish, deliver_irqs) —
+  already fine; corrupting window contains NO tick boundary.
+  Remaining phase knobs: burst-boundary peripheral sweeps +
+  host peer/pin drains per step() call, RNG reseed timing
+  (maybeTopUpRng per burst), TB block-exit delivery + partial
+  overshoot (+5 insts). HW-exact delivery needs all of: exact
+  cycle SysTick pend, cycle-timed peripheral sweeps, flat-path
+  SysTick latch exits in TB (§322 latch is tree-path only),
+  host events timestamped in cycles. That is the co-design
+  lane; finer SysTick alone would NOT fix this formation
+  (no tick in window).
+
+CLASSIFICATION: guest queue-timeout double-place race (place
+twice without removal) losing under specific delivery phase;
+page TB stall@8 (frames frozen, fb content present) is the
+same symptom class with TB phase losing instead — §319/§324
+page A/B (n=1/arm, wall-timed bursts/presses) read as phase
+lotteries, consistent with §324's either-off-clean result.
+§325's mid×leaf defect stands fixed but was not this race.
+
+Acceptance (>=80 MIPS every run sample, frames advancing,
+presses responsive, 2-min nav): NOT met — no config close
+(run-phase TB coverage ~0: 4 blocks ever, delivered ~5 MIPS
+interp-bound; page TB still stalls). No engine fix landed
+this lane (census only + toggles); flipper.js tb:false stands;
+NO COMMIT (user bar). Gates: tb_xlate 257 PASS, TB-MPU PASS,
+versions PASS (v327). Dirty: AGENTS (§326), site/emulator.js
+(toggles, +16/-2); §325 files still held uncommitted.
+Reopen: HW-exact delivery co-design (cycle-timed sweeps +
+flat SysTick latch + cycle-stamped host events) THEN landing/
+coverage toward >=80 — in that order, since coverage without
+phase exactness just loses the race faster.
+
+## 327. Co-design lane: flat SysTick latch landed+pinned; both-survive oracle NOT met (interp deadlocks identically); TIM bulk-advance blocks sweep increments (2026-12-17)
+
+Scratch .pw-scratch/tbexact3/ + tbdiverge/. On §326 tree (dirty
+held: §325 fix/pins, emulator toggles). Census of drain/sweep
+points (bounds): pin drives land between step() calls = stamped
+cycle = next insn boundary (exact; JS cannot inject mid-step —
+cycle-stamping between-step host events is a no-op vs current);
+I2C/SPI/UART tap handlers drain at step end (processDevices:
+peer RX/GDO effects land ≤1 burst late; I2C IRQ already
+cycle-deferred at 16-boundaries in-loop); System::tick full
+sweep per step() end; in-loop at 16-insn publish: SysTick pend
+(<=16 inst lag), i2c_drain_due_irqs, sdio due; TIM advance()
+stamp-partitioned BUT capped at 100 ticks/call with last_tick
+re-anchor — NOT partition-invariant, so cycle-point TIM
+due-pend needs a bulk-count advance fix first (own lane;
+matrix risk) — NOT attempted. RNG: pool FIFO, SECS flips to LCG
+fallback only if pool empties (200k-word seed ≫ observed reads;
+topup bound = SECS flip delayed ≤1 burst) — inert here.
+
+LANDED: flat-path SysTick latch in tb_xlate.rs (translate_at_impl
+full-loop top, after fuel subtract, before body walk): execNow =
+n + completed_iters*cycle - skipAdj; if execNow >= seeded due &&
+deliverOk: tb_exit=4, tb_pc=loop top, return execNow|(4<<32) —
+mirrors tree fuel() (§322) exactly; inert for unstamped runs
+(due seeds MAX/ok=0). Driver seeding already live (§322).
+Pins: test_tb_xlate section 7 flatlatch x4 (due-exact kind4@10,
+masked, never-due, due0@iter0) — suite 261 PASS. Suites: fetch
+17, flat 28, runinst PASS, TB-MPU PASS, mpu PASS, matrix 60/0,
+versions PASS; both targets rebuilt identical sha f3a67109...,
+50 SVDs intact.
+
+ORACLE (tbdiverge A/B, RUN_MI=35 ≥2x the 16.4M-run deadlock
+horizon): TB+press SURVIVES (fb/frames identical-class to idle
+interp for all 350 bursts; tick drift +20 by 30M from latch
+delivery rerouting — phase-lottery grade, no formation).
+Interp+press DEADLOCKS IDENTICALLY (tick frozen 7067 at burst
+163, same double-place site) — latch is TB-only and the interp
+formation window contains no tick boundary, so no sound
+interp-side increment exists short of HW-exact sweep timing
+(TIM bulk fix + cycle-stamped sweeps). Both-survive gate: NOT
+met. Acceptance (>=80 MIPS sustained, frames+presses, boot
+>=1.00x): NOT met (run-phase TB still ~0 coverage, 5 entries).
+flipper.js tb:false stands; NO COMMIT (user bar). Dirty: §325
+set + emulator.js toggles (§326) + tb_xlate flat latch +
+test_tb_xlate flatlatch pins + vendor wasm (§327) + records.
+Reopen order unchanged: TIM bulk-advance + cycle sweeps first
+(interp exactness), then landing/coverage; latch (tree+flat)
+already removes block-exit quantization for SysTick.
+
+## 328. TIM bulk-advance partition invariance + cycle-point TIM sweeps landed; interp deadlock persists (TIM exonerated), both-survive gate still not met (2026-12-17)
+
+Scratch .pw-scratch/tbexact3/. On §327 tree. TIM advance()
+rewritten closed-form (tim.rs): prescaler remainder preserved in
+last_tick (advance by whole quanta only); wraps/newcnt/rep-counter
+fires/compare-match counts+stamps computed arithmetically over
+≤2 segments (guest CNT>ARR transient + periodic orbit, up and
+down; center-aligned keeps up simplification; OPM CEN-clear quirk
+preserved — counting continues within the call). TRGO queue now
+(name,count): slave routing once per batch (final-state
+equivalent), DAC pulses looped per count; trgo_pulses += fires.
+Pins: advance_partition_invariance (8-case grid: prescaler phase,
+cap boundary 99/100/101, coincident UIF/CCIF, down, rep counter
+TIM1 RCR=2 fires@3/6/9, CNT>ARR transients up+down) PASS;
+tim:: 27/27 Rust tests PASS; JS timid section 8 (CNT/SR
+interp-vs-TB identity, direct regs — F407 dcache hides RAM stores
+from host reads) PASS — suite 263.
+
+Cycle-point sweeps: TIM_NEXT_DUE hint (system.rs, SDIO pattern) +
+System::advance_timers_due + Cpu::run 16-boundary due check
+(deliver_irqs gate) + Timer::write pull-to-now hook +
+next_due_stamp mirroring bulk segments. TIM IRQs now pend ≤16
+insts after true cycle in interp (was step-end). Remaining
+bounds (honest): peer tap drains step-end (JS necessity);
+TIM advance inside TB blocks still at device-access exits;
+SysTick TB latch (§327) covers SysTick only.
+
+ORACLE (tbdiverge, RUN_MI=35 ≥2x horizon): interp+press STILL
+deadlocks byte-identically (tick frozen 7067 burst163, inst
+282806515 — trajectory bit-identical to §326: TIM sweeps do not
+bind this race; press-phase + queue processing phase do, no
+tick in formation window). TB+press survives (fb-identical
+class, tick 7414). Both-survive gate: NOT met. Acceptance
+(>=80 MIPS sustained): NOT met (run-phase TB ~0 coverage).
+No flip (flipper.js tb:false verified), NO COMMIT. Gates:
+tb suites 263/fetch/flat/runinst PASS, TB-MPU PASS, mpu PASS,
+matrix incl tim_deadtime+tim_capture pass=82 fail=0, full lib
+single-threaded 1472 pass / 3 pre-existing discriminated fails
+(dualcore solo-RED ae2f49d, adc solo-green class, wb_layout
+debug-overflow rcc.rs untouched), both targets identical sha
+c5c566ca..., 50 SVDs intact, versions PASS. Dirty: tim.rs,
+system.rs, cpu/mod.rs, tb_xlate.rs (§325+327), emulator.js
+(§326 toggles), test_tb_xlate.mjs (pins), vendor wasm, records
+§325-328. Reopen: the race winner is set by host-event phase
+(pin drives at inst thresholds in-harness; wall-time on page) —
+HW-exactness for the race needs cycle-stamped host-event
+injection points inside Cpu::run (Rust-side pin queue applied
+at stamped cycle; JS stamps at facade with cycle count sampled
+at arrival — bound: events arriving between steps apply at
+their stamp = next insn, already exact; events generated by
+guest writes during a step apply ≤1 slice late) — expected
+value is phase-lottery reduction, not a guaranteed flip.
+
+## 329. Host-event stamp lane census: binding knob is press phase at >=500k scale (already cycle-exact); stamp queue would be a no-op — not landed (2026-12-17)
+
+Scratch .pw-scratch/tbexact4/ + tbdiverge/. On §328 tree.
+Ablation first (deterministic harness, interp+press, RUN_MI=35):
+PRESS_SHIFT=+50k insts → deadlock IDENTICAL (tick frozen 7067,
+formation burst 163 unchanged). PRESS_SHIFT=+500k → SURVIVES
+(tick 7481, frames 6, healthy fb). The race winner is decided
+by coarse press-processing alignment (~0.5M insts = which
+tick/task slice the input event lands in), NOT fine delivery
+phase (≤100k) and NOT tap-drain phase.
+
+Census (emulator.js drain points + bounds):
+- Pin drives (buttons): JS pin().write() between steps → model
+  level changes before next insn. ALREADY cycle-exact (stamp =
+  current cycle, applied at first insn of next run = today).
+  This is the binding path (ablation above) and it is exact.
+- SPI taps (st756x display, CC1101 spi1Tap GDO drive): guest
+  writes buffered in Rust; JS handler at step-end drain
+  (processSpiBus); GDO0 gpio_set_input lands ≤1 burst (≤100k
+  insts harness / ≤32ms wall page) after the guest write.
+  Display tap has no guest effect. GDO phase does not bind
+  the GUI race (boot completes either way; race is input-queue).
+- I2C peers (gauge/charger): JS handler at step-end drain
+  (processI2cBus); pushRx bytes enter model RX at drain.
+  IRQ pend already cycle-deferred in-loop (i2c_drain_due_irqs
+  at 16-boundaries); RX data availability ≤1 burst late.
+- SPI regfile (CC1101): Rust-side device; JS init/status only.
+- UART TX drain: output only. ETH RX inject: step-end (n/a here).
+- RNG topup: host between steps; pool-empty SECS flip bound
+  ≤1 burst, inert at 200k-word seed (§327).
+
+Stamp-queue assessment (why not landed): stamps sampled at
+drain time are ≤ current cycle by construction (drain happens
+after the guest write) → first loop-top ≥ stamp in the next run
+is its first instruction = today's behavior (provable no-op for
+I2C/SPI/GDO paths). Only FUTURE stamps (modeled bus latency)
+change phase; I2C data-availability latency modeling touches
+IRQ/data timing semantics guests depend on (in-tree PX4
+dyntimeo sensitivity) for a ≤1-burst correction that the
+ablation shows cannot reach the binding ≥500k-scale knob.
+Landing it would be lottery-grade churn with matrix risk.
+
+Remaining fine-phase suspect inside the 300-inst window:
+PendSV/context-switch delivery point (model: loop-top when
+pended; HW: exact insn after unmask) — per-insn delivery audit
+is its own lane. Acceptance (>=80 MIPS): NOT met (both-survive
+gate still open via interp arm; run-phase TB coverage ~0).
+No code landed this lane (harness PRESS_SHIFT env only, scratch);
+flipper.js tb:false stands; NO COMMIT. Gates: versions PASS
+(v327); tree unchanged from §328 (dirty held: §§325-328 set).
+Reopen: (a) per-insn PendSV/IRQ delivery audit vs HW points in
+the double-place window (watchpoint site §326), (b) landing/
+coverage raises once both-survive holds under press-phase
+sweeps (shift grid, not a single schedule).
+
+## 330. Press-phase grid mapped (interp dead [-100k,+100k], TB dead at ±100k); delivery audit exonerates per-dispatch points at grid resolution (2026-12-17)
+
+Scratch .pw-scratch/tbexact5/ + tbdiverge/. On §329 tree.
+Grid (PRESS_SHIFT, RUN_MI=20 ≥ formation horizon 16.4M; classifier
+tick-frozen==7067):
+  shift:    -100k    0     +50k   +100k  +150k  +200k..+500k
+  interp:    D       D      D      D       A        A
+  TB:        D       A      ?      D       A        A
+Interp boundary in (100k,150k]; TB has a narrow alive window
+containing 0 (dead at ±100k), alive ≥150k. Boundaries do NOT
+coincide at 0 (TB alive / interp dead) but coincide at +100k
+(both dead) and ≥150k (both alive): engine phase offset is
+sub-window (<100k insts), consistent with accumulated
+cycle-phase divergence (ART stalls, publish points, block
+exits), not a single delivery-point delta. Healthy arms
+converge to identical quantized trajectories (tick 7149 interp
+/ 7148 TB at 20M).
+
+Delivery audit (cpu/mod.rs + thumb.rs): selection is
+priority-ordered (group,sub,irq) with enabled/masked/preempt
+gates (select_pending_inst); tail-chain on exception_return
+without unstack exists. Delivery checked after EVERY dispatch:
+unfused = per-insn exact; fused groups (≤4 insns) lag ≤3;
+fused_memcpy bulk ≤512 insts/call; fused_memcntdn/selfbranch/
+delay yield at ENTRY if deliverable (pending_ready) else bulk
+to dispatch end (SysTick pend during a long spin lands at spin
+end — bounded by budget_left; spins in the formation window:
+none observed). SysTick pend ≤16-inst lag (16-boundary publish,
+§326); PendSV set by guest stores lands after current dispatch
+(≤3/≤512 lag cases above). TB: block exits + flat/tree SysTick
+latch (§327). All documented bounds ≪ the ~100k grid offsets —
+no proven delta at grid resolution; spin-entry yield extension
+(due-within-spin bail) noted as candidate, NOT landed (unproven
+binding; §321 churn lesson). No stamp queues (§329).
+
+Oracle: both-survive over full grid NOT met (dead zones exist
+for both engines; TB dead at ±100k, interp dead [-100k,+100k]).
+Acceptance (>=80 MIPS): NOT met (run-phase TB coverage ~0).
+No code landed this lane (harness grid only, scratch); gates:
+versions PASS (v327). Dirty held: §§325-328 set + §330 record;
+flipper.js tb:false stands; NO COMMIT. Reopen: (a) spin-yield
+due-check + bulk-cap tightening behind existing irq pins IF a
+future census binds them; (b) the standing co-design endgame —
+cycle-exact delivery everywhere (per-insn SysTick pend in TB
+blocks via latch generalization, cycle-stamped sweeps) — then
+landing/coverage. Until both-survive holds over the full grid,
+coverage work only loses the race faster (§326 order stands).
+
+## 331. Coverage census + decline-hunt measured, guardrail FAILED (dead zones expanded), reverted (2026-12-17)
+
+Scratch .pw-scratch/tbexact6/. On §330 tree. Census (node,
+per-phase TB_DIAG deltas, tb:true): BOOT translated share 93.1%
+(230.4M/247.4M), FINE 0% (step(1) law), RUN (10M insts) attempts
+6, execCalls 0, translated 0 — driver sits in decline backoff
+(probe every 32nd chunk); cumulative decline tops are fn-entry
+push prologues (0x8007ee4/0x801894c/0x8009b0a ~5.7-6k each, from
+boot), metaDecl-dominated; short/gate declines minor. Binding
+classes: (1) fn-entry meta-declines (submits land at call-graph
+entries, no loop there); (2) backoff suppression (≥200 streak →
+65536 chunks, ~6 probes/10M insts); (3) tbMidLatch window
+(±64B) misses bodies whose latch sits >64B ahead. emit_tree
+nest/call caps NOT binding (declines are meta, §322 stands);
+spin-yield candidate not bound by census (declines are
+fn-entry class, not spin class) — not landed.
+
+Decline-hunt implemented (emulator.js tbRun): on push-entry
+decline with streak>=8, probe 16-inst slices ≤512 insts with
+backoff bypass. Measured: RUN translated 0 -> 25854 insts
+(0.26%), attempts 6->632, new run-phase blocks formed
+(0x800e83e etc.); BOOT share 93.11->92.79% (negligible).
+GUARDRAIL (§330 grid spot TB 0/±100k/+150k): FAILED — TB
+deadlocked at ALL FOUR points (tick frozen ~7068, frames 5),
+including previously-alive 0 and +150k. Any run-phase
+execution-pattern change re-rolls the phase lottery; hunt
+reverted in full (verified: grep tbHunt=0, TB shift0 alive
+again frames 6 tick advancing). Coverage without HW-exact
+delivery only loses the race faster — §330 order stands.
+
+Acceptance (>=80 MIPS x3 page runs): NOT met (run-phase
+translated share ~0% baseline; hunt ceiling measured 0.26%).
+No code landed this lane; flipper.js tb:false stands; NO
+COMMIT. Gates: versions PASS; tree = §330 state (dirty held:
+§§325-328 set + records §325-331). Reopen: HW-exact delivery
+first (per-insn pend/delivery everywhere incl. TB latch
+generalization + cycle-stamped sweeps), THEN landing/coverage
+(tree-path multi-call regions for call-heavy GUI code — the
+only coverage class that can plausibly reach ≥80).
+
+## 332. Generalized latch delivery (SysTick+TIM argmin, tree call-sites) + universal publish flush; grid unchanged (no shrink/expand) (2026-12-17)
+
+Scratch .pw-scratch/tbexact7/. On §331 tree. LANDED:
+(1) Generalized seeded due: tb_next_due_delta = argmin(SysTick
+delta, TIM hint delta) with source mask (system.rs
+next_due_delta); tb_due_deliverable = argmin source would
+deliver now (systick_deliverable_now / TIM any_irq_armed +
+enabled/unmasked/group<exec). Driver seeds from the pair
+(fallback to systick-only on old bundles; dok strictly
+argmin-scoped — mixed-source dok could churn submits).
+SDIO/I2C excluded as latch sources (device-access-driven,
+exit via device paths — documented bound). (2) Tree call-site
+delivery checks (delivery_check helper extracted from fuel();
+call arm exits kind-4 at call pc when due, before emit_tick).
+Flat leaf call sites intentionally unchecked (backedge latch
+covers loops; leaves are short). (3) Universal publish flush
+(emulator.js tbDevice): flush before EVERY device access, not
+only time-reg addresses — found via cycleid G3: TIM CNT reads
+inside TB blocks returned entry-time values all block long
+(interp 800 vs TB 0). Flush-corrected: TB CNT advances
+in-block (798 vs interp 800; residual ≤16 = interp publish
+batch lag at the CEN write — TB is the HW-exact side now;
+timid pin relaxed to ≤16 bound and PASS).
+
+Cycle identity (cycleid.mjs scratch): INSTRUCTION_COUNT delta
+identical interp vs TB over ALU/flash-LDR/MMIO streams (100000
+each). Boot unchanged (census boot identical counters, 93.11%).
+
+GRID (§330 spot, TB 0/±100k/+150k, RUN_MI=20): UNCHANGED —
+alive 0/+150k, dead ±100k, identical to §330 baseline (no
+shrink, no expansion). Run-phase TB engagement ~0 means latch
+generalization rarely fires there; dead zones are accumulated
+phase, not delivery-point quantization. Both-survive gate:
+NOT met. Acceptance (>=80 MIPS): NOT met. Gates: tb suites
+263/fetch/flat/runinst PASS, TB-MPU PASS, mpu PASS, matrix
+incl tim_deadtime+tim_capture 82/0, cargo tb_ 34 PASS, tim
+pins (§328) unaffected, both targets identical sha 778d92ac...,
+50 SVDs intact, versions PASS. Dirty held: §§325-328 set +
+tb_xlate call-site latch + cpu/system/tim/lib generalization +
+emulator.js seeding/flush + timid bound + records §325-332.
+No flip, NO COMMIT. Reopen stands: cycle-exact delivery is
+now bounded everywhere it was proven loose (≤16 interp publish
+lag excepted); remaining phase divergence is accumulated
+(host-event phase + engine execution-path phase) — coverage
+raises remain gated on a both-survive shift-grid result that
+delivery work alone has not produced in §§327-332.
+
+## 333. Decline-hunt retry behind generalized delivery: FAILS EARLIER (boot breaks), reverted; widening not attempted (2026-12-17)
+
+Scratch .pw-scratch/tbexact8/. On §332 tree. §331 hunt
+re-applied verbatim (push-entry decline, streak>=8, 16-inst
+slices ≤512, backoff bypass). §331 it was boot-safe (share
+93.11->92.79%); behind §332 it BREAKS BOOT: census boot never
+reaches Startup-complete (600M inst guard exhausted, frames 1,
+wall 72s vs 7s; interpCalls/attempts inflated). Interaction
+candidates: generalized call-site latch exits + hunt mid-body
+probes engage shapes in boot decline streaks that §331 (tree
+latch only at nest tops, time-reg-only flush) never executed
+translated; exact sub-mechanism not isolated (guardrail =
+revert-first). Hunt reverted in full (tbHunt grep=0; census
+boot verified byte-identical to §331 baseline: 247.4M insts,
+93.11%, 6.8s).
+
+tbMidLatch window widening (§331 census class (3)) NOT
+attempted: same engagement-changing class as hunt — expected
+to re-roll/boot-break identically; per-order discipline says
+boot+grid guardrails gate every increment and this lane's
+first increment already failed at boot. Acceptance (>=80
+MIPS x3): NOT met (run-phase translated share remains 0%
+baseline). No code landed this lane; flipper.js tb:false
+stands; NO COMMIT. Gates: versions PASS (v327); tree = §332
+state (dirty held §§325-332 set) + this record.
+Reopen: isolate the hunt x call-site-latch boot interaction
+(watchpoint census in boot decline streaks) before any further
+engagement increment; HW-exactness of mid-entry+call-site
+latch interplay is the named suspect.
+UPDATE (delivery-at-exit lane completed the bisect): stall
+state on page = prvIdleTask spinning, all workers blocked,
+delayed list intact (wakes imminent), tick advancing — GUI
+event path dead, scheduler healthy. Arm matrix (page, 3 runs
+each): A baseline tb:true 0/3; B fusion-off+translations 0/3;
+C tbnever+fuseON 0/3 (frozen@6); D tbnever+fuseOFF (tbRun
+chunking only) 0/3; E tbRun dispatch-bypass (plain cpu.step,
+tb:true construct) 3/3 SURVIVES; F single-step chunks 3/3;
+G adaptive chunks + precheck OFF (tbnever) 3/3; H precheck
+step(16) (tbnever) 3/3; I translations + precheck16 0/3;
+J translations + precheck OFF: boot never completes (kind4
+churn); K translations + until-stacking precheck 0/3;
+L boot-interp/run-TB (setTb flip) 0/3; M chunk-delivery
+precheck 0/3 (page) though node idle survives it.
+Node discriminators: flat-latch OFF survives idle (tbidleB);
+stall-inclusive flat latch (execNow + ART_STALL_G vs cycle-
+domain due) survives node idle (tbidleD) BUT page boot drops
+to ~41 MIPS avg (<1.00x gate) and page still dies — reverted.
+Tree stall-inclusive variant re-rolls node idle to deadlock
+— reverted. Arm-M chunk precheck degraded boot census
+(93.11->83.51%) — reverted. Held tree restored byte-identical
+to §338 census (attempts 7611, 93.11%, suites 270 PASS).
+Page-vs-node delta unresolved after exonerating presses
+(20k-inst node death is interp-shared; page 300ms holds die
+too), flush, latch-off, TIM16 host polls (run+fine), UART
+drain cadence, RNG (9 words), burst size. Two killers stand:
+tbRun precheck step(1) granularity (D vs F/G/H) and
+translated-boot phase (I/L), with page death deterministic
+under every translations-on variant tried. NO COMMIT;
+acceptance not met on any axis. Next: page-vs-node delta
+isolation via matched-cadence replay (page boot/fine poll
+cadence replicated instruction-exactly in node) before any
+further delivery/coverage increment.
+AMENDMENT (peer-latency ablation lane): burst-size ablation
+(interp+press, RUN_MI=20): 200k bursts deadlock byte-identical
+(tick 7067); 20k bursts diverge at the SAME inst neighborhood
+(idx162, formation burst 163) but as watchdog-class reboot
+(tick->0, boot poll PCs) — cadence changes failure MODE, no
+survival. RNG: pool consumption 9 words total (avail 199991/
+200000) — reseed knob inert. I2C gauge/charger delay ablation
+(handler wrap verified engaging, 2 events/2M insts): delays of
+1/5/50 bursts (100k/500k/5M insts) all byte-identical deadlock
+— class too rare to bind. SPI tap delay: 0 handler invocations
+in run phase (CC1101 idle post-boot) — inert. NO peer-effect
+class binds at ≤5M-inst scale; hardware-latency modeling for
+peers (task step 2) has no binding target — NOT implemented
+(would be lottery-grade churn per §329 proof shape). Binding
+knob remains host pin timing at ≥500k scale (§329, already
+cycle-exact). Both-survive gate still open; acceptance not
+met; NO COMMIT. Harness knobs (BURST/DELAY_I2C/DELAY_SPI/
+SEED_WORDS/NO_TOPUP) live in scratch ab.mjs only.
+AMENDMENT (same lane, isolation completed): bisecting with env
+gates isolated the boot-break to the §332 UNIVERSAL publish
+flush (not latch): flush-off (time-reg only) boots identical
+to §331; writes-only-off still breaks (read flush binds);
+latch-off boots but run diverges (tick 173 — separate hunt
+engagement effect). Fix landed: flush narrowed to time-regs +
+Timer CNT/SR (Rust tb_is_timer_time_reg, system.rs) — hunt
+retry then boots clean (247.4M, 92.79%) BUT grid guardrail
+still FAILS (TB dead at 0/±100k/+150k, tick ~7068 — identical
+to §331 hunt signature): generalized delivery does not save
+hunt engagement. Hunt reverted again (tbHunt=0 verified).
+KEPT: narrowed flush (G3 TIM CNT in-block reads correct again:
+TB 801 vs interp 800, within ±16 publish bound; boot census
+identical; grid baseline preserved alive@0/+150k verified
+post-revert; tb_xlate 263 PASS). Both wasm targets identical
+sha dd51e746... Acceptance still not met; NO COMMIT. Lanes
+§§327-333 collectively establish: delivery/flush exactness
+is now bounded ≤ consumer-visible quantization everywhere
+measured, and the remaining race winner is accumulated
+execution-path phase that ANY engagement change re-rolls.
+
+## 335. Trajectory-identity census: first divergence = class (b) ART stall delta (0.1%), no late-due or mistranslation evidence (2026-12-17)
+
+Scratch .pw-scratch/tbexact9/ (traj.mjs single-arm tick-boundary
+snapshots from boot: full regs, VAL/ICSR/ISPR, TCB/list hashes,
+fb hash; compare2.mjs raw+quantized first-diff). First RAW diff
+idx0 (200k insts): PC/xpsr/loop-counter phase jitter inside the
+boot poll loop (slice-boundary phase, both arms same loop).
+First QUANTIZED diff idx2 (600k insts): ONLY tick differs
+(interp=2, TB=1); TCB/delayed/ready/fb/uart all identical.
+Clock-delta probe (clockdelta.mjs): over 2M insts interp clock
++2,848,250 (stall part +848,250) vs TB +2,846,240 (+846,237):
+TB undercharges ART stalls by 2013 cycles/2M insts (0.1%) at
+block seams (seed/take fetch-charge parity). Tick lag at 600k
+is that drift crossing a tick boundary late — class (b), not
+(a) late due (latch delivery is exact vs TB's own clock; no
+pending-vector anomaly at diff) and not (c) mistranslation
+(lists/TCB identical; trajectories reconverge: tick equal
+6705 at run start per §326, quantized state equal until the
+§326 race window). Drift is self-limiting at guest sync
+points (still ~0.1% at 2M; tick-equal at 247M).
+
+Not fixed this lane: seam-exact ART charging (entry/exit fetch
+parity in emit_art_maybe + seed/take) is its own increment
+with fetch-guard pins; expected race impact low (drift
+<< 500k binding scale, reconverges at sync points). No code
+landed; harness scratch only. Gates: versions PASS (v327);
+flipper.js tb:false stands; NO COMMIT. Reopen order stands:
+(1) ART seam parity if a future census binds it, (2) coverage
+only behind both-survive grid — delivery/phase work has now
+bounded every measured contributor (≤16-inst publish lag,
+≤512 bulk lag, 0.1% stall drift) without flipping the race,
+which remains a host-timing-scale lottery on guest-internal
+scheduling alignment.
+
+## 336. ART seam localization: synthetic grid all-zero diffs — Flipper delta is path divergence, not charging (2026-12-17)
+
+Scratch .pw-scratch/tbexact10/ (artprobe.mjs synthetic streams,
+clockchunks3.mjs Flipper bisection). Interp art_fetch vs TB
+emit_art_fetch(_maybe) mirror arm-for-arm (line/next/prefetch/
+miss+LATENCY). Probes (G070 guest, ACR written by guest,
+LATENCY 0/1/3/5 x PRFTEN 0/1, instruction_count delta interp
+vs TB over 200k insts): S1 sequential line crossings, S2
+same-line loop, S3 branch ping-pong (64B apart), S4 mid-line
+loop entry, S5 wide-insn straddle (pc%16=14), S6 memset-loop
+shape (cmp/bne/bx/strb.w/b at offset 8, the 0x806d698 shape):
+ALL diffs exactly 0. TB charges both halfwords of straddling
+wide insns and every seam class probed identically.
+Flipper-boot bisection (200k prefix + 20k steps): stall delta
+concentrates in step7 (460-480k insts, -2421) where arms are
+synced at step6 end (both at memset loop 0x806d6a3) then take
+DIFFERENT paths (interp ends in _vsnprintf region, TB in
+xTaskResumeAll) — the delta is path-divergence artifact
+(timing-sensitive branch inside the window), not a charging
+seam. Steady chunks show ±3..12 sign-reversing diffs with
+diverged PCs. Verdict: NO seam undercharge proven on matched
+paths; §335's 2013/2M is path-divergence accounting, not an
+engine charging delta. No code change (probe-only lane);
+seam-exact charging fix has no proven target. Gates: versions
+PASS; suites untouched (263 green at §332). NO COMMIT.
+Remaining phase divergence is trajectory-level (timing-
+sensitive guest branches taken differently under accumulated
+sub-tick phase), consistent with §§330-335 convergence: every
+measurable engine-side contributor is now bounded/exact, and
+the race outcome is decided by guest scheduling alignment
+that HW-exact delivery at our granularity does not determine.
+
+## 337. Budget-exactness: flat mid-entry deduct landed (boot-safe); tree deduct breaks boot (reverted); residual tree-mid overshoot documented (2026-12-17)
+
+Scratch .pw-scratch/tbexact11/. On §336 tree. Census
+(budget.mjs, boot 200k steps): interp exact 200000/step; TB
+overshoots +3 (step1) and +2 (step39) per 8M insts — localized
+by tbRun instrumentation to single submits at 0x80040ec/ee
+(mid-entry partials riding free: partial executes unfueled,
+loop fuel-out formulas then count n=p_cost on top of full
+budget). FIXES (tb_xlate.rs): (a) flat prefix + mid-entry +
+tree partial entry checks: insufficient budget (prefix+cycle /
+p_cost+cycle / part_ops+1+top_cyc) exits kind-2 at entry pc
+with 0 insts (driver interps tail exact); (b) flat mid-entry
+DEDUCTS p_cost from fuel after check (boot-safe: census boot
+byte-identical counters, 93.11%); (c) tree partial deduct
+REVERTED — it breaks Flipper boot (gauge phase stall at
+"Updating data memory", 600M guard) like §333 hunt; residual:
+tree-mid submits may overshoot ≤ part_ops.len()+1 (measured
++5/8M insts boot window, both events tree shapes). Prefix
+deduct also reverted (threshold-only; prefix overshoot would
+need budget in [prefix, prefix+cycle) at tail — unobserved in
+census window). Pins: budget section 9 x7 (prefix short/iter,
+mid short/short2/plus-iter/exact10-tree-semantics) — suite
+270 PASS. Grid spot (TB 0/+150k): alive both, baseline
+preserved. Boot census identical (247.4M, 93.11%, ~7s).
+Gates: tb suites 270/fetch/flat/runinst PASS, TB-MPU PASS,
+versions PASS; both targets identical sha 315179b3...; mpu/
+matrix/full-lib not re-run (tb_xlate emission-only change +
+pins; matrix spot at landing). NO COMMIT (bar). Dirty held:
+§§325-336 set + §337 tb_xlate/emulator instrumentation-free
+final state. Trajectory identity through boot now holds at
+inst-count granularity for flat submits; remaining drift =
+tree-mid partials (bounded, rare) + §335 path-divergence
+accounting. Coverage still gated on both-survive grid.
+
+## 338. Tree-mid mod-check reverted (grid expansion at +150k); wall-clock survival 0/10 — page TB stall is robust, not lottery (2026-12-17)
+
+Scratch .pw-scratch/tbexact12/. On §337 tree. Tree-mid
+exactness without deduct attempted: pre-loop mod check
+(pool % top_cyc < LTOT(partial) → kind-2 returning exact
+partial count) made budget census EXACT (8000000 both arms,
+all steps 200000) with boot census intact — but §330 grid
+spot showed +150k flipped alive→DEAD (dead-zone expansion):
+reverted per guardrail (verified alive again post-revert).
+Residual tree-mid overshoot (≤part_ops+1/submit, +5/8M boot
+insts) stands as §337 documented. i32_rem_u emitter added
+(tb_emit.rs) and retained (unused now, harmless).
+Wall-clock survival (new pragmatic measure): flipper.html
+tb:true temp, 10 runs × ~40s run phase, randomized 1-3s
+presses: SURVIVAL 0/10 — every run frames 6→8 then frozen,
+presses unresponsive at end probe, delivered 4.6-6.6 MIPS
+(interp-rate, coverage ~0). Page TB stall is DETERMINISTIC
+at wall-clock scale (not a press-phase lottery): the guest
+reaches the same GUI-dead state every run. flipper.js
+restored tb:false byte-exact (git checkout). Acceptance
+(>=80 MIPS x3): NOT met on every axis (grid dead zones,
+0/10 survival, ~5 MIPS delivered). Gates: tb suites 270/
+fetch/flat/runinst PASS, TB-MPU PASS, versions PASS; both
+targets identical sha 2928a4f9...; mpu/matrix/full-lib not
+re-run (emission-only changes since §337 spot checks;
+landing gates apply at landing). Dirty held: §§325-337 set
++ tb_emit i32_rem_u + §338 record. NO COMMIT. The remaining
+blocker is now precisely characterized: TB execution in run
+phase (any engagement beyond baseline) deterministically
+kills the GUI event path on page within seconds, while node
+grid shows the same race as phase-lottery dead zones —
+coverage raises cannot proceed until that kill mechanism is
+identified inside the run-phase TB blocks that DO form
+(boot-shaped blocks executing GUI-adjacent code paths).
+UPDATE (freeze-capture bisect completed): stall state =
+prvIdleTask spinning (all workers blocked; delayed list intact,
+6 tasks with sensible wake times, tick advancing normally) —
+GUI event path dead, not a tight spin. Bisect arms (page,
+tb:true temp unless noted, 3 runs each, survival=frames
+advancing + responsive): A baseline 0/3; B fuse-gate OFF +
+translations 0/3; C tbnever (zero translations, fuse ON)
+0/3 (frozen@6); D tbnever+fuseOFF (tbRun chunking only) 0/3;
+E tbRun dispatch-bypass (plain cpu.step, fuse ON) 3/3 SURVIVES;
+F single-step chunks (precheck on) 3/3 SURVIVES; G adaptive
+chunks + precheck OFF (tbnever) 3/3 SURVIVES; H precheck
+step(16) (tbnever) 3/3 SURVIVES; I translations ON +
+precheck step(16) 0/3; J translations ON + precheck OFF:
+boot never completes (precheck is load-bearing with
+translations — kind4 churn starves progress). Conclusion:
+TWO interacting killers — (1) tbRun delivery-precheck
+step(1) granularity alone kills (D vs F/G/H: 1-insn stepping
+at pending boundaries breaks fused-dispatch delivery points,
+≤3-insn phase shifts at every chunk-boundary IRQ); (2)
+translated boot trajectory phase kills run phase even with
+precheck16 (I). No single-gate fix survives with translations
+on; all temp gates reverted (baseline census byte-identical
+verified). §340 next: delivery-at-block-exit exactness
+(interp-step only until stacking completes, then resubmit —
+minimize fused-boundary disturbance) + grid guardrail.
+

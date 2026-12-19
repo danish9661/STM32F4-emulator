@@ -124,6 +124,12 @@ impl Timer {
         })
     }
 
+    /// Any update/compare IRQ armed (CEN + UIE/CCxIE) — TB latch
+    /// deliverability snapshot input (§332).
+    pub(crate) fn any_irq_armed(&self) -> bool {
+        self.cr1 & 1 != 0 && self.dier & 0x1F != 0
+    }
+
     fn prescaler(&self) -> u64 {
         // Silicon law (RM0090 §18.4.1): the counter clocks at fCK/(PSC+1).
         // (Was max(PSC,1) — off by one for every PSC>0; the PWM period
@@ -155,13 +161,13 @@ impl Timer {
     /// (tick() borrows each slot in turn), so routing directly would
     /// double-borrow. The queue drains at the END of the system tick, after
     /// all slots are released (see WasmSystem::tick).
-    fn pulse_trgo(&mut self, sys: &System) {
+    fn pulse_trgo_n(&mut self, sys: &System, fires: u64) {
         match (self.cr2 >> 4) & 0x7 {
             0 | 2 => {}
             _ => return,
         }
-        self.trgo_pulses += 1;
-        sys.queue_trigger(self.name.clone());
+        self.trgo_pulses += fires;
+        sys.queue_trigger_bulk(self.name.clone(), fires.min(u32::MAX as u64) as u32);
     }
 
     /// OCxREF level in the reference domain (before polarity/MOE) —
@@ -271,7 +277,10 @@ impl Timer {
 /// borrows held. Free function (not a method): the routing helpers live
 /// in `impl Timer` taking &mut self borrows, which is exactly what the
 /// deferred drain avoids holding.
-pub(crate) fn route_trgo(sys: &System, master: &str) {
+pub(crate) fn route_trgo(sys: &System, master: &str, count: u32) {
+    // Slave routing is final-state equivalent under repetition (reset
+    // re-zeroes, gated/trigger only arm once), so one fan-out per
+    // drained batch suffices; DAC triggers are per-pulse and loop.
     for slave in ["TIM1", "TIM2", "TIM3", "TIM4", "TIM5", "TIM6", "TIM7", "TIM8"] {
         if slave != master {
             Timer::route_trigger_pub(sys, master, slave);
@@ -285,8 +294,10 @@ pub(crate) fn route_trgo(sys: &System, master: &str) {
         "TIM6" => 0, "TIM8" => 1, "TIM7" => 2, "TIM5" => 3, "TIM2" => 4, "TIM4" => 5,
         _ => return,
     };
-    sys.p.dac_hw_trigger_routed(1, dac_src);
-    sys.p.dac_hw_trigger_routed(2, dac_src);
+    for _ in 0..count {
+        sys.p.dac_hw_trigger_routed(1, dac_src);
+        sys.p.dac_hw_trigger_routed(2, dac_src);
+    }
 }
 
 impl Timer {
@@ -296,10 +307,19 @@ impl Timer {
         delta / self.prescaler()
     }
 
-    fn advance(&mut self, sys: &System) {
-        let ticks = self.elapsed_ticks();
+    pub(crate) fn advance(&mut self, sys: &System) {
+        // Partition-invariant bulk advance (§328): end state identical
+        // for any splitting of elapsed time — prescaler remainder stays
+        // in last_tick (only whole prescaler quanta consumed), and
+        // counter/wrap/compare/repetition arithmetic below is
+        // closed-form. The old per-tick loop capped at 100 ticks/call
+        // and re-anchored last_tick, discarding the rest.
+        let psc = self.prescaler();
+        let delta = instruction_count().wrapping_sub(self.last_tick);
+        let ticks = delta / psc;
         if ticks == 0 { return; }
-        self.last_tick = instruction_count();
+        self.last_tick = self.last_tick.wrapping_add(ticks * psc);
+        let tick_base = self.tick_total;
         self.tick_total += ticks;
 
         let enabled = self.cr1 & 1;
@@ -327,90 +347,195 @@ impl Timer {
 
         let dir = (self.cr1 >> 4) & 1;
         let cms = (self.cr1 >> 5) & 0x3;
-
-        for ti in 0..ticks.min(100) {
-            match (cms, dir) {
-                (0, 0) => { // Up-counting
-                    // Counts 0..=ARR then reloads, so the period is ARR+1
-                    // ticks (RM0090 §18.3.1).  This was `self.arr - 1`, which
-                    // (a) made the period ARR and never let CNT reach ARR — so
-                    // a compare at CCR==ARR could never match — and (b)
-                    // underflowed when ARR==0 (a legal value): panic in debug,
-                    // wrap to 0xFFFFFFFF in release, turning a
-                    // fire-every-tick timer into a free-running one.
-                    if self.cnt < self.arr { self.cnt += 1; }
-                    else {
-                        self.cnt = 0;
-                        self.update_event(sys);
-                        // Update interrupt on overflow
+        // Closed-form bulk counting (§328): reproduces the former
+        // per-tick loop's end state for any tick count and any
+        // partitioning. Center-aligned keeps the up-count
+        // simplification. Steps are 1-indexed within this call;
+        // absolute stamps are tick_base + step. OPM quirk preserved:
+        // CEN self-clears at the first effective update but this call
+        // keeps counting (the loop never rechecked CEN).
+        let down = cms == 0 && dir == 1;
+        let period = self.arr as u64 + 1;
+        let cnt0 = self.cnt as u64;
+        let oc_gated = self.is_advanced() && self.bdtr & (1 << 15) == 0;
+        // Per-channel match segments (first_abs_step, count, period),
+        // at most 2 (transient + periodic orbit).
+        let mut ch_segs: [[(u64, u64, u64); 2]; 4] = [[(0, 0, 0); 2]; 4];
+        let mut ch_nseg = [0usize; 4];
+        let mut ch_count = [0u64; 4];
+        let mut ch_last = [0u64; 4];
+        let mut add_seg = |ch: usize, first: u64, count: u64, per: u64,
+                           segs: &mut [[(u64, u64, u64); 2]; 4],
+                           nseg: &mut [usize; 4], tot: &mut [u64; 4], last: &mut [u64; 4]| {
+            if count == 0 { return; }
+            let i = nseg[ch];
+            if i < 2 { segs[ch][i] = (first, count, per); nseg[ch] += 1; }
+            tot[ch] += count;
+            last[ch] = first + (count - 1) * per;
+        };
+        let mut wraps: u64 = 0;
+        let mut newcnt: u32 = self.cnt;
+        if !down {
+            // Up: orbit [0..=ARR]; a guest-written CNT >= period wraps
+            // on the first step, then periodic from 0.
+            let (mut off, mut rem, mut cstart) = (0u64, ticks, cnt0);
+            if cnt0 >= period {
+                wraps += 1;
+                for ch in 0..4 {
+                    if !oc_gated && self.ccs(ch) == 0 && self.ccr[ch] as u64 == 0 {
+                        add_seg(ch, 1, 1, period, &mut ch_segs, &mut ch_nseg, &mut ch_count, &mut ch_last);
                     }
                 }
-                (0, 1) => { // Down-counting
-                    if self.cnt > 0 { self.cnt -= 1; }
-                    else {
-                        self.cnt = self.arr;
-                        self.update_event(sys);
-                    }
+                off = 1; rem -= 1; cstart = 0;
+            }
+            wraps += (cstart + rem) / period;
+            newcnt = ((cstart + rem) % period) as u32;
+            for ch in 0..4 {
+                if oc_gated || self.ccs(ch) != 0 { continue; }
+                let ccr = self.ccr[ch] as u64;
+                if ccr >= period { continue; }
+                let mut first = (ccr + period - cstart) % period;
+                if first == 0 { first = period; }
+                if first <= rem {
+                    let count = 1 + (rem - first) / period;
+                    add_seg(ch, off + first, count, period, &mut ch_segs, &mut ch_nseg, &mut ch_count, &mut ch_last);
                 }
-                _ => { // Center-aligned modes
-                    // Simplified: just up-count (same ARR/ARR-1 fix as above)
-                    if self.cnt < self.arr { self.cnt += 1; }
-                    else {
-                        self.cnt = 0;
-                        self.update_event(sys);
+            }
+        } else {
+            // Down: transient descent from a guest-written CNT above
+            // ARR (wrap at step cnt0+1 onto ARR), then periodic orbit.
+            let (mut off, mut rem, mut cstart) = (0u64, ticks, cnt0);
+            if cnt0 >= period {
+                let tw = cnt0 + 1; // transient length incl. wrap step
+                if ticks >= tw {
+                    wraps += 1;
+                    for ch in 0..4 {
+                        if oc_gated || self.ccs(ch) != 0 { continue; }
+                        let ccr = self.ccr[ch] as u64;
+                        if ccr < cnt0 {
+                            let s = cnt0 - ccr;
+                            add_seg(ch, s, 1, period, &mut ch_segs, &mut ch_nseg, &mut ch_count, &mut ch_last);
+                        }
+                        if ccr == self.arr as u64 {
+                            add_seg(ch, tw, 1, period, &mut ch_segs, &mut ch_nseg, &mut ch_count, &mut ch_last);
+                        }
+                    }
+                    off = tw; rem = ticks - tw; cstart = self.arr as u64;
+                    newcnt = self.arr; // rem==0: periodic segment skipped, cnt==ARR after wrap step
+                } else {
+                    // Entirely inside the transient descent.
+                    newcnt = (cnt0 - ticks) as u32;
+                    for ch in 0..4 {
+                        if oc_gated || self.ccs(ch) != 0 { continue; }
+                        let ccr = self.ccr[ch] as u64;
+                        if ccr < cnt0 {
+                            let s = cnt0 - ccr;
+                            if s <= ticks {
+                                add_seg(ch, s, 1, period, &mut ch_segs, &mut ch_nseg, &mut ch_count, &mut ch_last);
+                            }
+                        }
+                    }
+                    // (newcnt set; skip periodic segment below)
+                    rem = 0; cstart = 0; off = 0;
+                    // fall through with rem==0 periodic no-op
+                    newcnt = (cnt0 - ticks) as u32;
+                }
+            }
+            if cnt0 < period || ticks > cnt0 + 1 {
+                // Periodic down-orbit segment [off, off+rem) from cstart.
+                let firstw = { let f = (cstart + 1) % period; if f == 0 { period } else { f } };
+                if firstw <= rem { wraps += 1 + (rem - firstw) / period; }
+                newcnt = (((cstart as i128) - (rem as i128)).rem_euclid(period as i128)) as u32;
+                for ch in 0..4 {
+                    if oc_gated || self.ccs(ch) != 0 { continue; }
+                    let ccr = self.ccr[ch] as u64;
+                    if ccr >= period { continue; }
+                    let mut first = (cstart + period - ccr) % period;
+                    if first == 0 { first = period; }
+                    if first <= rem {
+                        let count = 1 + (rem - first) / period;
+                        add_seg(ch, off + first, count, period, &mut ch_segs, &mut ch_nseg, &mut ch_count, &mut ch_last);
                     }
                 }
             }
-
-            // Output compare / PWM interrupts (only in output mode; input
-            // capture channels latch CNT on an external edge instead).
-            // Advanced timers (TIM1/TIM8) additionally require MOE
-            // (BDTR bit 15): with the outputs disabled no OC match may
-            // set flags or fire — silicon holds the outputs idle.
-            let oc_gated = self.is_advanced() && self.bdtr & (1 << 15) == 0;
-            for ch in 0..4 {
-                // RM0090: CCxIF sets on CNT==CCRx regardless of CCxE —
-                // CCxE only routes OCx to the pin. (ChibiOS's STM32F4
-                // systimer alarm programs CCR1+DIER and never CCER.)
-                if !oc_gated && self.ccs(ch) == 0 {
-                    let ccr_val = self.ccr[ch];
-                    if self.cnt == ccr_val {
-                        // OCxREF state for the stateful compare modes
-                        // (frozen mode 0 keeps its level). Stamp the
-                        // dead-time edge at its exact tick (this
-                        // iteration's absolute tick) + publish-sync
-                        // prev_ref so publish_pins doesn't restamp.
-                        let stamp = self.tick_total - ticks + ti as u64 + 1;
-                        match self.oc_mode(ch) {
-                            1 => {
-                                self.oc_ref[ch] = true;
-                                self.dt_rise_tick[ch] = stamp;
-                                self.prev_ref[ch] = true;
-                            }
-                            2 => {
-                                self.oc_ref[ch] = false;
-                                self.dt_fall_tick[ch] = stamp;
-                                self.prev_ref[ch] = false;
-                            }
-                            3 => {
-                                self.oc_ref[ch] = !self.oc_ref[ch];
-                                if self.oc_ref[ch] {
-                                    self.dt_rise_tick[ch] = stamp;
-                                } else {
-                                    self.dt_fall_tick[ch] = stamp;
-                                }
-                                self.prev_ref[ch] = self.oc_ref[ch];
-                            }
-                            _ => {}
-                        }
-                        // Capture/Compare match
-                        self.sr |= 1 << (1 + ch); // CC1IF-CC4IF
-                        let cc_irq_enable = (self.dier >> (1 + ch)) & 1;
-                        if cc_irq_enable != 0 {
-                            self.pend(sys, 3);
-                        }
-                    }
+        }
+        self.cnt = newcnt;
+        // Effective update fires through the repetition counter
+        // (advanced timers): overflows 1..=wraps, fire at indices
+        // rep0+1, rep0+1+(rcr+1), ... (update_event semantics).
+        let cr = self.rcr_shadow as u64;
+        let (fires, rep_final) = if self.is_advanced() && cr != 0 {
+            let r0 = self.rep_count as u64;
+            let per = cr + 1;
+            if wraps == 0 {
+                (0, self.rep_count)
+            } else if wraps > r0 {
+                let f = 1 + (wraps - 1 - r0) / per;
+                let last_i = (r0 + 1) + (f - 1) * per;
+                (f, (cr - (wraps - last_i)) as u32)
+            } else {
+                (0, (r0 - wraps) as u32)
+            }
+        } else {
+            (wraps, self.rep_count)
+        };
+        self.rep_count = rep_final;
+        if fires > 0 {
+            self.sr |= 1; // UIF
+            if self.cr1 & (1 << 3) != 0 { self.cr1 &= !1; } // OPM self-clear
+            if self.is_advanced() && self.bdtr & (1 << 14) != 0 { self.bdtr |= 1 << 15; } // AOE re-arm
+            if self.dier & 1 != 0 { self.pend(sys, 0); }
+            self.pulse_trgo_n(sys, fires);
+        }
+        // Compare-match flags, pends, OCxREF stamps.
+        for ch in 0..4 {
+            let m = ch_count[ch];
+            if m == 0 { continue; }
+            self.sr |= 1 << (1 + ch); // CC1IF-CC4IF
+            if (self.dier >> (1 + ch)) & 1 != 0 {
+                self.pend(sys, 3);
+            }
+            let last_stamp = tick_base + ch_last[ch];
+            match self.oc_mode(ch) {
+                1 => {
+                    self.oc_ref[ch] = true;
+                    self.dt_rise_tick[ch] = last_stamp;
+                    self.prev_ref[ch] = true;
                 }
+                2 => {
+                    self.oc_ref[ch] = false;
+                    self.dt_fall_tick[ch] = last_stamp;
+                    self.prev_ref[ch] = false;
+                }
+                3 => {
+                    let ref0 = self.oc_ref[ch];
+                    let fin = ref0 ^ (m & 1 == 1);
+                    // Absolute step of global match index k (1-based).
+                    let step_of = |k: u64| -> u64 {
+                        let mut acc = 0u64;
+                        for si in 0..ch_nseg[ch] {
+                            let (f, c, p) = ch_segs[ch][si];
+                            if k <= acc + c { return f + (k - acc - 1) * p; }
+                            acc += c;
+                        }
+                        ch_last[ch]
+                    };
+                    // Largest match index with given parity: rise at
+                    // post-flip true (k odd iff !ref0), fall at post-flip
+                    // false (k odd iff ref0).
+                    let last_with_parity = |want_odd: bool| -> u64 {
+                        let mut k = m;
+                        while k >= 1 && ((k & 1 == 1) != want_odd) { k -= 1; }
+                        k
+                    };
+                    let kr = last_with_parity(!ref0);
+                    let kf = last_with_parity(ref0);
+                    if kr >= 1 { self.dt_rise_tick[ch] = tick_base + step_of(kr); }
+                    if kf >= 1 { self.dt_fall_tick[ch] = tick_base + step_of(kf); }
+                    self.oc_ref[ch] = fin;
+                    self.prev_ref[ch] = fin;
+                }
+                _ => {}
             }
         }
 
@@ -432,6 +557,85 @@ impl Timer {
             }
         }
         self.publish_pins();
+    }
+
+    /// Instruction stamp of the next IRQ-enabled timer event (wrap /
+    /// compare) at/after the last advance boundary, or u64::MAX when
+    /// none is armed (disabled / encoder / frozen / all DIER bits
+    /// clear). Mirrors advance()'s bulk segment math (§328); the CPU
+    /// loop wakes timers when instruction_count reaches this stamp.
+    pub(crate) fn next_due_stamp(&self, sys: &System) -> u64 {
+        if self.cr1 & 1 == 0 { return u64::MAX; }
+        if (self.smcr & 0x7) >= 1 && (self.smcr & 0x7) <= 3 { return u64::MAX; }
+        if crate::peripherals::dbgmcu::dbgmcu_frozen(sys, &self.name) { return u64::MAX; }
+        let psc = self.prescaler();
+        let period = self.arr as u64 + 1;
+        let cnt0 = self.cnt as u64;
+        let down = (self.cr1 >> 5) & 0x3 == 0 && (self.cr1 >> 4) & 1 == 1;
+        let oc_gated = self.is_advanced() && self.bdtr & (1 << 15) == 0;
+        let mut best: u64 = u64::MAX;
+        let mut consider = |steps: u64, best: &mut u64| {
+            let due = self.last_tick.wrapping_add(steps.saturating_mul(psc));
+            if due < *best { *best = due; }
+        };
+        if !down {
+            // Visit sequence v(s) = (base+s) mod period, base clamped
+            // for guest-written CNT >= period (first step wraps).
+            let base = cnt0.min(period - 1);
+            let first_of = |ccr: u64| -> Option<u64> {
+                if ccr >= period { return None; }
+                let f = (ccr + period - base) % period;
+                Some(if f == 0 { period } else { f })
+            };
+            if self.dier & 1 != 0 {
+                if let Some(wf) = first_of(0) {
+                    let steps = if self.is_advanced() && self.rcr_shadow != 0 {
+                        wf + self.rep_count as u64 * period
+                    } else { wf };
+                    consider(steps, &mut best);
+                }
+            }
+            for ch in 0..4 {
+                if (self.dier >> (1 + ch)) & 1 == 0 || oc_gated || self.ccs(ch) != 0 { continue; }
+                if let Some(s) = first_of(self.ccr[ch] as u64) { consider(s, &mut best); }
+            }
+        } else if cnt0 >= period {
+            // Transient descent then periodic orbit from ARR.
+            if self.dier & 1 != 0 {
+                let wf = if self.is_advanced() && self.rcr_shadow != 0 {
+                    cnt0 + 1 + self.rep_count as u64 * period
+                } else { cnt0 + 1 };
+                consider(wf, &mut best);
+            }
+            for ch in 0..4 {
+                if (self.dier >> (1 + ch)) & 1 == 0 || oc_gated || self.ccs(ch) != 0 { continue; }
+                let ccr = self.ccr[ch] as u64;
+                if ccr < cnt0 {
+                    consider(cnt0 - ccr, &mut best);
+                } else if ccr == self.arr as u64 {
+                    consider(cnt0 + 1, &mut best);
+                }
+            }
+        } else {
+            let first_of = |ccr: u64| -> Option<u64> {
+                if ccr >= period { return None; }
+                let f = (cnt0 + period - ccr) % period;
+                Some(if f == 0 { period } else { f })
+            };
+            if self.dier & 1 != 0 {
+                // First wrap step: s = cnt0+1 (mod period).
+                let wf = { let f = (cnt0 + 1) % period; if f == 0 { period } else { f } };
+                let steps = if self.is_advanced() && self.rcr_shadow != 0 {
+                    wf + self.rep_count as u64 * period
+                } else { wf };
+                consider(steps, &mut best);
+            }
+            for ch in 0..4 {
+                if (self.dier >> (1 + ch)) & 1 == 0 || oc_gated || self.ccs(ch) != 0 { continue; }
+                if let Some(s) = first_of(self.ccr[ch] as u64) { consider(s, &mut best); }
+            }
+        }
+        best
     }
 
     /// Output-compare mode of channel `ch` (OCxM 3-bit field from
@@ -784,7 +988,7 @@ impl Timer {
         }
         // Update event: pulse TRGO to slave timers (MMS reset/update
         // selections) so chained slaves observe the same event.
-        self.pulse_trgo(sys);
+        self.pulse_trgo_n(sys, 1);
     }
 
     /// Harness = the break input: drive the advanced-timer break line.
@@ -1115,6 +1319,9 @@ impl Peripheral for Timer {
             0x5C => self.ccr6 = value & 0xFFFF,
             _ => {}
         }
+        // Any config write can pull the next IRQ event earlier than
+        // the current hint: recheck at the next cycle boundary (§328).
+        crate::system::tim_hint_at(instruction_count());
         self.publish_pins();
     }
 }
@@ -2050,5 +2257,129 @@ mod pin_tests {
         sys.tick();
         assert_eq!(r(DAC + 0x2C) & 0xFFF, 0x990, "DOR holds on unstaged trigger");
         assert_ne!(r(DAC + 0x34) & (1 << 13), 0, "DMAUDR1 latched");
+    }
+
+    // §328 partition-invariance pins: advance(a+b) == advance(a);
+    // advance(b) for the bulk advance (any splitting), incl. the old
+    // 100-tick cap boundary, prescaler phase, wrap/compare coincidence,
+    // down-counting, guest CNT>ARR transients, and the repetition
+    // counter. Elapsed time is simulated by rewinding last_tick
+    // (delta = instruction_count - last_tick), so no global-counter
+    // coupling beyond the read itself.
+    #[test]
+    fn advance_partition_invariance() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap();
+        let sys = crate::system::test_dummy_system();
+        type Snap = (u32, u32, u64, u64, [bool; 4], [u64; 4], [u64; 4], u32);
+        fn run(sys: &System, name: &str, cfg: &dyn Fn(&mut Timer, &System), parts: &[u64]) -> Snap {
+            let mut boxed = Timer::new(name).unwrap();
+            let t = boxed.as_any_mut().downcast_mut::<Timer>().unwrap();
+            cfg(t, sys);
+            for &chunk in parts {
+                crate::system::INSTRUCTION_COUNT.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                t.advance(sys);
+            }
+            (t.cnt, t.sr, t.tick_total, t.trgo_pulses, t.oc_ref, t.dt_rise_tick, t.dt_fall_tick, t.rep_count)
+        }
+        fn ones(n: u64) -> Vec<u64> { vec![1; n as usize] }
+        // Case 1: up + compare toggle + UIE/CC1IE.
+        let cfg1 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 999); // ARR
+            t.write(s, 0x34, 123); // CCR1
+            t.write(s, 0x18, 0x30); // CCMR1 OC1M=toggle
+            t.write(s, 0x0C, 0x3); // DIER UIE|CC1IE
+            t.write(s, 0x00, 1); // CR1 CEN
+        };
+        let base = run(&sys, "TIM3", &cfg1, &[2500]);
+        assert_eq!(base.0, 500, "cnt 2500 mod 1000");
+        assert_ne!(base.1 & 1, 0, "UIF set");
+        assert_ne!(base.1 & 2, 0, "CC1IF set");
+        assert_eq!(base.3, 2, "two update fires");
+        for p in [&[1][..], &[100, 2400][..], &[99, 1, 2400][..], &[1000, 1500][..], &[37, 2463][..]] {
+            let parts: Vec<u64> = if p.len() == 1 && p[0] == 1 { ones(2500) } else { p.to_vec() };
+            assert_eq!(run(&sys, "TIM3", &cfg1, &parts), base, "case1 partition {:?}", &parts[..parts.len().min(3)]);
+        }
+        // Case 2: prescaler phase (psc=2 -> 3 insts/tick), remainder kept.
+        let cfg2 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 99);
+            t.write(s, 0x28, 2);
+            t.write(s, 0x00, 1);
+        };
+        let b2 = run(&sys, "TIM3", &cfg2, &[1000]);
+        assert_eq!(b2.2, 333, "floor(1000/3) ticks");
+        for parts in [vec![333u64, 333, 334], vec![999, 1], ones(1000)] {
+            assert_eq!(run(&sys, "TIM3", &cfg2, &parts), b2, "case2 prescaler partition");
+        }
+        // Case 3: down-counting.
+        let cfg3 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 99);
+            t.write(s, 0x24, 50);
+            t.write(s, 0x34, 25);
+            t.write(s, 0x0C, 0x3);
+            t.write(s, 0x00, 0x11); // CEN|DIR
+        };
+        let b3 = run(&sys, "TIM3", &cfg3, &[250]);
+        for parts in [vec![1u64; 250], vec![125, 125], vec![249, 1], vec![51, 199]] {
+            assert_eq!(run(&sys, "TIM3", &cfg3, &parts), b3, "case3 down partition");
+        }
+        // Case 4: coincident UIF+CC1IF (CCR=0 matches on wrap steps).
+        let cfg4 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 100);
+            t.write(s, 0x34, 0);
+            t.write(s, 0x0C, 0x3);
+            t.write(s, 0x00, 1);
+        };
+        let b4 = run(&sys, "TIM3", &cfg4, &[303]);
+        assert_eq!(b4.1 & 3, 3, "UIF+CC1IF coincident");
+        for parts in [vec![101u64, 202], vec![1, 302], ones(303)] {
+            assert_eq!(run(&sys, "TIM3", &cfg4, &parts), b4, "case4 coincident partition");
+        }
+        // Case 5: old cap boundary (ticks around 100).
+        let cfg5 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 10000);
+            t.write(s, 0x00, 1);
+        };
+        let b5 = run(&sys, "TIM3", &cfg5, &[250]);
+        for parts in [vec![99u64, 151], vec![100, 150], vec![101, 149], vec![1, 249]] {
+            assert_eq!(run(&sys, "TIM3", &cfg5, &parts), b5, "case5 cap-boundary partition");
+        }
+        // Case 6: repetition counter (TIM1 advanced, RCR=2, MOE on).
+        let cfg6 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x44, 0x8000); // BDTR MOE
+            t.write(s, 0x30, 2); // RCR=2 (rep_count=2)
+            t.write(s, 0x2C, 9); // ARR period 10
+            t.write(s, 0x34, 5000); // CCR1 > ARR: no matches
+            t.write(s, 0x0C, 0x1);
+            t.write(s, 0x00, 1);
+        };
+        let b6 = run(&sys, "TIM1", &cfg6, &[95]);
+        assert_eq!(b6.3, 3, "fires at wraps 3,6,9 of 9");
+        assert_eq!(b6.7, 2, "rep_count reloaded at last fire");
+        for parts in [vec![10u64, 85], vec![9, 86], vec![30, 65], ones(95)] {
+            assert_eq!(run(&sys, "TIM1", &cfg6, &parts), b6, "case6 rep partition");
+        }
+        // Case 7: guest CNT > ARR transient (up walks to 0 first).
+        let cfg7 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 999);
+            t.write(s, 0x24, 20000);
+            t.write(s, 0x00, 1);
+        };
+        let b7 = run(&sys, "TIM3", &cfg7, &[2500]);
+        for parts in [vec![1u64, 2499], vec![2000, 500], ones(2500)] {
+            assert_eq!(run(&sys, "TIM3", &cfg7, &parts), b7, "case7 up-transient partition");
+        }
+        // Case 8: down transient from CNT >> ARR.
+        let cfg8 = |t: &mut Timer, s: &System| {
+            t.write(s, 0x2C, 99);
+            t.write(s, 0x24, 20000);
+            t.write(s, 0x34, 25);
+            t.write(s, 0x0C, 0x3);
+            t.write(s, 0x00, 0x11);
+        };
+        let b8 = run(&sys, "TIM3", &cfg8, &[25000]);
+        for parts in [vec![20001u64, 4999], vec![1, 24999], vec![10000, 15000]] {
+            assert_eq!(run(&sys, "TIM3", &cfg8, &parts), b8, "case8 down-transient partition");
+        }
     }
 }

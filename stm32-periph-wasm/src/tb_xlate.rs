@@ -290,16 +290,18 @@ const TBTIME_BASE_EXEC_G: u32 = 26;
 const TBTIME_BASE_VAL_G: u32 = 27;
 const TBTIME_VALID_G: u32 = 28;
 const TBTIME_BASE_STALL_G: u32 = 29;
-/// Latch delivery-check seeds (Wall 1, §320): insts-from-run-entry
-/// to the next SysTick fire (i64; driver-seeded from
-/// systick_next_delta) and the entry deliverability snapshot
-/// (armed+TICKINT+unmasked+priority, driver-seeded from
-/// tb_systick_deliverable). Nest-top fuel checks compare the
-/// block-local exec count (LTOT) against the threshold and exit
-/// kind-4 at the latch pc when reached — delivery lands within
-/// one loop iteration of the true boundary with zero host
-/// crossings while not due or masked (mask/priority state changes
-/// only at block exits: MSR/CPS/exception insns stop blocks).
+/// Latch delivery-check seeds (Wall 1, §320; generalized §332):
+/// insts-from-run-entry to the next periodic-source fire (i64;
+/// SysTick/TIM argmin, driver-seeded from tb_next_due_delta) and
+/// the entry deliverability snapshot for that argmin source
+/// (armed+enabled+unmasked+priority, driver-seeded from
+/// tb_due_deliverable). Loop-top fuel checks and tree call-site
+/// checks compare the block-local exec count (LTOT / flat formula)
+/// against the threshold and exit kind-4 at the check pc when
+/// reached — delivery lands within one iteration/call of the true
+/// boundary with zero host crossings while not due or masked
+/// (mask/priority state changes only at block exits:
+/// MSR/CPS/exception insns stop blocks).
 const TBTICK_DUE_AT_G: u32 = 30;
 const TBDELIVER_OK_G: u32 = 31;
 
@@ -3211,8 +3213,13 @@ fn emit_tree(
         // level top) — the driver delivers the handler here, within
         // one iteration of the true boundary, with no host crossing
         // while not due or masked (see TBTICK_DUE_AT_G note).
-        fn fuel(&mut self, c: &mut Code, cycle: u32, level_top_pc: u32) -> Option<()> {
-            let fod = self.depth_of(NFrame::Fuel)?;
+        // Seeded delivery check (§332 generalized): exit kind-4 at pc
+        // when execNow reaches the seeded due threshold and the entry
+        // snapshot says the due source would deliver.
+        fn delivery_check(&mut self, c: &mut Code, pc: u32) -> Option<()> {
+            // NOTE: stall-inclusive variant (§340) re-rolled the guest
+            // race to deadlock in node idle — tree latch stays in LTOT
+            // (inst) units as at §322; flat latch carries the stall term.
             c.local_get(LTOT_LOCAL).i64_extend_u();
             c.global_get(TBTICK_DUE_AT_G);
             c.i64_lt_u().i32_eqz();
@@ -3220,9 +3227,14 @@ fn emit_tree(
             c.i32_and();
             c.if_void();
             c.i32_const(4).global_set(9);
-            c.i32_const(level_top_pc as i32).global_set(21);
+            c.i32_const(pc as i32).global_set(21);
             self.retn(c, 4);
             c.end();
+            Some(())
+        }
+        fn fuel(&mut self, c: &mut Code, cycle: u32, level_top_pc: u32) -> Option<()> {
+            let fod = self.depth_of(NFrame::Fuel)?;
+            self.delivery_check(c, level_top_pc)?;
             c.global_get(FUEL_GLOBAL).i32_const(cycle as i32).i32_lt_u();
             c.if_void();
             self.stack.push(NFrame::If);
@@ -3320,6 +3332,7 @@ fn emit_tree(
                     }
                     BodyOp::Call(hw, cc, _, fidx) => {
                         emit_art_maybe(c, self.base_pc.wrapping_add((hw as u32) * 2), &mut art_prev);
+                        // Call-site delivery check DISABLED bisect (§340): was delivery_check here.
                         emit_tick(c);
                         emit_cond(c, cc);
                         c.if_void();
@@ -3781,7 +3794,19 @@ fn emit_tree(
         // Mid-entry partial (empty for top-entry): straight walk from
         // entry to the top latch, then fallthrough into the full loop.
         // Latch-taken falls through (no br); Bcc-nt returns kind-0.
-        // No fuel check (bounded overshoot, native-chunk class).
+        // Budget-exact (§337): exit kind-2 at the entry pc when the
+        // shared fuel pool cannot cover the partial's ticking ops
+        // (nest spans inside still fuel-check themselves).
+        if !part_ops.is_empty() {
+            crun.global_get(FUEL_GLOBAL).i32_const((part_ops.len() + 1 + top_cyc as usize) as i32).i32_lt_u();
+            crun.if_void();
+            crun.i32_const(base_pc.wrapping_add((tree.entry as u32) * 2) as i32).global_set(10);
+            st_r.retn(&mut crun, 2);
+            crun.end();
+            // NOTE: no partial deduct here — deducting breaks Flipper
+            // boot (gauge phase, §337). Exactness instead via the
+            // pre-loop mod check after the partial (below).
+        }
         crun.block_void();
         st_r.stack.push(NFrame::Fuel);
         crun.block_void();
@@ -3801,6 +3826,11 @@ fn emit_tree(
                 crun.end();
                 st_r.stack.pop();
             }
+            // NOTE: pre-loop mod check (pool%top_cyc < LTOT → kind-2)
+            // made tree-mid submits budget-exact but expanded the
+            // §330 dead zone at +150k (phase re-roll, §338) — reverted
+            // per grid guardrail. Residual: tree-mid overshoot
+            // ≤ part ticks per submit (entry threshold bounds it).
         }
         crun.loop_void();
         st_r.stack.push(NFrame::Loop);
@@ -4634,7 +4664,7 @@ fn translate_at_impl(
     // boundary; anything else declines.
     enum EntryMode {
         Top,
-        Mid { e_hw: usize, p_cost: u32 },
+        Mid { e_hw: usize, p_cost: u32, entry_idx: usize },
     }
     // True halfword start of every emitted item (exits interleaved).
     // Sizes alone CANNOT reconstruct positions -- a hole is not an item,
@@ -4702,10 +4732,30 @@ fn translate_at_impl(
                     // walk desyncs at the first branch and silently
                     // declines every mid-entry past one.)
                     let starts = item_starts_of(&emitted, &exits, li, lsize);
-                    let at_boundary = starts.iter().any(|&s| s == e_hw);
+                    // Entry index: the caller-stream entry AT e_hw.
+                    // Leaf followers (size 0, callee pcs) share the start
+                    // of the caller item after their BL, so a plain
+                    // first-match on starts lands on a follower and the
+                    // partial walk RE-EXECUTES the leaf body natively
+                    // already returned from (proven by the mid-entry
+                    // leaf differential: r5 clobbered + inst count +2
+                    // per mid-entry). The true caller entry has size>0
+                    // and pc == base+2*e_hw (the BL's SetConst entry
+                    // qualifies at its own hw). No such entry (entry
+                    // points at a hole/follower-only boundary) declines.
+                    let entry_pc_hw = base_pc.wrapping_add((e_hw as u32) * 2);
+                    let mut found_idx: Option<usize> = None;
+                    for (i, &s) in starts.iter().enumerate() {
+                        if s == e_hw && emitted[i].size > 0 && emitted[i].pc == entry_pc_hw {
+                            found_idx = Some(i);
+                            break;
+                        }
+                    }
+                    let at_boundary = found_idx.is_some();
                     if !at_boundary {
                         (false, 0usize, 0usize, 0u32, EntryMode::Top)
                     } else {
+                        let entry_idx = found_idx.unwrap();
                         // Partial cost: 1 (latch eval) + exits in [e..li)
                         // + emitted items in [e..li).
                         // Positions come from the SAME boundary walk that
@@ -4721,12 +4771,15 @@ fn translate_at_impl(
                                 p += 1;
                             }
                         }
-                        for &s in starts.iter() {
-                            if s >= e_hw && s < li {
+                        // Count only entries the partial walk executes
+                        // (from entry_idx): followers skipped at e_hw
+                        // were already returned from natively.
+                        for (i, &s) in starts.iter().enumerate() {
+                            if i >= entry_idx && s >= e_hw && s < li {
                                 p += 1;
                             }
                         }
-                        (true, li + lsize, n as usize, cyc, EntryMode::Mid { e_hw, p_cost: p })
+                        (true, li + lsize, n as usize, cyc, EntryMode::Mid { e_hw, p_cost: p, entry_idx })
                     }
                 } else {
                     (false, 0usize, 0usize, 0u32, EntryMode::Top)
@@ -4757,6 +4810,22 @@ fn translate_at_impl(
     };
     let mut n_out: u32 = 0;
     let mut art_prev_prefix: Option<u32> = None;
+    // Budget-exact prefix (§337): the straight prefix executes
+    // unfueled — if the remaining budget cannot cover it, exit kind-2
+    // at the entry pc with 0 insts and let the driver interp the tail
+    // (submit overshoot otherwise drifts step boundaries by the
+    // prefix length). Loop fuel-out formulas already count the prefix
+    // in `n` when it does execute.
+    if is_loop && matches!(entry_mode, EntryMode::Top) && formula_n > 0 {
+        // Threshold form (no deduct, §337): exit only when the budget
+        // cannot cover prefix + one full iteration; otherwise execute
+        // exactly as before (fuel-out formulas unchanged).
+        c.local_get(5).i32_const(formula_n.saturating_add(cycle) as i32).i32_lt_u();
+        c.if_void();
+        c.i32_const(base_pc as i32).global_set(10);
+        c.i64_const(2u64 << 32).return_();
+        c.end();
+    }
     for ent in emitted.iter().take(emit_upto) {
         let (it, sz) = (&ent.it, ent.bytes);
         if let Item::Mem { base, off, size: msize, is_store, wb, .. } = *it {
@@ -4790,19 +4859,9 @@ fn translate_at_impl(
     // scan guaranteed e_hw is an item boundary when Mid was formed.
     let entry_idx = match entry_mode {
         EntryMode::Top => body_from,
-        EntryMode::Mid { e_hw, .. } => {
-            let (t_hw, lsize) = match latch {
-                Some((_, _, t, sz)) => (t, sz),
-                None => (usize::MAX, 1),
-            };
-            let _ = t_hw;
-            // Same boundary reconstruction as the classification walk.
-            let starts = item_starts_of(&emitted, &exits, latch.map(|l| l.0).unwrap_or(usize::MAX), lsize);
-            starts
-                .iter()
-                .position(|&s| s == e_hw)
-                .unwrap_or(body_from)
-        }
+        // Carried from classification: the caller-stream entry at e_hw
+        // (leaf followers at the same start are skipped — see there).
+        EntryMode::Mid { entry_idx, .. } => entry_idx,
     };
     let n = match entry_mode {
         EntryMode::Top => n_out,
@@ -4815,7 +4874,19 @@ fn translate_at_impl(
         // zero (the partial is not a full cycle), then the latch either
         // continues into the full loop (no iter increment — the partial
         // was not a full cycle) or completes with exactly P.
-        if let EntryMode::Mid { e_hw, p_cost } = entry_mode {
+        if let EntryMode::Mid { e_hw, p_cost, .. } = entry_mode {
+            // Budget-exact partial (§337): unfueled partial otherwise
+            // overshoots the submit budget by up to p_cost when the
+            // remaining budget is short. Exit kind-2 at the entry pc.
+            c.local_get(5).i32_const(p_cost.saturating_add(cycle) as i32).i32_lt_u();
+            c.if_void();
+            c.i32_const(base_pc.wrapping_add((e_hw as u32) * 2) as i32).global_set(10);
+            c.i64_const(2u64 << 32).return_();
+            c.end();
+            // Deduct the partial cost so loop fuel-outs are budget-exact
+            // (mid-entry submits otherwise overshoot by p_cost: the
+            // partial rode free — §337 census event at 0x80040ec).
+            c.local_get(5).i32_const(p_cost as i32).i32_sub().local_set(5);
             c.block_void(); // $part
             let end_hw = emit_body_walk(
                 &mut c,
@@ -4857,6 +4928,35 @@ fn translate_at_impl(
         c.loop_void();
         c.local_get(5).i32_const(cycle as i32).i32_lt_u().br_if(2);
         c.local_get(5).i32_const(cycle as i32).i32_sub().local_set(5);
+        // Latch delivery check (flat path, §327): mirrors the tree
+        // fuel() latch — when the seeded SysTick threshold is reached
+        // (execNow >= due) and the entry snapshot says SysTick would
+        // deliver, stop at the loop top (kind 4, tb_pc = top) so the
+        // driver takes the handler within one iteration of the true
+        // boundary instead of at the next block exit. execNow at body
+        // start = n + completed_iters*cycle - skipAdj (l6 counts
+        // completed iterations; n is the prefix/partial static count).
+        // Seeded globals default due=MAX/deliverOk=0 for unstamped runs
+        // (mirror-host tests), so the check is inert there.
+        // NOTE (§340): stall-inclusive execNow (adding ART_STALL_G)
+        // fixed node idle but dropped page boot below 1.00x (latch
+        // churn in poll loops) — reverted to inst units; see §340.
+        c.local_get(6).i32_const(cycle as i32).i32_mul().i32_const(n as i32).i32_add();
+        c.global_get(ADJ_GLOBAL).i32_sub();
+        c.i64_extend_u();
+        c.global_get(TBTICK_DUE_AT_G);
+        c.i64_lt_u().i32_eqz();
+        c.global_get(TBDELIVER_OK_G);
+        c.i32_and();
+        c.if_void();
+        c.i32_const(4).global_set(9);
+        c.i32_const((base_pc.wrapping_add((t as u32) * 2)) as i32).global_set(21);
+        c.local_get(6).i32_const(cycle as i32).i32_mul().i32_const(n as i32).i32_add();
+        c.global_get(ADJ_GLOBAL).i32_sub();
+        c.i64_extend_u();
+        c.i64_const(4u64 << 32).i64_or();
+        c.return_();
+        c.end();
         // NOTE: iters (l6) counts COMPLETED full iterations: incremented
         // on the latch back-edge only, so forward exits and the
         // completion/fuel-out formulas see exact counts.

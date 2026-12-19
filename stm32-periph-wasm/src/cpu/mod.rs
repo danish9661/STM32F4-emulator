@@ -1033,6 +1033,32 @@ impl Cpu {
         self.execution_priority(sys) > group
     }
 
+    /// Generalized latch snapshot (§332): would the earliest-due
+    /// periodic source (SysTick/TIM argmin) deliver if it pended right
+    /// now? Masking/priority snapshot at block entry (valid whole-run:
+    /// MSR/CPS/exception insns stop blocks).
+    pub(crate) fn due_deliverable_now(&self, sys: &WasmSystem) -> bool {
+        let (_d, mask) = sys.next_due_delta();
+        if mask & 1 != 0 && self.systick_deliverable_now(sys) {
+            return true;
+        }
+        if mask & 2 != 0 {
+            let exec = self.execution_priority(sys);
+            for slot in &sys.p.peripherals {
+                let mut b = slot.peripheral.borrow_mut();
+                let Some(t) = b.as_any_mut().downcast_mut::<crate::peripherals::tim::Timer>() else { continue };
+                if !t.any_irq_armed() { continue; }
+                let irq = t.irq_num();
+                if irq < 0 { continue; }
+                if !self.nvic_cell(sys).borrow().is_enabled(irq) { continue; }
+                if self.exception_masked_inst(sys, irq, false) { continue; }
+                let g = self.exc_group_inst(sys, irq, false);
+                if g >= 0 && g < exec { return true; }
+            }
+        }
+        false
+    }
+
     fn select_pending_inst(&self, sys: &WasmSystem) -> Option<(i32, bool)> {
         let exec_prio = self.execution_priority(sys);
         let mut best: Option<(i32, u32, i32, bool)> = None; // (group, sub, irq, ns)
@@ -3134,6 +3160,13 @@ impl Cpu {
                     // the guest's dyntimeo budget (PX4 FMUv6x at24c).
                     crate::system::i2c_drain_due_irqs(sys);
                     self.nvic_cell(sys).borrow_mut().maybe_set_systick_intr_pending();
+                    // Cycle-point TIM sweeps (§328): advance timers when
+                    // their next IRQ event is due (hint-gated, one atomic
+                    // load in the common case) instead of only at
+                    // step-end System::tick sweeps.
+                    if crate::system::instruction_count() >= crate::system::tim_next_due() {
+                        sys.advance_timers_due();
+                    }
                 }
                 // SDIO TX wire-due drain (deliver-off polling guests
                 // too: DATAEND must latch in-step for STA polls):

@@ -1079,6 +1079,15 @@ export class WasmCpu {
         }
     }
     /**
+     * Generalized latch snapshot (§332): earliest-due periodic source
+     * (SysTick/TIM) would deliver if it pended now.
+     * @returns {boolean}
+     */
+    tb_due_deliverable() {
+        const ret = wasm.wasmcpu_tb_due_deliverable(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * TB latch delivery snapshot: would SysTick deliver if due right
      * now (armed + TICKINT + unmasked + priority beats current)?
      * The driver seeds this + systick_next_delta() into TB module
@@ -3630,6 +3639,17 @@ export function tb_flat_build(image, segs) {
 }
 
 /**
+ * TB publish-flush classification (§333): Timer CNT/SR registers
+ * compose from INSTRUCTION_COUNT and need the pre-access flush.
+ * @param {number} addr
+ * @returns {boolean}
+ */
+export function tb_is_timer_time_reg(addr) {
+    const ret = wasm.tb_is_timer_time_reg(addr);
+    return ret !== 0;
+}
+
+/**
  * Translated-block memory-clean predicate for drivers: no enforced
  * memory layer — MPU off (either security state) AND no GTZC denials
  * possible (enforcement off, or TZEN=0 whose judge arms are all
@@ -3699,6 +3719,16 @@ export function tb_mpu_deny_ranges() {
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
     }
+}
+
+/**
+ * Generalized latch threshold (§332): instructions until the next
+ * periodic-source pend (SysTick/TIM argmin), -1 when none armed.
+ * @returns {bigint}
+ */
+export function tb_next_due_delta() {
+    const ret = wasm.tb_next_due_delta();
+    return ret;
 }
 
 /**

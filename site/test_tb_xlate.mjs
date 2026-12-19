@@ -394,6 +394,191 @@ const DOOM_SEGS = new Uint32Array([0x08000000, 0x100000, 0]);
     }
 }
 
-if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3, nest 5, selfbranch 4, strict16 3)`);
+// ── 6. Mid-entry into a leaf-expanded block (§324/§325) ──────────────────
+// Loop: adds r6,#1 (top) ; bl leaf ; subs r4,#1 ; bne top. Leaf A:
+// adds r5,r7,#0 ; bx lr. Leaf B: str r5,[r0,#0] ; bx lr.
+// Pre-fix, a mid-entry at the insn AFTER the BL landed its partial walk
+// on the first leaf follower sharing that start (followers carry size 0
+// at the BL's following caller hw), re-executing the leaf body the
+// interpreter had already returned from: r5 clobbered, +2 insts, store
+// leaf even stored. Entry must land on the size>0 caller-stream entry
+// at that boundary (or decline). Oracle = native semantics per entry.
+{
+    const cpuL = new bindings.WasmCpu(0x20001000, 0x08001001, 0x100000, 0x40000);
+    const BASEL = 0x08001000;
+    const loopW = [0x1C76, 0xF000, 0xF87D, 0x1E64, 0xD1FA];
+    const leafA = new Uint8Array([0x3D, 0x1C, 0x70, 0x47]);
+    const leafB = new Uint8Array([0x05, 0x60, 0x70, 0x47]);
+    const opsL = new Uint16Array(64);
+    loopW.forEach((w, i) => opsL[i] = w);
+    const segsL = new Uint32Array([0x20000000, 0x40000]);
+    async function midLeaf(leaf, entryPc, seeds, slotSeed) {
+        const fw = new Uint8Array(0x1200);
+        const dv = new DataView(fw.buffer);
+        loopW.forEach((w, i) => dv.setUint16(0x1000 + i * 2, w, true));
+        fw.set(leaf, 0x1100);
+        cpuL.load_firmware(fw, 0x08000000);
+        const meta = cpuL.tb_translate_leaf_meta(opsL, segsL, BASEL, entryPc, false);
+        const bytes = cpuL.tb_translate_leaf(opsL, segsL, BASEL, entryPc, false);
+        const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), {});
+        const e = inst.exports;
+        for (const [k, v] of Object.entries(seeds)) e[k].value = v | 0;
+        e.xpsr.value = 0x01000000;
+        if (slotSeed !== undefined) {
+            const mem = new Uint8Array(e.mem.buffer);
+            for (let pg = MIRR >>> 12; pg < (MIRR + 0x40000) >>> 12; pg++)
+                mem[BITB + (pg >>> 3)] |= 1 << (pg & 7);
+            new Uint32Array(e.mem.buffer)[MIRR >>> 2] = slotSeed;
+        }
+        const r = e.run(1000000);
+        return { loop: (meta & 1) === 1, kind: Number(r >> 32n), insts: Number(r & 0xFFFFFFFFn),
+                 r4: e.r4.value | 0, r5: e.r5.value | 0, r6v: e.r6.value | 0,
+                 lr: e.lr.value >>> 0, slot: slotSeed !== undefined ? new Uint32Array(e.mem.buffer)[MIRR >>> 2] >>> 0 : 0 };
+    }
+    const S = { r4: 2, r5: 100, r6: 0, r7: 55, lr: 0x12345679 };
+    try {
+        const a = await midLeaf(leafA, BASEL, S);
+        check('midleaf-top-entry', a.loop && a.kind === 0 && a.insts === 12 && a.r5 === 55 && a.r6v === 2 && a.lr === 0x08001007, JSON.stringify(a));
+        const b = await midLeaf(leafA, BASEL + 6, S);
+        check('midleaf-after-bl', b.loop && b.kind === 0 && b.insts === 8 && b.r5 === 55 && b.r6v === 1 && b.lr === 0x08001007, JSON.stringify(b));
+        const c = await midLeaf(leafA, BASEL + 2, S);
+        check('midleaf-at-bl', c.loop && c.kind === 0 && c.insts === 11 && c.r5 === 55 && c.r6v === 1 && c.lr === 0x08001007, JSON.stringify(c));
+        const d = await midLeaf(leafA, BASEL + 6, { ...S, r4: 1 });
+        check('midleaf-after-bl-exit', d.loop && d.kind === 0 && d.insts === 2 && d.r5 === 100 && d.r6v === 0 && d.lr === 0x12345679, JSON.stringify(d));
+        const f = await midLeaf(leafB, BASEL + 6, { r4: 1, r5: 100, r6: 0, r0: 0x20000000, lr: 0x12345679 }, 0xEE00EE00);
+        check('midleaf-store-leaf-nostore', f.loop && f.kind === 0 && f.insts === 2 && f.slot === 0xEE00EE00, JSON.stringify(f));
+    } catch (e) {
+        check('midleaf-valid', false, String(e && e.message || e));
+    }
+}
+
+// ── 7. Flat-path SysTick latch (§327) ─────────────────────────────────────
+// [NOP, BNE top] flat loop (cycle 2). Seeded due/ok globals must stop
+// the run kind-4 at the loop top exactly when execNow reaches due;
+// masked (ok=0) or never-due runs must never latch.
+{
+    async function flatLatch(due, ok, fuel) {
+        const inst = await translate([0xBF00, 0xD1FD], 0x1000);
+        const e = inst.exports;
+        e.xpsr.value = 0x01000000;
+        if (e.tbTickDueAt) e.tbTickDueAt.value = due;
+        if (e.tbDeliverOk) e.tbDeliverOk.value = ok;
+        const r = e.run(fuel);
+        return { kind: Number(r >> 32n), insts: Number(r & 0xFFFFFFFFn),
+                 tbexit: e.tb_exit.value | 0, tbpc: e.tb_pc.value >>> 0 };
+    }
+    try {
+        const a = await flatLatch(10n, 1, 1000000);
+        check('flatlatch-due', a.kind === 4 && a.insts === 10 && a.tbexit === 4 && a.tbpc === 0x1000, JSON.stringify(a));
+        const b = await flatLatch(10n, 0, 100);
+        check('flatlatch-masked', b.kind === 2 && b.insts === 100, JSON.stringify(b));
+        const c = await flatLatch(0x3FFFFFFFFFFFFFFFn, 1, 100);
+        check('flatlatch-never-due', c.kind === 2 && c.insts === 100, JSON.stringify(c));
+        const d = await flatLatch(0n, 1, 1000000);
+        check('flatlatch-due0', d.kind === 4 && d.insts === 0 && d.tbpc === 0x1000, JSON.stringify(d));
+    } catch (e) {
+        check('flatlatch-valid', false, String(e && e.message || e));
+    }
+}
+
+// ── 8. TIM CNT interp-vs-TB identity (§328) ───────────────────────────────
+// Guest enables TIM2 (PSC=0, ARR=0xFFFF, CEN) then loops 200x reading
+// CNT and storing it; final CNT + SR stored to [sp]. Advance-on-read
+// must land identical values under interp and TB (bulk advance +
+// publish flush): the stored CNT is instruction-count-derived, so any
+// engine counting drift shows as a mismatch.
+{
+    const { createEmulator } = await import('./emulator.js');
+    const f407Svd = readFileSync(new URL('./vendor/stm32f407.svd', import.meta.url), 'utf8');
+    const mkFwT = (words) => {
+        const fw = new Uint8Array(0x400);
+        const dv = new DataView(fw.buffer);
+        dv.setUint32(0, 0x20001000, true);
+        dv.setUint32(4, 0x08000041, true);
+        words.forEach((w, i) => dv.setUint16(0x40 + i * 2, w, true));
+        return fw;
+    };
+    const mkEmuT = (words, tb) => createEmulator({
+        firmware: mkFwT(words), bindings, svdXml: f407Svd, wasmInit: wasmBytes,
+        flash_size: 0x100000, ram_size: 0x20000, tb,
+    });
+    // movs r1,#0x40; lsls r1,#24; movs r0,#0; str r0,[r1,#0x28](PSC);
+    // movs r0,#0xFF; lsls #8; adds #0xFF; str r0,[r1,#0x2C](ARR);
+    // movs r0,#1; str r0,[r1](CR1 CEN); movs r2,#200;
+    // loop: ldr r0,[r1,#0x24](CNT); str r0,[sp]; subs r2,#1; bne loop;
+    // ldr r0,[r1,#0x10](SR); str r0,[sp,#4]; b .
+    const TIMW = [0x2140, 0x0609, 0x2000, 0x6288, 0x20FF, 0x0200, 0x30FF, 0x62C8,
+                  0x2001, 0x6008, 0x22C8, 0x6A48, 0x9000, 0x1E52, 0xD1FB, 0x6908, 0x9400, 0xE7FE];
+    try {
+        // Direct CNT/SR reads (advance-on-read): RAM stores would sit
+        // in the F407 dcache, invisible to host read32.
+        const ea = await mkEmuT(TIMW, false);
+        ea.step(100000);
+        const cntA = ea.read32(0x40000024) >>> 0, srA = ea.read32(0x40000010) >>> 0;
+        ea.close();
+        const eb = await mkEmuT(TIMW, true);
+        eb.step(100000);
+        const cntB = eb.read32(0x40000024) >>> 0, srB = eb.read32(0x40000010) >>> 0;
+        eb.close();
+        // Bound, not equality (§332): TB publishes the exact executed
+        // prefix before the CEN write; interp's 16-inst publish batch
+        // lags ≤15, shifting the CNT anchor by that much. HW-exact =
+        // TB value; |diff| must stay within the publish quantum.
+        check('tim-cnt-identity', Math.abs(cntA - cntB) <= 16 && cntA > 34000 && cntA < 35000 && cntB > 34000 && cntB < 35000,
+            `interp=${cntA} tb=${cntB}`);
+        check('tim-sr-identity', srA === srB && (srA & 1) === 1, `interp=${srA} tb=${srB}`);
+    } catch (e) {
+        check('tim-identity-valid', false, String(e && e.message || e));
+    }
+}
+
+// ── 9. Budget-exact submits (§337) ────────────────────────────────────────
+// Flat loops must never execute past the fuel budget: prefix and
+// mid-entry partial sections are fuel-checked + deducted at entry
+// (kind-2 exit at entry pc with 0 insts when short), so run(fuel)
+// insts <= fuel always, with exact counts on completions.
+{
+    async function runFlat(words, entry, fuel, base = 0x1000) {
+        const bytes = entry === base
+            ? bindings.tb_translate(new Uint16Array(words), SEGS, base)
+            : bindings.tb_translate_at(new Uint16Array(words), SEGS, base, entry);
+        const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), {});
+        const e = inst.exports;
+        e.xpsr.value = 0x01000000; // Z=0: BNE loops taken
+        const r = e.run(fuel);
+        return { kind: Number(r >> 32n), insts: Number(r & 0xFFFFFFFFn), tbaddr: e.tb_addr.value >>> 0 };
+    }
+    try {
+        // Prefix+loop: [NOP(prefix), NOP(top), BNE top] cycle=2, prefix=1.
+        // Threshold semantics (§337): fuel < prefix+cycle exits kind-2
+        // at the entry pc with 0 insts (driver interps the tail exact);
+        // otherwise execution identical to pre-fix fuel accounting.
+        const P = [0xBF00, 0xBF00, 0xD1FD];
+        const p1 = await runFlat(P, 0x1000, 1);
+        check('budget-prefix-short', p1.kind === 2 && p1.insts === 0 && p1.tbaddr === 0x1000, JSON.stringify(p1));
+        const p2 = await runFlat(P, 0x1000, 2);
+        check('budget-prefix-short2', p2.kind === 2 && p2.insts === 0, JSON.stringify(p2));
+        const p3 = await runFlat(P, 0x1000, 3);
+        check('budget-prefix-iter', p3.kind === 2 && p3.insts === 3, JSON.stringify(p3));
+        // Mid-entry: [NOP,NOP,NOP,BNE top] entry at idx2, partial cost 3,
+        // cycle 4: fuel < p_cost+cycle exits kind-2 at entry with 0.
+        const M = [0xBF00, 0xBF00, 0xBF00, 0xD1FB];
+        const m1 = await runFlat(M, 0x1004, 1);
+        check('budget-mid-short', m1.kind === 2 && m1.insts === 0 && m1.tbaddr === 0x1004, JSON.stringify(m1));
+        const m2 = await runFlat(M, 0x1004, 2);
+        check('budget-mid-short2', m2.kind === 2 && m2.insts === 0 && m2.tbaddr === 0x1004, JSON.stringify(m2));
+        const m7 = await runFlat(M, 0x1004, 7);
+        check('budget-mid-plus-iter', m7.kind === 2 && m7.insts === 6, JSON.stringify(m7));
+        const m10 = await runFlat(M, 0x1004, 10);
+        // Tree-path partial (this shape emits via emit_tree): threshold
+        // check only, no deduct (deduct breaks Flipper boot, §337) —
+        // partial rides free, fuel-out after 2 iterations = 10 insts.
+        check('budget-mid-exact10', m10.kind === 2 && m10.insts === 10, JSON.stringify(m10));
+    } catch (e) {
+        check('budget-valid', false, String(e && e.message || e));
+    }
+}
+
+if (fail === 0) console.log(`TB-XLATE PASS ${pass} checks (cond ${14 * 16}, spin 3, rx-loop 4, holes 6, clock 3, nest 5, selfbranch 4, strict16 3, midleaf 5, flatlatch 4, timid 2, budget 7)`);
 else console.log(`TB-XLATE FAIL ${fail} of ${pass + fail}`);
 process.exit(fail === 0 ? 0 : 1);

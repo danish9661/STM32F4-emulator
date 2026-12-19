@@ -115,3 +115,22 @@ latest-2-visits-wins is the busy lane's semantics — verify before trusting).
   `.pw-scratch/pageboot/`, `.pw-scratch/pace2cap/` (172 MB site copy —
   safe to delete), `.pw-scratch/tbstretch/`, `.pw-scratch/audioloop/`.
 - Firmware master list: `docs/real-firmware-list.md`.
+
+## Update 2026-12-19 (merge-all stop point, commit after §340)
+Flipper ≥80 MIPS run-phase: NOT met after lanes §§317-340 (full record in
+AGENTS.md). Boot phase ≥1.00× with TB (69-90 MIPS page). Run phase:
+flipper.html ships tb:false (stable interp, ~5 MIPS, frames advancing,
+buttons live) — any TB engagement in run phase deterministically kills
+the GUI event path on page (0/10 wall-clock survival) via a guest
+queue-race that flips with any execution-pattern change; every measured
+engine-side phase contributor is now bounded/exact (delivery latch,
+publish flush, TIM partition invariance, ART seams, budget exactness,
+peer/RNG ablations). Generic fixes merged in this commit: TB-under-MPU
+admission (§317/318), i64 LEB encoder bug (§322, kind-4 exits),
+mid×leaf defect (§325), flat SysTick latch (§327), TIM bulk advance
+(§328), narrowed publish flush (§333), budget entry checks (§337),
+generalized seeded delivery + call-site latches (§332, inert-ish).
+Next step scoped in §339/340: matched-cadence page-vs-node replay to
+isolate the remaining page-only factor, then coverage toward ≥80.
+Committed at user order to stop here; a fresh/more-capable agent should
+start from AGENTS §§330-340 + .pw-scratch/tbexact9/ harness lineage.

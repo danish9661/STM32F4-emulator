@@ -1583,6 +1583,20 @@ pub fn systick_next_delta() -> i64 {
     }
 }
 
+/// Generalized latch threshold (§332): instructions until the next
+/// periodic-source pend (SysTick/TIM argmin), -1 when none armed.
+#[wasm_bindgen]
+pub fn tb_next_due_delta() -> i64 {
+    sys().next_due_delta().0
+}
+
+/// TB publish-flush classification (§333): Timer CNT/SR registers
+/// compose from INSTRUCTION_COUNT and need the pre-access flush.
+#[wasm_bindgen]
+pub fn tb_is_timer_time_reg(addr: u32) -> bool {
+    sys().addr_is_timer_time_reg(addr)
+}
+
 /// Static-translation entry (test/driver helper, binary-translation
 /// project): translate a halfword run into an executable module
 /// (v1 ABI: r0-r7 + xpsr globals, 1-page memory, run()->consumed).
@@ -2976,6 +2990,11 @@ impl WasmCpu {
     /// exactly at the tick boundary when set (Wall 1, §320).
     pub fn tb_systick_deliverable(&self) -> bool {
         self.cpu.systick_deliverable_now(crate::sys())
+    }
+    /// Generalized latch snapshot (§332): earliest-due periodic source
+    /// (SysTick/TIM) would deliver if it pended now.
+    pub fn tb_due_deliverable(&self) -> bool {
+        self.cpu.due_deliverable_now(crate::sys())
     }
     /// SecureOnly tier (S3): the Security Extension is present and the
     /// PE stays Secure — SAU storage feeds `TT`'s security half and

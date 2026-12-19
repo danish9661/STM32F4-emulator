@@ -2375,8 +2375,12 @@ export async function createEmulator(opts) {
             return tbMemCleanFn !== null && !tbMemCleanFn();
         };
         const tbV8mLegacyBlock = !tbMemCleanFn && (v8m || tz);
-        const tbEnabled = !!tb && !caches && !strictCm3 && !secureOnly && !tbV8mLegacyBlock && tbIrqGate && typeof bindings.tb_translate === 'function'
+        const tbEligible = !!tb && !caches && !strictCm3 && !secureOnly && !tbV8mLegacyBlock && tbIrqGate && typeof bindings.tb_translate === 'function'
             && (!strictCm0 || (typeof cpu.tb_translate_leaf === 'function' && typeof cpu.tb_translate_leaf_meta === 'function'));
+        // Mutable for host census scopes (boot-only/run-only TB A/B,
+        // §325 reopen): setTb flips admission + the interp fusion gate
+        // together; eligibility stays the construction-time verdict.
+        let tbEnabled = tbEligible;
         // TB-active fusion gate: with translation on, the interpreter's
         // stack-counter fusion stands down (see cpu TB_ACTIVE) so
         // submits land on loop boundaries. Old bundles lack the export.
@@ -2701,8 +2705,11 @@ export async function createEmulator(opts) {
         // memory and expand validated leaf calls (Arduino delay()'s
         // BL yield / BL getCurrentMillis) inline. Preferred when the
         // bundle has them; older bundles fall back to the pure forms.
+        // TB_LEAF=0 (Node census env, §325): force the pure translate
+        // forms so leaf-expansion shapes stay interpreted-class.
         const tbLeaf = typeof cpu.tb_translate_leaf === 'function'
-            && typeof cpu.tb_translate_leaf_meta === 'function';
+            && typeof cpu.tb_translate_leaf_meta === 'function'
+            && !(typeof process !== 'undefined' && process.env && process.env.TB_LEAF === '0');
         const tbTrMeta = tbLeaf
             ? (ops, segs, pc) => cpu.tb_translate_leaf_meta(ops, segs, pc >>> 0, pc >>> 0, tbDirect)
             : (tbDirect ? bindings.tb_translate_meta_direct : bindings.tb_translate_meta);
@@ -2750,7 +2757,13 @@ export async function createEmulator(opts) {
             // is accounted by the run-exit remainder (or the native
             // step(1) after a NOT_DEVICE/ERROR exit), never here — so
             // the total ticked per run is exactly `insts`.
-            if (executedBefore !== undefined && tbIsTimeReg(addr >>> 0)) {
+            // Narrowed (§333): flush for time-regs + Timer CNT/SR only
+            // (Rust-classified). Universal flush (§332) hung Flipper
+            // boot when combined with decline-hunting: hunt-found boot
+            // blocks' MMIO reads changed timing enough to stall boot.
+            // TIM CNT reads need the flush (cycleid G3: CNT frozen at
+            // entry time under TB without it).
+            if (executedBefore !== undefined && (tbIsTimeReg(addr >>> 0) || (typeof bindings.tb_is_timer_time_reg === 'function' && bindings.tb_is_timer_time_reg(addr >>> 0)))) {
                 try {
                     const target = Number(executedBefore);
                     // Stall-aware flush: include ART stalls accrued up
@@ -2991,6 +3004,7 @@ export async function createEmulator(opts) {
         // boundaries, latch in window); a false positive costs one cached
         // translate.
         const tbMidLatch = (pc) => {
+            if (typeof process !== 'undefined' && process.env && process.env.TB_MID === '0') return 0; // census env (§325)
             const N = (TB_BACK + TB_FWD) / 2; // halfwords read
             const HERE = TB_BACK / 2;         // halfword index of pc
             let raw;
@@ -3335,18 +3349,29 @@ export async function createEmulator(opts) {
                 tbStallTicked = 0;
                 const artSeeded = tbArtSeed(ex);
                 tbActiveEx = artSeeded ? ex : null;
-                // Latch delivery seeds (Wall 1 v2 census): threshold +
-                // entry deliverability snapshot per run.
+                // Latch delivery seeds (generalized §332): threshold =
+                // insts to next periodic-source pend (SysTick/TIM
+                // argmin); snapshot = that source would deliver now.
                 try {
                     if (ex.tbTickDueAt) {
                         let due = 0x3FFFFFFFFFFFFFFFn;
-                        let sd = -1;
-                        if (typeof systick_next_delta === 'function') {
-                            sd = Number(systick_next_delta());
+                        if (typeof bindings.tb_next_due_delta === 'function') {
+                            const nd = Number(bindings.tb_next_due_delta());
+                            if (nd >= 0) due = BigInt(nd);
+                        } else if (typeof systick_next_delta === 'function') {
+                            const sd = Number(systick_next_delta());
                             if (sd >= 0) due = BigInt(sd);
                         }
                         ex.tbTickDueAt.value = due;
-                        const dok = (typeof cpu.tb_systick_deliverable === 'function' && cpu.tb_systick_deliverable()) ? 1 : 0;
+                        // dok must describe the argmin source specifically:
+                        // mixing sources here can latch-exit with nothing
+                        // deliverable and churn submits at the same pc.
+                        let dok = 0;
+                        if (typeof bindings.tb_next_due_delta === 'function' && typeof cpu.tb_due_deliverable === 'function') {
+                            dok = cpu.tb_due_deliverable() ? 1 : 0;
+                        } else if (typeof cpu.tb_systick_deliverable === 'function') {
+                            dok = cpu.tb_systick_deliverable() ? 1 : 0;
+                        }
                         ex.tbDeliverOk.value = dok;
                     }
                 } catch {}
@@ -4239,6 +4264,12 @@ export async function createEmulator(opts) {
             // loadImage/bootPreset reapplies.
             m0Firmware: m0Image,
             tbStats: () => (tbEnabled ? tbStats() : { hits: 0, fallbacks: 0, entries: 0 }),
+            // Census scope flip (see tbEligible): on = admitted (if the
+            // construction-time verdict allowed it), off = pure interp.
+            setTb: (v) => {
+                tbEnabled = v ? tbEligible : false;
+                try { if (typeof cpu.set_tb_active === 'function') cpu.set_tb_active(!!tbEnabled); } catch {}
+            },
             tbDiag: () => (tbD ? {
                 probeNs: tbD.probeNs, probeCalls: tbD.probeCalls,
                 readNs: tbD.readNs, readCalls: tbD.readCalls,

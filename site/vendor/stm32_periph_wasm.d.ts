@@ -456,6 +456,11 @@ export class WasmCpu {
     swd_select(): number;
     take_trace(): Uint32Array;
     /**
+     * Generalized latch snapshot (§332): earliest-due periodic source
+     * (SysTick/TIM) would deliver if it pended now.
+     */
+    tb_due_deliverable(): boolean;
+    /**
      * TB latch delivery snapshot: would SysTick deliver if due right
      * now (armed + TICKINT + unmasked + priority beats current)?
      * The driver seeds this + systick_next_delta() into TB module
@@ -1693,6 +1698,12 @@ export function tb_fetch_denied(pc: number): boolean;
 export function tb_flat_build(image: Uint8Array, segs: Uint32Array): TbFlatOut | undefined;
 
 /**
+ * TB publish-flush classification (§333): Timer CNT/SR registers
+ * compose from INSTRUCTION_COUNT and need the pre-access flush.
+ */
+export function tb_is_timer_time_reg(addr: number): boolean;
+
+/**
  * Translated-block memory-clean predicate for drivers: no enforced
  * memory layer — MPU off (either security state) AND no GTZC denials
  * possible (enforcement off, or TZEN=0 whose judge arms are all
@@ -1737,6 +1748,12 @@ export function tb_mode(): number;
  * privilege (end == 2^32 wraps to 0). Empty when MPU off/absent.
  */
 export function tb_mpu_deny_ranges(): Uint32Array;
+
+/**
+ * Generalized latch threshold (§332): instructions until the next
+ * periodic-source pend (SysTick/TIM argmin), -1 when none armed.
+ */
+export function tb_next_due_delta(): bigint;
 
 /**
  * Publish-only clock advance for the TB time-register flush: advances
@@ -2339,10 +2356,12 @@ export interface InitOutput {
     readonly systick_next_delta: () => bigint;
     readonly tb_fetch_denied: (a: number) => number;
     readonly tb_flat_build: (a: number, b: number, c: number, d: number) => number;
+    readonly tb_is_timer_time_reg: (a: number) => number;
     readonly tb_mem_clean: () => number;
     readonly tb_mem_kind: (a: number) => number;
     readonly tb_mode: () => number;
     readonly tb_mpu_deny_ranges: (a: number) => void;
+    readonly tb_next_due_delta: () => bigint;
     readonly tb_publish: (a: number) => void;
     readonly tb_scratch_bytes: () => number;
     readonly tb_translate: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
@@ -2503,6 +2522,7 @@ export interface InitOutput {
     readonly wasmcpu_swd_reg_write: (a: number, b: number, c: number) => number;
     readonly wasmcpu_swd_select: (a: number) => number;
     readonly wasmcpu_take_trace: (a: number, b: number) => void;
+    readonly wasmcpu_tb_due_deliverable: (a: number) => number;
     readonly wasmcpu_tb_systick_deliverable: (a: number) => number;
     readonly wasmcpu_tb_translate_leaf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly wasmcpu_tb_translate_leaf_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;

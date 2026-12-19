@@ -423,6 +423,65 @@ pub fn sdio_dma_next_due() -> u64 { SDIO_DMA_NEXT_DUE.load(Ordering::Acquire) }
 pub(crate) fn sdio_dma_hint_at(v: u64) { SDIO_DMA_NEXT_DUE.fetch_min(v, Ordering::AcqRel); }
 pub(crate) fn set_sdio_dma_next_due(v: u64) { SDIO_DMA_NEXT_DUE.store(v, Ordering::Release); }
 
+/// TIM next-IRQ-event instruction stamp (§328): the CPU loop advances
+/// timers at cycle points when this hint is reached instead of only
+/// at step-end sweeps. Advisory only — a stale-low hint costs one
+/// spurious advance_all; config writes pull it to `now` (fetch_min),
+/// advance_timers_due recomputes the exact min and stores it.
+static TIM_NEXT_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn tim_next_due() -> u64 { TIM_NEXT_DUE.load(Ordering::Acquire) }
+
+/// True when `addr` is a Timer CNT/SR register (§333 flush narrowing:
+/// the TB publish-before-access flush applies to time-composing
+/// registers only — universal flush changed boot MMIO read timing
+/// enough to hang Flipper boot when combined with decline-hunting).
+impl WasmSystem {
+    pub fn addr_is_timer_time_reg(&self, addr: u32) -> bool {
+        for slot in &self.p.peripherals {
+            if addr >= slot.start && addr < slot.end {
+                let off = addr - slot.start;
+                if off != 0x24 && off != 0x10 { return false; }
+                let mut b = slot.peripheral.borrow_mut();
+                return b.as_any_mut().downcast_mut::<crate::peripherals::tim::Timer>().is_some();
+            }
+        }
+        false
+    }
+}
+
+/// Generalized TB latch due (§332): instructions until the next
+/// periodic-source pend (SysTick wrap / TIM IRQ event), plus a mask of
+/// the source class(es) attaining that minimum (1=SysTick, 2=TIM).
+/// -1 when nothing is armed. SDIO/I2C completions are
+/// device-access-driven (they exit blocks via device paths) and are
+/// deliberately not latch sources.
+impl WasmSystem {
+    pub fn next_due_delta(&self) -> (i64, u32) {
+        let now = instruction_count();
+        let mut best: i64 = -1;
+        let mut mask: u32 = 0;
+        let mut consider = |d: i64, bit: u32, best: &mut i64, mask: &mut u32| {
+            if *best < 0 || d < *best {
+                *best = d;
+                *mask = bit;
+            } else if d == *best {
+                *mask |= bit;
+            }
+        };
+        if let Some(d) = self.p.nvic.borrow().systick_next_delta() {
+            consider(d.min(i64::MAX as u64) as i64, 1, &mut best, &mut mask);
+        }
+        let tim = tim_next_due();
+        if tim != u64::MAX {
+            consider(tim.saturating_sub(now).min(i64::MAX as u64) as i64, 2, &mut best, &mut mask);
+        }
+        (best, mask)
+    }
+}
+pub(crate) fn tim_hint_at(v: u64) { TIM_NEXT_DUE.fetch_min(v, Ordering::AcqRel); }
+pub(crate) fn set_tim_next_due(v: u64) { TIM_NEXT_DUE.store(v, Ordering::Release); }
+
 /// SDIO DAT0 busy-line mirror (card programming state): the card holds
 /// DAT0 low while a write block programs, then releases it (board
 /// pull-up reads high). NuttX's WRCOMPLETE wait polls/EXIs this line —
@@ -1763,7 +1822,7 @@ pub struct WasmSystem {
     /// advance() runs with its slot borrow held, so TRGO routing cannot
     /// touch other slots inline — pulses queue here and drain at the end
     /// of the system tick, after all slot borrows are released.
-    pending_triggers: RefCell<Vec<String>>,
+    pending_triggers: RefCell<Vec<(String, u32)>>,
     /// SDIO-FIFO DMA transfers staged before the SDIO data phase armed
     /// (see SDIO_DATA_ACTIVE): held here — invisible to the JS driver's
     /// pending count — and released into `pending_dma` by the system
@@ -1887,15 +1946,23 @@ impl WasmSystem {
 
     /// Queue one master timer's TRGO pulse for end-of-tick routing.
     pub fn queue_trigger(&self, master: String) {
-        self.pending_triggers.borrow_mut().push(master);
+        self.pending_triggers.borrow_mut().push((master, 1));
+    }
+
+    /// Queue a bulk count of one master's TRGO pulses (partition-
+    /// invariant TIM advance emits closed-form fire counts, §328).
+    pub fn queue_trigger_bulk(&self, master: String, count: u32) {
+        if count > 0 {
+            self.pending_triggers.borrow_mut().push((master, count));
+        }
     }
 
     /// Drain queued TRGO pulses, routing each to slaved timers. Runs at the
     /// end of the system tick with no slot borrows held.
     pub fn drain_triggers(&self) {
-        let masters: Vec<String> = self.pending_triggers.borrow_mut().drain(..).collect();
-        for m in masters {
-            crate::peripherals::tim::route_trgo(self, &m);
+        let masters: Vec<(String, u32)> = self.pending_triggers.borrow_mut().drain(..).collect();
+        for (m, c) in masters {
+            crate::peripherals::tim::route_trgo(self, &m, c);
         }
     }
 
@@ -2268,6 +2335,8 @@ impl WasmSystem {
         }
         self.drain_triggers();
         self.release_deferred_sdio_dma();
+        // (timers advance here via their tick() slots; cycle-point
+        // advances happen in Cpu::run via advance_timers_due, §328.)
         crate::peripherals::can::arbitrate_bus(self);
         // FDCAN shared-bus arbitration (fdcan.rs header contract:
         // "called from WasmSystem::tick"). Was never wired: staged
@@ -2279,6 +2348,23 @@ impl WasmSystem {
         // Phase 2: CPU2's SysTick fire state lives in nvic2 — tick it
         // too (a no-op while unarmed: one Option check).
         p.nvic2.borrow_mut().maybe_set_systick_intr_pending();
+    }
+
+    /// Advance every TIM peripheral to the live instruction count and
+    /// recompute the next-due hint (§328 cycle-point sweeps: called
+    /// from Cpu::run when TIM_NEXT_DUE is reached, so update/compare
+    /// IRQs pend within ≤16 insts of their true cycle instead of at
+    /// step-end sweeps). Partition-invariant by construction.
+    pub fn advance_timers_due(&self) {
+        let mut best = u64::MAX;
+        for slot in &self.p.peripherals {
+            let mut b = slot.peripheral.borrow_mut();
+            if let Some(t) = b.as_any_mut().downcast_mut::<crate::peripherals::tim::Timer>() {
+                t.advance(self);
+                best = best.min(t.next_due_stamp(self));
+            }
+        }
+        set_tim_next_due(best);
     }
 
     pub fn addr_desc(&self, addr: u32) -> String {
@@ -2486,6 +2572,7 @@ pub fn reset_runtime_state() {
     ETH_COL_UNTIL.store(0, Relaxed);
     SDIO_DATA_ACTIVE.store(false, Relaxed);
     SDIO_DMA_NEXT_DUE.store(u64::MAX, Relaxed);
+    TIM_NEXT_DUE.store(u64::MAX, Relaxed);
     SDIO_D0_BUSY_UNTIL.store(0, Relaxed);
     SDIO_D0_POWERED.store(false, Relaxed);
     ETH_DMASR_MIRROR.store(0, Relaxed);
