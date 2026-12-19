@@ -196,10 +196,10 @@ const stats = { slices: 0, speakerPolls: 0, speakerChanges: 0, beeps: 0, vibroCh
 // images (DFU bundles converted at package time; see parseDfuToBin
 // for uploaded .dfu). Community builds are third-party software.
 const FIRMWARES = {
-  official: { label: 'Official 1.5.1', paths: ['../firmware/flipper_zero.bin', 'firmware/flipper_zero.bin'] },
-  momentum: { label: 'Momentum mntm-012', paths: ['../firmware/flipper_momentum.bin', 'firmware/flipper_momentum.bin'] },
-  unleashed: { label: 'Unleashed unlshd-097', paths: ['../firmware/flipper_unleashed.bin', 'firmware/flipper_unleashed.bin'] },
-  rogue: { label: 'RogueMaster RM1128', paths: ['../firmware/flipper_rogue.bin', 'firmware/flipper_rogue.bin'] },
+  official: { label: 'Official 1.5.1', paths: ['firmware/flipper_zero.bin', '../firmware/flipper_zero.bin'] },
+  momentum: { label: 'Momentum mntm-012', paths: ['firmware/flipper_momentum.bin', '../firmware/flipper_momentum.bin'] },
+  unleashed: { label: 'Unleashed unlshd-097', paths: ['firmware/flipper_unleashed.bin', '../firmware/flipper_unleashed.bin'] },
+  rogue: { label: 'RogueMaster RM1128', paths: ['firmware/flipper_rogue.bin', '../firmware/flipper_rogue.bin'] },
 };
 let bootToken = 0; // stale-run guard: switching firmware bumps it; phase loops bail
 // Live delivered throughput vs the real device clock (WB55 CM4 @64 MHz:
@@ -575,7 +575,7 @@ async function runPhases(firmware, token) {
       flash_size: 0x100000, ram_size: 0x40000,
       uart_addr: 0x48008000,
       enable_irqs: true,
-      tb: false, // interp: TB corrupts/stalls FreeRTOS run phase at every delivery regime tried (§319-323); admission serves node/other guests
+      tb: false, // interp: TB corrupts/stalls FreeRTOS run phase at every delivery regime tried (§§319-338); admission serves node/other guests
       ext_devices: {
         i2cDevices: [gauge, charger],
         st756x: { spi: 'SPI2', cs: 'PC3', dc: 'PB1' },
